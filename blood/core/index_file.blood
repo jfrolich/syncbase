@@ -1,0 +1,186 @@
+namespace syncbase.core
+
+const INDEX_MAGIC: str = "SBIDX001"
+/// Version 2 leaves out the equality lists of version 1, whose files still read.
+const INDEX_VERSION: u32 = 2
+const BLOCK_LZ4: u8 = 1
+const BLOCK_BOUND: u8 = 2
+
+/// Target size of an uncompressed index block.
+pub const INDEX_BLOCK_BYTES: u64 = 32_768
+/// Size at which a merge cuts an output file.
+pub const INDEX_FILE_BYTES: u64 = 16_777_216
+
+/// The object an index file is stored under.
+pub fn index_object_key(id: str) -> str { "index/$id.sbidx" }
+
+/// The documents of a model from `first` to `last`.
+@derive(Eq)
+pub struct DocRange { model: str, first: u64, last: u64 }
+
+/// Extend the range of `model` in `ranges`, one for each model and ascending, to `first..=last`.
+priv fn widen_ranges(mut ranges: Vec<DocRange>, model: str, first: u64, last: u64) {
+    let i = ranges.view_of().partition_point { r => r.model < model }
+    if i < ranges.len() && ranges[i].model == model {
+        ranges[i].first = std.num.min(ranges[i].first, first)
+        ranges[i].last = std.num.max(ranges[i].last, last)
+    } else { assert (try ranges.insert(i, DocRange { model: model.clone(), first, last })).is_ok() }
+}
+
+/// What a manifest records of one index file.
+@derive(Eq)
+pub struct IndexFileMeta {
+    id: str
+    min_key: PostingKey
+    max_key: PostingKey
+    /// Ascending by model: the documents with postings in the file. Delete lists do not
+    /// count, since they name documents of older files.
+    doc_ranges: Vec<DocRange>
+    /// Entries of the document tables, and of the delete lists.
+    docs: u64
+    deletes: u64
+    byte_size: u64
+    /// Analyzer of each full-text field, by name.
+    analyzers: std.BTreeMap<str, str>
+    footer: FooterLoc
+}
+
+/// The blocks of an index file, ascending by posting; they fill the file up to its footer.
+pub struct IndexFooter { blocks: IndexTable }
+
+/// Check that a footer ends where the trailer of a file of `size` bytes starts.
+pub fn FooterLoc.check_index(loc: FooterLoc, size: u64) fails { Error } {
+    if size < 8 + TRAILER_BYTES || loc.offset < 8 || loc.offset > size - TRAILER_BYTES || size - TRAILER_BYTES - loc.offset != loc.len.to_u64() { fail .Corrupt }
+}
+
+/// Where the footer lies, from the last `TRAILER_BYTES` of an index file of `size` bytes.
+pub fn index_footer_loc(trailer: [u8], size: u64) -> FooterLoc fails { Error } {
+    if trailer.len() != TRAILER_BYTES || std.bytes.cmp(trailer[24..], INDEX_MAGIC) != .Equal { fail .Corrupt }
+    let t = Input { data: trailer }
+    let loc = FooterLoc { offset: t.long()?, len: t.word()?, crc32: t.word()? }
+    let version = t.word()?
+    if version == 0 || version > INDEX_VERSION || t.word()? != 0 { fail .Corrupt }
+    loc.check_index(size)?
+    loc
+}
+
+pub fn IndexFooter.encode(f: IndexFooter, mut w: std.bytes.Bytes) {
+    w.push_u32_le(f.blocks.len().to_u32())
+    w.push_bytes(f.blocks.raw)
+}
+
+/// Decode a footer that starts at `offset` of its file.
+pub fn IndexFooter.decode(data: [u8], offset: u64) -> IndexFooter fails { Error } {
+    let r = Input { data }
+    let n = r.count(61)?
+    IndexFooter { blocks: r.index_table(n, offset)? }
+}
+
+/// Decode the stored footer of the file stored under `object`.
+pub fn IndexFooter.read(stored: [u8], loc: FooterLoc, object: str, t: Transformer = Transformer {}) -> IndexFooter needs { BlockHost } fails { Error, StoreError } {
+    let space = std.bytes.Bytes.new()
+    IndexFooter.decode(open_block(stored, loc.crc32, t, .IndexFooter, object, loc.offset, mut space)?, loc.offset)?
+}
+
+/// The blocks `first..end` that hold postings of `key` for documents in `lo..=hi`.
+pub fn IndexFooter.blocks_for(f: IndexFooter, key: PostingKey, lo: u64 = 0, hi: u64 = std.u64.MAX) -> (u64, u64) {
+    if lo > hi { return (0, 0) }
+    let first = f.blocks.count_while(true, { p => p.compare(PosRef.of(key, lo)) == .Less })
+    let end = f.blocks.count_while(false, { p => p.compare(PosRef.of(key, hi)) != .Greater })
+    (first, std.num.max(first, end))
+}
+
+/// The blocks `first..end` that may hold keys in `range`.
+pub fn IndexFooter.blocks_for_range(f: IndexFooter, range: PostingRange) -> (u64, u64) {
+    let first = f.blocks.count_while(true, { p => range.is_below(p) })
+    let end = f.blocks.count_while(false, { p => !range.is_above(p) })
+    (first, std.num.max(first, end))
+}
+
+/// Decode the stored bytes of block `i` of the file stored under `object`, and check
+/// that it holds what its entry says.
+pub fn IndexFooter.read_block(f: IndexFooter, i: u64, stored: [u8], object: str, t: Transformer = Transformer {}) -> IndexBlock needs { BlockHost } fails { Error, StoreError } {
+    let e = f.blocks.at(i)
+    if stored.len() != e.size.to_u64() { fail .Corrupt }
+    let space = std.bytes.Bytes.new()
+    let data = open_block(stored, e.crc, t, .IndexData, object, e.offset, mut space)?
+    let raw = if e.compressed { unpack(data)? } else { std.bytes.Bytes.from_vec(copy_bytes(data)) }
+    let b = IndexBlock.parse(raw)?
+    let end = b.lists[b.lists.len() - 1]
+    if PosRef.of(b.lists[0].key, b.frames[0].header.first_doc).compare(e.first) != .Equal
+        || PosRef.of(end.key, b.frames[end.end - 1].header.last_doc).compare(e.last) != .Equal || b.posting_count() != e.postings.to_u64() || b.bound() != e.bound { fail .Corrupt }
+    b.stored = stored.len()
+    b
+}
+
+/// An index file held in memory.
+pub struct IndexFile { object: str, bytes: Vec<u8>, transformer: Transformer, footer: IndexFooter }
+
+/// One whole list.
+pub struct IndexList { key: PostingKey, postings: Frame }
+
+/// Read the file stored under `object`.
+pub fn IndexFile.read(data: [u8], object: str = "", transformer: Transformer = Transformer {}) -> IndexFile needs { BlockHost } fails { Error, StoreError } {
+    if data.len() < 8 + TRAILER_BYTES || !std.bytes.starts_with(data, INDEX_MAGIC) { fail .Corrupt }
+    let loc = index_footer_loc(data[data.len() - TRAILER_BYTES..], data.len())?
+    let footer = IndexFooter.read(data[loc.offset..loc.offset + loc.len.to_u64()], loc, object, transformer)?
+    IndexFile { object: object.clone(), bytes: copy_bytes(data), transformer, footer }
+}
+
+pub fn IndexFile.load(f: IndexFile, i: u64) -> IndexBlock needs { BlockHost } fails { Error, StoreError } {
+    let e = f.footer.blocks.at(i)
+    f.footer.read_block(i, f.bytes.view_range(e.offset, e.offset + e.size.to_u64()), f.object, f.transformer)?
+}
+
+/// The postings of `key` for documents in `lo..=hi`. Reads only blocks and frames that may hold them.
+pub fn IndexFile.read_list(f: IndexFile, key: PostingKey, lo: u64 = 0, hi: u64 = std.u64.MAX) -> Frame needs { BlockHost } fails { Error, StoreError } {
+    let (first, end) = f.footer.blocks_for(key, lo, hi)
+    let blocks: Vec<IndexBlock> = []
+    for i in first..end { blocks.push(f.load(i)?) }
+    let c = ListCursor.new(key, blocks)
+    let out = Frame {}
+    let next = c.seek(lo, blocks)?
+    while next is .Some(doc) && doc <= hi {
+        out.push_from(c.frame, c.pos - 1)
+        next = c.next(blocks)?
+    }
+    out
+}
+
+/// The number of postings of `key`, from the block in which its list starts.
+pub fn IndexFile.list_count(f: IndexFile, key: PostingKey) -> Option<u64> needs { BlockHost } fails { Error, StoreError } {
+    let (first, end) = f.footer.blocks_for(key)
+    if first == end { return .None }
+    let b = f.load(first)?
+    if b.find(key) is .Some(i) { b.lists[i].list_count } else { .None }
+}
+
+/// Every list, in key order. Decodes every block and frame, so any damage is reported.
+pub fn IndexFile.read_all(f: IndexFile) -> Vec<IndexList> needs { BlockHost } fails { Error, StoreError } {
+    let out: Vec<IndexList> = []
+    let count: Option<u64> = .None // what the last list should hold
+    let frame = Frame {}
+    for i in 0..f.footer.blocks.len() {
+        let b = f.load(i)?
+        for l in b.lists {
+            let n = out.len()
+            let continues = n > 0 && out[n - 1].key == l.key
+            if continues == l.list_count.is_some() { fail .Corrupt }
+            if !continues {
+                if n > 0 && count != .Some(out[n - 1].postings.docs.len()) { fail .Corrupt }
+                count = l.list_count
+                out.push(IndexList { key: l.key.clone(), postings: Frame {} })
+            }
+            let at = out.len() - 1
+            for j in l.first..l.end {
+                frame.decode(l.kind, b.frames[j].header, b.body(j))?
+                let have = out[at].postings.docs.len()
+                if have > 0 && out[at].postings.docs[have - 1] >= frame.docs[0] { fail .Corrupt }
+                for k in 0..frame.docs.len() { out[at].postings.push_from(frame, k) }
+            }
+        }
+    }
+    let n = out.len()
+    if n > 0 && count != .Some(out[n - 1].postings.docs.len()) { fail .Corrupt }
+    out
+}

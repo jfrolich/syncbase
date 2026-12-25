@@ -1,0 +1,418 @@
+/// One query over the partitions of a workspace, each a store of its own with its files,
+/// document ids and rows in memory. Rust's `query/index_exec/partitioned.rs`.
+///
+/// Each partition answers the query, in step with the others: a step asks for the ranges of
+/// all at once, partition `i` for `"<i>:<object>"`. Then the pages are merged.
+///
+/// - Ids are the app's to keep unique. Where two partitions have a live row with one id that the
+///   caller may see, the row of the partition whose name sorts first counts, even if it does not
+///   match, as in a replica (`Clashes`). So each partition also looks up the ids that the others
+///   matched, and hidden rows are dropped.
+/// - Each partition answers its first `offset + limit` hits. Where one has more of them and
+///   some were dropped, the page ends at the last hit that every such partition reached: it
+///   may be short, but its cursor goes on from there.
+/// - A score is that of a hit in its partition, so a cursor keeps the statistics of each.
+/// - Totals and aggregates take the matched rows of all partitions.
+namespace syncbase.core
+
+pub enum PartitionedStep {
+    Need { requests: Vec<BlockRequest> },
+    /// Never `Rows`.
+    Done { output: QueryOutput },
+}
+
+priv struct Partition {
+    id: str
+    exec: IndexExecution
+    tail: TailSnapshot
+    cache: CacheUse
+    /// Kept where the partition may be asked again.
+    manifest: Option<Manifest>
+    out: Option<QueryOutput> = .None
+    page: Option<RawPage> = .None
+    /// Reads every matched row.
+    matched: Option<IndexExecution> = .None
+    rows: Option<Vec<(RowKey, Packed)>> = .None
+    /// Of the ids that others matched, those it has a live row of that the caller may see.
+    held: Option<SortedMap<str, bool>> = .None
+}
+
+@derive(Copy, Eq)
+priv enum PartPhase { Start, Match, Versions }
+
+pub struct PartitionedExecution {
+    priv kind: QueryKind
+    priv schema: SchemaDescriptor
+    priv spec: QuerySpec
+    priv filter: Option<SyncFilter>
+    priv limits: QueryLimits
+    priv transformer: Transformer
+    priv parts: Vec<Partition> = []
+    priv phase: PartPhase = .Start
+    priv returned: Option<u64> = .None
+    priv matched: Option<u64> = .None
+    /// Of executions that a later one took over from.
+    priv io_before: IoStats = IoStats {}
+    priv finished: bool = false
+    priv failed: bool = false
+    /// The report, once the execution is closed.
+    priv last: Option<IndexExplain> = .None
+}
+
+pub fn PartitionedExecution.new(kind: QueryKind, schema: SchemaDescriptor, move spec: QuerySpec, filter: Option<SyncFilter>, limits: QueryLimits, transformer: Transformer = Transformer {}) -> PartitionedExecution fails { QueryError } {
+    spec.validate(limits)?
+    if schema.get_model(spec.model).is_none() { fail .UnknownModel }
+    if (kind == .Query && spec.aggregate.is_some()) || (kind == .Aggregate && spec.aggregate.is_none()) { fail .Invalid }
+    PartitionedExecution { kind, schema: schema.clone(), spec, filter: filter.clone(), limits: limits.clone(), transformer }
+}
+
+pub fn PartitionedExecution.len(p: PartitionedExecution) -> u64 { p.parts.len() }
+
+/// Add a partition, with a name no other has, before the first step. Later changes of `tail`
+/// do not count.
+pub fn PartitionedExecution.add_partition(mut p: PartitionedExecution, id: str, manifest: Manifest, tail: HostTail, move cache: CacheUse, mut h: HostLayers) fails { StoreError, QueryError } {
+    if tail.model != p.spec.model || p.phase != .Start || p.parts.any({ x => x.id == id }) { fail StoreError.Invalid }
+    let snapshot = tail.snapshot(mut h)
+    let exec = p.start_part(id, manifest, snapshot, cache, h) catch { e => {
+        h.release(snapshot.layer)
+        fail e
+    } }
+    let again = p.wants_rows() || (p.kind == .Query && (p.spec.offset ?? 0) > 0)
+    p.parts.push(Partition { id: id.clone(), exec, tail: snapshot, cache, manifest: if again { .Some(manifest.clone()) } else { .None } })
+}
+
+/// `add_partition` for rows that no tail holds yet.
+pub fn PartitionedExecution.add_partition_rows(mut p: PartitionedExecution, id: str, manifest: Manifest, rows: Vec<TailRow>, move cache: CacheUse, mut h: HostLayers) fails { Error, StoreError, QueryError } {
+    let tail = HostTail.new(p.spec.model, mut h)
+    defer tail.close(mut h)
+    tail.apply(mut h, p.schema, rows, [])?
+    p.add_partition(id, manifest, tail, cache, mut h)?
+}
+
+/// Whether several partitions have to count their matched rows together.
+priv fn PartitionedExecution.wants_rows(p: PartitionedExecution) -> bool { p.spec.distinct_by.is_none() && (p.kind == .Count || (p.kind == .Query && p.spec.include_total)) }
+
+priv fn PartitionedExecution.start_part(p: PartitionedExecution, id: str, manifest: Manifest, s: TailSnapshot, cache: CacheUse, h: HostLayers) -> IndexExecution fails { QueryError } {
+    let spec = if p.kind == .Query { p.part_spec(id) } else { p.spec.clone() }
+    let e = IndexExecution.new(p.kind, p.schema, manifest, spec, p.filter, s.tail(h), p.limits, cache.clone(), p.transformer)?
+    e.raw = true
+    e
+}
+
+/// What a partition runs for a page: the first `offset + limit` hits after the cursor,
+/// scored with its own statistics.
+priv fn PartitionedExecution.part_spec(p: PartitionedExecution, id: str) -> QuerySpec {
+    let q = p.spec.clone()
+    let offset = q.offset ?? 0
+    q.offset = .None
+    q.select = .None
+    if q.distinct_by.is_some() { q.limit = .None } else if q.limit is .Some(l) { q.limit = .Some(l.saturating_add(offset)) }
+    if std.mem.take(mut q.after) is .Some(c) {
+        if c.partition_score_stats.remove(id) is .Some(mine) { c.score_stats = .Some(mine) }
+        c.partition_score_stats = std.BTreeMap.new<str, ScoreStats>()
+        q.after = .Some(c)
+    }
+    q
+}
+
+/// See `IndexExecution.step`; objects are named as they were asked for.
+pub fn PartitionedExecution.step(mut p: PartitionedExecution, requests: Vec<BlockRequest>, bytes: Vec<[u8]>, h: HostLayers, mut c: ReadCaches) -> PartitionedStep needs { BlockHost } fails { Error, StoreError, QueryError } {
+    if p.failed || p.finished || p.parts.is_empty() || requests.len() != bytes.len() { fail StoreError.Invalid }
+    p.failed = true
+    if p.phase == .Start { p.start(h)? }
+    // By partition: the requests, and where their bytes are.
+    let given: Vec<Vec<(BlockRequest, u64)>> = [[] for _ in p.parts]
+    for i in 0..requests.len() {
+        let (part, object) = split_object(requests[i].object)?
+        if part >= given.len() { fail StoreError.Invalid }
+        given[part].push((BlockRequest { object, offset: requests[i].offset, len: requests[i].len }, i))
+    }
+    loop {
+        let need: Vec<BlockRequest> = []
+        for i in 0..p.parts.len() {
+            p.step_part(i, given[i], bytes, h, mut need, mut c)?
+            given[i].clear()
+        }
+        if !need.is_empty() {
+            need.sort()
+            need.dedup()
+            p.failed = false
+            return .Need { requests: need }
+        }
+        if p.phase == .Match && p.parts.len() > 1 {
+            p.begin_versions(c)
+            p.phase = .Versions
+            continue
+        }
+        if p.merge(h, mut c)? is .Some(output) {
+            p.failed = false
+            p.finished = true
+            return .Done { output }
+        }
+    }
+}
+
+/// Let go of the rows and of what is held in the caches. Call it at the end, after a failure too.
+pub fn PartitionedExecution.close(mut p: PartitionedExecution, mut h: HostLayers, mut c: ReadCaches) {
+    if p.last.is_none() { p.last = .Some(p.explain()) }
+    p.release(mut h, mut c)
+}
+
+/// `close` for an execution that nobody asks for its report any more.
+pub fn PartitionedExecution.release(mut p: PartitionedExecution, mut h: HostLayers, mut c: ReadCaches) {
+    p.finished = true
+    for x in mut p.parts {
+        x.exec.close(mut c)
+        if std.mem.take(mut x.matched) is .Some(m) { m.close(mut c) }
+        h.release(x.tail.layer)
+    }
+    p.parts.clear()
+}
+
+priv fn split_object(name: str) -> (u64, str) fails { StoreError } {
+    let colon: Option<u64> = try name.find(":")
+    let .Some(at) = colon else { fail .Invalid }
+    let n: Option<u64> = try std.num.parse_u64(name[..at])
+    let .Some(i) = n else { fail .Invalid }
+    (i, name[at + 1..].clone())
+}
+
+/// With one partition there is nothing to merge: it folds its aggregate itself. Of several
+/// each reads the matched rows, where those have to be counted.
+priv fn PartitionedExecution.start(mut p: PartitionedExecution, h: HostLayers) fails { QueryError } {
+    p.phase = .Match
+    if p.parts.len() == 1 {
+        if p.kind == .Aggregate { p.parts[0].exec.raw = false }
+        return
+    }
+    if !p.wants_rows() { return }
+    for x in mut p.parts {
+        let .Some(m) = x.manifest else { continue }
+        let e = IndexExecution.matched_rows(p.schema, m, p.spec, p.filter, x.tail.tail(h), p.limits, x.cache.clone(), p.transformer)?
+        if p.kind == .Count { x.exec = e } else { x.matched = .Some(e) }
+    }
+}
+
+/// Step what a partition still runs. A range that both of its executions asked for goes to both.
+priv fn PartitionedExecution.step_part(mut p: PartitionedExecution, i: u64, given: Vec<(BlockRequest, u64)>, bytes: Vec<[u8]>, h: HostLayers, mut need: Vec<BlockRequest>, mut c: ReadCaches) needs { BlockHost } fails { Error, StoreError, QueryError } {
+    let counts_rows = p.kind == .Count && p.parts.len() > 1 && p.spec.distinct_by.is_none()
+    let versions = p.phase == .Versions
+    let open = if versions { p.parts[i].held.is_none() } else { p.parts[i].out.is_none() }
+    let (requests, supplied): (Vec<BlockRequest>, Vec<[u8]>) = ([], [])
+    let (requests2, supplied2): (Vec<BlockRequest>, Vec<[u8]>) = ([], [])
+    let more = p.parts[i].rows.is_none() && p.parts[i].matched.is_some()
+    for g in given {
+        let mine = open && p.parts[i].exec.wants(g.0)
+        let other = if p.parts[i].matched is .Some(m) { more && m.wants(g.0) } else { false }
+        if !mine && !other { fail StoreError.Invalid }
+        if mine {
+            requests.push(g.0.clone())
+            supplied.push(move bytes[g.1][..])
+        }
+        if other {
+            requests2.push(g.0.clone())
+            supplied2.push(move bytes[g.1][..])
+        }
+    }
+    let layers: Vec<view MemLayer> = []
+    layers.push(move h.get(p.parts[i].tail.layer))
+    if open {
+        match p.parts[i].exec.step(requests, supplied, layers, mut c)? {
+            .Need { requests: next } => ask(mut need, i, next)
+            .Done { output } => {
+                if versions { p.parts[i].held = .Some(seen_ids(output, p.filter)?) } else if counts_rows {
+                    if move output is .Rows { rows } { p.parts[i].rows = .Some(rows) }
+                    p.parts[i].out = .Some(.Count { n: 0 })
+                } else {
+                    p.parts[i].page = std.mem.take(mut p.parts[i].exec.raw_page)
+                    p.parts[i].out = .Some(output)
+                }
+            }
+        }
+    }
+    if !more { return }
+    let .Some(m) = std.mem.take(mut p.parts[i].matched) else { return }
+    let step = try { m.step(requests2, supplied2, layers, mut c)? } catch { e => {
+        m.close(mut c)
+        fail e
+    } }
+    p.parts[i].matched = .Some(m)
+    match step {
+        .Need { requests: next } => ask(mut need, i, next)
+        .Done { output } => { if move output is .Rows { rows } { p.parts[i].rows = .Some(rows) } }
+    }
+}
+
+priv fn ask(mut need: Vec<BlockRequest>, i: u64, requests: Vec<BlockRequest>) { for r in requests { need.push(BlockRequest { object: "$i:${r.object}", offset: r.offset, len: r.len }) } }
+
+priv fn seen_ids(o: QueryOutput, filter: Option<SyncFilter>) -> SortedMap<str, bool> fails { Error } {
+    let out = SortedMap.new<str, bool>()
+    let .Rows { rows } = o else { return out }
+    for r in rows {
+        if !r.1.visible { continue }
+        if filter is .Some(f) && !r.1.allows_sync_groups(f.sync_groups)? { continue }
+        let _ = out.insert(r.0.id.clone(), true)
+    }
+    out
+}
+
+/// Have each partition look up its rows of the ids that the others matched.
+priv fn PartitionedExecution.begin_versions(mut p: PartitionedExecution, c: ReadCaches) {
+    let all: Vec<Vec<str>> = []
+    for x in p.parts {
+        let ids: Vec<str> = []
+        if x.page is .Some(page) { for r in page.rows { ids.push(r.id.clone()) } }
+        if x.rows is .Some(rows) { for r in rows { ids.push(r.0.id.clone()) } }
+        if x.out is .Some(.Rows { rows }) { for r in rows { ids.push(r.0.id.clone()) } }
+        all.push(ids)
+    }
+    for i in 0..p.parts.len() {
+        let ids: Vec<str> = []
+        for j in 0..all.len() { if j != i { ids.append_cloned(all[j]) } }
+        if ids.is_empty() { p.parts[i].held = .Some(SortedMap.new<str, bool>()) } else { p.parts[i].exec.begin_versions(ids, c) }
+    }
+}
+
+/// Whether the row of another partition takes `id` from that of partition `i`.
+priv fn PartitionedExecution.is_hidden(p: PartitionedExecution, i: u64, id: str) -> bool {
+    p.parts.any { x => if x.held is .Some(ids) { ids.contains(id) && x.id < p.parts[i].id } else { false } }
+}
+
+/// The merged result, or `None` when the partitions have to go on.
+priv fn PartitionedExecution.merge(mut p: PartitionedExecution, h: HostLayers, mut c: ReadCaches) -> Option<QueryOutput> fails { Error, StoreError, QueryError } {
+    if p.parts.len() > 1 {
+        let (n, any): (u64, bool) = (0, false)
+        for i in 0..p.parts.len() {
+            if std.mem.take(mut p.parts[i].rows) is .Some(rows) {
+                any = true
+                for r in rows { if !p.is_hidden(i, r.0.id) { n += 1 } }
+            }
+        }
+        if any { p.matched = .Some(n) }
+    }
+    if p.kind == .Query { return p.merge_pages(h, mut c)? }
+    if p.kind == .Count {
+        if p.spec.distinct_by.is_some() { let _ = p.merge_pages(h, mut c)? } else if p.matched.is_none() && p.parts[0].out is .Some(.Count { n }) { p.matched = .Some(n) }
+        let .Some(n) = p.matched else { fail StoreError.Invalid }
+        p.returned = .Some(n)
+        return .Some(.Count { n })
+    }
+    if p.parts.len() == 1 {
+        let .Some(.Aggregate { result }) = std.mem.take(mut p.parts[0].out) else { fail StoreError.Invalid }
+        p.matched = .Some(p.parts[0].exec.counts.rows_matched)
+        p.returned = .Some(result.groups.len())
+        return .Some(.Aggregate { result })
+    }
+    let rows: Vec<(RowKey, Packed)> = []
+    for i in 0..p.parts.len() {
+        let .Some(.Rows { rows: list }) = std.mem.take(mut p.parts[i].out) else { fail StoreError.Invalid }
+        for r in move list { if !p.is_hidden(i, r.0.id) { rows.push(r) } }
+    }
+    // At most one row of each id is left.
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    p.matched = .Some(rows.len())
+    let .Some(a) = p.spec.aggregate else { fail QueryError.Invalid }
+    let fold = AggregateFold.new()
+    for r in rows { fold.push_row(a, p.limits, r.0.id, r.1.view())? }
+    let result = fold.finish(a, p.limits)?
+    p.returned = .Some(result.groups.len())
+    .Some(.Aggregate { result })
+}
+
+priv fn PartitionedExecution.merge_pages(mut p: PartitionedExecution, h: HostLayers, mut c: ReadCaches) -> Option<QueryOutput> fails { Error, StoreError, QueryError } {
+    let sort = p.spec.sort.clone()
+    let rows: Vec<ScoredRow> = []
+    let (matched, more): (u64, bool) = (0, false)
+    let stats = std.BTreeMap.new<str, ScoreStats>()
+    // The first of the last hits of partitions that have more: after it, hits may be missing.
+    let bound: Option<(Vec<Value>, str)> = .None
+    for i in 0..p.parts.len() {
+        let .Some(page) = std.mem.take(mut p.parts[i].page) else { fail StoreError.Invalid }
+        matched += page.matched
+        if page.stats is .Some(s) { stats.insert(p.parts[i].id.clone(), s.clone()) }
+        if page.has_next {
+            more = true
+            if !page.rows.is_empty() {
+                let last = page.rows[page.rows.len() - 1]
+                let earlier = if bound is .Some(b) { compare_sort_tuples(last.sort_values, last.id, b.0, b.1, sort) == .Less } else { true }
+                if earlier { bound = .Some((last.sort_values.clone(), last.id.clone())) }
+            }
+        }
+        for r in move page.rows { if p.is_hidden(i, r.id) { matched = matched.saturating_sub(1) } else { rows.push(r) } }
+    }
+    rows.sort_by { a, b => compare_sort_tuples(a.sort_values, a.id, b.sort_values, b.id, sort) }
+    if p.spec.distinct_by.is_some() {
+        p.matched = .Some(distinct_winners(mut rows, p.spec, p.limits)?)
+        if p.kind == .Count { return .None }
+    }
+    if bound is .Some(b) { rows.retain { r => compare_sort_tuples(r.sort_values, r.id, b.0, b.1, sort) != .Greater } }
+    let offset = p.spec.offset ?? 0
+    let reached = rows.len()
+    let has_next = more && p.spec.limit.is_some()
+    if cut_page(mut rows, offset, p.spec.limit) { has_next = true }
+    let next: Option<QueryCursor> = .None
+    if has_next {
+        if !rows.is_empty() { next = .Some(cursor_at(p.spec, rows[rows.len() - 1].sort_values, rows[rows.len() - 1].id, .None)) } else {
+            // All that the partitions reached was hidden or before the offset.
+            let .Some(b) = bound else { fail StoreError.Invalid }
+            let after = cursor_at(p.spec, b.0, b.1, .None)
+            if offset > 0 {
+                after.partition_score_stats = stats
+                p.restart(after, offset - reached, h, mut c)?
+                return .None
+            }
+            next = .Some(after)
+        }
+    }
+    if std.mem.take(mut next) is .Some(x) {
+        if p.parts.len() == 1 { x.score_stats = stats.get_cloned(p.parts[0].id) } else { x.partition_score_stats = stats }
+        next = .Some(x)
+    }
+    let hits: Vec<QueryHit> = []
+    for r in move rows { hits.push(materialize_hit(r, p.spec.select)?) }
+    p.returned = .Some(hits.len())
+    let total: Option<u64> = if p.spec.include_total { .Some(p.matched ?? matched) } else { .None }
+    .Some(.Query { result: QueryResult { hits, total, has_next, next_cursor: next } })
+}
+
+/// Go on after `after` and leave out `offset` more hits. The statistics in the cursor keep
+/// the scores as they were, and totals are not counted again.
+priv fn PartitionedExecution.restart(mut p: PartitionedExecution, move after: QueryCursor, offset: u64, h: HostLayers, mut c: ReadCaches) fails { StoreError, QueryError } {
+    p.spec.after = .Some(after)
+    p.spec.offset = .Some(offset)
+    for i in 0..p.parts.len() {
+        p.io_before.add(p.parts[i].exec.io.stats)
+        // As Rust counts them.
+        p.io_before.rounds = std.num.max(p.io_before.rounds, p.parts[i].exec.io.stats.rounds)
+        let e: Option<IndexExecution> = .None
+        if p.parts[i].manifest is .Some(m) { e = .Some(p.start_part(p.parts[i].id, m, p.parts[i].tail, p.parts[i].cache, h)?) }
+        let .Some(next) = e else { fail StoreError.Invalid }
+        p.parts[i].exec.close(mut c)
+        p.parts[i].exec = next
+        p.parts[i].out = .None
+        if std.mem.take(mut p.parts[i].matched) is .Some(old) { old.close(mut c) }
+        p.parts[i].held = .None
+    }
+    p.phase = .Match
+}
+
+/// The plan, which is the same for every partition, and the cost of all.
+pub fn PartitionedExecution.explain(p: PartitionedExecution) -> IndexExplain {
+    if p.last is .Some(x) { return x.clone() }
+    if p.parts.is_empty() { return IndexExplain { model: p.spec.model.clone(), done: p.finished } }
+    let out = p.parts[0].exec.explain()
+    for x in p.parts { if x.matched is .Some(m) { out.io.add(m.io.stats) } }
+    for i in 1..p.parts.len() {
+        let e = p.parts[i].exec
+        out.io.add(e.io.stats)
+        out.counts.add(e.counts)
+        // A round of all is one of each.
+        out.io.rounds = std.num.max(out.io.rounds, e.io.stats.rounds)
+    }
+    out.io.add(p.io_before)
+    out.io.rounds += p.io_before.rounds
+    out.done = p.finished
+    if p.matched is .Some(n) { out.counts.rows_matched = n }
+    if p.returned is .Some(n) { out.counts.rows_returned = n }
+    out
+}

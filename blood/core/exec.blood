@@ -1,0 +1,380 @@
+/// What queries do with rows: filters, sort order, pages and aggregates. Rust's
+/// `query/exec.rs`. Rows are read as they are stored, a field at a time.
+namespace syncbase.core
+
+/// Something that has fields by name: a row, stored or decoded, or a group of an aggregate.
+pub trait Fields {
+    /// `None` for a field that is missing or a CRDT.
+    fn scalar(x: Self, name: str) -> Option<Value> fails { Error };
+    /// The text of one field, or of all, in lower case: what a `Text` clause without an
+    /// index looks for its words in.
+    fn haystack(x: Self, field: Option<str>) -> str fails { Error };
+}
+
+impl Fields for RowView {
+    fn scalar(x: RowView, name: str) -> Option<Value> fails { Error } { x.read_field(name)? }
+    fn haystack(x: RowView, field: Option<str>) -> str fails { Error } {
+        if field is .Some(f) { return lower_text(x.read_field(f)? ?? .Null, true) ?? "" }
+        let out = Haystack {}
+        x.each_scalar({ _, v => out.add(lower_text(v, true)) })?
+        move out.text
+    }
+}
+
+impl Fields for RowState {
+    fn scalar(x: RowState, name: str) -> Option<Value> fails { Error } { x.scalar_field(name)? }
+    fn haystack(x: RowState, field: Option<str>) -> str fails { Error } {
+        if field is .Some(f) { return lower_text(x.scalar_field(f)? ?? .Null, true) ?? "" }
+        let out = Haystack {}
+        for f in x.fields { if !f.scalar.is_empty() { out.add(lower_text(x.scalar_field(f.name)? ?? .Null, true)) } }
+        move out.text
+    }
+}
+
+/// One group of an aggregate: its keys and its measures.
+pub struct AggregateRow { columns: std.BTreeMap<str, Value> = std.BTreeMap.new<str, Value>() }
+
+impl Fields for AggregateRow {
+    fn scalar(x: AggregateRow, name: str) -> Option<Value> fails { Error } { x.columns.get_cloned(name) }
+    fn haystack(x: AggregateRow, field: Option<str>) -> str fails { Error } {
+        if field is .Some(f) { return lower_text(x.columns.get_cloned(f) ?? .Null, false) ?? "" }
+        let out = Haystack {}
+        x.columns.for_each { _, v => out.add(lower_text(v, false)) }
+        move out.text
+    }
+}
+
+priv struct Haystack { text: str = "", any: bool = false }
+
+priv fn Haystack.add(mut h: Haystack, part: Option<str>) {
+    let .Some(s) = part else { return }
+    if h.any { h.text.push(" ") }
+    h.any = true
+    h.text.push(s)
+}
+
+priv fn lower_text(v: Value, json: bool) -> Option<str> {
+    match v {
+        .String(s) => .Some(rust_lowercase(s))
+        .Json(s) => if json { .Some(rust_lowercase(s)) } else { .None }
+        _ => .None
+    }
+}
+
+/// A field of a row, null if it is not there. `id` is what `_id` reads; a group has none.
+priv fn read_or_null<R: Fields>(row: R, id: Option<view str>, name: str) -> Value fails { Error } {
+    if id is .Some(s) && name == "_id" { return .String(s.to_owned()) }
+    R.scalar(row, name)? ?? .Null
+}
+
+/// Whether `row` matches. A `Text` clause on a full-text field of `model` matches words, as
+/// the index does; any other matches parts of the text.
+pub fn eval_filter_in<R: Fields>(f: FilterExpr, id: Option<view str>, row: R, model: Option<view ModelSchema>) -> bool fails { Error } {
+    match f {
+        .All => true
+        .Eq { field, value } => values_equal(read_or_null(row, id, field)?, value)
+        .Ne { field, value } => !values_equal(read_or_null(row, id, field)?, value)
+        .In { field, values } => holds(values, read_or_null(row, id, field)?)
+        .NotIn { field, values } => !holds(values, read_or_null(row, id, field)?)
+        .Range { field, gt, gte, lt, lte } => {
+            let v = read_or_null(row, id, field)?
+            if v is .Null { return false }
+            if gt is .Some(b) && compare_values(v, b) != .Greater { return false }
+            if gte is .Some(b) && compare_values(v, b) == .Less { return false }
+            if lt is .Some(b) && compare_values(v, b) != .Less { return false }
+            if lte is .Some(b) && compare_values(v, b) == .Greater { return false }
+            true
+        }
+        .Exists { field } => !(read_or_null(row, id, field)? is .Null)
+        .Prefix { field, prefix } => if read_or_null(row, id, field)? is .String(s) { s.starts_with(prefix) } else { false }
+        .Text { field, query, prefix } => {
+            if field is .Some(name) && model is .Some(m) && m.fields.any({ x => x.full_text && x.name == name }) {
+                let (whole, last) = full_text_query_terms(query, prefix)
+                if whole.is_empty() && last.is_none() { return true }
+                let .Some(.String(text)) = R.scalar(row, name)? else { return false }
+                return full_text_matches(tokenize_full_text(text), whole, last)
+            }
+            let tokens: Vec<str> = []
+            let _ = words(query, mut tokens, false)
+            if tokens.is_empty() { return true }
+            let hay = R.haystack(row, field)?
+            tokens.all { t => hay.contains(t) }
+        }
+        .And { clauses } => {
+            for c in clauses { if !eval_filter_in(c, id, row, model)? { return false } }
+            true
+        }
+        .Or { clauses } => {
+            for c in clauses { if eval_filter_in(c, id, row, model)? { return true } }
+            false
+        }
+        .Not { clause } => !eval_filter_in(clause, id, row, model)?
+    }
+}
+
+/// `eval_filter_in` for a caller without a schema.
+pub fn eval_filter<R: Fields>(f: FilterExpr, id: str, row: R) -> bool fails { Error } { eval_filter_in(f, .Some(id), row, .None)? }
+
+priv fn holds(values: Vec<Value>, v: Value) -> bool { values.any { x => values_equal(v, x) } }
+
+/// Whether the caller that `filter` describes may see the row; there is no filter for a
+/// trusted one.
+pub fn allows_sync_filter(row: RowView, filter: Option<SyncFilter>) -> bool fails { Error } {
+    if filter is .Some(f) { row.allows_sync_groups(f.sync_groups)? } else { true }
+}
+
+/// The values a row sorts by.
+pub fn extract_sort_values<R: Fields>(sort: Vec<SortField>, id: str, row: R, score: Option<f64>) -> Vec<Value> fails { Error } {
+    let out = Vec.with_capacity<Value>(sort.len())
+    for s in sort {
+        out.push(if s.field != "_score" { read_or_null(row, .Some(id), s.field)? } else if score is .Some(x) { .F64(x) } else { .Null })
+    }
+    out
+}
+
+/// Compare what two rows have in one sort field; a missing value is null.
+priv fn compare_in(a: Option<view Value>, b: Option<view Value>, f: SortField) -> Ordering {
+    let left = if a is .Some(v) { v is .Null } else { true }
+    let right = if b is .Some(v) { v is .Null } else { true }
+    if left && right { return .Equal }
+    if left { return if f.nulls == .First { .Less } else { .Greater } }
+    if right { return if f.nulls == .First { .Greater } else { .Less } }
+    let order: Ordering = if a is .Some(x) && b is .Some(y) { compare_values(x, y) } else { .Equal }
+    if f.direction == .Asc { order } else { order.reverse() }
+}
+
+/// The order of hits; the id decides between equal values.
+pub fn compare_sort_tuples(a: Vec<Value>, a_id: str, b: Vec<Value>, b_id: str, sort: Vec<SortField>) -> Ordering {
+    for i in 0..sort.len() {
+        let order = compare_in(a.get_view(i), b.get_view(i), sort[i])
+        if order != .Equal { return order }
+    }
+    a_id.cmp(b_id)
+}
+
+/// FNV-1a, which multiplies modulo 2^64.
+@overflow(wrap)
+priv fn fnv(seed: u64, data: [u8]) -> u64 {
+    let h = seed
+    for b in data { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h
+}
+
+/// Binds a cursor to the model, filter and sort of its query.
+pub fn query_binding_hash(q: QuerySpec) -> str {
+    let h = fnv(fnv(0xcbf29ce484222325, q.model), "|")
+    h = fnv(fnv(h, to_json(q.filter)), "|")
+    h = fnv(h, to_json(q.sort))
+    if q.distinct_by is .Some(f) { h = fnv(fnv(h, "|distinct:"), f) }
+    let out: str = ""
+    out.push_hex_u64(h, 16)
+    out
+}
+
+/// A row that matched: `row`, or if the query selects fields only those, in `fields`.
+pub struct QueryHit { id: str, score: Option<f64> = .None, fields: std.BTreeMap<str, Value> = std.BTreeMap.new<str, Value>(), row: Option<Packed> = .None }
+
+pub struct QueryResult { hits: Vec<QueryHit>, total: Option<u64> = .None, has_next: bool = false, next_cursor: Option<QueryCursor> = .None }
+
+pub struct AggregateResult { groups: Vec<AggregateRow>, total_groups: u64, has_next: bool }
+
+/// A matched row with what orders it.
+pub struct ScoredRow { id: str, row: Packed, score: Option<f64> = .None, sort_values: Vec<Value> }
+
+/// Of rows in rank order keep the first with each value of `distinct_by`, then those after
+/// the cursor: applied earlier, a page could show the runner-up of a row on the page before.
+/// Answers the number of values.
+pub fn distinct_winners(mut rows: Vec<ScoredRow>, q: QuerySpec, limits: QueryLimits) -> u64 fails { Error, QueryError } {
+    let field = q.distinct_by.clone() ?? ""
+    let seen = SortedMap.new<str, bool>()
+    let null = false // the value without a key was seen
+    let kept: Vec<ScoredRow> = []
+    let n: u64 = 0
+    let all = std.mem.take(mut rows)
+    for r in move all {
+        let key = encode_canonical_value(read_or_null(r.row.view(), .Some(r.id), field)?)
+        let again = if key is .Some(k) { seen.insert(k.clone(), true).is_some() } else { null }
+        if key.is_none() { null = true }
+        if again { continue }
+        n += 1
+        if n > limits.max_distinct_groups { fail QueryError.Limit }
+        if q.after is .Some(c) && compare_sort_tuples(r.sort_values, r.id, c.sort_values, c.last_id, q.sort) != .Greater { continue }
+        kept.push(move r)
+    }
+    rows = kept
+    n
+}
+
+pub fn materialize_hit(move r: ScoredRow, select: Option<Vec<str>>) -> QueryHit fails { Error } {
+    let hit = QueryHit { id: move r.id, score: r.score }
+    if select is .Some(names) {
+        for name in names {
+            if name == "_id" { hit.fields.insert(name.clone(), .String(hit.id.clone())) } else if r.row.view().read_field(name)? is .Some(v) { hit.fields.insert(name.clone(), v.clone()) }
+        }
+        return hit
+    }
+    hit.row = .Some(move r.row)
+    hit
+}
+
+/// What one measure has seen. `count` counts rows or values, `best` is the least or greatest.
+priv struct Accumulator { count: u64 = 0, sum: f64 = 0.0, best: Option<Value> = .None }
+
+priv fn Accumulator.add(mut a: Accumulator, kind: MeasureKind, v: Value) {
+    match kind {
+        .CountAll | .Count => a.count += 1
+        .Sum | .Avg => {
+            if v.as_f64() is .Some(x) {
+                a.sum += x
+                a.count += 1
+            }
+        }
+        .Min | .Max => {
+            let better = if a.best is .Some(b) { compare_values(v, b) == (if kind == .Min { Ordering.Less } else { Ordering.Greater }) } else { true }
+            if better { a.best = .Some(v.clone()) }
+        }
+    }
+}
+
+priv fn Accumulator.finish(a: Accumulator, kind: MeasureKind) -> Value {
+    match kind {
+        .CountAll | .Count => .I64(a.count.to_i64())
+        .Sum => if a.count > 0 { .F64(a.sum) } else { .Null }
+        .Avg => if a.count > 0 { .F64(a.sum / a.count.to_f64()) } else { .Null }
+        .Min | .Max => a.best.clone() ?? .Null
+    }
+}
+
+priv struct Group { values: Vec<Value>, measures: Vec<Accumulator> }
+
+/// Folds matched rows, or whole groups counted from the index, into an `AggregateResult`.
+/// Every call takes the specification it was begun with.
+pub struct AggregateFold {
+    /// Canonical keys of a group, and its place in `groups`.
+    priv order: SortedMap<Vec<str>, u64> = SortedMap.new<Vec<str>, u64>()
+    priv groups: Vec<Group> = []
+}
+
+pub fn AggregateFold.new() -> AggregateFold { AggregateFold {} }
+
+/// The group with these values. One without a canonical key (a NaN, an infinity) is in the
+/// group of null.
+priv fn AggregateFold.group(mut f: AggregateFold, agg: AggregateSpec, limits: QueryLimits, move values: Vec<Value>) -> u64 fails { QueryError } {
+    let key = Vec.with_capacity<str>(values.len())
+    for v in mut values {
+        if encode_canonical_value(v) is .Some(k) { key.push(k.clone()) } else {
+            v = .Null
+            key.push("0:null")
+        }
+    }
+    let p = f.order.seek(key)
+    if f.order.is_at(p, key) {
+        let g: u64 = f.order.value(p).to_owned()
+        return g
+    }
+    if f.groups.len() >= limits.max_aggregate_groups { fail .Limit }
+    f.order.insert_at(p, key, f.groups.len())
+    f.groups.push(Group { values, measures: [Accumulator {} for _ in agg.measures] })
+    f.groups.len() - 1
+}
+
+/// The elements of a JSON array, or `v` itself.
+priv fn expand(v: Value) -> Vec<Value> {
+    if v is .Json(text) {
+        let parsed: Option<Json> = try Json.parse(text)
+        if parsed is .Some(.Array(items)) { return [x.value() for x in items] }
+    }
+    [v.clone()]
+}
+
+/// The values one row has for a group key: none, one or many.
+priv fn group_values(form: GroupForm, v: Value) -> Vec<Value> {
+    match form {
+        .Value => [v.clone()]
+        .Expand => if v is .Null { [] } else { expand(v) }
+        .Bucket(b) => {
+            let start: Option<i64> = if v.as_timestamp_ms() is .Some(ms) { date_trunc_utc_ms(ms, b) } else { .None }
+            [if start is .Some(ms) { Value.String(format_iso8601_utc_ms(ms)) } else { Value.Null }]
+        }
+    }
+}
+
+/// Fold one matched row.
+pub fn AggregateFold.push_row<R: Fields>(mut f: AggregateFold, agg: AggregateSpec, limits: QueryLimits, id: str, row: R) fails { Error, QueryError } {
+    let keys: Vec<Vec<Value>> = []
+    for g in agg.groups {
+        let values = group_values(g.form, read_or_null(row, .Some(id), g.field)?)
+        if values.is_empty() { return }
+        keys.push(values)
+    }
+    let inputs: Vec<Vec<Value>> = []
+    for m in agg.measures {
+        let v: Value = if m.kind == .CountAll { .Null } else { read_or_null(row, .Some(id), m.field.clone() ?? "")? }
+        inputs.push(if m.elements && m.kind != .CountAll { expand(v) } else { [v] })
+    }
+    // Every combination of the keys' values, the last key changing fastest. They are not
+    // collected first, since a few long arrays have very many.
+    let at: Vec<u64> = Vec.filled(keys.len(), 0)
+    loop {
+        let g = f.group(agg, limits, [keys[k][at[k]].clone() for k in 0..keys.len()])?
+        for i in 0..inputs.len() {
+            let kind = agg.measures[i].kind
+            for v in inputs[i] { if kind == .CountAll || !(v is .Null) { f.groups[g].measures[i].add(kind, v) } }
+        }
+        let k = keys.len()
+        while k > 0 {
+            k -= 1
+            at[k] += 1
+            if at[k] < keys[k].len() { break }
+            at[k] = 0
+            if k == 0 { return }
+        }
+        if keys.is_empty() { return }
+    }
+}
+
+/// Fold `n` matched rows with these group values, for a specification whose measures all
+/// count rows.
+pub fn AggregateFold.push_count(mut f: AggregateFold, agg: AggregateSpec, limits: QueryLimits, move values: Vec<Value>, n: u64) fails { QueryError } {
+    if n == 0 { return }
+    if agg.measures.any({ m => m.kind != .CountAll }) { fail .Invalid }
+    let g = f.group(agg, limits, values)?
+    for m in mut f.groups[g].measures { m.count += n }
+}
+
+/// The groups that pass `having`, in order and cut to the page.
+pub fn AggregateFold.finish(f: AggregateFold, agg: AggregateSpec, limits: QueryLimits) -> AggregateResult fails { Error } {
+    let rows: Vec<AggregateRow> = []
+    let p = f.order.first()
+    while !f.order.at_end(p) {
+        let at: u64 = f.order.value(p).to_owned()
+        let g = f.groups[at]
+        p = f.order.next(p)
+        let row = AggregateRow {}
+        for i in 0..agg.groups.len() { row.columns.insert(agg.groups[i].name.clone(), g.values[i].clone()) }
+        for i in 0..agg.measures.len() { row.columns.insert(agg.measures[i].name.clone(), g.measures[i].finish(agg.measures[i].kind)) }
+        if agg.having is .Some(h) && !eval_filter_in(h, .None, row, .None)? { continue }
+        rows.push(row)
+    }
+    if !agg.order_by.is_empty() {
+        rows.sort_by { a, b => compare_groups(a, b, agg) }
+    }
+    let total_groups = rows.len()
+    let page = agg.limit ?? limits.default_aggregate_page_groups
+    rows.truncate(page)
+    AggregateResult { groups: rows, total_groups, has_next: total_groups > page }
+}
+
+priv fn compare_groups(a: AggregateRow, b: AggregateRow, agg: AggregateSpec) -> Ordering {
+    for s in agg.order_by {
+        let order = compare_in(a.columns.get_view(s.field), b.columns.get_view(s.field), s)
+        if order != .Equal { return order }
+    }
+    for g in agg.groups {
+        if a.columns.get_view(g.name) is .Some(x) && b.columns.get_view(g.name) is .Some(y) {
+            let order = compare_values(x, y)
+            if order != .Equal { return order }
+        }
+    }
+    .Equal
+}

@@ -1,0 +1,147 @@
+/// The reads of `WasmEngine`, of the optimistic view or of a named overlay.
+namespace syncbase.wasm
+
+priv fn view_of(e: view syncbase.core.SyncbaseEngine, overlay: Option<str>) -> syncbase.core.ReadView fails { Refused } {
+    let .Some(name) = overlay else { return e.view() }
+    e.overlay_view(name) catch { _ => fail Refused { text: "overlay not found: $name" } }
+}
+
+priv fn encoded(row: Option<syncbase.core.Packed>) -> Option<Vec<u8>> { if row is .Some(p) { .Some(p.bytes.clone()) } else { .None } }
+
+priv fn frame_of(rows: Vec<(syncbase.core.RowKey, syncbase.core.Packed)>) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    w.push_u32_le(rows.len().to_u32())
+    for x in rows {
+        x.0.encode(mut w)
+        w.push_bytes(x.1.bytes)
+    }
+    w
+}
+
+/// Why the query of a scan failed: the only one a caller can cause is a model that is not there.
+priv fn refused_scan(e: syncbase.core.SyncbaseEngine, model: str) -> Refused {
+    if e.schema.get_model(model).is_none() { return Refused { text: "unknown model: $model" } }
+    Refused { text: "invalid query: this engine keeps rows without postings (a server hot engine): query through the index reader" }
+}
+
+priv fn refused_query(e: syncbase.core.SyncbaseEngine, q: syncbase.core.QuerySpec, kind: syncbase.core.QueryKind, why: syncbase.core.QueryError) -> Refused {
+    Refused { text: syncbase.wasm_text.query_refusal(q, kind, e.schema, syncbase.core.QueryLimits {}, why) }
+}
+
+priv fn read_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    if op == 144 {
+        let model = arg_text(mut r)?
+        put_opt_bytes(encoded(s.e.confirmed_view().get(model, arg_text(mut r)?, mut s.caches)?))
+        return
+    }
+    if op == 145 {
+        let key = syncbase.core.RowKey { model: arg_text(mut r)?, id: arg_text(mut r)? }
+        put_opt_bytes(encoded(s.e.confirmed_view().get_raw(key, mut s.caches)?))
+        return
+    }
+    if op == 146 {
+        put_bytes(syncbase.core.encode_rows(s.e.export_confirmed_rows(r.flag()?)?))
+        return
+    }
+    let overlay = arg_opt_text(mut r)?
+    match op {
+        150 => {
+            let v = view_of(s.e, overlay)?
+            let model = arg_text(mut r)?
+            put_opt_bytes(encoded(v.get(model, arg_text(mut r)?, mut s.caches)?))
+        }
+        151 => {
+            let model = arg_text(mut r)?
+            let filter = filter_arg(arg_opt(mut r)?)?
+            scan_rows(mut s, overlay, model, .None, .None, .None, filter)?
+        }
+        152 => {
+            let model = arg_text(mut r)?
+            let scan = syncbase.core.ScanSpec.key(model, arg_text(mut r)?, arg_text(mut r)?)
+            let filter = filter_arg(arg_opt(mut r)?)?
+            scan_list(mut s, overlay, scan, filter)?
+        }
+        153 => {
+            let model = arg_text(mut r)?
+            let start = arg_opt_text(mut r)?
+            let end = arg_opt_text(mut r)?
+            let limit = arg_opt_u32(mut r)?
+            let filter = filter_arg(arg_opt(mut r)?)?
+            scan_rows(mut s, overlay, model, start, end, limit, filter)?
+        }
+        154 => {
+            let scan = syncbase.core.ScanSpec { model: arg_text(mut r)?, index: arg_text(mut r)? }
+            let min = arg_opt_text(mut r)?
+            let max = arg_opt_text(mut r)?
+            let (low, high) = (r.flag()?, r.flag()?)
+            if min is .Some(k) { scan.lo = .Some((k.clone(), low)) }
+            if max is .Some(k) { scan.hi = .Some((k.clone(), high)) }
+            scan.limit = arg_opt_u32(mut r)?
+            scan.descending = r.flag()?
+            let filter = filter_arg(arg_opt(mut r)?)?
+            scan_list(mut s, overlay, scan, filter)?
+        }
+        155 => {
+            let v = view_of(s.e, overlay)?
+            let group = arg_text(mut r)?
+            let model = arg_opt_text(mut r)?
+            put_bytes(frame_of(v.scan_sync_group(group, model, mut s.caches) catch {
+                syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail refused_scan(s.e, model ?? "")
+                e => fail e
+            }))
+        }
+        156 => {
+            let model = arg_text(mut r)?
+            let scan = syncbase.core.ScanSpec.key(model, arg_text(mut r)?, arg_text(mut r)?)
+            let filter = filter_arg(arg_opt(mut r)?)?
+            put_count(s.e.view().scan_count(scan, filter, mut s.caches) catch {
+                syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail refused_scan(s.e, model)
+                e => fail e
+            })
+        }
+        _ => query_op(mut s, op, overlay, mut r)?
+    }
+}
+
+priv fn scan_rows(mut s: Engine, overlay: Option<str>, model: str, start: Option<str>, end: Option<str>, limit: Option<u64>, filter: Option<syncbase.core.SyncFilter>)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    if overlay is .Some(name) { check_overlay(s.e, name)? }
+    // Only while a flush runs can rows need the engine's own scan, which joins both memtables.
+    if s.e.has_frozen_memtable() {
+        let which: syncbase.core.LiveView = if overlay is .Some(name) { .Overlay(name.clone()) } else { .Optimistic }
+        put_bytes(frame_of(s.e.scan_range(model, start, end, limit, filter, mut s.caches, which)?))
+        return
+    }
+    put_bytes(view_of(s.e, overlay)?.scan_range_frame(model, start, end, limit, filter, mut s.caches)?)
+}
+
+priv fn scan_list(mut s: Engine, overlay: Option<str>, scan: syncbase.core.ScanSpec, filter: Option<syncbase.core.SyncFilter>)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let v = view_of(s.e, overlay)?
+    put_bytes(v.scan_frame(scan, filter, mut s.caches) catch {
+        syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail refused_scan(s.e, scan.model)
+        e => fail e
+    })
+}
+
+priv fn query_op(mut s: Engine, op: u32, overlay: Option<str>, mut r: syncbase.core.Input)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let v = view_of(s.e, overlay)?
+    let spec = spec_arg(arg(mut r)?)?
+    let filter = filter_arg(arg_opt(mut r)?)?
+    let kind: syncbase.core.QueryKind = match op { 161 => .Count, 162 => .Aggregate, _ => .Query }
+    try {
+        match op {
+            160 => put_bytes(v.query(spec, filter, mut s.caches)?.to_frame())
+            161 => put_count(v.count_query(spec, filter, mut s.caches)?)
+            162 => put_json(v.aggregate(spec, filter, mut s.caches)?)
+            _ => put_text_bytes(v.explain(spec, filter, r.flag()?, mut s.caches)?.to_host_json())
+        }
+    } catch {
+        syncbase.core.QueryError.Invalid => fail refused_query(s.e, spec, kind, .Invalid)
+        syncbase.core.QueryError.Limit => fail refused_query(s.e, spec, kind, .Limit)
+        syncbase.core.QueryError.UnknownModel => fail refused_query(s.e, spec, kind, .UnknownModel)
+        e => fail e
+    }
+}

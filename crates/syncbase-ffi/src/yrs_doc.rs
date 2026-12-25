@@ -5,12 +5,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use yrs::block::ClientID;
+use yrs::branch::{Branch, BranchPtr};
+use syncbase_core::yjs::{self, Form, Id, YjsUpdate};
 use yrs::types::text::YChange;
 use yrs::types::{Attrs, SharedRef};
 use yrs::updates::decoder::Decode;
 use yrs::{
-    Any, Assoc, BranchID, Doc, GetString, Hook, IndexScope, IndexedSequence, Map, MapRef,
-    OffsetKind, Options, Out, ReadTxn, StateVector, StickyIndex, Text, Transact, Update, Xml,
+    Any, ArrayRef, Assoc, BranchID, Doc, GetString, Array, Hook, IndexScope, IndexedSequence, Map, MapRef,
+    Number, OffsetKind, Options, Out, ReadTxn, StateVector, StickyIndex, Text, Transact, Update, Xml,
     XmlElementPrelim, XmlElementRef, XmlFragment, XmlFragmentRef, XmlOut, XmlTextPrelim,
     XmlTextRef, ID,
 };
@@ -77,7 +80,8 @@ fn any_to_json(any: &Any) -> JsonValue {
     match any {
         Any::Null | Any::Undefined => JsonValue::Null,
         Any::Bool(b) => JsonValue::Bool(*b),
-        Any::Number(n) => {
+        Any::Number(Number::Int(i)) => JsonValue::Number((*i).into()),
+        Any::Number(Number::Float(n)) => {
             if n.is_finite()
                 && n.fract() == 0.0
                 && *n >= i64::MIN as f64
@@ -90,7 +94,6 @@ fn any_to_json(any: &Any) -> JsonValue {
                     .unwrap_or(JsonValue::Null)
             }
         }
-        Any::BigInt(i) => JsonValue::Number((*i).into()),
         Any::String(s) => JsonValue::String(s.to_string()),
         Any::Buffer(b) => JsonValue::Array(b.iter().map(|x| JsonValue::from(*x)).collect()),
         Any::Array(arr) => JsonValue::Array(arr.iter().map(any_to_json).collect()),
@@ -111,7 +114,7 @@ fn json_to_any(value: &JsonValue) -> Any {
     match value {
         JsonValue::Null => Any::Null,
         JsonValue::Bool(b) => Any::Bool(*b),
-        JsonValue::Number(n) => Any::Number(n.as_f64().unwrap_or(0.0)),
+        JsonValue::Number(n) => Any::Number(Number::try_i64(n.as_f64().unwrap_or(0.0))),
         JsonValue::String(s) => Any::String(Arc::from(s.as_str())),
         JsonValue::Array(arr) => {
             let items: Vec<Any> = arr.iter().map(json_to_any).collect();
@@ -133,6 +136,11 @@ fn json_map_to_attrs(map: &JsonMap<String, JsonValue>) -> Attrs {
         attrs.insert(Arc::from(k.as_str()), json_to_any(v));
     }
     attrs
+}
+
+/// Whether text has characters of two UTF-16 units.
+fn is_wide(text: &str) -> bool {
+    text.bytes().any(|b| b >= 0xf0)
 }
 
 fn parse_marks_json(marks_json: &str) -> FfiResult<Attrs> {
@@ -207,6 +215,7 @@ fn resolve_parent<T: ReadTxn>(
             .ok_or_else(|| yrs_err(format!("xml path index {idx} out of bounds")))?;
         let el = child
             .into_xml_element()
+            .filter(|el| !is_hook(el))
             .ok_or_else(|| yrs_err(format!("xml node at index {idx} is not an element")))?;
         current = XmlParent::Element(el);
     }
@@ -227,8 +236,12 @@ fn read_element_attrs<T: ReadTxn>(el: &XmlElementRef, txn: &T) -> JsonMap<String
     let mut out = JsonMap::new();
     if let Some(map_ref) = Hook::<MapRef>::from(el.hook().id().clone()).get(txn) {
         for (k, v) in map_ref.iter(txn) {
-            if let Out::Any(any) = v {
-                out.insert(k.to_string(), any_to_json(&any));
+            match v {
+                Out::Any(Any::Buffer(b)) if b.starts_with(yjs::DOC_MARK) => {}
+                Out::Any(any) => {
+                    out.insert(k.to_string(), any_to_json(&any));
+                }
+                _ => {}
             }
         }
     }
@@ -272,14 +285,30 @@ fn read_xml_text_deltas<T: ReadTxn>(text: &XmlTextRef, txn: &T) -> Vec<XmlDeltaJ
     deltas
 }
 
+/// The XML nodes in `parent` with their places. The iterator of `yrs` stops at anything else.
+fn children<'a, P: AsRef<Branch>, T: ReadTxn>(
+    parent: &P,
+    txn: &'a T,
+) -> impl Iterator<Item = (u32, XmlOut)> + use<'a, P, T> {
+    ArrayRef::from(BranchPtr::from(parent.as_ref()))
+        .iter(txn)
+        .zip(0..)
+        .filter_map(|(value, i)| Some((i, XmlOut::try_from(value).ok()?)))
+}
+
+/// Whether this stands for a `Y.XmlHook`, which only the peers that wrote it can show.
+fn is_hook(el: &XmlElementRef) -> bool {
+    el.tag().starts_with(yjs::HOOK_TAG)
+}
+
 fn read_xml_node<T: ReadTxn>(node: XmlOut, txn: &T) -> Option<XmlNodeJson> {
     match node {
+        XmlOut::Element(el) if is_hook(&el) => None,
         XmlOut::Element(el) => {
             let tag = el.tag().to_string();
             let attrs = read_element_attrs(&el, txn);
-            let children = el
-                .children(txn)
-                .filter_map(|child| read_xml_node(child, txn))
+            let children = children(&el, txn)
+                .filter_map(|(_, child)| read_xml_node(child, txn))
                 .collect();
             Some(XmlNodeJson::Element {
                 tag,
@@ -345,7 +374,7 @@ fn parse_nodes_json(nodes_json: &str) -> FfiResult<Vec<XmlNodeJson>> {
 
 fn block_plain_text<T: ReadTxn>(el: &XmlElementRef, txn: &T) -> String {
     let mut out = String::new();
-    for child in el.children(txn) {
+    for (_, child) in children(el, txn) {
         match child {
             XmlOut::Text(t) => {
                 for diff in t.diff(txn, YChange::identity) {
@@ -354,6 +383,7 @@ fn block_plain_text<T: ReadTxn>(el: &XmlElementRef, txn: &T) -> String {
                     }
                 }
             }
+            XmlOut::Element(sub) if is_hook(&sub) => {}
             XmlOut::Element(sub) => {
                 out.push_str(&block_plain_text(&sub, txn));
             }
@@ -364,9 +394,11 @@ fn block_plain_text<T: ReadTxn>(el: &XmlElementRef, txn: &T) -> String {
 }
 
 fn collect_plain_text_lines<T: ReadTxn>(el: &XmlElementRef, txn: &T, lines: &mut Vec<String>) {
-    let has_child_elements = el
-        .children(txn)
-        .any(|c| matches!(c, XmlOut::Element(_)));
+    if is_hook(el) {
+        return;
+    }
+    let has_child_elements = children(el, txn)
+        .any(|(_, c)| matches!(c, XmlOut::Element(el) if !is_hook(&el)));
     if !has_child_elements {
         let trimmed = block_plain_text(el, txn).trim().to_string();
         if !trimmed.is_empty() {
@@ -374,7 +406,7 @@ fn collect_plain_text_lines<T: ReadTxn>(el: &XmlElementRef, txn: &T, lines: &mut
         }
         return;
     }
-    for child in el.children(txn) {
+    for (_, child) in children(el, txn) {
         if let XmlOut::Element(sub) = child {
             collect_plain_text_lines(&sub, txn, lines);
         }
@@ -391,14 +423,14 @@ fn sticky_index_to_json(sticky: &StickyIndex) -> RelPosJson {
             r#type: None,
             tname: None,
             item: Some(RelIdJson {
-                client: id.client,
+                client: id.client.get(),
                 clock: id.clock,
             }),
             assoc,
         },
         IndexScope::Nested(id) => RelPosJson {
             r#type: Some(RelIdJson {
-                client: id.client,
+                client: id.client.get(),
                 clock: id.clock,
             }),
             tname: None,
@@ -420,10 +452,12 @@ fn json_to_sticky_index(pos: RelPosJson) -> Option<StickyIndex> {
     } else {
         Assoc::After
     };
+    // A longer client id is of no document, and `yrs` would cut it off.
+    let id = |id: RelIdJson| u32::try_from(id.client).ok().map(|c| ID::new(ClientID::new(c.into()), id.clock));
     let scope = if let Some(item) = pos.item {
-        IndexScope::Relative(ID::new(item.client, item.clock))
+        IndexScope::Relative(id(item)?)
     } else if let Some(ty) = pos.r#type {
-        IndexScope::Nested(ID::new(ty.client, ty.clock))
+        IndexScope::Nested(id(ty)?)
     } else {
         let tname = pos.tname?;
         IndexScope::Root(Arc::from(tname.as_str()))
@@ -436,25 +470,7 @@ fn find_child_index<T: ReadTxn>(
     child_id: &BranchID,
     txn: &T,
 ) -> Option<u32> {
-    match parent {
-        XmlOut::Fragment(f) => {
-            for (i, c) in f.children(txn).enumerate() {
-                if &c.id() == child_id {
-                    return Some(i as u32);
-                }
-            }
-            None
-        }
-        XmlOut::Element(e) => {
-            for (i, c) in e.children(txn).enumerate() {
-                if &c.id() == child_id {
-                    return Some(i as u32);
-                }
-            }
-            None
-        }
-        XmlOut::Text(_) => None,
-    }
+    children(parent, txn).find(|(_, c)| &c.id() == child_id).map(|(i, _)| i)
 }
 
 fn path_inside_fragment<T: ReadTxn>(
@@ -478,44 +494,160 @@ fn path_inside_fragment<T: ReadTxn>(
     Some(rev_path)
 }
 
+struct State {
+    doc: Doc,
+    /// An update with what waits for other updates, or empty.
+    waiting: Vec<u8>,
+    /// Whether `doc` has blocks in another form than that of Yjs.
+    special: bool,
+    has: Has,
+    /// The clocks of `doc`, since a state vector of `yrs` is a new map each
+    /// time. That of its own client is right unless `edited`.
+    clocks: HashMap<u32, u32>,
+    edited: bool,
+}
+
+/// What a text in the document can have, so that others need no search for it.
+#[derive(Clone, Copy, Default)]
+struct Has {
+    /// Characters of two UTF-16 units.
+    wide: bool,
+    /// Values between its characters.
+    values: bool,
+}
+
 /// A `yrs::Doc` holding named text and XML fragment fields. Text indexes count
 /// UTF-16 code units, matching Yjs in JS and native string indexes in
-/// Swift/Kotlin. Every edit returns the v1 binary update to send to other
-/// replicas (or append as a `CrdtUpdate` on a `yrs` CRDT field).
+/// Swift/Kotlin; an index inside a character means the end of it. Every edit
+/// returns the v1 binary update to send to other replicas (or append as a
+/// `CrdtUpdate` on a `yrs` CRDT field).
 #[derive(uniffi::Object)]
 pub struct YrsDocument {
-    doc: Mutex<Doc>,
+    state: Mutex<State>,
 }
 
 impl YrsDocument {
-    fn lock(&self) -> MutexGuard<'_, Doc> {
-        // A poisoned yrs doc is still structurally valid: edits are applied
-        // inside a transaction that commits on drop.
-        self.doc.lock().unwrap_or_else(|p| p.into_inner())
+    fn with_options(options: Options) -> Self {
+        let options = Options {
+            offset_kind: OffsetKind::Utf16,
+            ..options
+        };
+        Self {
+            state: Mutex::new(State {
+                doc: Doc::with_options(options),
+                waiting: Vec::new(),
+                special: false,
+                has: Has::default(),
+                clocks: HashMap::new(),
+                edited: false,
+            }),
+        }
     }
 
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A poisoned yrs doc is still structurally valid: edits are applied
+        // inside a transaction that commits on drop.
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Run `f` in a transaction. `adds` is what it can add to the text.
     fn edit(
         &self,
         field: &str,
-        f: impl FnOnce(&yrs::TextRef, &mut yrs::TransactionMut),
+        adds: &str,
+        f: impl FnOnce(&yrs::TextRef, &mut yrs::TransactionMut, Has),
     ) -> Vec<u8> {
-        let doc = self.lock();
-        let text = doc.get_or_insert_text(field);
-        let mut txn = doc.transact_mut();
-        f(&text, &mut txn);
-        txn.encode_update_v1()
+        let mut state = self.lock();
+        let text = state.doc.get_or_insert_text(field);
+        let mut txn = state.doc.transact_mut();
+        f(&text, &mut txn, state.has);
+        let update = txn.encode_update_v1();
+        drop(txn);
+        state.edited = true;
+        state.has.wide |= is_wide(adds);
+        update
     }
 
     fn edit_xml(
         &self,
         field: &str,
-        f: impl FnOnce(&XmlFragmentRef, &mut yrs::TransactionMut) -> FfiResult<()>,
+        adds: &str,
+        f: impl FnOnce(&XmlFragmentRef, &mut yrs::TransactionMut, Has) -> FfiResult<()>,
     ) -> FfiResult<Vec<u8>> {
-        let doc = self.lock();
-        let fragment = doc.get_or_insert_xml_fragment(field);
-        let mut txn = doc.transact_mut();
-        f(&fragment, &mut txn)?;
-        Ok(txn.encode_update_v1())
+        let mut state = self.lock();
+        let fragment = state.doc.get_or_insert_xml_fragment(field);
+        let mut txn = state.doc.transact_mut();
+        f(&fragment, &mut txn, state.has)?;
+        let update = txn.encode_update_v1();
+        drop(txn);
+        state.edited = true;
+        // JSON can also escape such characters.
+        state.has.wide |= is_wide(adds) || adds.contains("\\u");
+        Ok(update)
+    }
+}
+
+impl State {
+    /// An update from `yrs` as Yjs has it.
+    fn plain(&self, update: Vec<u8>) -> Vec<u8> {
+        if !self.special {
+            return update;
+        }
+        YjsUpdate::read(&update).map(|u| u.write(Form::Yjs)).unwrap_or(update)
+    }
+}
+
+/// `index` and the end of `len` units from there, both in the text. One inside
+/// a character of two units (`wide`) moves to the end of the character.
+fn clamp<T: ReadTxn>(text: &impl Text, txn: &T, wide: bool, index: u32, len: u32) -> (u32, u32) {
+    let total = text.len(txn);
+    let mut at = index.min(total);
+    let mut first = None;
+    if wide && at < total && (at > 0 || len > 0) {
+        let mut start = 0;
+        for diff in text.diff(txn, YChange::identity) {
+            let run = match &diff.insert {
+                Out::Any(Any::String(s)) => s,
+                _ => " ",
+            };
+            // From the place found before, so that each text is read once.
+            let (mut byte, mut unit) = (0, start);
+            loop {
+                let (end, units) = yjs::byte_at(&run[byte..], at - unit);
+                (byte, unit) = (byte + end, unit + units);
+                if unit < at || (unit == at && byte == run.len()) {
+                    break;
+                }
+                at = unit;
+                if let Some(first) = first {
+                    return (first, at);
+                }
+                if len == 0 {
+                    return (at, at);
+                }
+                first = Some(at);
+                at = at.saturating_add(len).min(total);
+            }
+            start = unit;
+        }
+    }
+    let first = first.unwrap_or(at);
+    (first, first.saturating_add(len).min(total))
+}
+
+/// Delete `len` units from `index` on, which are in the text.
+fn remove<T: Text + SharedRef>(text: &T, txn: &mut yrs::TransactionMut, values: bool, index: u32, len: u32) {
+    // The text of `yrs` panics when it does not find `len` characters to delete.
+    let units = |diff: yrs::types::text::Diff<YChange>| match diff.insert {
+        Out::Any(Any::String(s)) => yjs::byte_at(&s, u32::MAX).1,
+        _ => 1,
+    };
+    if values && text.diff(txn, YChange::identity).into_iter().map(units).sum::<u32>() < text.len(txn) {
+        if let Some(all) = Hook::<ArrayRef>::from(text.hook().id().clone()).get(txn) {
+            all.remove_range(txn, index, len);
+        }
+    } else {
+        text.remove_range(txn, index, len);
     }
 }
 
@@ -524,13 +656,7 @@ impl YrsDocument {
     /// Empty document.
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
-        let options = Options {
-            offset_kind: OffsetKind::Utf16,
-            ..Options::default()
-        };
-        Arc::new(Self {
-            doc: Mutex::new(Doc::with_options(options)),
-        })
+        Arc::new(Self::with_options(Options::default()))
     }
 
     /// Document initialized from a v1 update (e.g. a stored checkpoint).
@@ -543,38 +669,85 @@ impl YrsDocument {
 
     /// This document's Yjs client ID (used in awareness payloads).
     pub fn client_id(&self) -> u64 {
-        self.lock().client_id()
+        self.lock().doc.client_id().get()
     }
 
     /// Apply a remote v1 update (idempotent, commutative).
     pub fn apply_update(&self, update: Vec<u8>) -> FfiResult<()> {
-        let update = Update::decode_v1(&update).map_err(yrs_err)?;
-        let doc = self.lock();
-        let mut txn = doc.transact_mut();
-        txn.apply_update(update).map_err(yrs_err)
+        // What needs updates that are not here yet waits for them. (Not in the doc
+        // comment: UniFFI counts it into the checksum of the function, and apps
+        // refuse a library whose checksums are not those of their bindings.)
+        let mut state = self.lock();
+        let state = &mut *state;
+        let mut txn = state.doc.transact_mut();
+        if std::mem::take(&mut state.edited) {
+            let own = txn.doc().client_id();
+            state.clocks.insert(own.get() as u32, txn.state_vector().get(&own));
+        }
+        let clock = |client| state.clocks.get(&client).copied().unwrap_or(0);
+        let is_type = |id: Id| {
+            let id = ID::new(ClientID::new(id.client.into()), id.clock);
+            BranchID::Nested(id).get_branch(&txn).is_some()
+        };
+        let mut clocks = Vec::new();
+        let ready = match state.waiting.is_empty() {
+            true => yjs::is_ready(&update, &mut clocks, clock, is_type).map_err(yrs_err)?,
+            false => None,
+        };
+        let (has, now, later) = if let Some(has) = ready {
+            (has, None, Vec::new())
+        } else {
+            let read = YjsUpdate::read(&update).map_err(yrs_err)?;
+            read.check_json().map_err(yrs_err)?;
+            let has = read.has;
+            if has.depth > yjs::MAX_DEPTH {
+                return Err(yrs_err("a value is nested too deep"));
+            }
+            let held = if state.waiting.is_empty() { &[0, 0][..] } else { &state.waiting };
+            let plan = yjs::plan(read, YjsUpdate::read(held).map_err(yrs_err)?, clock, is_type);
+            clocks = plan.clocks;
+            (has, plan.now, plan.later)
+        };
+        let now = Update::decode_v1(now.as_deref().unwrap_or(&update)).map_err(yrs_err)?;
+        txn.apply_update(now).map_err(yrs_err)?;
+        state.waiting = later;
+        state.clocks.extend(clocks.iter().map(|id| (id.client, id.clock)));
+        state.special |= has.special;
+        state.has.wide |= has.wide;
+        state.has.values |= has.values;
+        Ok(())
     }
 
     /// Full document state as one v1 update.
     pub fn encode_state_as_update(&self) -> Vec<u8> {
-        let doc = self.lock();
-        let txn = doc.transact();
-        txn.encode_state_as_update_v1(&StateVector::default())
+        let state = self.lock();
+        let txn = state.doc.transact();
+        let full = txn.encode_state_as_update_v1(&StateVector::default());
+        if state.waiting.is_empty() {
+            return state.plain(full);
+        }
+        let clocks = txn.state_vector();
+        let clock = |client: u32| clocks.get(&ClientID::new(client.into()));
+        yjs::add_waiting(&full, &state.waiting, clock).unwrap_or(full)
     }
 
     /// v1-encoded state vector (send to a peer to request a diff).
     pub fn encode_state_vector(&self) -> Vec<u8> {
         use yrs::updates::encoder::Encode;
-        let doc = self.lock();
-        let txn = doc.transact();
+        let state = self.lock();
+        let txn = state.doc.transact();
         txn.state_vector().encode_v1()
     }
 
     /// Changes a peer with `remote_state_vector` is missing, as a v1 update.
     pub fn encode_diff(&self, remote_state_vector: Vec<u8>) -> FfiResult<Vec<u8>> {
-        let sv = StateVector::decode_v1(&remote_state_vector).map_err(yrs_err)?;
-        let doc = self.lock();
-        let txn = doc.transact();
-        Ok(txn.encode_diff_v1(&sv))
+        let mut sv = StateVector::default();
+        for id in yjs::read_state_vector(&remote_state_vector).map_err(yrs_err)? {
+            sv.set_max(ClientID::new(id.client.into()), id.clock);
+        }
+        let state = self.lock();
+        let txn = state.doc.transact();
+        Ok(state.plain(txn.encode_diff_v1(&sv)))
     }
 
     // -----------------------------------------------------------------------
@@ -583,18 +756,18 @@ impl YrsDocument {
 
     /// Current contents of text field `field` (empty if never written).
     pub fn get_text(&self, field: String) -> String {
-        let doc = self.lock();
-        let text = doc.get_or_insert_text(field.as_str());
-        let txn = doc.transact();
+        let state = self.lock();
+        let text = state.doc.get_or_insert_text(field.as_str());
+        let txn = state.doc.transact();
         text.get_string(&txn)
     }
 
     /// Replace the whole text of `field`. Returns the v1 update.
     pub fn set_text(&self, field: String, value: String) -> Vec<u8> {
-        self.edit(&field, |text, txn| {
+        self.edit(&field, &value, |text, txn, has| {
             let len = text.len(txn);
             if len > 0 {
-                text.remove_range(txn, 0, len);
+                remove(text, txn, has.values, 0, len);
             }
             if !value.is_empty() {
                 text.insert(txn, 0, &value);
@@ -605,8 +778,8 @@ impl YrsDocument {
     /// Insert `chunk` at UTF-16 `index` (clamped to the text length).
     /// Returns the v1 update.
     pub fn insert_text(&self, field: String, index: u32, chunk: String) -> Vec<u8> {
-        self.edit(&field, |text, txn| {
-            let index = index.min(text.len(txn));
+        self.edit(&field, &chunk, |text, txn, has| {
+            let (index, _) = clamp(text, txn, has.wide, index, 0);
             text.insert(txn, index, &chunk);
         })
     }
@@ -614,12 +787,10 @@ impl YrsDocument {
     /// Delete `len` UTF-16 units starting at `index` (clamped to the text).
     /// Returns the v1 update.
     pub fn delete_text(&self, field: String, index: u32, len: u32) -> Vec<u8> {
-        self.edit(&field, |text, txn| {
-            let total = text.len(txn);
-            let index = index.min(total);
-            let len = len.min(total - index);
-            if len > 0 {
-                text.remove_range(txn, index, len);
+        self.edit(&field, "", |text, txn, has| {
+            let (index, end) = clamp(text, txn, has.wide, index, len);
+            if end > index {
+                remove(text, txn, has.values, index, end - index);
             }
         })
     }
@@ -631,23 +802,22 @@ impl YrsDocument {
     /// Read the children of `XmlFragment(field)` as JSON:
     /// `[{"kind":"element","tag":"paragraph","attrs":{},"children":[{"kind":"text","deltas":[{"insert":"hi","attrs":{"bold":{}}}]}]}]`.
     pub fn get_xml_fragment_json(&self, field: String) -> FfiResult<String> {
-        let doc = self.lock();
-        let fragment = doc.get_or_insert_xml_fragment(field.as_str());
-        let txn = doc.transact();
-        let nodes: Vec<XmlNodeJson> = fragment
-            .children(&txn)
-            .filter_map(|child| read_xml_node(child, &txn))
+        let state = self.lock();
+        let fragment = state.doc.get_or_insert_xml_fragment(field.as_str());
+        let txn = state.doc.transact();
+        let nodes: Vec<XmlNodeJson> = children(&fragment, &txn)
+            .filter_map(|(_, child)| read_xml_node(child, &txn))
             .collect();
         Ok(serde_json::to_string(&nodes)?)
     }
 
     /// Plain text of `XmlFragment(field)`, one leaf block per line (matching `bodyPlainText`).
     pub fn get_xml_fragment_plain_text(&self, field: String) -> String {
-        let doc = self.lock();
-        let fragment = doc.get_or_insert_xml_fragment(field.as_str());
-        let txn = doc.transact();
+        let state = self.lock();
+        let fragment = state.doc.get_or_insert_xml_fragment(field.as_str());
+        let txn = state.doc.transact();
         let mut lines = Vec::new();
-        for child in fragment.children(&txn) {
+        for (_, child) in children(&fragment, &txn) {
             if let XmlOut::Element(el) = child {
                 collect_plain_text_lines(&el, &txn, &mut lines);
             }
@@ -665,7 +835,7 @@ impl YrsDocument {
         nodes_json: String,
     ) -> FfiResult<Vec<u8>> {
         let nodes = parse_nodes_json(&nodes_json)?;
-        self.edit_xml(&field, |fragment, txn| {
+        self.edit_xml(&field, &nodes_json, |fragment, txn, _| {
             let parent = resolve_parent(fragment, txn, &parent_path)?;
             for (at, node) in (index.min(parent.len(txn))..).zip(nodes.iter()) {
                 insert_xml_node(&parent, txn, at, node);
@@ -683,7 +853,7 @@ impl YrsDocument {
         index: u32,
         len: u32,
     ) -> FfiResult<Vec<u8>> {
-        self.edit_xml(&field, |fragment, txn| {
+        self.edit_xml(&field, "", |fragment, txn, _| {
             let parent = resolve_parent(fragment, txn, &parent_path)?;
             let total = parent.len(txn);
             let index = index.min(total);
@@ -705,9 +875,10 @@ impl YrsDocument {
         value_json: String,
     ) -> FfiResult<Vec<u8>> {
         let value: JsonValue = serde_json::from_str(&value_json)?;
-        self.edit_xml(&field, |fragment, txn| {
+        self.edit_xml(&field, "", |fragment, txn, _| {
             let el = resolve_xml_out(fragment, txn, &path)?
                 .into_xml_element()
+                .filter(|el| !is_hook(el))
                 .ok_or_else(|| yrs_err("target xml node is not an element"))?;
             set_element_attr_any(&el, txn, &key, &value);
             Ok(())
@@ -730,11 +901,11 @@ impl YrsDocument {
             Some(ref s) => Some(parse_marks_json(s)?),
             None => None,
         };
-        self.edit_xml(&field, |fragment, txn| {
+        self.edit_xml(&field, &chunk, |fragment, txn, has| {
             let text = resolve_xml_out(fragment, txn, &path)?
                 .into_xml_text()
                 .ok_or_else(|| yrs_err("target xml node is not an XmlText"))?;
-            let index = index.min(text.len(txn));
+            let (index, _) = clamp(&text, txn, has.wide, index, 0);
             if let Some(attrs) = marks {
                 text.insert_with_attributes(txn, index, &chunk, attrs);
             } else {
@@ -753,15 +924,13 @@ impl YrsDocument {
         index: u32,
         len: u32,
     ) -> FfiResult<Vec<u8>> {
-        self.edit_xml(&field, |fragment, txn| {
+        self.edit_xml(&field, "", |fragment, txn, has| {
             let text = resolve_xml_out(fragment, txn, &path)?
                 .into_xml_text()
                 .ok_or_else(|| yrs_err("target xml node is not an XmlText"))?;
-            let total = text.len(txn);
-            let index = index.min(total);
-            let len = len.min(total - index);
-            if len > 0 {
-                text.remove_range(txn, index, len);
+            let (index, end) = clamp(&text, txn, has.wide, index, len);
+            if end > index {
+                remove(&text, txn, has.values, index, end - index);
             }
             Ok(())
         })
@@ -779,15 +948,13 @@ impl YrsDocument {
         marks_json: String,
     ) -> FfiResult<Vec<u8>> {
         let attrs = parse_marks_json(&marks_json)?;
-        self.edit_xml(&field, |fragment, txn| {
+        self.edit_xml(&field, "", |fragment, txn, has| {
             let text = resolve_xml_out(fragment, txn, &path)?
                 .into_xml_text()
                 .ok_or_else(|| yrs_err("target xml node is not an XmlText"))?;
-            let total = text.len(txn);
-            let index = index.min(total);
-            let len = len.min(total - index);
-            if len > 0 {
-                text.format(txn, index, len, attrs);
+            let (index, end) = clamp(&text, txn, has.wide, index, len);
+            if end > index {
+                text.format(txn, index, end - index, attrs);
             }
             Ok(())
         })
@@ -801,7 +968,7 @@ impl YrsDocument {
         nodes_json: String,
     ) -> FfiResult<Vec<u8>> {
         let nodes = parse_nodes_json(&nodes_json)?;
-        self.edit_xml(&field, |fragment, txn| {
+        self.edit_xml(&field, &nodes_json, |fragment, txn, _| {
             let len = fragment.len(txn);
             if len > 0 {
                 fragment.remove_range(txn, 0, len);
@@ -823,35 +990,35 @@ impl YrsDocument {
         index: u32,
         assoc: i8,
     ) -> FfiResult<Option<String>> {
-        let doc = self.lock();
-        let fragment = doc.get_or_insert_xml_fragment(field.as_str());
-        let mut txn = doc.transact_mut();
+        let state = self.lock();
+        let fragment = state.doc.get_or_insert_xml_fragment(field.as_str());
+        let txn = state.doc.transact();
         let assoc = if assoc < 0 {
             Assoc::Before
         } else {
             Assoc::After
         };
+        // At the end there is nothing to be before.
+        let at = |len: u32| {
+            let index = index.min(len);
+            (index, if index == len { Assoc::Before } else { assoc })
+        };
         let sticky = if path.is_empty() {
-            let idx = index.min(fragment.len(&txn));
-            fragment
-                .sticky_index(&mut txn, idx, assoc)
-                .or_else(|| fragment.sticky_index(&mut txn, idx, Assoc::Before))
+            let (index, assoc) = at(fragment.len(&txn));
+            fragment.sticky_index(&txn, index, assoc)
         } else {
             match resolve_xml_out(&fragment, &txn, &path)? {
                 XmlOut::Text(text) => {
-                    let idx = index.min(text.len(&txn));
-                    text.sticky_index(&mut txn, idx, assoc)
-                        .or_else(|| text.sticky_index(&mut txn, idx, Assoc::Before))
+                    let (index, assoc) = at(text.len(&txn));
+                    text.sticky_index(&txn, index, assoc)
                 }
                 XmlOut::Element(el) => {
-                    let idx = index.min(el.len(&txn));
-                    el.sticky_index(&mut txn, idx, assoc)
-                        .or_else(|| el.sticky_index(&mut txn, idx, Assoc::Before))
+                    let (index, assoc) = at(el.len(&txn));
+                    el.sticky_index(&txn, index, assoc)
                 }
                 XmlOut::Fragment(f) => {
-                    let idx = index.min(f.len(&txn));
-                    f.sticky_index(&mut txn, idx, assoc)
-                        .or_else(|| f.sticky_index(&mut txn, idx, Assoc::Before))
+                    let (index, assoc) = at(f.len(&txn));
+                    f.sticky_index(&txn, index, assoc)
                 }
             }
         };
@@ -873,9 +1040,9 @@ impl YrsDocument {
         let Some(sticky) = json_to_sticky_index(parsed) else {
             return Ok(None);
         };
-        let doc = self.lock();
-        let fragment = doc.get_or_insert_xml_fragment(field.as_str());
-        let txn = doc.transact();
+        let state = self.lock();
+        let fragment = state.doc.get_or_insert_xml_fragment(field.as_str());
+        let txn = state.doc.transact();
         let Some(offset) = sticky.get_offset(&txn) else {
             return Ok(None);
         };

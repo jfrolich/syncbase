@@ -1,0 +1,159 @@
+namespace syncbase.trial
+
+priv fn values(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    let r = syncbase.core.Input.new(data)
+    match op {
+        0 => {
+            let a = r.value()?
+            let b = r.value()?
+            w.push_byte(match syncbase.core.compare_values(a, b) { .Less => 0, .Equal => 1, .Greater => 2 })
+            a.encode(mut w)
+            if a.to_index_key() is .Some(s) {
+                w.push_byte(1)
+                syncbase.core.write_blob(mut w, s)
+            } else { w.push_byte(0) }
+            syncbase.core.write_blob(mut w, a.to_json())
+            if a is .F64(x) { syncbase.core.write_blob(mut w, syncbase.core.number_text(x)) }
+        }
+        1 => syncbase.core.Value.from_json(data)?.encode(mut w)
+        2 => {
+            let a = r.row()?
+            let b = r.row()?
+            let joined = syncbase.core.Packed.encode(a).view().joined(syncbase.core.Packed.encode(b).view())?
+            a.merge_from(b)?
+            w.push_bytes(joined.bytes)
+            assert joined.bytes == syncbase.core.encode_row(a) && joined.visible == a.visible()
+            w.push_byte(if a.is_tombstone() { 1 } else { 0 })
+            w.push_byte(if a.is_deleted() { 1 } else { 0 })
+            w.push_u64_le(a.max_field_seq())
+            let packed = syncbase.core.Packed.encode(a)
+            w.push_byte(if packed.allows_sync_groups(["g:1"])? { 1 } else { 0 })
+            w.push_byte(if packed.is_deleted() { 1 } else { 0 })
+            if packed.scalar_field("title")? is .Some(v) { v.encode(mut w) }
+            if a.scalar_field("title")? is .Some(v) { v.encode(mut w) }
+        }
+        3 => {
+            let c = syncbase.core.RowsFrameCursor.new(data)?
+            while c.remaining() > 0 { w.push_bytes(syncbase.core.encode_rows(c.next_chunk(2)?)) }
+        }
+        4 => {
+            let c = r.crdt_state()?
+            let updates = r.crdt_state()?
+            for item in updates.updates { c.push_update(item)? }
+            c.encode(mut w)
+        }
+        5 => {
+            let s = syncbase.core.utf8(data)?
+            let i: u64 = 0
+            while i < s.len() {
+                let d = std.text.decode_char_bounded(s, i, s.len())
+                w.push_byte(if syncbase.core.rust_alphanumeric(d.c) { 1 } else { 0 })
+                i += d.len
+            }
+            syncbase.core.write_blob(mut w, syncbase.core.rust_lowercase(s))
+        }
+        6 => {
+            let text = r.text()?
+            let query = r.text()?
+            let terms = syncbase.core.full_text_query_terms(query, r.flag()?)
+            let counts = syncbase.core.tokenize_full_text_counts(text)
+            w.push_u32_le(syncbase.core.full_text_len(text))
+            w.push_u32_le(counts.1)
+            for pair in counts.0 { syncbase.core.write_blob(mut w, pair.0); w.push_u32_le(pair.1) }
+            w.push_byte(if syncbase.core.full_text_matches(syncbase.core.tokenize_full_text(text), terms.0, terms.1) { 1 } else { 0 })
+            for t in terms.0 { syncbase.core.write_blob(mut w, t) }
+            if terms.1 is .Some(s) { w.push_byte(1); syncbase.core.write_blob(mut w, s) } else { w.push_byte(0) }
+        }
+        7 => {
+            let schema = syncbase.core.SchemaDescriptor.new()
+            schema.add_model(syncbase.core.ModelSchema { name: "m", fields: [
+                syncbase.core.FieldSchema { name: "title", field_type: .String, indexed: true, full_text: true },
+                syncbase.core.FieldSchema { name: "n", field_type: .String, indexed: true },
+                syncbase.core.FieldSchema { name: "body", field_type: .String }], indexes: [
+                syncbase.core.IndexSchema { name: "both", fields: ["title", "n"] },
+                syncbase.core.IndexSchema { name: "eq", fields: ["body"] }] })
+            let name = r.text()?
+            let row = r.row()?
+            let pairs = schema.extract_index_keys("m", row)?
+            for pair in pairs { syncbase.core.write_blob(mut w, pair.0); syncbase.core.write_blob(mut w, pair.1) }
+            let keys = schema.extract_index_keys_for("m", row, name)?
+            for k in keys { syncbase.core.write_blob(mut w, k) }
+        }
+        8 => w.push_bytes(syncbase.core.encode_wire(syncbase.core.decode_wire(data)?))
+        9 => {
+            let codec = r.text()?
+            let n = r.byte()?.to_u64()
+            let updates: Vec<Vec<u8>> = []
+            for _ in 0..n { updates.push(r.blob()?.to_vec()) }
+            w.push_bytes(syncbase.core.merge_builtin_crdt(codec, updates)?)
+        }
+        10 => {
+            let a = r.text()?
+            let b = r.text()?
+            let prev: Option<str> = if a.is_empty() { .None } else { .Some(move a) }
+            let next: Option<str> = if b.is_empty() { .None } else { .Some(move b) }
+            let keys = syncbase.core.fractional_keys_between(prev, next, r.byte()?.to_u64())?
+            for key in keys { syncbase.core.write_blob(mut w, key) }
+        }
+        11 => {
+            let s = syncbase.core.utf8(data)?
+            let i: u64 = 0
+            while i < s.len() {
+                let end = i + std.text.scalar_len(s.byte(i))
+                w.push_byte(match syncbase.core.js_str_cmp(s[i..end], "") { .Less => 0, .Equal => 1, .Greater => 2 })
+                i = end
+            }
+        }
+        12 | 13 => mutations(mut r, op == 13, mut w)?
+        14 => {
+            let codec = r.text()?
+            let c = r.crdt_state()?
+            let s = syncbase.core.SchemaDescriptor.new()
+            s.add_model(syncbase.core.ModelSchema { name: "m", fields: [syncbase.core.FieldSchema {
+                name: "f", field_type: .Crdt, crdt_codec: .Some(move codec) }] })
+            let registry = syncbase.core.CrdtRegistry.new()
+            provide { syncbase.core.CrdtHost.None } { registry.compact(s, "m", "f", mut c)? }
+            c.encode(mut w)
+        }
+        15 | 16 => {
+            let ir = syncbase.core.SchemaIR.from_json(r.blob()?)?
+            w.push_u32_le(ir.min_client_version)
+            if op == 15 {
+                let current = syncbase.core.Json.parse(r.blob()?)?
+                let payload = syncbase.core.Json.parse(r.blob()?)?
+                let .Some(m) = ir.model("m") else { fail .Corrupt }
+                let .Some(cmd) = ir.command("cmd") else { fail .Corrupt }
+                let groups = syncbase.core.eval_sync_groups(m.sync_groups, current)
+                for g in groups { syncbase.core.write_blob(mut w, g) }
+                if syncbase.core.eval_declarative_command(cmd.op, current, payload)? is .Some(patch) {
+                    syncbase.core.write_blob(mut w, patch.encode())
+                }
+            } else {
+                let key = syncbase.core.RowKey { model: "m", id: "id" }
+                if syncbase.core.migrate_row(key.clone(), r.row()?, 1, ir.schema_version, ir.migrations)? is .Some(pair) {
+                    pair.0.encode(mut w); pair.1.encode(mut w)
+                }
+                let batch = syncbase.core.MutationOp { key, action: .Batch([mutation(mut r)?, mutation(mut r)?]) }
+                if syncbase.core.migrate_mutation_op(move batch, 1, ir.schema_version, ir.migrations)? is .Some(result) {
+                    result.key.encode(mut w)
+                    let target = syncbase.core.RowState {}
+                    let changed = syncbase.core.apply_primitive_op(mut target, 9, result)?
+                    for name in changed { syncbase.core.write_blob(mut w, name) }
+                    target.encode(mut w)
+                }
+            }
+        }
+        17 => epoch_trial(mut r,mut w)?
+        18 => w.push_bytes(syncbase.core.EpochWalBatch.from_json(data)?.to_json())
+        19 => epoch_random(mut r,mut w)?
+        _ => fail .InvalidTag
+    }
+}
+
+@export("sb_values")
+pub fn sb_values(op: u32, data: [u8], mut out: [u8]) -> i64 {
+    let w = std.bytes.Bytes.new()
+    if (try values(op, data, mut w)).is_err() { return -1 }
+    if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, w) }
+    w.len().to_i64()
+}

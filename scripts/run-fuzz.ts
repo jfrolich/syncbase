@@ -6,9 +6,11 @@
  * Usage:
  *   bun run test:fuzz:ts                  # run all *.fuzz.ts files
  *   bun run test:fuzz:ts network-sim      # run matching *.fuzz.ts files
+ *   SYNCBASE_ENGINE=blood bun run test:fuzz:ts   # on the Blood engine
  */
 
 import { Glob } from "bun";
+import { engineEnv } from "./blood-engine.ts";
 
 const filters = process.argv.slice(2);
 const all = [...new Glob("{packages,examples}/**/*.fuzz.{ts,tsx}").scanSync(".")].sort();
@@ -27,6 +29,7 @@ for (const file of selected) console.log(`  - ${file}`);
 
 // Prefix with `./` so Bun treats each argument as an explicit file path rather than a filter regex.
 const proc = Bun.spawn([process.execPath, "test", ...selected.map((f) => `./${f}`)], {
+  env: engineEnv(),
   stdin: "inherit",
   stdout: "inherit",
   stderr: "inherit",

@@ -1,0 +1,258 @@
+/// Stores, manifests and compactions behind one call, for `compare/store.ts`: input and
+/// output are little-endian records, mirrored by `compare/rust/src/store.rs`.
+namespace syncbase.trial
+
+extern service ObjectCalls {
+    fn object(op: u32, key: [u8], offset: u64, n: u64, data: [u8], mut out: [u8]) -> i64 = "host_object";
+}
+
+priv fn host_answer(n: i64) -> u64 fails { syncbase.core.ObjectError } {
+    if n == -1 { fail .NotFound }
+    if n == -2 { fail .Range }
+    if n < 0 { fail .Storage }
+    n.to_u64()
+}
+
+/// The runner's objects, kept in the JS heap.
+layer JsObjectHost: syncbase.core.ObjectHost needs { ObjectCalls } {
+    fn put(key: str, data: [u8]) fails { syncbase.core.ObjectError } { let _ = host_call(0, key, data)? }
+    fn get(key: str) -> Vec<u8> fails { syncbase.core.ObjectError } { host_read(key, 0, host_call(2, key, [])?)? }
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { syncbase.core.ObjectError } { host_read(key, offset, len)? }
+    fn size(key: str) -> u64 fails { syncbase.core.ObjectError } { host_call(2, key, [])? }
+    fn delete(key: str) fails { syncbase.core.ObjectError } { let _ = host_call(3, key, [])? }
+    fn list(prefix: str) -> Vec<str> fails { syncbase.core.ObjectError } { host_list(prefix)? }
+}
+
+priv fn host_call(op: u32, key: str, data: [u8]) -> u64 needs { ObjectCalls } fails { syncbase.core.ObjectError } {
+    let none: [u8; 1] = [0]
+    host_answer(ObjectCalls.object(op, key, 0, 0, data, mut none))?
+}
+
+priv fn host_read(key: str, offset: u64, len: u64) -> Vec<u8> needs { ObjectCalls } fails { syncbase.core.ObjectError } {
+    // Checked before room is made for the answer.
+    let size = host_call(2, key, [])?
+    if offset > size || len > size - offset { fail .Range }
+    let out = std.bytes.Bytes.zeroed(len)
+    let dst = out.slice_mut(0, len)
+    if host_answer(ObjectCalls.object(1, key, offset, len, [], mut dst))? != len { fail .Storage }
+    out.into_vec()
+}
+
+priv fn host_list(prefix: str) -> Vec<str> needs { ObjectCalls } fails { syncbase.core.ObjectError } {
+    let out = std.bytes.Bytes.zeroed(256)
+    loop {
+        let room = out.len()
+        let dst = out.slice_mut(0, room)
+        let n = host_answer(ObjectCalls.object(4, prefix, 0, 0, [], mut dst))?
+        if n <= room {
+            return read_keys(out.view_range(0, n)) catch { _ => fail .Storage }
+        }
+        out.resize(n, 0)
+    }
+}
+
+priv fn read_keys(data: [u8]) -> Vec<str> fails { syncbase.core.Error } {
+    let r = syncbase.core.Input.new(data)
+    [r.text()? for _ in 0..r.count(4)?]
+}
+
+@export("sb_store")
+pub fn sb_store(op: u32, data: [u8], mut out: [u8]) -> i64 {
+    provide { ObjectCalls, Host, JsBlockHost } {
+        let r = syncbase.core.Input.new(data)
+        let w = std.bytes.Bytes.new()
+        try { store_op(op, mut r, mut w)? } catch {
+            syncbase.core.StoreError.Invalid => return -3
+            syncbase.core.StoreError.Transform => return -4
+            syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum => return -1
+            syncbase.core.ObjectError.NotFound | syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.ObjectError.Storage => return -1
+        }
+        if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, w) }
+        w.len().to_i64()
+    }
+}
+
+priv fn store_op(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { ObjectCalls, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    match op {
+        0 => {
+            let objects = std.hot.box_new<syncbase.core.MemoryObjects>(syncbase.core.MemoryObjects.new())
+            defer std.hot.box_drop<syncbase.core.MemoryObjects>(objects)
+            provide { syncbase.core.ObjectStore.Memory(objects) } { object_program(mut r, mut w)? }
+        }
+        1 => provide { JsObjectHost, syncbase.core.ObjectStore.Content } { object_program(mut r, mut w)? }
+        2 => {
+            let wal = std.hot.box_new<syncbase.core.MemoryWal>(syncbase.core.MemoryWal.new())
+            defer std.hot.box_drop<syncbase.core.MemoryWal>(wal)
+            provide { syncbase.core.WalStore.Memory(wal) } { wal_program(mut r, mut w)? }
+        }
+        // JSON in either direction: what is read, written again.
+        3 => w.push_bytes(syncbase.core.to_json(syncbase.core.Manifest.from_json(r.blob()?)?))
+        4 => w.push_bytes(syncbase.core.to_json(syncbase.core.ManifestV2.from_json(r.blob()?)?))
+        5 => manifest_program(mut r, mut w)?
+        6 => {
+            let q = syncbase.core.QuerySpec.from_json(r.blob()?)?
+            syncbase.core.write_blob(mut w, syncbase.core.to_json(q))
+            let limits = syncbase.core.QueryLimits { max_depth: 4, max_clauses: 12, max_membership_values: 3, max_sort_fields: 3, max_limit: 1000, max_aggregate_keys: 2, max_aggregate_measures: 3, max_aggregate_groups: 100 }
+            for strict in [false, true] {
+                try { q.validate(if strict { limits.clone() } else { syncbase.core.QueryLimits {} })?; w.push_byte(1) } catch { syncbase.core.QueryError.Invalid => w.push_byte(2), syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => w.push_byte(3) }
+            }
+        }
+        7 => canonical(mut r, mut w)?
+        _ => provide { JsObjectHost, syncbase.core.ObjectStore.Content, syncbase.core.CrdtHost.None } { history(op, mut r, mut w)? }
+    }
+}
+
+priv fn segments_of(data: [u8]) -> Vec<syncbase.core.SegmentMeta> fails { syncbase.core.Error } {
+    let p = syncbase.core.json_pull(data)
+    syncbase.core.json_segment_metas(mut p) catch { _ => fail .Corrupt }
+}
+
+priv fn put_opt(mut w: std.bytes.Bytes, s: Option<str>) {
+    w.push_byte(if s.is_some() { 1 } else { 0 })
+    if s is .Some(x) { put_str(mut w, x) }
+}
+
+priv fn put_time(mut w: std.bytes.Bytes, ms: Option<i64>) {
+    w.push_byte(if ms.is_some() { 1 } else { 0 })
+    w.push_u64_le((ms ?? 0).to_u64())
+}
+
+/// What a query does with values, strings and times.
+priv fn canonical(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    let values: Vec<syncbase.core.Value> = []
+    let n = r.word()?
+    for _ in 0..n {
+        let v = r.value()?
+        put_opt(mut w, syncbase.core.encode_canonical_value(v))
+        w.push_u64_le((v.as_f64() ?? -1.5).to_bits())
+        put_time(mut w, v.as_timestamp_ms())
+        values.push(v)
+        if syncbase.core.compound_ordered_prefix(values) is .Some(range) {
+            put_str(mut w, range.0)
+            put_str(mut w, range.1)
+        } else { w.push_byte(0) }
+    }
+    let (min, max, inclusive) = syncbase.core.ordered_prefix_range(r.text()?)
+    put_str(mut w, min)
+    put_str(mut w, max)
+    w.push_byte(if inclusive { 1 } else { 0 })
+    let ms = r.long()?.to_i64()
+    put_str(mut w, syncbase.core.format_iso8601_utc_ms(ms))
+    put_time(mut w, syncbase.core.date_trunc_utc_ms(ms, .Hour))
+    put_time(mut w, syncbase.core.date_trunc_utc_ms(ms, .Day))
+    put_time(mut w, syncbase.core.date_trunc_utc_ms(ms, .Week))
+    put_time(mut w, syncbase.core.date_trunc_utc_ms(ms, .Month))
+}
+
+/// Flushes and compactions of a manifest, then what a reader asks of it.
+priv fn manifest_program(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    let m = syncbase.core.Manifest.from_json(r.blob()?)?
+    let n = r.word()?
+    for _ in 0..n {
+        let seq = r.long()?
+        let add = segments_of(r.blob()?)?
+        if r.flag()? {
+            for s in move add { m.add_flushed_segment(s, seq) }
+        } else {
+            let gone = read_keys(r.blob()?)?
+            let generation = r.long()?
+            let watermark: Option<u64> = if seq == 0 { .None } else { .Some(seq) }
+            w.push_byte(if (try m.apply_compaction(generation, gone, add, watermark)).is_ok() { 1 } else { 0 })
+        }
+        w.push_u64_le(m.replay_from())
+        for i in m.segments_newest_first() { put_str(mut w, m.segments[i].id) }
+    }
+    w.push_bytes(syncbase.core.to_json(m))
+}
+
+priv fn put_failure(mut w: std.bytes.Bytes, e: syncbase.core.ObjectError) {
+    w.push_byte(match e { .NotFound => 0xf0, .Conflict => 0xf1, .Range => 0xf2, .Storage => 0xf3 })
+}
+
+/// Runs calls on the store; answers what each returned.
+priv fn object_program(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, ObjectCalls } fails { syncbase.core.Error } {
+    let n = r.word()?
+    for _ in 0..n {
+        let code = r.byte()?
+        let key = r.text()?
+        let etag: Option<str> = if r.flag()? { .Some(r.text()?) } else { .None }
+        let (a, b) = (r.long()?, r.long()?)
+        let data = r.blob()?
+        try { object_call(code, key, etag, a, b, data, mut w)? } catch { e => put_failure(mut w, e) }
+    }
+}
+
+priv fn object_call(code: u8, key: str, etag: Option<str>, a: u64, b: u64, data: [u8], mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, ObjectCalls } fails { syncbase.core.ObjectError } {
+    match code {
+        0 => syncbase.core.ObjectStore.put(key, data)?
+        1 => syncbase.core.write_blob(mut w, syncbase.core.ObjectStore.get(key)?)
+        2 => syncbase.core.write_blob(mut w, syncbase.core.ObjectStore.get_range(key, a, b)?)
+        3 => w.push_u64_le(syncbase.core.ObjectStore.size(key)?)
+        4 => syncbase.core.ObjectStore.delete(key)?
+        5 => { for k in syncbase.core.ObjectStore.list(key)? { put_str(mut w, k) } }
+        6 => {
+            let cond: syncbase.core.PutCondition = if etag is .Some(s) { .IfMatch(s.clone()) } else { .IfAbsent }
+            put_str(mut w, syncbase.core.ObjectStore.put_if(key, data, cond)?)
+        }
+        7 => {
+            match syncbase.core.ObjectStore.get_if_modified(key, etag)? {
+                .Hit(x) => {
+                    w.push_byte(1)
+                    syncbase.core.write_blob(mut w, x.data)
+                    put_str(mut w, x.etag)
+                }
+                .NotModified => w.push_byte(2)
+                .NotFound => w.push_byte(3)
+            }
+        }
+        8 => {
+            let limit: Option<u64> = if a == std.u64.MAX { .None } else { .Some(a) }
+            for e in syncbase.core.ObjectStore.list_after(key, etag, limit)? {
+                put_str(mut w, e.key)
+                w.push_u64_le(e.size)
+                put_str(mut w, e.etag)
+            }
+        }
+        _ => { let _ = host_call(5, key, [])? }
+    }
+    w.push_byte(0xff)
+}
+
+priv fn wal_program(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.WalStore } fails { syncbase.core.Error } {
+    let n = r.word()?
+    for _ in 0..n {
+        let code = r.byte()?
+        let (a, b) = (r.long()?, r.long()?)
+        try { wal_call(code, a, b, mut w)? } catch { e => put_failure(mut w, e) }
+    }
+}
+
+/// Events here are eight bytes that repeat their number.
+priv fn wal_call(code: u8, a: u64, b: u64, mut w: std.bytes.Bytes) needs { syncbase.core.WalStore } fails { syncbase.core.ObjectError } {
+    match code {
+        0 => {
+            let records: Vec<syncbase.core.WalRecord> = []
+            for i in 0..b {
+                let event = std.bytes.Bytes.new()
+                event.push_u64_le(a + i)
+                records.push(syncbase.core.WalRecord { seq: a + i, event: event.into_vec() })
+            }
+            syncbase.core.WalStore.append(records)?
+        }
+        1 => { for e in syncbase.core.WalStore.read_from(a)? { w.push_u64_le(e.seq); w.push_bytes(e.event) } }
+        2 => syncbase.core.WalStore.trim_up_to(a)?
+        3 => {
+            let m = syncbase.core.WalStore.load_manifest()?
+            m.generation = a
+            m.head_seq = b
+            syncbase.core.WalStore.save_manifest(m)?
+        }
+        _ => {
+            let m = syncbase.core.WalStore.load_manifest()?
+            w.push_u64_le(m.generation)
+            w.push_u64_le(m.head_seq)
+            w.push_u32_le(m.schema_version)
+        }
+    }
+    w.push_byte(0xff)
+}

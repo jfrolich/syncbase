@@ -1,0 +1,170 @@
+namespace syncbase.core
+
+priv fn number_string(n: f64) -> str {
+    if n.is_nan() { return "NaN" }
+    if !n.is_finite() { return if n > 0.0 { "Infinity" } else { "-Infinity" } }
+    number_text(n)
+}
+priv fn js_number(j: Json) -> f64 {
+    match j {
+        .Null => 0.0
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Number(_) => match j.value() { .I64(i) => i.to_f64(), .F64(f) => f, _ => std.f64.NAN }
+        .String(s) => {
+            let t = rust_trim(s)
+            if t.is_empty() { 0.0 } else { std.num.parse_f64(t) ?? std.f64.NAN }
+        }
+        .Array(a) => {
+            if a.is_empty() { return 0.0 }
+            if a.len() == 1 { return js_number(.String(js_string(a[0]))) }
+            std.f64.NAN
+        }
+        _ => std.f64.NAN
+    }
+}
+priv fn js_string(j: Json) -> str {
+    match j {
+        .Missing => "undefined"
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Number(_) => number_string(js_number(j))
+        .String(s) => s.clone()
+        .Array(a) => {
+            let s: str = ""
+            for i in 0..a.len() {
+                if i > 0 { s.push(",") }
+                if !(a[i] is .Null) { s.push(js_string(a[i])) }
+            }
+            s
+        }
+        .Object(_) => "[object Object]"
+    }
+}
+/// `js_string` of a member of `row`, the last by that name.
+priv fn push_member(mut out: str, row: Json, name: str) {
+    if row is .Object(entries) {
+        let i = entries.len()
+        while i > 0 {
+            i -= 1
+            if entries[i].0 != name { continue }
+            if entries[i].1 is .String(s) { out.push(s) } else { out.push(js_string(entries[i].1)) }
+            return
+        }
+    }
+    out.push("undefined")
+}
+pub fn eval_sync_groups(templates: Vec<str>, row: Json) -> Vec<str> { [eval_sync_group(tpl, row) for tpl in templates] }
+pub fn eval_sync_group(tpl: str, row: Json) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < tpl.len() {
+        if tpl.byte(i) != '{' { i += 1; continue }
+        let at = i
+        i += 1
+        while i < tpl.len() {
+            let b = tpl.byte(i)
+            if b >= 128 || (b != '_' && !rust_alphanumeric(b.to_u32())) { break }
+            i += 1
+        }
+        if i > at+1 && i < tpl.len() && tpl.byte(i) == '}' {
+            out.push(tpl[start..at])
+            push_member(mut out, row, tpl[at+1..i])
+            i += 1
+            start = i
+        }
+    }
+    out.push(tpl[start..])
+    out
+}
+
+// serde_json compares integer and floating variants separately, but -0.0
+// and +0.0 compare equal even inside a composite value.
+priv fn equality_text(j: Json) -> str {
+    match j {
+        .Number(.F64(f)) => if f == 0.0 { "0.0" } else { j.encode() }
+        .Array(items) => {
+            let out: str = "["
+            for item in items { out.push(equality_text(item)); out.push(",") }
+            out.push("]"); out
+        }
+        .Object(entries) => {
+            let map = std.BTreeMap.new<str, str>()
+            for pair in entries { map.insert(pair.0.clone(), equality_text(pair.1)) }
+            let out: str = "{"
+            map.for_each { k, v => out.push(std.json.encode(k)); out.push(":"); out.push(v); out.push(",") }
+            out.push("}"); out
+        }
+        _ => j.encode()
+    }
+}
+pub fn eval_declarative_command(cmd: CommandOpIR, current: Json, payload: Json) -> Option<Json> fails { Error } {
+    if cmd.kind == .ServerOnly { return .None }
+    let prev = current.get(cmd.field)
+    let input = payload.get(cmd.source)
+    let result: Json = match cmd.kind {
+        .ServerOnly => return .None
+        .Increment => {
+            let base = if prev is .Missing { 0.0 } else { js_number(prev) }
+            let n = base + js_number(input)
+            if !n.is_finite() { fail .Corrupt }
+            if n == n.trunc() && n.abs() <= 9007199254740991.0 { .Number(.I64(n.to_i64())) }
+            else { .Number(.F64(n)) }
+        }
+        .Append => {
+            let text: str = if prev is .Missing || prev is .Null { "" } else { js_string(prev) }
+            text.push(js_string(input))
+            .String(move text)
+        }
+        .Set => if input is .Missing { .Null } else { move input }
+        .SetAdd | .SetRemove => {
+            if input is .Missing { input = .Null }
+            let key = equality_text(input)
+            let items: Vec<Json> = []
+            let found = false
+            if prev is .Array(a) {
+                for item in a {
+                    if equality_text(item) == key {
+                        found = true
+                        if cmd.kind == .SetRemove { continue }
+                    }
+                    items.push(item.clone())
+                }
+            }
+            if !found && cmd.kind == .SetAdd { items.push(move input) }
+            .Array(move items)
+        }
+    }
+    .Some(.Object([(cmd.field.clone(), move result)]))
+}
+priv fn cast_value(v: Value, kind: MigrationCastKind) -> Value {
+    if v is .Null { return .Null }
+    if kind == .String { return .String(js_string(Json.from_value(v))) }
+    if kind == .Bool {
+        return .Bool(match v {
+            .Bool(b) => b
+            .I64(i) => i != 0
+            .F64(f) => f != 0.0 && !f.is_nan()
+            .String(s) => { let t = ascii_lower(rust_trim(s)); !t.is_empty() && t != "false" && t != "0" }
+            _ => true
+        })
+    }
+    if kind == .Int && v is .I64(_) { return v.clone() }
+    let f: f64 = match v {
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .I64(i) => i.to_f64()
+        .F64(x) => x
+        .String(s) => {
+            let t = rust_trim(s)
+            let x = std.num.parse_f64(t) ?? 0.0
+            // Rust keeps the sign of "-nan", and every replica must store the same bytes.
+            if x.is_nan() && t.byte(0) == '-' { std.f64.from_bits(0xfff8_0000_0000_0000) } else { x }
+        }
+        _ => 0.0
+    }
+    if kind == .Float { return .F64(f) }
+    if f.is_nan() { return .I64(0) }
+    if f >= 9223372036854775808.0 { return .I64(std.i64.MAX) }
+    if f <= -9223372036854775808.0 { return .I64(std.i64.MIN) }
+    .I64(f.to_i64())
+}

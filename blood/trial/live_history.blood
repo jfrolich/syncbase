@@ -1,0 +1,88 @@
+namespace syncbase.trial
+
+priv fn live_operation(mut e: syncbase.core.SyncbaseEngine, mut l: syncbase.core.LiveTable, mut c: syncbase.core.ReadCaches,
+    code: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes)
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.CommandHost, syncbase.core.StepClock }
+    fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let tab = r.word()?
+    match code {
+        30 => l.connect(tab)
+        31 => l.disconnect(tab)
+        32 => l.subscribe(tab,syncbase.core.SubscribeRequest.from_json(r.blob()?)?,e.schema)?
+        33 => l.unsubscribe(tab,r.word()?)
+        34 => {
+            let limit = r.word()?.to_u64()
+            let calls = std.hot.box_new<u64>(0)
+            defer std.hot.box_drop<u64>(calls)
+            let clock: Option<u64> = if limit == 0 { .None } else { .Some(limit) }
+            let bytes = provide { TrialClock(calls) } { l.take_update_within(e,tab,clock,mut c)? }
+            w.push_byte(if l.has_update(tab) { 1 } else { 0 })
+            if bytes is .Some(frame) { w.push_bytes(frame) }
+        }
+        35 => {
+            let req = syncbase.core.SubscribeRequest.from_json(r.blob()?)?
+            let pair = syncbase.core.run_subscription(e,req,mut c)
+            w.push_bytes(syncbase.core.encode_update(syncbase.core.UpdateHeader { results: [move pair.0] },pair.1)?)
+        }
+        36 => {
+            let seq = r.long()?
+            let id = r.text()?
+            let name = r.text()?
+            let overlay: Option<str> = if name.is_empty() { .None } else { .Some(move name) }
+            let pending = l.mutate(mut e,tab,seq,id,local_write(mut r)?,overlay,mut c)
+            w.push_byte(if pending.is_some() { 1 } else { 0 })
+        }
+        37 => write_affected(l.apply_server_batch(mut e,server_batch(r.blob()?)?,mut c)?,mut w)
+        38 => write_affected(l.hydrate_rows(mut e,syncbase.core.decode_rows(r.blob()?)?,.None,mut c)?,mut w)
+        39 => write_affected(l.evict_rows(mut e,[r.key()?],mut c)?,mut w)
+        40 => { let id = r.word()?; l.read(tab,id,.Optimistic,[r.key()?]) }
+        41 => l.release(tab,.Optimistic,[r.key()?])
+        42 => { l.set_max_held_rows(r.word()?.to_u64()); l.set_touched_chunk(r.word()?.to_u64()) }
+        43 => w.push_byte(if l.hold_remote(tab,r.word()?) { 1 } else { 0 })
+        44 => {
+            let sub = r.word()?
+            w.push_byte(if l.window_answer(e,tab,sub,syncbase.core.SubResult.from_json(r.blob()?)?,mut c) { 1 } else { 0 })
+        }
+        45 => {
+            let sub = r.word()?
+            let result = syncbase.core.SubResult.from_json(r.blob()?)?
+            let rows = syncbase.core.decode_rows(r.blob()?)?
+            w.push_byte(if l.remote_answer(e,tab,sub,move result,move rows,mut c) { 1 } else { 0 })
+        }
+        46 => l.go_local(tab,r.word()?)
+        47 => w.push_byte(if l.local_first(tab,r.word()?) { 1 } else { 0 })
+        48 => l.invalidate_all()
+        49 => { let name = r.text()?; e.create_overlay(name,true)?; l.overlay_created(name) }
+        50 => { let name = r.text()?; let _ = e.discard_overlay(name); l.overlay_discarded(name) }
+        51 => { let pair = l.promote_overlay(mut e,r.text()?,mut c)?; write_pending(pair.0,mut w); write_affected(pair.1,mut w) }
+        52 => {
+            let budget = syncbase.core.StepBudget.units(r.long()?)
+            let step = l.step_job(mut e,mut budget,mut c)?
+            match move step {
+                .Idle => w.push_byte(0)
+                .Running(k) => { w.push_byte(1); syncbase.core.write_blob(mut w,k.name()) }
+                .Done(d) => { w.push_byte(2); syncbase.core.write_blob(mut w,d.kind.name()); write_affected(d.affected,mut w) }
+            }
+        }
+        53 => {
+            let s = l.stats
+            for n in [l.epoch,s.changes,s.subs_at_changes,s.marked,s.reruns,s.changed_results,s.fallbacks] { w.push_u64_le(n) }
+        }
+        54 => w.push_byte(if l.keep(tab,r.word()?) { 1 } else { 0 })
+        55 => l.asked(tab,r.word()?)
+        56 => l.unanswered(tab,r.word()?)
+        57 => {
+            let groups: Vec<str> = []
+            for _ in 0..r.byte()? { groups.push(r.text()?) }
+            groups.sort()
+            groups.dedup()
+            write_affected(l.purge_unauthorized_rows(mut e,move groups,mut c)?,mut w)
+        }
+        58 => {
+            let batch = server_batch(r.blob()?)?
+            write_affected(l.apply_server_page(mut e,batch,syncbase.core.decode_rows(r.blob()?)?,mut c)?,mut w)
+        }
+        59 => w.push_byte(if l.is_waiting(tab,r.word()?) { 1 } else { 0 })
+        _ => fail syncbase.core.Error.Corrupt
+    }
+}

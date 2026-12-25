@@ -1,0 +1,607 @@
+/// Queries of views and of partitions, for `compare/query.ts`. Mirrored by
+/// `compare/rust/src/session.rs`. What a call answers begins with a byte: 1, or the number of
+/// its error.
+namespace syncbase.trial
+
+priv fn session_op(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    match op {
+        1 => session(mut r, mut w)?
+        2 => partitions(mut r, mut w)?
+        3 => {
+            let (segments, index) = (segments_of(r.blob()?)?, syncbase.core.ServerIndex.from_json(r.blob()?)?)
+            let levels: Option<syncbase.core.IndexLevels> = if r.flag()? { .Some(syncbase.core.IndexLevels.from_json(r.blob()?)?) } else { .None }
+            put_json(mut w, index.to_manifest(levels, segments, r.long()?, r.word()?)?)
+        }
+        4 => {
+            let n = r.word()?
+            for _ in 0..n { w.push_u64_le(syncbase.core.det_ln(std.f64.from_bits(r.long()?)).to_bits()) }
+            let n = r.word()?
+            for _ in 0..n { w.push_u32_le(syncbase.core.quantized_len(r.word()?)) }
+            let n = r.word()?
+            for _ in 0..n { w.push_byte(if syncbase.core.order_first_is_cheaper(r.long()?, r.long()?, r.long()?) { 1 } else { 0 }) }
+            let n = r.word()?
+            for _ in 0..n {
+                let (tf, len, df) = (r.word()?, r.word()?, r.long()?)
+                let s = syncbase.core.FieldStats { docs: r.long()?, tokens: r.long()? }
+                w.push_u64_le(syncbase.core.term_score(tf, syncbase.core.quantized_len(len), syncbase.core.idf(df, s.docs), syncbase.core.avg_len(s)).to_bits())
+            }
+        }
+        5 => cold(mut r, mut w)?
+        6 => put_json(mut w, syncbase.core.tail_rows_from_json(r.blob()?)?)
+        8 => tail_rows(mut r, mut w)?
+        _ => fail syncbase.core.StoreError.Invalid
+    }
+}
+
+priv fn read_filter(mut r: syncbase.core.Input) -> Option<syncbase.core.SyncFilter> fails { syncbase.core.Error } {
+    if r.flag()? { .Some(syncbase.core.SyncFilter { sync_groups: read_texts(mut r)? }) } else { .None }
+}
+
+/// Those that the runner varies.
+priv fn read_limits(mut r: syncbase.core.Input) -> syncbase.core.QueryLimits fails { syncbase.core.Error } {
+    let out = syncbase.core.QueryLimits {}
+    if r.flag()? {
+        out.max_depth = r.word()?.to_u64()
+        out.max_clauses = r.word()?.to_u64()
+        out.max_membership_values = r.word()?.to_u64()
+        out.max_sort_fields = r.word()?.to_u64()
+        out.max_limit = r.word()?.to_u64()
+        out.max_distinct_groups = r.word()?.to_u64()
+        out.max_aggregate_groups = r.word()?.to_u64()
+        out.default_aggregate_page_groups = r.word()?.to_u64()
+    }
+    out
+}
+
+priv fn read_scan_bound(mut r: syncbase.core.Input) -> Option<(str, bool)> fails { syncbase.core.Error } { if r.flag()? { .Some((r.text()?, r.flag()?)) } else { .None } }
+
+priv fn read_limit(mut r: syncbase.core.Input) -> Option<u64> fails { syncbase.core.Error } { if r.flag()? { .Some(r.word()?.to_u64()) } else { .None } }
+
+priv fn read_scan(mut r: syncbase.core.Input) -> syncbase.core.ScanSpec fails { syncbase.core.Error } {
+    syncbase.core.ScanSpec { model: r.text()?, index: r.text()?, lo: read_scan_bound(mut r)?, hi: read_scan_bound(mut r)?, limit: read_limit(mut r)?, descending: r.flag()? }
+}
+
+priv fn read_caches(mut r: syncbase.core.Input) -> Option<syncbase.core.ReadCaches> fails { syncbase.core.Error } {
+    match r.byte()? {
+        0 => .None
+        1 => .Some(syncbase.core.ReadCaches.new(r.long()?))
+        2 => .Some(syncbase.core.ReadCaches.with_budgets(r.long()?, r.long()?, r.long()?))
+        _ => .Some(syncbase.core.ReadCaches.pooled(r.long()?))
+    }
+}
+
+priv fn read_layer(mut r: syncbase.core.Input, schema: syncbase.core.SchemaDescriptor) -> syncbase.core.MemLayer fails { syncbase.core.Error } {
+    let l = syncbase.core.MemLayer.new()
+    if r.flag()? { l.set_rows_only(true, schema)? }
+    let n = r.word()?
+    for _ in 0..n {
+        let code = r.byte()?
+        let key = r.key()?
+        match code {
+            0 => l.upsert(key, r.row()?, schema)?
+            1 => { let _ = l.remove_deferred(key) }
+            _ => { let _ = l.remove(key, schema)? }
+        }
+    }
+    l
+}
+
+/// The documents that the rows of `l` supersede, but those of `below`.
+priv fn read_masks(l: syncbase.core.MemLayer, below: Option<syncbase.core.MemLayer>, m: syncbase.core.Manifest, t: syncbase.core.Transformer, schema: syncbase.core.SchemaDescriptor, mut c: syncbase.core.ReadCaches) -> syncbase.core.TailMasks needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let out = syncbase.core.TailMasks.new()
+    let p = l.first()
+    while !l.at_end(p) {
+        let key = l.key_at(p)
+        p = l.next(p)
+        if below is .Some(b) && b.contains_key(key) { continue }
+        if syncbase.core.get_flushed_row_with_doc_id(m, t, mut c, key)? is .Some(x) && x.row.visible && x.doc is .Some(doc) { out.apply(key.model, doc, syncbase.core.full_text_lens(schema, key.model, x.row.decode()?)?, true) }
+    }
+    out
+}
+
+/// Several states of one store, one after the other, read through the same caches.
+priv fn session(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let t = syncbase.core.Transformer { id: r.word()? }
+    let schema = syncbase.core.SchemaDescriptor.from_json(r.blob()?)?
+    let .Some(caches) = read_caches(mut r)? else { fail syncbase.core.StoreError.Invalid }
+    let states = r.word()?
+    for _ in 0..states {
+        let m = syncbase.core.Manifest.from_json(r.blob()?)?
+        let frozen: Option<syncbase.core.MemLayer> = if r.flag()? { .Some(read_layer(mut r, schema)?) } else { .None }
+        let active = read_layer(mut r, schema)?
+        let overlays: Vec<syncbase.core.MemLayer> = []
+        let n = r.word()?
+        for _ in 0..n { overlays.push(read_layer(mut r, schema)?) }
+        let other = syncbase.core.ReadCaches.new(0)
+        let below: Option<syncbase.core.TailMasks> = if frozen is .Some(f) { .Some(read_masks(f, .None, m, t, schema, mut other)?) } else { .None }
+        let own = read_masks(active, frozen, m, t, schema, mut other)?
+        run_state(schema, m, t, frozen, active, overlays, below, own, mut r, mut w, mut caches)?
+    }
+    // Every execution has let go of what it read.
+    if caches.pinned() != 0 { fail syncbase.core.StoreError.Invalid }
+}
+
+priv fn run_state(
+    schema: syncbase.core.SchemaDescriptor, m: syncbase.core.Manifest, t: syncbase.core.Transformer, frozen: Option<syncbase.core.MemLayer>, active: syncbase.core.MemLayer, overlays: Vec<syncbase.core.MemLayer>,
+    below: Option<syncbase.core.TailMasks>, own: syncbase.core.TailMasks, mut r: syncbase.core.Input, mut w: std.bytes.Bytes, mut caches: syncbase.core.ReadCaches
+) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let above: Vec<view syncbase.core.MemLayer> = []
+    for i in 0..overlays.len() { if overlays.get_view(i) is .Some(l) { above.push(move l) } }
+    let v = syncbase.core.ReadView {
+        schema, manifest: m, transformer: t, memtable: syncbase.core.MemStack.new(if frozen is .Some(f) { .Some(move f) } else { .None }, active), overlays: above,
+        masked_frozen: if below is .Some(b) { .Some(move b) } else { .None }, masked_active: .Some(move own)
+    }
+    let calls = r.word()?
+    for _ in 0..calls {
+        let one = std.bytes.Bytes.new()
+        answer(v, mut r, mut one, mut caches)?
+        syncbase.core.write_blob(mut w, one)
+    }
+}
+
+/// A result with its rows as JSON, and as the Wasm engine hands it over.
+priv fn put_result(mut w: std.bytes.Bytes, x: syncbase.core.QueryResult) {
+    w.push_byte(1)
+    put_json(mut w, x)
+    syncbase.core.write_blob(mut w, x.to_frame())
+}
+
+/// The report as hosts get it; without what depends on the state of shared caches unless `exact`.
+priv fn put_explain(mut w: std.bytes.Bytes, move x: syncbase.core.IndexExplain, exact: bool) {
+    if !exact { x.io = syncbase.core.IoStats {} }
+    syncbase.core.write_blob(mut w, x.to_host_json())
+}
+
+priv fn put_frame(mut w: std.bytes.Bytes, rows: Vec<(syncbase.core.RowKey, syncbase.core.Packed)>) {
+    w.push_u32_le(rows.len().to_u32())
+    for x in rows {
+        x.0.encode(mut w)
+        w.push_bytes(x.1.bytes)
+    }
+}
+
+/// What a call is made with, read before it runs, since it may fail at any point.
+priv struct Call { code: u8, spec: Option<syncbase.core.QuerySpec> = .None, scan: Option<syncbase.core.ScanSpec> = .None, filter: Option<syncbase.core.SyncFilter> = .None, limits: syncbase.core.QueryLimits = syncbase.core.QueryLimits {}, pages: u32 = 1, twist: u8 = 0, analyze: bool = false, texts: Vec<str> = [], start: Option<str> = .None, end: Option<str> = .None, limit: Option<u64> = .None, late: u64 = 0, fault: u8 = 0, before: u8 = 0, kind: u8 = 0, shared: bool = false }
+
+priv fn read_call(code: u8, mut r: syncbase.core.Input) -> Call fails { syncbase.core.Error } {
+    let c = Call { code }
+    match c.code {
+        0 => {
+            c.spec = .Some(syncbase.core.QuerySpec.from_json(r.blob()?)?)
+            c.filter = read_filter(mut r)?
+            c.pages = r.word()?
+            c.twist = r.byte()?
+            c.limits = read_limits(mut r)?
+        }
+        1 | 2 | 3 => {
+            c.spec = .Some(syncbase.core.QuerySpec.from_json(r.blob()?)?)
+            c.filter = read_filter(mut r)?
+            if c.code == 3 { c.analyze = r.flag()? }
+            c.limits = read_limits(mut r)?
+        }
+        4 => {
+            c.scan = .Some(read_scan(mut r)?)
+            c.filter = read_filter(mut r)?
+        }
+        5 => {
+            c.start = .Some(r.text()?)
+            c.texts = read_texts(mut r)?
+        }
+        6 => {
+            c.texts.push(r.text()?)
+            c.start = read_opt_text(mut r)?
+            c.end = read_opt_text(mut r)?
+            c.limit = read_limit(mut r)?
+            c.filter = read_filter(mut r)?
+        }
+        7 => {
+            c.texts.push(r.text()?)
+            c.start = read_opt_text(mut r)?
+        }
+        _ => {
+            c.kind = r.byte()?
+            c.shared = r.flag()?
+            c.late = r.long()?
+            c.fault = r.byte()?
+            c.before = r.byte()?
+            if c.kind >= 3 { c.scan = .Some(read_scan(mut r)?) } else { c.spec = .Some(syncbase.core.QuerySpec.from_json(r.blob()?)?) }
+            c.filter = read_filter(mut r)?
+            c.limits = read_limits(mut r)?
+        }
+    }
+    c
+}
+
+/// Decode ahead what queries would read of the newest index file.
+priv fn warm(v: syncbase.core.ReadView, mut r: syncbase.core.Input, mut c: syncbase.core.ReadCaches) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let specs: Vec<(syncbase.core.QuerySpec, Option<syncbase.core.SyncFilter>)> = []
+    let n = r.word()?
+    for _ in 0..n { specs.push((syncbase.core.QuerySpec.from_json(r.blob()?)?, read_filter(mut r)?)) }
+    let runs = v.manifest.index.runs.len()
+    if runs == 0 { return }
+    for meta in v.manifest.index.runs[runs - 1].files {
+        let object = syncbase.core.index_object_key(meta.id)
+        let footer = syncbase.core.IndexFooter.read(syncbase.core.ObjectStore.get_range(object, meta.footer.offset, meta.footer.len.to_u64())?, meta.footer, object, v.transformer)?
+        for x in syncbase.core.ListWarm.plan(v.schema, v.manifest, meta, footer, specs, c) {
+            let job = x.clone()
+            while job.step(meta, footer, v.transformer, mut c)? {}
+        }
+    }
+}
+
+priv fn answer(v: syncbase.core.ReadView, mut r: syncbase.core.Input, mut w: std.bytes.Bytes, mut caches: syncbase.core.ReadCaches) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let code = r.byte()?
+    if code == 9 {
+        warm(v, mut r, mut caches)?
+        return
+    }
+    let c = read_call(code, mut r)?
+    if c.code == 4 {
+        for part in 0..3 { guard(v, c, part, mut w, mut caches) }
+        return
+    }
+    if c.code != 0 {
+        guard(v, c, 0, mut w, mut caches)
+        return
+    }
+    for _ in 0..c.pages {
+        let next = guard(v, c, 0, mut w, mut caches)
+        let .Some(cursor) = next else { break }
+        let some = !cursor.sort_values.is_empty()
+        match c.twist {
+            1 => { let _ = cursor.sort_values.try_pop() }
+            2 => cursor.sort_values.push(.I64(3))
+            3 => { if some { cursor.sort_values[0] = .Null } }
+            4 => { if some { cursor.sort_values[0] = .I64(3) } }
+            5 => cursor.last_id.clear()
+            _ => {}
+        }
+        if c.spec is .Some(q) {
+            let q = q.clone()
+            q.after = .Some(cursor)
+            q.offset = .None
+            c.spec = .Some(q)
+        }
+    }
+}
+
+/// Runs a call and puts down its answer, or its error.
+priv fn guard(v: syncbase.core.ReadView, c: Call, part: u64, mut w: std.bytes.Bytes, mut caches: syncbase.core.ReadCaches) -> Option<syncbase.core.QueryCursor> needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } {
+    let at = w.len()
+    let failed: u8 = 0
+    let next: Option<syncbase.core.QueryCursor> = try { make_call(v, c, part, mut w, mut caches)? } catch {
+        syncbase.core.QueryError.Invalid => { failed = 5; .None }
+        syncbase.core.QueryError.Limit => { failed = 6; .None }
+        syncbase.core.QueryError.UnknownModel => { failed = 7; .None }
+        syncbase.core.StoreError.Invalid => { failed = 3; .None }
+        syncbase.core.StoreError.Transform => { failed = 4; .None }
+        syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum => { failed = 2; .None }
+        syncbase.core.ObjectError.NotFound | syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.ObjectError.Storage => { failed = 2; .None }
+    }
+    if failed != 0 {
+        // What was written before a step failed counts.
+        if c.code != 8 { w.truncate(at) }
+        w.push_byte(failed)
+    }
+    next
+}
+
+priv fn make_call(v: syncbase.core.ReadView, c: Call, part: u64, mut w: std.bytes.Bytes, mut caches: syncbase.core.ReadCaches) -> Option<syncbase.core.QueryCursor> needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    let spec = c.spec.clone() ?? syncbase.core.QuerySpec { model: "" }
+    match c.code {
+        0 => {
+            let x = v.query(spec, c.filter, mut caches, c.limits)?
+            put_result(mut w, x)
+            return x.next_cursor.clone()
+        }
+        1 => {
+            let n = v.count_query(spec, c.filter, mut caches, c.limits)?
+            w.push_byte(1)
+            w.push_u64_le(n)
+        }
+        2 => {
+            let x = v.aggregate(spec, c.filter, mut caches, c.limits)?
+            w.push_byte(1)
+            put_json(mut w, x)
+        }
+        3 => {
+            let x = v.explain(spec, c.filter, c.analyze, mut caches, c.limits)?
+            w.push_byte(1)
+            put_explain(mut w, x, !c.analyze)
+        }
+        4 => {
+            let .Some(s) = c.scan else { return .None }
+            if part == 2 {
+                let n = v.scan_count(s, c.filter, mut caches)?
+                w.push_byte(1)
+                w.push_u64_le(n)
+            } else if part == 1 {
+                let x = v.scan_frame(s, c.filter, mut caches)?
+                w.push_byte(1)
+                w.push_bytes(x)
+            } else {
+                let rows = v.scan(s, c.filter, mut caches)?
+                w.push_byte(1)
+                put_frame(mut w, rows)
+            }
+        }
+        5 => {
+            let rows = v.get_many(c.start.clone() ?? "", c.texts, mut caches)?
+            w.push_byte(1)
+            for x in rows {
+                put_str(mut w, x.0)
+                w.push_bytes(x.1.bytes)
+            }
+        }
+        6 => {
+            let rows = v.scan_range(c.texts[0], c.start, c.end, c.limit, c.filter, mut caches)?
+            w.push_byte(1)
+            put_frame(mut w, rows)
+        }
+        7 => {
+            let rows = v.scan_sync_group(c.texts[0], c.start, mut caches)?
+            w.push_byte(1)
+            put_frame(mut w, rows)
+        }
+        _ => stepped(v, c, mut w, mut caches)?
+    }
+    .None
+}
+
+/// Which of the ranges asked for come before the next step, in what order.
+@derive(Copy)
+priv struct Late { state: u64 }
+
+priv fn Late.next(mut l: Late) -> u64 {
+    l.state = l.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    l.state >> 33
+}
+
+priv struct Given { requests: Vec<syncbase.core.BlockRequest> = [], bytes: Vec<Vec<u8>> = [] }
+
+/// `named`: with the number of a partition before each object, which is where it is kept.
+priv fn Late.fetch(mut l: Late, asked: Vec<syncbase.core.BlockRequest>, named: bool) -> Given needs { syncbase.core.ObjectStore } fails { syncbase.core.ObjectError } {
+    let all = l.state == 0
+    let sure = if all { 0 } else { l.next() % std.num.max(asked.len(), 1) }
+    let out = Given {}
+    for i in 0..asked.len() {
+        if !all && i != sure && l.next() % 2 == 0 { continue }
+        let q = asked[i]
+        let colon: Option<u64> = if named { try q.object.find(":") } else { .None }
+        let object = if colon is .Some(at) { "${q.object[..at]}/${q.object[at + 1..]}" } else { q.object.clone() }
+        out.bytes.push(syncbase.core.ObjectStore.get_range(object, q.offset, q.len)?)
+        out.requests.push(q.clone())
+    }
+    if !all && l.next() % 2 == 0 {
+        out.requests.reverse()
+        out.bytes.reverse()
+    }
+    out
+}
+
+/// What a host may do wrong: 1 a range nobody asked for, 2 bytes missing, 3 a bit changed, 4 a range twice, 5 a byte too many.
+priv fn Given.spoil(mut g: Given, fault: u8) {
+    let n = g.bytes[0].len()
+    match fault {
+        1 => {
+            g.requests.push(syncbase.core.BlockRequest { object: "nope", offset: 8, len: 4 })
+            g.bytes.push([0, 0, 0, 0])
+        }
+        2 => g.bytes[0].truncate(n - 1)
+        3 => { g.bytes[0][n / 2] ^= 4 }
+        4 => {
+            g.requests.push(g.requests[0].clone())
+            g.bytes.push(g.bytes[0].clone())
+        }
+        5 => g.bytes[0].push(0)
+        _ => {}
+    }
+}
+
+priv fn Given.views(g: Given) -> Vec<[u8]> {
+    let out: Vec<[u8]> = []
+    for i in 0..g.bytes.len() { out.push(move g.bytes[i][..]) }
+    out
+}
+
+priv fn put_requests(mut w: std.bytes.Bytes, requests: Vec<syncbase.core.BlockRequest>) {
+    w.push_byte(0)
+    w.push_u32_le(requests.len().to_u32())
+    for q in requests {
+        put_str(mut w, q.object)
+        w.push_u64_le(q.offset)
+        w.push_u64_le(q.len)
+    }
+}
+
+priv fn put_output(mut w: std.bytes.Bytes, out: syncbase.core.QueryOutput) {
+    w.push_byte(1)
+    match out {
+        .Query { result } => put_json(mut w, result)
+        .Aggregate { result } => put_json(mut w, result)
+        .Count { n } => w.push_u64_le(n)
+        .Rows { rows } => put_frame(mut w, rows)
+    }
+}
+
+/// One query with caches of its own, or the shared ones, a step at a time. Every round of
+/// requests is in the answer if the caches are its own.
+priv fn stepped(v: syncbase.core.ReadView, c: Call, mut w: std.bytes.Bytes, mut caches: syncbase.core.ReadCaches) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    if c.shared {
+        step_through(v, c, mut w, mut caches)?
+        return
+    }
+    let own = syncbase.core.ReadCaches.new(0)
+    step_through(v, c, mut w, mut own)?
+}
+
+priv fn step_through(v: syncbase.core.ReadView, c: Call, mut w: std.bytes.Bytes, mut caches: syncbase.core.ReadCaches) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    let use_ = syncbase.core.CacheUse { footers: c.shared, blocks: c.shared }
+    let kind: syncbase.core.QueryKind = match c.kind { 1 => .Count, 2 => .Aggregate, _ => .Query }
+    let e = if c.scan is .Some(s) { v.scan_execution(s, c.kind == 4, c.filter, mut caches, use_)? } else {
+        let .Some(q) = c.spec else { return }
+        v.execution(kind, q, c.filter, c.limits, mut caches, use_)?
+    }
+    defer e.close(mut caches)
+    put_explain(mut w, e.explain(), true)
+    try { run_steps(v, c, mut e, mut w, mut caches)? } catch {
+        x => {
+            // Whether it stays failed.
+            let again: Option<syncbase.core.ExecStep> = try e.step([], [], v.layers(), mut caches)
+            w.push_byte(9)
+            w.push_byte(if again.is_none() { 1 } else { 0 })
+            fail x
+        }
+    }
+}
+
+priv fn run_steps(v: syncbase.core.ReadView, c: Call, mut e: syncbase.core.IndexExecution, mut w: std.bytes.Bytes, mut caches: syncbase.core.ReadCaches) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    let late = Late { state: c.late }
+    let given = Given {}
+    let layers = v.layers()
+    let before = c.before
+    loop {
+        match e.step(given.requests, given.views(), layers, mut caches)? {
+            .Need { requests } => {
+                if !c.shared {
+                    put_requests(mut w, requests)
+                    put_explain(mut w, e.explain(), true)
+                }
+                given = late.fetch(requests, false)?
+                if before == 0 { given.spoil(c.fault) }
+                before = before.wrapping_sub(1)
+            }
+            .Done { output } => {
+                put_output(mut w, output)
+                put_explain(mut w, e.explain(), !c.shared)
+                return
+            }
+        }
+    }
+}
+
+/// Rows of a host over a store, without a view or caches.
+priv fn cold(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error } {
+    let (schema, m, spec) = (syncbase.core.SchemaDescriptor.from_json(r.blob()?)?, syncbase.core.Manifest.from_json(r.blob()?)?, syncbase.core.QuerySpec.from_json(r.blob()?)?)
+    let (f, rows, limits) = (read_filter(mut r)?, syncbase.core.tail_rows_from_json(r.blob()?)?, read_limits(mut r)?)
+    let failed: u8 = 0
+    try {
+        if spec.aggregate.is_some() {
+            let x = syncbase.core.execute_index_aggregate(schema, m, spec, f, rows, limits)?
+            w.push_byte(1)
+            put_json(mut w, x)
+        } else {
+            let x = syncbase.core.execute_index_query(schema, m, spec, f, rows, limits)?
+            w.push_byte(1)
+            put_json(mut w, x)
+        }
+    } catch {
+        syncbase.core.QueryError.Invalid => { failed = 5 }
+        syncbase.core.QueryError.Limit => { failed = 6 }
+        syncbase.core.QueryError.UnknownModel => { failed = 7 }
+        syncbase.core.StoreError.Invalid => { failed = 3 }
+        syncbase.core.StoreError.Transform => { failed = 4 }
+        syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum => { failed = 2 }
+        syncbase.core.ObjectError.NotFound | syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.ObjectError.Storage => { failed = 2 }
+    }
+    if failed != 0 { w.push_byte(failed) }
+}
+
+/// Rows as a host that keeps them over a store has them.
+priv fn tail_rows(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let t = syncbase.core.Transformer { id: r.word()? }
+    let (schema, m) = (syncbase.core.SchemaDescriptor.from_json(r.blob()?)?, syncbase.core.Manifest.from_json(r.blob()?)?)
+    let c = syncbase.core.ReadCaches.new()
+    let out: Vec<syncbase.core.TailRow> = []
+    let n = r.word()?
+    for _ in 0..n {
+        let x = syncbase.core.TailRow { key: r.key()?, row: r.row()? }
+        if syncbase.core.get_flushed_row_with_doc_id(m, t, mut c, x.key)? is .Some(old) && old.row.visible && old.doc is .Some(doc) {
+            x.flushed_doc_id = .Some(doc)
+            x.flushed_lens = syncbase.core.full_text_lens(schema, x.key.model, old.row.decode()?)?
+        }
+        out.push(x)
+    }
+    put_json(mut w, out)
+}
+
+/// A change to the rows a host holds.
+priv fn change_tail(mut t: syncbase.core.HostTail, mut h: syncbase.core.HostLayers, schema: syncbase.core.SchemaDescriptor, mut r: syncbase.core.Input) fails { syncbase.core.Error } {
+    if r.flag()? {
+        t.update(mut h, schema, syncbase.core.tail_rows_from_json(r.blob()?)?)?
+        return
+    }
+    let removed: Vec<syncbase.core.RowKey> = []
+    let n = r.word()?
+    for _ in 0..n { removed.push(r.key()?) }
+    t.apply(mut h, schema, syncbase.core.tail_rows_from_json(r.blob()?)?, removed)?
+}
+
+priv struct Part { id: str, manifest: syncbase.core.Manifest, tail: syncbase.core.HostTail, later: bool = false }
+
+/// The pages of one query over partitions, with a change to a tail after each was begun.
+priv fn partitions(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError } {
+    let t = syncbase.core.Transformer { id: r.word()? }
+    let schema = syncbase.core.SchemaDescriptor.from_json(r.blob()?)?
+    let given = read_caches(mut r)?
+    let shared = given.is_some()
+    let caches = given ?? syncbase.core.ReadCaches.new(0)
+    let kind: syncbase.core.QueryKind = match r.byte()? { 0 => .Query, 1 => .Count, _ => .Aggregate }
+    let spec = syncbase.core.QuerySpec.from_json(r.blob()?)?
+    let (f, limits, pages) = (read_filter(mut r)?, read_limits(mut r)?, r.word()?)
+    let late = Late { state: r.long()? }
+    let h = syncbase.core.HostLayers.new()
+    let parts: Vec<Part> = []
+    let n = r.word()?
+    for _ in 0..n {
+        let p = Part { id: r.text()?, manifest: syncbase.core.Manifest.from_json(r.blob()?)?, tail: syncbase.core.HostTail.new(spec.model, mut h) }
+        let changes = r.word()?
+        for _ in 0..changes { change_tail(mut p.tail, mut h, schema, mut r)? }
+        parts.push(p)
+    }
+    for p in mut parts { p.later = r.flag()? }
+    for page in 0..pages {
+        let failed: u8 = 0
+        let next: Option<syncbase.core.QueryCursor> = try { one_page(kind, t, schema, spec, f, limits, mut parts, page == 0, mut late, shared, mut h, mut caches, mut r, mut w)? } catch {
+            syncbase.core.QueryError.Invalid => { failed = 5; .None }
+            syncbase.core.QueryError.Limit => { failed = 6; .None }
+            syncbase.core.QueryError.UnknownModel => { failed = 7; .None }
+            syncbase.core.StoreError.Invalid => { failed = 3; .None }
+            syncbase.core.StoreError.Transform => { failed = 4; .None }
+            syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum => { failed = 2; .None }
+            syncbase.core.ObjectError.NotFound | syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.ObjectError.Storage => { failed = 2; .None }
+        }
+        if failed != 0 { w.push_byte(failed) }
+        if next.is_none() { break }
+        spec.after = next
+        spec.offset = .None
+    }
+    // All layers are given back, and all that was pinned.
+    for p in parts { p.tail.close(mut h) }
+    if h.len() != 0 || caches.pinned() != 0 { fail syncbase.core.StoreError.Invalid }
+}
+
+priv fn one_page(
+    kind: syncbase.core.QueryKind, t: syncbase.core.Transformer, schema: syncbase.core.SchemaDescriptor, spec: syncbase.core.QuerySpec, f: Option<syncbase.core.SyncFilter>, limits: syncbase.core.QueryLimits,
+    mut parts: Vec<Part>, first: bool, mut late: Late, shared: bool, mut h: syncbase.core.HostLayers, mut caches: syncbase.core.ReadCaches, mut r: syncbase.core.Input, mut w: std.bytes.Bytes
+) -> Option<syncbase.core.QueryCursor> needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    let e = syncbase.core.PartitionedExecution.new(kind, schema, spec.clone(), f, limits, t)?
+    defer e.close(mut h, mut caches)
+    for p in parts { e.add_partition(p.id, p.manifest, p.tail, syncbase.core.CacheUse { store: p.id.clone(), footers: shared, blocks: shared }, mut h)? }
+    put_explain(mut w, e.explain(), true)
+    if first { for p in mut parts { if p.later { change_tail(mut p.tail, mut h, schema, mut r)? } } }
+    let given = Given {}
+    loop {
+        match e.step(given.requests, given.views(), h, mut caches)? {
+            .Need { requests } => {
+                if !shared { put_requests(mut w, requests) }
+                given = late.fetch(requests, true)?
+            }
+            .Done { output } => {
+                put_output(mut w, output)
+                put_explain(mut w, e.explain(), !shared)
+                return if output is .Query { result } { result.next_cursor.clone() } else { .None }
+            }
+        }
+    }
+}

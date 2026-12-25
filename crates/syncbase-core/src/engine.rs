@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -114,8 +114,13 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     /// the hot WAL) holds since the last flush or checkpoint; see
     /// [`Self::maybe_checkpoint`].
     replay_logged: usize,
+    /// Stored writes not in the memtable yet ([`Self::finish_replay`]).
+    unreplayed: Unreplayed,
     /// Keep no WAL and no replay log ([`Self::set_unlogged`]).
     unlogged: bool,
+    /// The WAL holds an event past the head, of a write that failed after
+    /// (or in) its append: see [`Self::check_log`].
+    log_ahead: bool,
     /// The memtable a flush job is writing (RFC 0004 section 10.3): reads
     /// see it below `memtable`, writes go to `memtable`.
     frozen: Option<jobs::Frozen>,
@@ -174,6 +179,14 @@ fn overlay_base<O: ObjectStore>(
     Ok(row.or_else(|| manifest.replica.then(RowState::absent)))
 }
 
+/// What a reopened store still has to replay, in order: the WAL events, and
+/// the replay records, each after the events up to its `seq`.
+#[derive(Debug, Default)]
+struct Unreplayed {
+    events: VecDeque<CommittedEvent>,
+    records: VecDeque<ReplayRecord>,
+}
+
 /// The read layers of the memtable from the engine's fields (a free
 /// function so callers can borrow other fields mutably meanwhile).
 fn mem_stack<'a>(frozen: &'a Option<jobs::Frozen>, memtable: &'a MemLayer) -> MemStack<'a> {
@@ -211,6 +224,9 @@ type HydrationBase = (Option<RowState>, FlushedBase);
 impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Open or initialize an engine, loading the manifest and replaying any
     /// unflushed hot WAL entries into the confirmed memtable.
+    ///
+    /// A log written by an earlier version can hold a command: the replay
+    /// then waits for [`Self::register_command`] ([`Self::finish_replay`]).
     pub fn open(schema: SchemaDescriptor, objects: O, wal: W) -> Result<Self> {
         Self::open_with_block_transformer(schema, objects, wal, BlockTransformerRef::default())
     }
@@ -263,7 +279,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             flushed_bases: FlushedBases::default(),
             read_caches: ReadCaches::new(block_cache),
             replay_logged: 0,
+            unreplayed: Unreplayed::default(),
             unlogged: false,
+            log_ahead: false,
             frozen: None,
             job: None,
             followup: None,
@@ -288,18 +306,16 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         // Replay the WAL events newer than `flushed_seq` (or the
         // checkpoint), with every replay record after the events it follows.
-        let wal_events = engine.wal.read_from(engine.manifest.replay_from())?;
-        let records = engine.manifest.replay.clone();
-        let mut pending = records.iter().peekable();
-        engine.replay_logged = wal_events.len();
-        for ev in wal_events {
-            while let Some(r) = pending.next_if(|r| r.seq < ev.seq) {
-                engine.replay_record(r)?;
-            }
-            engine.apply_confirmed_event(&ev)?;
-        }
-        for r in pending {
-            engine.replay_record(r)?;
+        let events = engine.wal.read_from(engine.manifest.replay_from())?;
+        engine.replay_logged = events.len();
+        engine.unreplayed = Unreplayed {
+            events: events.into(),
+            records: engine.manifest.replay.iter().cloned().collect(),
+        };
+        match engine.finish_replay() {
+            // The caller registers its commands on the opened engine.
+            Ok(()) | Err(Error::UnknownCommand(_)) => {}
+            Err(e) => return Err(e),
         }
         let saved = engine.wal.load_pending()?;
         if !saved.is_empty() {
@@ -309,9 +325,50 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         Ok(engine)
     }
 
-    /// Apply one [`ReplayRecord`] to the memtable while opening.
+    /// Replay what [`Self::open`] had to leave: logs written before events
+    /// were logged with their commands expanded can hold a command, and its
+    /// handler is registered after the store is opened. Reads miss the rows
+    /// of that event and the ones after it until then.
+    /// [`Self::register_command`] goes on with the replay, and every write
+    /// finishes it first, so a caller that registers its commands before it
+    /// reads needs no call of this. It fails with [`Error::UnknownCommand`]
+    /// when a handler is still missing.
+    pub fn finish_replay(&mut self) -> Result<()> {
+        // What is replayed leaves the queues only then, so that a failure (a
+        // store that does not answer) can be tried again.
+        loop {
+            let next_seq = self.unreplayed.events.front().map(|ev| ev.seq);
+            if let Some(r) = self.unreplayed.records.front() {
+                if next_seq.is_none_or(|seq| r.seq < seq) {
+                    let record = r.clone();
+                    self.replay_record(&record)?;
+                    self.unreplayed.records.pop_front();
+                    continue;
+                }
+            }
+            let Some(ev) = self.unreplayed.events.front() else {
+                self.unreplayed = Unreplayed::default();
+                return Ok(());
+            };
+            let mut missing = None;
+            op_any(&ev.op, &mut |op| match op {
+                MutationOp::Command { name, .. } if !self.commands.contains(name) => {
+                    missing = Some(name.clone());
+                    true
+                }
+                _ => false,
+            });
+            if let Some(name) = missing {
+                return Err(Error::UnknownCommand(name));
+            }
+            let ev = ev.clone();
+            self.apply_confirmed_event(&ev)?;
+            self.unreplayed.events.pop_front();
+        }
+    }
+
+    /// Apply one [`ReplayRecord`] to the memtable.
     fn replay_record(&mut self, record: &ReplayRecord) -> Result<()> {
-        self.replay_logged += record.count as usize;
         let bytes = self.objects.get(&record.object)?;
         match record.kind {
             ReplayKind::Rows | ReplayKind::Checkpoint => {
@@ -324,6 +381,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 self.remove_from_memtable(&keys);
             }
         }
+        self.replay_logged += record.count as usize;
         Ok(())
     }
 
@@ -506,12 +564,16 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         ))
     }
 
+    /// Register the handler of a command. A store whose log waits for it
+    /// ([`Self::finish_replay`]) goes on with its replay.
     pub fn register_command(
         &mut self,
         name: impl Into<String>,
         handler: impl CommandHandler + 'static,
     ) {
         self.commands.register(name, handler);
+        // The next write reports what is still missing.
+        let _ = self.finish_replay();
         // Saved writes are put back before the app registers its commands.
         if self.overlay.pending_len() > 0 {
             let _ = self.rebase_default_overlay(&BTreeSet::new());
@@ -561,6 +623,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         client_event_id: impl Into<String>,
         write: impl Into<LocalWrite>,
     ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
+        self.finish_replay()?;
         let confirmed_head = self.manifest.head_seq;
         let schema = &self.schema;
         let memtable = mem_stack(&self.frozen, &self.memtable);
@@ -601,6 +664,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// optimistic overlay (removing the named overlay on success) and return the
     /// newly enqueued pending mutations plus affected rows for the reactive UI.
     pub fn promote_overlay(&mut self, name: &str) -> Result<(Vec<PendingMutation>, Vec<AffectedRow>)> {
+        self.finish_replay()?;
         // A draft forked from the optimistic view carries the default
         // view's pending writes: they stay where they are, once.
         let source_pending: Vec<PendingMutation> = self
@@ -671,6 +735,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         client_event_id: impl Into<String>,
         write: impl Into<LocalWrite>,
     ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
+        self.finish_replay()?;
         let confirmed_head = self.manifest.head_seq;
         let schema = &self.schema;
         let memtable = mem_stack(&self.frozen, &self.memtable);
@@ -703,6 +768,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// 3. Drop confirmed and rejected pending mutations.
     /// 4. Rebuild the default overlay and named overlays on the new confirmed state.
     /// 5. Return exact list of affected rows and fields for the reactive UI layer.
+    ///
+    /// Fails with [`Error::Storage`] until the store is opened again when an
+    /// earlier write failed but its events are in the log
+    /// ([`Self::commit_authoritative`] too): a reopen replays them, and
+    /// another event with their sequence number would be replayed as well.
     pub fn apply_server_batch(&mut self, batch: &ServerBatch) -> Result<Vec<AffectedRow>> {
         self.apply_server_page(batch, Vec::new())
     }
@@ -747,6 +817,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// `atomic` publishes the page's rows, evictions and cursors in one manifest swap. Rows that
     /// replace another partition's need it too: their old version leaves the segments with them.
     fn apply_page(&mut self, batch: &ServerBatch, completions: Vec<(RowKey, RowState)>, atomic: bool) -> Result<Vec<AffectedRow>> {
+        self.finish_replay()?;
+        self.check_log()?;
+        #[cfg(feature = "yrs")]
+        for (key, row) in &completions {
+            crate::mutation::check_yjs_row(&self.schema, &key.model, row)?;
+        }
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut done_client_ids: BTreeSet<String> = BTreeSet::new();
 
@@ -779,7 +855,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 // aggregate head never participates in a source's field clocks.
                 continue;
             }
-            stage_event(
+            let expanded = stage_event(
                 &mut staged,
                 &mut bases,
                 mem_stack(&self.frozen, &self.memtable),
@@ -787,6 +863,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 &self.manifest,
                 &self.footer_cache,
                 &self.commands,
+                Some(&self.schema),
                 ev,
                 &mut clashes,
             )?;
@@ -794,7 +871,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 return self.apply_page(batch, completions, true);
             }
             head = head.max(ev.seq);
-            if !self.unlogged && !atomic { new_events.push(ev.clone()); }
+            if !self.unlogged && !atomic { new_events.push(logged_event(ev, expanded).into_owned()); }
         }
 
         // Before the rows: a write the replica contains must not be sent again after a restart.
@@ -876,17 +953,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             touched.extend(affected.into_iter().map(|r| r.key));
         } else {
             if !new_events.is_empty() {
-                self.wal.append(&new_events)?;
-                self.replay_logged += new_events.len();
+                self.append_to_log(&new_events)?;
             }
-            // The next manifest differs in its head only: saved in place (no
-            // copy of the manifest per commit), and put back if the save fails.
-            let prev_head = self.manifest.head_seq;
-            self.manifest.head_seq = head.max(batch.head_seq);
-            if let Err(e) = self.save_manifest(&self.manifest) {
-                self.manifest.head_seq = prev_head;
-                return Err(e);
-            }
+            self.save_head(head.max(batch.head_seq))?;
             touched.extend(self.commit_staged(staged));
             self.flushed_bases.commit(&self.schema, bases);
             self.clashes.report(clashes);
@@ -965,6 +1034,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         head_seq: Option<u64>,
         advance_from_rows: bool,
     ) -> Result<Vec<AffectedRow>> {
+        self.finish_replay()?;
+        #[cfg(feature = "yrs")]
+        for (key, row) in &rows {
+            crate::mutation::check_yjs_row(&self.schema, &key.model, row)?;
+        }
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut max_seq = 0u64;
         let given = rows.len();
@@ -984,7 +1058,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         if !replacing.is_empty() {
             self.finish_jobs()?;
             let keys = replacing.iter().map(|(k, _)| k.clone()).collect();
-            touched.extend(self.publish_rows(keys, replacing, None)?.into_iter().map(|r| r.key));
+            let cursors = advance_from_rows.then(|| self.cursors_with(&replacing));
+            touched.extend(self.publish_rows(keys, replacing, cursors)?.into_iter().map(|r| r.key));
         }
         self.clashes.report(clashes);
         let bases = self.read_hydration_bases(&rows)?;
@@ -1151,11 +1226,13 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         client_event_id: Option<String>,
         op: MutationOp,
     ) -> Result<CommittedEvent> {
+        self.finish_replay()?;
+        self.check_log()?;
         let seq = self.manifest.head_seq + 1;
         let ev = CommittedEvent::new(seq, client_event_id, op);
         let mut staged = StagedRows::new();
         let mut bases = StagedBases::new();
-        stage_event(
+        let expanded = stage_event(
             &mut staged,
             &mut bases,
             mem_stack(&self.frozen, &self.memtable),
@@ -1163,20 +1240,62 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.manifest,
             &self.footer_cache,
             &self.commands,
+            Some(&self.schema),
             &ev,
             &mut Clashes::default(),
         )?;
-        let mut next_manifest = self.manifest.clone();
-        next_manifest.head_seq = seq;
         if !self.unlogged {
-            self.wal.append(std::slice::from_ref(&ev))?;
-            self.replay_logged += 1;
+            self.append_to_log(std::slice::from_ref(logged_event(&ev, expanded).as_ref()))?;
         }
-        self.save_manifest(&next_manifest)?;
+        self.save_head(seq)?;
         self.commit_staged(staged);
         self.flushed_bases.commit(&self.schema, bases);
-        self.manifest = next_manifest;
         Ok(ev)
+    }
+
+    /// Append events past the head to the WAL.
+    fn append_to_log(&mut self, events: &[CommittedEvent]) -> Result<()> {
+        if let Err(e) = self.wal.append(events) {
+            self.note_log_ahead();
+            return Err(e);
+        }
+        self.replay_logged += events.len();
+        Ok(())
+    }
+
+    /// Save the manifest with another head: it differs in its head only, so
+    /// it is saved in place (no copy of the manifest per commit), and put
+    /// back if the save fails.
+    fn save_head(&mut self, head: u64) -> Result<()> {
+        let prev = std::mem::replace(&mut self.manifest.head_seq, head);
+        if let Err(e) = self.save_manifest(&self.manifest) {
+            self.manifest.head_seq = prev;
+            self.note_log_ahead();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// After a write failed: whether the WAL kept an event of it, or cannot
+    /// tell.
+    fn note_log_ahead(&mut self) {
+        if !self.unlogged {
+            let head = self.manifest.head_seq;
+            self.log_ahead = self.wal.read_from(head).map_or(true, |events| !events.is_empty());
+        }
+    }
+
+    /// Refuse a write that takes sequence numbers while the WAL holds events
+    /// the engine does not. Taking them out again could fail like the write
+    /// did (and a store of immutable objects cannot), and applying them here
+    /// would move the head under a caller that already numbered its events.
+    fn check_log(&self) -> Result<()> {
+        if self.log_ahead {
+            return Err(Error::Storage(
+                "an earlier write failed, but the log kept it: open the store again".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Flush the confirmed memtable to an immutable L0 segment in `ObjectStore`,
@@ -1187,6 +1306,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// only orphan objects. Returns the last segment written (a frozen
     /// memtable left by an abandoned flush is written first).
     pub fn flush_l0(&mut self) -> Result<Option<SegmentMeta>> {
+        self.finish_replay()?;
         while self.job.is_some() {
             self.step_job(&mut StepBudget::unlimited())?;
         }
@@ -1207,7 +1327,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ///
     /// Document ids are local to one storage root, so ids inside `bytes` are
     /// ignored: the rows are decoded and the segment is rebuilt under
-    /// `segment_id` with local ids, applying the document id rule against the
+    /// `segment_id` (refused when the store has an object of that name) with local ids, applying the document id rule against the
     /// rows they merge into (a shadowed row's id goes to the delete set when
     /// its index entries change).
     ///
@@ -1223,12 +1343,17 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ) -> Result<SegmentMeta> {
         let seg_id = segment_id.into();
         self.finish_jobs()?;
+        if jobs::named_objects(&self.manifest).contains(&seg_id) {
+            return Err(Error::Validation(format!("the store already has an object '{seg_id}'")));
+        }
         let scratch = MemoryObjectStore::new();
         scratch.put("import", bytes)?;
         let footer = SegmentReader::read_footer(&scratch, "import")?;
         let schema_version = footer.schema_version;
         let rows: BTreeMap<RowKey, RowState> =
             SegmentReader::iter_rows(&scratch, "import".to_string(), footer).collect::<Result<_>>()?;
+
+        self.release_segment_id(&seg_id);
 
         let mut num = self.next_segment_num;
         let mut next_manifest = self.manifest.clone();
@@ -2128,7 +2253,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             flushed_bases: FlushedBases::default(),
             read_caches: ReadCaches::new(self.block_cache.clone()),
             replay_logged: 0,
+            unreplayed: Unreplayed::default(),
             unlogged: true,
+            log_ahead: false,
             frozen: None,
             job: None,
             followup: None,
@@ -2174,6 +2301,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.job = copy.job;
         self.followup = copy.followup;
         self.replay_logged = 0;
+        self.unreplayed = Unreplayed::default();
         self.stored = copy.stored;
         self.next_segment_num = self.next_segment_num.max(copy.next_segment_num);
         self.clashes.report(copy.clashes);
@@ -2193,6 +2321,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             copy.manifest.generation = copy.manifest.generation.max(self.manifest.generation) + 1;
             return Ok(());
         }
+        // An event only the log has would replay over the new rows at the next open.
+        self.check_log()?;
         copy.flush_l0()?;
         copy.manifest.generation = copy.manifest.generation.max(self.manifest.generation) + 1;
         self.forget_saved(done)?;
@@ -2202,7 +2332,14 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             self.checkpoint_memtable()?;
             copy.manifest.generation = copy.manifest.generation.max(self.manifest.generation + 1);
         }
-        self.wal.save_manifest(&copy.manifest)?;
+        let mut written = copy.stored_object_keys();
+        if let Err(e) = self.save_job_manifest(&copy.manifest, &mut written) {
+            if written.is_empty() {
+                // It may have landed: what it names stays.
+                copy.manifest = Manifest::default();
+            }
+            return Err(e);
+        }
         // What a crash leaves of it is older than the snapshot, and trimmed by the next flush.
         let _ = self.wal.trim_up_to(copy.manifest.flushed_seq);
         Ok(())
@@ -2280,6 +2417,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.flushed_bases.clear();
         self.replay_logged = 0;
         self.stored = Some(self.current_cover());
+        self.unreplayed = Unreplayed::default();
+        self.log_ahead = false;
         self.deleted = DeleteSets::new();
         self.footer_cache.clear();
         self.block_cache.clear();
@@ -2478,6 +2617,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.manifest,
             &self.footer_cache,
             &self.commands,
+            None,
             ev,
             &mut Clashes::default(),
         )?;
@@ -2557,6 +2697,24 @@ fn op_any(op: &MutationOp, pred: &mut dyn FnMut(&MutationOp) -> bool) -> bool {
         MutationOp::Batch { ops, .. } => ops.iter().any(|o| op_any(o, pred)),
         _ => false,
     }
+}
+
+/// `ev` as the log keeps it: with its commands replaced by the ops they came
+/// down to (`expanded`), so that a replay needs no handler and does not depend
+/// on what the handler does by then.
+fn logged_event(ev: &CommittedEvent, expanded: Vec<MutationOp>) -> Cow<'_, CommittedEvent> {
+    if !op_any(&ev.op, &mut |op| matches!(op, MutationOp::Command { .. })) {
+        return Cow::Borrowed(ev);
+    }
+    let RowKey { model, id } = ev.op.row_key();
+    Cow::Owned(CommittedEvent {
+        seq: ev.seq,
+        client_event_id: ev.client_event_id.clone(),
+        // Groups a batch assigned are ops of the expansion.
+        op: MutationOp::Batch { model, id, ops: expanded, sync_groups: None },
+        sync_groups: ev.sync_groups.clone(),
+        partition_id: ev.partition_id.clone(),
+    })
 }
 
 fn merge_row_into(rows: &mut BTreeMap<RowKey, RowState>, key: RowKey, row: &RowState) {
@@ -2697,9 +2855,11 @@ impl Clashes {
     }
 }
 
-/// Expand and apply one confirmed event without mutating `layer`: base rows
+/// Expand and apply one confirmed event without mutating `layer`; `incoming`
+/// is the schema unless the event is in the log already. Base rows
 /// resolve from `staged` (earlier events of the same batch) first, then from
 /// `layer` plus immutable segments. On error `staged` is left unchanged.
+/// Returns the primitive ops the event came down to.
 #[allow(clippy::too_many_arguments)]
 fn stage_event<O: ObjectStore>(
     staged: &mut StagedRows,
@@ -2709,9 +2869,10 @@ fn stage_event<O: ObjectStore>(
     manifest: &Manifest,
     footer_cache: &SegmentFooters,
     commands: &CommandRegistry,
+    incoming: Option<&SchemaDescriptor>,
     ev: &CommittedEvent,
     clashes: &mut Clashes,
-) -> Result<()> {
+) -> Result<Vec<MutationOp>> {
     let resolve = |staged: &StagedRows, key: &RowKey| -> Result<Option<RowState>> {
         match staged.get(key) {
             Some(row) => Ok(Some(row.clone())),
@@ -2733,6 +2894,9 @@ fn stage_event<O: ObjectStore>(
     // state that already holds them. See the join below.
     let mut tied: BTreeMap<RowKey, RowState> = BTreeMap::new();
     for prim in &expanded {
+        if let Some(schema) = incoming.filter(|_| cfg!(feature = "yrs")) {
+            crate::mutation::check_yjs_op(schema, prim)?;
+        }
         let key = prim.row_key();
         if !local.contains_key(&key) {
             let base = if staged.contains_key(&key) || layer.contains_key(&key) {
@@ -2814,7 +2978,7 @@ fn stage_event<O: ObjectStore>(
     }
     staged.extend(local);
     bases.extend(local_bases);
-    Ok(())
+    Ok(expanded)
 }
 
 /// Whether merging `other` into `row` leaves it unchanged (compared encoded,
@@ -4542,6 +4706,43 @@ mod tests {
         e.apply_server_batch(&batch_of(6, vec![event])).unwrap();
         assert!(e.get("Todo", &rid("other")).unwrap().is_some());
         assert_eq!(e.get("Todo", &rid("slice")).unwrap().unwrap().updated_seq, 7);
+    }
+
+    /// The head says that every event up to it is here, which a newer row does not.
+    #[test]
+    fn only_a_load_of_everything_moves_the_head_to_its_newest_row() {
+        let key = RowKey::new("Todo", rid("x"));
+        let next = |e: &mut MemEngine, seq| {
+            assert_eq!(e.head_seq(), seq - 1);
+            e.apply_server_batch(&batch_of(seq, vec![CommittedEvent::new(seq, None, put("y", "next", &[]))])).unwrap();
+            let e = reopen(std::mem::replace(e, new_engine()));
+            assert_eq!(e.head_seq(), seq);
+            assert!(e.get("Todo", &rid("y")).unwrap().is_some());
+        };
+        for flushed in [false, true] {
+            // A slice whose row takes the ID from another partition's.
+            let mut e = replica_engine();
+            e.hydrate_partial_rows(vec![(key.clone(), row_in("B", 3, "b"))]).unwrap();
+            if flushed { e.flush_l0().unwrap(); }
+            e.hydrate_partial_rows(vec![(key.clone(), row_in("A", 70, "a"))]).unwrap();
+            assert_eq!(e.get("Todo", &rid("x")).unwrap().unwrap(), row_in("A", 70, "a"));
+            next(&mut e, 1);
+            // A page with an eviction and an event for a row that a slice gave.
+            let mut e = replica_engine();
+            let mut row = row_in("A", 70, "slice");
+            row.partition = None;
+            e.hydrate_partial_rows(vec![(key.clone(), row)]).unwrap();
+            if flushed { e.flush_l0().unwrap(); }
+            let mut page = batch_of(1, vec![CommittedEvent::new(1, None, votes("x", 1))]);
+            page.evicted_keys = vec![serde_json::from_value(serde_json::json!({ "model": "Todo", "id": rid("gone"), "seq": 1 })).unwrap()];
+            e.apply_server_batch(&page).unwrap();
+            assert_eq!(e.get("Todo", &rid("x")).unwrap().unwrap().updated_seq, 70);
+            next(&mut e, 2);
+        }
+        let mut e = replica_engine();
+        e.hydrate_rows(&[(key.clone(), row_in("B", 3, "b"))], None).unwrap();
+        e.hydrate_rows(&[(key, row_in("A", 70, "a"))], None).unwrap();
+        assert_eq!(reopen(e).head_seq(), 70);
     }
 
     #[test]

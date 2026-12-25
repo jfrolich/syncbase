@@ -1,0 +1,339 @@
+/// Queries and cursors as serde_json reads and writes them. `QuerySpec.from_json` reads
+/// one, `to_json` writes one.
+namespace syncbase.core
+
+pub fn Json.is_absent(j: Json) -> bool { j is .Missing || j is .Null }
+
+/// `{"t": type, "v": content}`.
+pub fn Json.tagged_value(j: Json) -> Value fails { Error } {
+    let .Some(kind) = j.lend("t")? else { fail .Corrupt }
+    let .Some(v) = j.lend("v")? else {
+        if !kind.is_text("Null") { fail .Corrupt }
+        return .Null
+    }
+    v.value_as(kind)?
+}
+priv fn Json.value_as(v: Json, kind: Json) -> Value fails { Error } {
+    let .String(t) = kind else { fail .Corrupt }
+    if t == "Null" {
+        if !(v is .Null) { fail .Corrupt }
+        return .Null
+    }
+    if t == "Bool" {
+        let .Bool(x) = v else { fail .Corrupt }
+        return .Bool(x)
+    }
+    if t == "String" { return .String(v.text()?) }
+    if t == "Json" { return .Json(v.text()?) }
+    if t == "Bytes" {
+        let out: Vec<u8> = []
+        let .Array(items) = v else { fail .Corrupt }
+        for x in items {
+            let n = x.unsigned()?
+            if n > 255 { fail .Corrupt }
+            out.push(n.to_u8())
+        }
+        return .Bytes(out)
+    }
+    let .Number(n) = v else { fail .Corrupt }
+    if t == "F64" {
+        return .F64(match n { .I64(x) => x.to_f64(), .F64(x) => x, _ => v.unsigned()?.to_f64() })
+    }
+    if t != "I64" || !(n is .I64(_)) { fail .Corrupt }
+    n.clone()
+}
+
+impl ToJson for Value {
+    fn write_json(x: Value, mut w: JsonWriter) {
+        w.begin_object()
+        w.field_str("t", match x { .Null => "Null", .Bool(_) => "Bool", .I64(_) => "I64", .F64(_) => "F64", .String(_) => "String", .Bytes(_) => "Bytes", .Json(_) => "Json" })
+        match x {
+            .Null => {}
+            .Bool(v) => w.field_bool("v", v)
+            .I64(v) => w.field_i64("v", v)
+            // `float_text` writes a number, or null.
+            .F64(v) => { w.field_raw("v", float_text(v, true)) }
+            .String(v) | .Json(v) => w.field_str("v", v)
+            .Bytes(v) => put_field(mut w, "v", v)
+        }
+        w.end_object()
+    }
+}
+
+priv fn Json.flag_or_false(j: Json, name: str) -> bool fails { Error } {
+    match j.member(name)? { .Missing => false, .Bool(x) => x, _ => fail .Corrupt }
+}
+
+priv fn Json.opt_text(j: Json, name: str) -> Option<str> fails { Error } {
+    if j.lend(name)? is .Some(v) && !v.is_absent() { .Some(v.text()?) } else { .None }
+}
+
+priv fn Json.opt_count(j: Json, name: str) -> Option<u64> fails { Error } {
+    if j.lend(name)? is .Some(v) && !v.is_absent() { .Some(v.unsigned()?) } else { .None }
+}
+
+priv fn Json.opt_value(j: Json, name: str) -> Option<Value> fails { Error } {
+    if j.lend(name)? is .Some(v) && !v.is_absent() { .Some(v.tagged_value()?) } else { .None }
+}
+
+priv fn Json.value_list(j: Json, name: str) -> Vec<Value> fails { Error } {
+    j.each(name, false, { v => v.tagged_value()? })?
+}
+
+priv fn Json.clause_list(j: Json) -> Vec<FilterExpr> fails { Error } {
+    j.each("clauses", false, { c => FilterExpr.of(c)? })?
+}
+
+priv fn Json.one_value(j: Json) -> Value fails { Error } {
+    let .Some(x) = j.lend("value")? else { fail .Corrupt }
+    x.tagged_value()?
+}
+
+/// `j` must nest at most as deep as `Json.parse` allows.
+pub fn FilterExpr.of(j: Json) -> FilterExpr fails { Error } {
+    let .Some(kind) = j.lend("type")? else { fail .Corrupt }
+    let .String(t) = kind else { fail .Corrupt }
+    if t == "all" { return .All }
+    if t == "and" { return .And { clauses: j.clause_list()? } }
+    if t == "or" { return .Or { clauses: j.clause_list()? } }
+    if t == "not" {
+        let .Some(x) = j.lend("clause")? else { fail .Corrupt }
+        return .Not { clause: FilterExpr.of(x)? }
+    }
+    if t == "text" { return .Text { field: j.opt_text("field")?, query: j.string_field("query")?, prefix: j.flag_or_false("prefix")? } }
+    let field = j.string_field("field")?
+    if t == "eq" { return .Eq { field, value: j.one_value()? } }
+    if t == "ne" { return .Ne { field, value: j.one_value()? } }
+    if t == "in" { return .In { field, values: j.value_list("values")? } }
+    if t == "notIn" { return .NotIn { field, values: j.value_list("values")? } }
+    if t == "range" { return .Range { field, gt: j.opt_value("gt")?, gte: j.opt_value("gte")?, lt: j.opt_value("lt")?, lte: j.opt_value("lte")? } }
+    if t == "exists" { return .Exists { field } }
+    if t == "prefix" { return .Prefix { field, prefix: j.string_field("prefix")? } }
+    fail .Corrupt
+}
+
+impl ToJson for FilterExpr {
+    fn write_json(x: FilterExpr, mut w: JsonWriter) {
+        w.begin_object()
+        w.field_str("type", match x {
+            .All => "all", .Eq { .. } => "eq", .Ne { .. } => "ne", .In { .. } => "in", .NotIn { .. } => "notIn", .Range { .. } => "range",
+            .Exists { .. } => "exists", .Prefix { .. } => "prefix", .Text { .. } => "text", .And { .. } => "and", .Or { .. } => "or", .Not { .. } => "not"
+        })
+        match x {
+            .All => {}
+            .Eq { field, value } | .Ne { field, value } => {
+                w.field_str("field", field)
+                put_field(mut w, "value", value)
+            }
+            .In { field, values } | .NotIn { field, values } => {
+                w.field_str("field", field)
+                put_field(mut w, "values", values)
+            }
+            .Range { field, gt, gte, lt, lte } => {
+                w.field_str("field", field)
+                put_field(mut w, "gt", gt)
+                put_field(mut w, "gte", gte)
+                put_field(mut w, "lt", lt)
+                put_field(mut w, "lte", lte)
+            }
+            .Exists { field } => w.field_str("field", field)
+            .Prefix { field, prefix } => {
+                w.field_str("field", field)
+                w.field_str("prefix", prefix)
+            }
+            .Text { field, query, prefix } => {
+                put_field(mut w, "field", field)
+                w.field_str("query", query)
+                if prefix { w.field_bool("prefix", true) }
+            }
+            .And { clauses } | .Or { clauses } => put_field(mut w, "clauses", clauses)
+            .Not { clause } => {
+                w.key("clause")
+                FilterExpr.write_json(clause, mut w)
+            }
+        }
+        w.end_object()
+    }
+}
+
+priv fn SortField.of(j: Json) -> SortField fails { Error } {
+    let out = SortField { field: j.string_field("field")? }
+    if !(j.member("direction")? is .Missing) {
+        let s = j.string_field("direction")?
+        out.direction = if s == "asc" { .Asc } else if s == "desc" { .Desc } else { fail .Corrupt }
+    }
+    if !(j.member("nulls")? is .Missing) {
+        let s = j.string_field("nulls")?
+        out.nulls = if s == "first" { .First } else if s == "last" { .Last } else { fail .Corrupt }
+    }
+    out
+}
+
+priv fn sort_fields(j: Json, key: str) -> Vec<SortField> fails { Error } { j.each(key, true, { f => SortField.of(f)? })? }
+
+impl ToJson for SortField {
+    fn write_json(x: SortField, mut w: JsonWriter) {
+        w.begin_object()
+        w.field_str("field", x.field)
+        w.field_str("direction", match x.direction { .Asc => "asc", .Desc => "desc" })
+        w.field_str("nulls", match x.nulls { .First => "first", .Last => "last" })
+        w.end_object()
+    }
+}
+
+/// The entries of an object; the last of equal keys wins.
+priv fn Json.entries(j: Json) -> Vec<(str, Json)> fails { Error } {
+    let .Object(list) = j else { fail .Corrupt }
+    list.clone()
+}
+
+priv fn ScoreStats.of(j: Json) -> ScoreStats fails { Error } {
+    let out = ScoreStats {}
+    let fields = j.member("fields")?
+    if !(fields is .Missing) {
+        for e in fields.entries()? { out.fields.insert(e.0.clone(), FieldStats { docs: e.1.member("docs")?.unsigned()?, tokens: e.1.member("tokens")?.unsigned()? }) }
+    }
+    let df = j.member("df")?
+    if !(df is .Missing) {
+        for e in df.entries()? {
+            let tokens = std.BTreeMap.new<str, u64>()
+            for t in e.1.entries()? { tokens.insert(t.0.clone(), t.1.unsigned()?) }
+            out.df.insert(e.0.clone(), tokens)
+        }
+    }
+    out
+}
+
+impl ToJson for ScoreStats {
+    fn write_json(x: ScoreStats, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "fields", x.fields)
+        put_field(mut w, "df", x.df)
+        w.end_object()
+    }
+}
+
+pub fn QueryCursor.of(j: Json) -> QueryCursor fails { Error } {
+    let out = QueryCursor {
+        version: j.member("version")?.word()?, model: j.string_field("model")?, binding_hash: j.string_field("bindingHash")?,
+        sort_values: j.value_list("sortValues")?, last_id: j.string_field("lastId")?
+    }
+    let stats = j.member("scoreStats")?
+    if !stats.is_absent() { out.score_stats = .Some(ScoreStats.of(stats)?) }
+    let parts = j.member("partitionScoreStats")?
+    if !(parts is .Missing) {
+        for e in parts.entries()? { out.partition_score_stats.insert(e.0.clone(), ScoreStats.of(e.1)?) }
+    }
+    out
+}
+
+impl ToJson for QueryCursor {
+    fn write_json(x: QueryCursor, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "version", x.version)
+        w.field_str("model", x.model)
+        w.field_str("bindingHash", x.binding_hash)
+        put_field(mut w, "sortValues", x.sort_values)
+        w.field_str("lastId", x.last_id)
+        if x.score_stats is .Some(s) { put_field(mut w, "scoreStats", s) }
+        if !x.partition_score_stats.is_empty() { put_field(mut w, "partitionScoreStats", x.partition_score_stats) }
+        w.end_object()
+    }
+}
+
+priv const BUCKETS: [str; 4] = ["hour", "day", "week", "month"]
+
+priv fn GroupKey.of(j: Json) -> GroupKey fails { Error } {
+    let t = j.string_field("form")?
+    let form: GroupForm = if t == "value" { .Value } else if t == "expand" { .Expand } else if t == "bucket" {
+        let b = j.string_field("bucket")?
+        .Bucket(if b == BUCKETS[0] { .Hour } else if b == BUCKETS[1] { .Day } else if b == BUCKETS[2] { .Week } else if b == BUCKETS[3] { .Month } else { fail .Corrupt })
+    } else { fail .Corrupt }
+    GroupKey { name: j.string_field("name")?, field: j.string_field("field")?, form }
+}
+
+impl ToJson for GroupKey {
+    fn write_json(x: GroupKey, mut w: JsonWriter) {
+        w.begin_object()
+        w.field_str("name", x.name)
+        w.field_str("field", x.field)
+        w.field_str("form", match x.form { .Value => "value", .Expand => "expand", .Bucket(_) => "bucket" })
+        if x.form is .Bucket(b) { w.field_str("bucket", match b { .Hour => BUCKETS[0], .Day => BUCKETS[1], .Week => BUCKETS[2], .Month => BUCKETS[3] }) }
+        w.end_object()
+    }
+}
+
+priv fn measure_kind(s: str) -> MeasureKind fails { Error } {
+    if s == "countAll" { return .CountAll }
+    if s == "count" { return .Count }
+    if s == "sum" { return .Sum }
+    if s == "avg" { return .Avg }
+    if s == "min" { return .Min }
+    if s != "max" { fail .Corrupt }
+    .Max
+}
+
+impl ToJson for MeasureSpec {
+    fn write_json(x: MeasureSpec, mut w: JsonWriter) {
+        w.begin_object()
+        w.field_str("name", x.name)
+        w.field_str("kind", match x.kind { .CountAll => "countAll", .Count => "count", .Sum => "sum", .Avg => "avg", .Min => "min", .Max => "max" })
+        put_field(mut w, "field", x.field)
+        w.field_bool("elements", x.elements)
+        w.end_object()
+    }
+}
+
+priv fn AggregateSpec.of(j: Json) -> AggregateSpec fails { Error } {
+    let out = AggregateSpec {
+        groups: j.each("groups", true, { g => GroupKey.of(g)? })?, measures: [],
+        order_by: sort_fields(j, "orderBy")?, limit: j.opt_count("limit")?
+    }
+    out.measures = j.each("measures", false, { m => MeasureSpec { name: m.string_field("name")?, kind: measure_kind(m.string_field("kind")?)?, field: m.opt_text("field")?, elements: m.flag_or_false("elements")? } })?
+    let having = j.member("having")?
+    if !having.is_absent() { out.having = .Some(FilterExpr.of(having)?) }
+    out
+}
+
+impl ToJson for AggregateSpec {
+    fn write_json(x: AggregateSpec, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "groups", x.groups)
+        put_field(mut w, "measures", x.measures)
+        put_field(mut w, "having", x.having)
+        put_field(mut w, "orderBy", x.order_by)
+        put_field(mut w, "limit", x.limit)
+        w.end_object()
+    }
+}
+
+pub fn QuerySpec.from_json(data: [u8]) -> QuerySpec fails { Error } { QuerySpec.of(Json.parse(data)?)? }
+
+pub fn QuerySpec.of(j: Json) -> QuerySpec fails { Error } {
+    let out = QuerySpec {
+        model: j.string_field("model")?, distinct_by: j.opt_text("distinctBy")?, sort: sort_fields(j, "sort")?,
+        limit: j.opt_count("limit")?, offset: j.opt_count("offset")?, include_total: j.flag_or_false("includeTotal")?
+    }
+    if j.lend("filter")? is .Some(f) && !f.is_absent() { out.filter = .Some(FilterExpr.of(f)?) }
+    if j.lend("after")? is .Some(after) && !after.is_absent() { out.after = .Some(QueryCursor.of(after)?) }
+    if j.lend("select")? is .Some(select) && !select.is_absent() { out.select = .Some(select.strings()?) }
+    if j.lend("aggregate")? is .Some(aggregate) && !aggregate.is_absent() { out.aggregate = .Some(AggregateSpec.of(aggregate)?) }
+    out
+}
+
+impl ToJson for QuerySpec {
+    fn write_json(x: QuerySpec, mut w: JsonWriter) {
+        w.begin_object()
+        w.field_str("model", x.model)
+        if x.distinct_by is .Some(f) { w.field_str("distinctBy", f) }
+        put_field(mut w, "filter", x.filter)
+        put_field(mut w, "sort", x.sort)
+        put_field(mut w, "limit", x.limit)
+        put_field(mut w, "offset", x.offset)
+        put_field(mut w, "after", x.after)
+        w.field_bool("includeTotal", x.include_total)
+        put_field(mut w, "select", x.select)
+        put_field(mut w, "aggregate", x.aggregate)
+        w.end_object()
+    }
+}

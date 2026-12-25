@@ -1,0 +1,23 @@
+namespace syncbase.server
+
+test "HS256 exact signature, algorithm, expiry and query fallback" {
+    let claims = syncbase.core.Json.parse("{\"exp\":42,\"sub\":\"u\",\"syncGroups\":[],\"workspaceId\":\"w\"}")?
+    let token = sign_token(claims,"key")
+    assert token.ends_with(".5QJaOmL6EWe42CVlyDMyyM-WmxdwqGFFnzi-HAetpiU")
+    assert verify_token(token,"key",42.0) is .Some(u) && u.workspace_id == "w"
+    assert verify_token(token,"key",43.0) is .None
+    assert verify_token(token,"wrong",0.0) is .None
+    assert verify_token("$token=","key",0.0) is .None
+    let payload = std.enc.base64_str(claims.encode(),.UrlNoPad)
+    let header = std.enc.base64_str("{\"alg\":\"none\"}",.UrlNoPad)
+    assert verify_token(signed("$header.$payload","key"),"key",0.0) is .None
+    let auth = Auth.Jwt("key")
+    assert auth.authenticate([("authorization","Bearer ")],[("token",token)],0.0) is .Some(_)
+    assert Auth.Dev.authenticate([("x-user","a")],[("user","b"),("groups"," x,y")],0.0) is .Some(d) && d.user_id == "b" && d.sync_groups == ["x","y"]
+    assert Auth.Dev.authenticate([],[("user","b"),("groups","")],0.0) is .Some(d) && d.sync_groups.is_empty()
+    assert Auth.Dev.authenticate([],[("user","b"),("groups","x, ,y")],0.0) is .None
+    for name in ["","a,b"] {
+        let bad = syncbase.core.Json.parse("{\"sub\":\"u\",\"syncGroups\":[\"$name\"],\"workspaceId\":\"w\"}")?
+        assert verify_token(sign_token(bad,"key"),"key",0.0) is .None
+    }
+}

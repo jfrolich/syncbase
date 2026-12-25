@@ -1,0 +1,127 @@
+namespace syncbase.core
+
+/// Split-block Bloom filter over row keys: a key sets one bit in each of the eight
+/// `u32` lanes of one 32-byte block. 40 bits per key, about 2^-16 false positives.
+pub struct Bloom { seed: u64 = 0x5342_4b42_4c4f_4f4d, priv lanes: Vec<u8> = [] }
+
+const MAX_BLOOM_BLOCKS: u64 = 16_777_216
+
+const SALTS: [u32; 8] = [0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d,
+    0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31]
+
+// SplitMix64 deliberately multiplies modulo 2^64.
+@overflow(wrap)
+@inline(always)
+priv fn mix(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+/// Seeded hash of a key. `scratch` is overwritten; keep it between calls.
+pub fn Bloom.hash(b: Bloom, key: RowKey, mut scratch: std.bytes.Bytes) -> u64 {
+    scratch.clear()
+    write_blob(mut scratch, key.model)
+    scratch.push_str(key.id)
+    let n = scratch.len()
+    // Pad the tail with zeros: every word is then read whole.
+    scratch.push_u64_le(0)
+    b.hash_encoded(scratch.view_of(), n)
+}
+
+/// The hash of a key encoded in the first `n` of `bytes`, with eight zeros after it.
+@inline(always)
+priv fn Bloom.hash_encoded(b: Bloom, bytes: [u8], n: u64) -> u64 {
+    let h = mix(b.seed ^ n.wrapping_mul(0xff51afd7ed558ccd))
+    for i in 0..n / 8 { h = mix(h ^ std.bytes.load_u64_le(bytes, i * 8)) }
+    if n % 8 != 0 {
+        h = mix(h ^ std.bytes.load_u64_le(bytes, n - n % 8) ^ 0x8000000000000000)
+    }
+    mix(h)
+}
+
+priv fn bloom_blocks(keys: u64) -> u64 {
+    if keys == 0 { return 0 }
+    // MAX_BLOOM_BLOCKS blocks are full long before the product could overflow.
+    let n = std.num.min(keys, MAX_BLOOM_BLOCKS * 256)
+    std.num.min((n * 40 + 255) / 256, MAX_BLOOM_BLOCKS)
+}
+
+pub fn Bloom.for_keys(keys: u64) -> Bloom { Bloom { lanes: Vec.filled(bloom_blocks(keys) * 32, 0) } }
+
+pub fn Bloom.encoded_len(keys: u64) -> u64 { 12 + bloom_blocks(keys) * 32 }
+
+pub fn Bloom.blocks(b: Bloom) -> u64 { b.lanes.len() / 32 }
+
+priv fn Bloom.locate(b: Bloom, hash: u64) -> u64 { (((hash >> 32) * b.blocks()) >> 32) * 32 }
+
+pub fn Bloom.insert_hash(mut b: Bloom, hash: u64) {
+    if b.lanes.is_empty() { b.lanes = Vec.filled(32, 0) }
+    let at = b.locate(hash)
+    for salt in SALTS {
+        let bit = hash.to_u32().wrapping_mul(salt) >> 27
+        b.lanes.put_u32_le(at, std.bytes.load_u32_le(b.lanes, at) | (1 << bit))
+        at += 4
+    }
+}
+
+pub fn Bloom.from_hashes(hashes: Vec<u64>) -> Bloom {
+    let b = Bloom.for_keys(hashes.len())
+    for h in hashes { b.insert_hash(h) }
+    b
+}
+
+/// False means `key` was never inserted.
+pub fn Bloom.may_contain(b: Bloom, key: RowKey) -> bool { b.may_contain_ref(KeyRef.of(key)) }
+
+pub fn Bloom.may_contain_ref(b: Bloom, key: KeyRef) -> bool {
+    if b.lanes.is_empty() { return false }
+    let (m, n) = (key.model.len(), 4 + key.model.len() + key.id.len())
+    let hash: u64 = 0
+    if n <= 120 {
+        // Most keys are short: encode those without a buffer from the heap.
+        let short: [u8; 128] = [0; 128]
+        std.bytes.store_u32_le_slice(mut short, 0, m.to_u32())
+        let _ = std.slice.copy_bytes(mut short[4..4 + m], key.model)
+        let _ = std.slice.copy_bytes(mut short[4 + m..n], key.id)
+        hash = b.hash_encoded(short[..], n)
+    } else {
+        let long = std.bytes.Bytes.new()
+        write_blob(mut long, key.model)
+        long.push_bytes(key.id)
+        long.push_u64_le(0)
+        hash = b.hash_encoded(long.view_of(), n)
+    }
+    let at = b.locate(hash)
+    for salt in SALTS {
+        let bit = hash.to_u32().wrapping_mul(salt) >> 27
+        if (std.bytes.load_u32_le(b.lanes, at) & (1 << bit)) == 0 { return false }
+        at += 4
+    }
+    true
+}
+
+/// `u64 seed, u32 blocks, blocks * 32 bytes`.
+pub fn Bloom.encode(b: Bloom, mut w: std.bytes.Bytes) {
+    w.push_u64_le(b.seed)
+    w.push_u32_le(b.blocks().to_u32())
+    w.push_bytes(b.lanes)
+}
+
+pub fn Input.bloom(mut r: Input) -> Bloom fails { Error } {
+    let seed = r.long()?
+    let blocks = r.count(32)?
+    if blocks > MAX_BLOOM_BLOCKS { fail .Corrupt }
+    Bloom { seed, lanes: copy_bytes(r.take(blocks * 32)?) }
+}
+
+test "a key is found by its texts as by the hash it was put in with" {
+    let scratch = std.bytes.Bytes.new()
+    for n in 0..260 {
+        let key = RowKey { model: "Größe".repeat(n % 3), id: "${"é".repeat(n % 2)}${"x".repeat(n)}" }
+        let hash = Bloom {}.hash(key, mut scratch)
+        assert Bloom.from_hashes([hash]).may_contain(key)
+        assert !Bloom.from_hashes([hash ^ 0x5555_5555_5555]).may_contain(key)
+    }
+}

@@ -1,0 +1,926 @@
+/// The classes with which a server queries and merges its index a step at a time: footers and
+/// blocks it keeps, tails, merges, rebuilds and executions.
+namespace syncbase.wasm
+
+/// All of them, but for the engines.
+priv struct Server {
+    layers: syncbase.core.HostLayers = syncbase.core.HostLayers.new()
+    /// The footers of every `WasmFooterCache`, each under its own name. An execution pins
+    /// what it reads, so a footer has to stay where it is while its cache lets go of it.
+    footers: syncbase.core.FooterCache = syncbase.core.FooterCache {}
+    known: Slab<KnownFooters> = Slab {}
+    /// The JSON of the last query's schema and what it says, or nothing: a host has one schema.
+    schema: Vec<(Vec<u8>, syncbase.core.SchemaDescriptor)> = []
+    caches: Slab<SharedCaches> = Slab {}
+    manifests: Slab<syncbase.core.Manifest> = Slab {}
+    tails: Slab<Tail> = Slab {}
+    index_merges: Slab<IndexMerge> = Slab {}
+    row_merges: Slab<RowMerge> = Slab {}
+    builders: Slab<RunBuilder> = Slab {}
+    executions: Slab<Execution> = Slab {}
+    /// Names stores in the caches; never used twice.
+    serial: u64 = 0
+}
+
+/// `WasmFooterCache`: which footers of `Server.footers` it has. Another execution over the
+/// same cache can already find those that a running one read, before they are here.
+priv struct KnownFooters {
+    store: str
+    /// Of segment footers, in decoded bytes; 0 for no limit.
+    budget: u64
+    index: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    /// The execution that used each last, and its weight.
+    segments: std.BTreeMap<str, (u64, u64)> = std.BTreeMap.new<str, (u64, u64)>()
+    tick: u64 = 0
+}
+
+/// `WasmReadCaches`, which executions go on with after JS freed it.
+priv struct SharedCaches { c: syncbase.core.ReadCaches, uses: u64 = 1 }
+
+priv struct Tail { schema: syncbase.core.SchemaDescriptor, tail: syncbase.core.HostTail }
+priv struct IndexMerge { job: syncbase.core.IndexMergeJob, asked: Vec<syncbase.core.BlockRequest> = [], failed: bool = false }
+priv struct RowMerge { job: syncbase.core.RowMergeJob, asked: Vec<syncbase.core.BlockRequest> = [], failed: bool = false }
+priv struct RunBuilder { schema: syncbase.core.SchemaDescriptor, job: syncbase.core.Reindex, runs: u64 = 0 }
+
+priv struct Execution {
+    p: syncbase.core.PartitionedExecution
+    spec: syncbase.core.QuerySpec
+    /// Used unless a partition brings shared ones.
+    own: Option<syncbase.core.ReadCaches> = .None
+    shared: Option<u32> = .None
+    /// By partition: the name of its footers, and whether they are this execution's only.
+    stores: Vec<(str, bool)> = []
+    /// `headSeq` of a client body, and whether that is `SBW1`.
+    client: Option<(f64, bool)> = .None
+    failed: bool = false
+    finished: bool = false
+}
+
+priv fn invalid_arg(text: str) -> Refused { Refused { text: "validation error: $text" } }
+priv fn stored_name(store: str, key: str) -> str { "${store.len()}:$store$key" }
+
+priv fn Slab.find<T>(s: Slab<T>, at: u32) -> Option<view T> {
+    if at.to_u64() >= s.items.len() { return .None }
+    if s.items[at.to_u64()].value is .Some(x) { .Some(x) } else { .None }
+}
+priv fn Slab.at<T>(s: Slab<T>, at: u32) -> view T fails { Refused } {
+    let .Some(x) = s.find(at) else { fail Refused { text: "no such object" } }
+    x
+}
+
+// Arguments.
+
+priv fn index_arg(data: [u8], what: str = "index") -> syncbase.core.ServerIndex fails { Refused } { syncbase.core.ServerIndex.from_json(data) catch { _ => fail bad_json(what) } }
+priv fn levels_arg(data: [u8]) -> Option<syncbase.core.IndexLevels> fails { Refused } {
+    if is_blank(data) { return .None }
+    let p = syncbase.core.json_pull(data)
+    let absent: Option<bool> = try syncbase.core.json_null(mut p)
+    if absent == .Some(true) && p.at_end() { return .None }
+    .Some(syncbase.core.IndexLevels.from_json(data) catch { _ => fail bad_json("levels") })
+}
+
+@derive(Copy)
+priv struct CompactionOptions { fan_in: u64 = 8, max_file_bytes: u64 = 16_777_216, force: bool = false }
+priv fn options_arg(data: [u8]) -> CompactionOptions fails { Refused } {
+    let j = json_arg(data, "options")?
+    let out = CompactionOptions {}
+    try {
+        let n = j.member("fanIn")?
+        if !(n is .Missing) { out.fan_in = n.unsigned()? }
+        let m = j.member("maxFileBytes")?
+        if !(m is .Missing) { out.max_file_bytes = m.unsigned()? }
+        if !(j.member("force")? is .Missing) { out.force = j.boolean("force")? }
+    } catch { _ => fail bad_json("options") }
+    out
+}
+
+priv fn limits_arg(data: Option<[u8]>) -> syncbase.core.QueryLimits fails { Refused } {
+    let .Some(text) = data else { return syncbase.core.QueryLimits {} }
+    if text.is_empty() { return syncbase.core.QueryLimits {} }
+    let j = json_arg(text, "limits")?
+    try {
+        syncbase.core.QueryLimits {
+            max_depth: j.member("maxDepth")?.unsigned()?, max_clauses: j.member("maxClauses")?.unsigned()?,
+            max_membership_values: j.member("maxMembershipValues")?.unsigned()?, max_sort_fields: j.member("maxSortFields")?.unsigned()?,
+            max_limit: j.member("maxLimit")?.unsigned()?, max_distinct_groups: j.member("maxDistinctGroups")?.unsigned()?,
+            max_aggregate_keys: j.member("maxAggregateKeys")?.unsigned()?, max_aggregate_measures: j.member("maxAggregateMeasures")?.unsigned()?,
+            max_aggregate_groups: j.member("maxAggregateGroups")?.unsigned()?, default_aggregate_page_groups: j.member("defaultAggregatePageGroups")?.unsigned()?,
+            max_rewrite_iterations: j.member("maxRewriteIterations")?.unsigned()?, max_rewrite_work: j.member("maxRewriteWork")?.unsigned()?
+        }
+    } catch { _ => fail bad_json("limits") }
+}
+
+priv fn tail_arg(data: [u8], what: str = "tail") -> Vec<syncbase.core.TailRow> fails { Refused } {
+    if is_blank(data) { return [] }
+    syncbase.core.tail_rows_from_json(data) catch { _ => fail bad_json(what) }
+}
+
+priv fn files_arg(data: [u8], what: str) -> Vec<syncbase.core.IndexFileMeta> fails { Refused } {
+    let p = syncbase.core.json_pull(data)
+    try {
+        let out = syncbase.core.json_index_file_metas(mut p)?
+        syncbase.core.json_end(p)?
+        out
+    } catch { _ => fail bad_json(what) }
+}
+
+priv fn chains_arg(data: [u8]) -> Vec<Vec<syncbase.core.IndexFileMeta>> fails { Refused } {
+    let p = syncbase.core.json_pull(data)
+    let (out, inside): (Vec<Vec<syncbase.core.IndexFileMeta>>, bool) = ([], false)
+    try {
+        while syncbase.core.json_item(mut p, mut inside)? { out.push(syncbase.core.json_index_file_metas(mut p)?) }
+        syncbase.core.json_end(p)?
+    } catch { _ => fail bad_json("chains") }
+    out
+}
+
+/// `[{ key, offset, len }]` and the blobs of the call, the bytes of each.
+priv struct Supplied { requests: Vec<syncbase.core.BlockRequest> = [], blobs: Vec<Vec<u8>> = [] }
+
+priv fn supplied_arg(mut r: syncbase.core.Input) -> Supplied needs { Js } fails { Refused, syncbase.core.Error } {
+    let data = arg(mut r)?.to_vec()
+    let n = r.word()?.to_u64()
+    let out = Supplied {}
+    if is_blank(data) { return out }
+    let list = json_arg(data, "requests")?.array() catch { _ => fail bad_json("requests") }
+    for x in list {
+        out.requests.push(try { syncbase.core.BlockRequest { object: x.string_field("key")?, offset: x.member("offset")?.unsigned()?, len: x.member("len")?.unsigned()? } } catch { _ => fail bad_json("requests") })
+    }
+    if out.requests.len() != n { fail Refused { text: "requests and blobs differ in length" } }
+    for i in 0..n { out.blobs.push(blob_arg(i)?) }
+    out
+}
+
+// A map by `BlockRequest` would be the only one: every type of map adds 15 KB to the module.
+priv fn range_name(q: syncbase.core.BlockRequest) -> str { "${q.offset}+${q.len}@${q.object}" }
+
+/// The blobs in the order in which a merge asked for them.
+priv fn in_order(what: str, move s: Supplied, asked: Vec<syncbase.core.BlockRequest>) -> Vec<Vec<u8>> fails { Refused } {
+    let places = std.BTreeMap.new<str, u64>()
+    for i in 0..asked.len() { places.insert(range_name(asked[i]), i) }
+    let out: Vec<Vec<u8>> = [[] for _ in asked]
+    for i in 0..s.requests.len() {
+        let q = s.requests[i]
+        let .Some(at) = places.remove(range_name(q)) else { fail invalid_arg("$what: range ${q.object}@${q.offset}+${q.len} was not requested") }
+        if s.blobs[i].len() != q.len { fail invalid_arg("$what: range ${q.object}@${q.offset}+${q.len} supplied with ${s.blobs[i].len()} bytes") }
+        out[at] = std.mem.take(mut s.blobs[i])
+    }
+    if !places.is_empty() { fail invalid_arg("$what: ${places.len()} requested ranges were not supplied") }
+    out
+}
+
+// The index of a store.
+
+priv fn runs_of(x: syncbase.core.ServerIndex, levels: Option<syncbase.core.IndexLevels>) -> Vec<syncbase.core.IndexRun> fails { Refused } {
+    x.resolve_runs(levels) catch { _ => fail unresolved(x, levels) }
+}
+
+priv fn unresolved(x: syncbase.core.ServerIndex, levels: Option<syncbase.core.IndexLevels>) -> Refused {
+    let name: str = "None"
+    if x.levels is .Some(k) {
+        name = "Some("
+        syncbase.core.push_debug(mut name, k)
+        name.push(")")
+    }
+    for r in x.runs {
+        let found = if levels is .Some(l) { l.runs.contains(r.id) } else { false }
+        if r.files.is_empty() && !found { return invalid_arg("index run ${r.id} has no files in the manifest or the levels object $name") }
+    }
+    invalid_arg("the runs of the index do not fit together")
+}
+
+priv fn job_arg(data: [u8], runs: Vec<syncbase.core.IndexRun>) -> syncbase.core.RunJob fails { Refused } { syncbase.core.RunJob.from_json(data, runs) catch { _ => fail bad_json("job") } }
+
+priv fn consolidation_rows(data: [u8]) -> Vec<syncbase.core.ConsolidationRow> fails { syncbase.core.Error } {
+    let out: Vec<syncbase.core.ConsolidationRow> = []
+    for item in syncbase.core.Json.parse(data)?.array()? {
+        let .Array(x) = item else { fail .Corrupt }
+        if x.len() != 4 { fail .Corrupt }
+        let doc = json_id(x[3])?
+        let old: Option<(syncbase.core.RowState, Option<u64>)> = if x[2].is_absent() { .None } else { .Some((syncbase.core.RowState.of(x[2])?, doc)) }
+        out.push(syncbase.core.ConsolidationRow { key: json_key_of(x[0])?, row: syncbase.core.RowState.of(x[1])?, old })
+    }
+    out
+}
+
+priv fn consolidate_rows(mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
+    let schema = schema_arg(arg(mut r)?, "schema")?
+    let index = index_arg(arg(mut r)?)?
+    let fingerprint = arg_text(mut r)?
+    let rows = consolidation_rows(arg(mut r)?) catch { _ => fail bad_json("rows") }
+    let segment = arg_text(mut r)?
+    let file = arg_text(mut r)?
+    let options = syncbase.core.SegmentOptions { schema_version: r.word()? }
+    if arg_opt_u32(mut r)? is .Some(n) { options.block_size = n }
+    let c = syncbase.core.consolidate(schema, index, fingerprint, rows, segment, options, file) catch {
+        syncbase.core.StoreError.Invalid => fail refused_rows(rows)
+        e => fail e
+    }
+    put_bytes(c.segment.bytes)
+    put_opt_bytes(c.index_file)
+    let out: str = "{\"docIds\":["
+    for i in 0..c.docs.len() {
+        if i > 0 { out.push(",") }
+        if c.docs[i] is .Some(id) { out.push("$id") } else { out.push("null") }
+    }
+    out.push("],\"update\":")
+    out.push(sorted_json(syncbase.core.to_json(c.update))?)
+    out.push("}")
+    put_text(out)
+}
+
+priv fn refused_rows(rows: Vec<syncbase.core.ConsolidationRow>) -> Refused {
+    let seen = std.BTreeSet.new<syncbase.core.RowKey>()
+    for x in rows {
+        if x.old is .Some(old) && old.1.is_none() && !old.0.is_deleted() && !syncbase.core.is_system_model(x.key.model) {
+            return invalid_arg("flushed row ${x.key.model}/${x.key.id} is live but has no document id")
+        }
+        if seen.contains(x.key) { return invalid_arg("consolidation lists row ${x.key.model}/${x.key.id} twice") }
+        seen.insert(x.key.clone())
+    }
+    invalid_arg("the rows of the consolidation do not fit a segment")
+}
+
+priv fn updated_index(mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error } {
+    let index = index_arg(arg(mut r)?)?
+    let update = syncbase.core.IndexUpdate.from_json(arg(mut r)?) catch { _ => fail bad_json("update") }
+    put_json(index.apply_update(update) catch { _ => fail refused_update(index, update) })
+}
+
+priv fn refused_update(x: syncbase.core.ServerIndex, u: syncbase.core.IndexUpdate) -> Refused {
+    let models = u.base_next_doc_id.keys_cloned()
+    models.append_move(u.next_doc_id.keys_cloned())
+    models.sort()
+    for m in models {
+        let (base, cur) = (u.base_next_doc_id.get_cloned(m) ?? 0, x.next_doc_id.get_cloned(m) ?? 0)
+        if base != cur { return invalid_arg("index nextDocId[$m] moved from $base to $cur under a consolidation") }
+    }
+    if u.file is .Some(f) { if x.runs.any({ r => r.id == f.id }) { return invalid_arg("index run ${f.id} listed twice") } }
+    invalid_arg("index statistics would go negative")
+}
+
+priv fn rebased(mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error } {
+    let base = index_arg(arg(mut r)?, "base")?
+    let current = index_arg(arg(mut r)?, "current")?
+    let p = syncbase.core.json_pull(arg(mut r)?)
+    let runs = try {
+        let x = syncbase.core.json_index_runs(mut p)?
+        syncbase.core.json_end(p)?
+        x
+    } catch { _ => fail bad_json("runs") }
+    let replaced = strings_arg(arg(mut r)?, "replaced")?
+    let levels = arg_opt_text(mut r)?
+    let reindexed: Option<syncbase.core.Reindexed> = .None
+    if arg_opt(mut r)? is .Some(data) && !data.is_empty() { reindexed = .Some(reindexed_of(data) catch { _ => fail bad_json("reindex") }) }
+    let next = syncbase.core.rebase_index(base, current, runs, replaced, levels, reindexed) catch { _ => fail invalid_arg("index statistics would go negative") }
+    if next is .Some(x) { put_json(x) } else { put_text("null") }
+}
+
+priv fn reindexed_of(data: [u8]) -> syncbase.core.Reindexed fails { std.json.Bad } {
+    let p = syncbase.core.json_pull(data)
+    let out = syncbase.core.Reindexed { stats: std.BTreeMap.new<str, std.BTreeMap<str, syncbase.core.FieldStats>>(), next_doc_id: std.BTreeMap.new<str, u64>(), schema: "" }
+    let seen: u64 = 0
+    p.enter_object()?
+    while syncbase.core.json_field(mut p, ["stats", "nextDocId", "schema"], mut seen)? is .Some(i) {
+        match i {
+            0 => { out.stats = syncbase.core.json_stats(mut p)? }
+            1 => { out.next_doc_id = syncbase.core.json_counts(mut p)? }
+            _ => { out.schema = p.read_str()? }
+        }
+    }
+    syncbase.core.json_require(p, seen, 3)?
+    syncbase.core.json_end(p)?
+    out
+}
+
+priv fn checked_index(mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.ObjectError } {
+    let schema = schema_arg(arg(mut r)?, "schema")?
+    let manifest = manifest_arg(arg(mut r)?, "manifest")?
+    let exact = r.flag()?
+    let keys = strings_arg(arg(mut r)?, "keys")?
+    let store = r.word()?
+    if keys.len() != r.word()?.to_u64() { fail Refused { text: "keys and blobs differ in length" } }
+    for i in 0..keys.len() { let _ = object_call(0, store, keys[i], blob_arg(i)?)? }
+    provide { JsObjects(store) } {
+        put_json(syncbase.core.check_index(manifest, schema, exact) catch {
+            syncbase.core.CheckFailure { rule, at } => fail Refused { text: "${rule_text(rule)}: $at" }
+            e => fail e
+        })
+    }
+}
+
+priv fn rule_text(r: syncbase.core.CheckRule) -> str {
+    match r {
+        .SegmentMissing => "segment missing"
+        .SegmentSize => "segment size differs from its entry"
+        .SegmentDamaged => "segment corrupt"
+        .FileMissing => "index file missing"
+        .FileSize => "index file size differs from its entry"
+        .FileDamaged => "index file corrupt"
+        .FileEntry => "index file differs from its entry"
+        .RunShape => "index run does not fit its files or its neighbours"
+        .ListOrder => "documents of a list do not ascend"
+        .DeleteInRange => "delete list names a document of its own or a newer run"
+        .DocumentInTwoRuns => "document in two runs"
+        .DeadCount => "dead count differs from the deleted documents"
+        .RowWithoutDocument => "live flushed row has no document id"
+        .LiveDocumentDeleted => "live row has a deleted document id"
+        .SharedDocument => "two live rows have one document id"
+        .NextDocument => "nextDocId is not above every id in use"
+        .LostDocument => "document with postings is neither live nor deleted"
+        .Postings => "postings differ from the rows"
+        .Stats => "statistics differ from the rows"
+    }
+}
+
+priv fn index_op(op: u32, mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    match op {
+        200 => put_text(syncbase.core.schema_fingerprint(schema_arg(arg(mut r)?, "schema")?, r.word()?))
+        201 => consolidate_rows(mut r)?
+        202 => updated_index(mut r)?
+        203 => {
+            let index = index_arg(arg(mut r)?)?
+            let levels = levels_arg(arg(mut r)?)?
+            let options = options_arg(arg(mut r)?)?
+            let runs = runs_of(index, levels)?
+            if syncbase.core.pick_run_job(runs, options.fan_in, options.force) is .Some(job) { put_text_bytes(job.to_json(runs)) } else { put_text("null") }
+        }
+        204 => {
+            let index = index_arg(arg(mut r)?)?
+            let options = options_arg(arg(mut r)?)?
+            put_flag(syncbase.core.pick_run_job(index.runs, options.fan_in, options.force).is_some())
+        }
+        205 => {
+            let job = arg(mut r)?.to_vec()
+            let index = index_arg(arg(mut r)?)?
+            let runs = runs_of(index, levels_arg(arg(mut r)?)?)?
+            let picked = job_arg(job, runs)?
+            let schema = schema_arg(arg(mut r)?, "schema")?
+            let prefix = arg_text(mut r)?
+            let spec = picked.merge_spec(runs, schema, prefix, whole(arg_f64(mut r)?))
+            if arg_opt_f64(mut r)? is .Some(n) { spec.read_ahead_bytes = whole(n) }
+            put_json(spec)
+        }
+        206 => {
+            let chains = chains_arg(arg(mut r)?)?
+            let schema = schema_arg(arg(mut r)?, "schema")?
+            let prefix = arg_text(mut r)?
+            let spec = syncbase.core.reindex_merge_spec(chains, schema, prefix, whole(arg_f64(mut r)?))
+            if arg_opt_f64(mut r)? is .Some(n) { spec.read_ahead_bytes = whole(n) }
+            put_json(spec)
+        }
+        207 => {
+            let index = index_arg(arg(mut r)?)?
+            let levels = levels_arg(arg(mut r)?)?
+            let runs = runs_of(index, levels)?
+            let job = job_arg(arg(mut r)?, runs)?
+            put_json(index.after_job(levels, job, files_arg(arg(mut r)?, "outputs")?)?)
+        }
+        208 => {
+            let index = index_arg(arg(mut r)?)?
+            put_json(index.after_reindex(files_arg(arg(mut r)?, "outputs")?))
+        }
+        209 => rebased(mut r)?
+        210 => {
+            let p = syncbase.core.json_pull(arg(mut r)?)
+            let segments = try {
+                let x = syncbase.core.json_segment_metas(mut p)?
+                syncbase.core.json_end(p)?
+                x
+            } catch { _ => fail bad_json("segments") }
+            let index = index_arg(arg(mut r)?)?
+            let levels = levels_arg(arg(mut r)?)?
+            let seq = whole(arg_f64(mut r)?)
+            put_json(index.to_manifest(levels, segments, seq, r.word()?) catch { _ => fail unresolved(index, levels) })
+        }
+        _ => checked_index(mut r)?
+    }
+}
+
+// Footers.
+
+/// Drop the footers of `store`, but for those that `live` names in full.
+priv fn drop_footers(mut c: syncbase.core.FooterCache, store: str, live: std.BTreeSet<str>) {
+    let prefix = stored_name(store, "")
+    c.index.retain { k => !k.starts_with(prefix) || live.contains(k) }
+    c.segments.retain { k => !k.starts_with(prefix) || live.contains(k) }
+}
+priv fn drop_store(mut c: syncbase.core.FooterCache, store: str) { drop_footers(mut c, store, std.BTreeSet.new<str>()) }
+
+/// Drop the segment footers used longest ago until the rest fit. Those that the last
+/// execution used stay, whatever the budget.
+priv fn KnownFooters.evict(mut k: KnownFooters, mut c: syncbase.core.FooterCache) {
+    if k.budget == 0 { return }
+    let total: u64 = 0
+    k.segments.for_each { _, x => total += x.1 }
+    if total <= k.budget { return }
+    let oldest: Vec<(u64, str, u64)> = []
+    k.segments.for_each { key, x => oldest.push((x.0, key.clone(), x.1)) }
+    oldest.sort()
+    for x in oldest {
+        if total <= k.budget || x.0 == k.tick { break }
+        let _ = c.segments.remove(stored_name(k.store, x.1))
+        let _ = k.segments.remove(x.1)
+        total -= x.2
+    }
+}
+
+priv fn footer_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error } {
+    if op == 220 {
+        s.serial += 1
+        put_count(s.known.add(KnownFooters { store: "F${s.serial}", budget: arg_opt_u32(mut r)? ?? 0 }).to_u64())
+        return
+    }
+    let k = s.known.take(id)?
+    if op == 221 {
+        drop_store(mut s.footers, k.store)
+        s.known.drop(id)
+        return
+    }
+    if op == 222 { put_count(k.index.len() + k.segments.len()) }
+    if op == 223 {
+        drop_store(mut s.footers, k.store)
+        k.index.clear()
+        k.segments.clear()
+    }
+    if op == 224 {
+        let keys = strings_arg(arg(mut r)?, "keys") catch { e => {
+            s.known.put(id, move k)
+            fail e
+        } }
+        let live = std.BTreeSet.new<str>()
+        for x in keys { live.insert(stored_name(k.store, x)) }
+        drop_footers(mut s.footers, k.store, live)
+        let kept = std.BTreeSet.new<str>()
+        for x in keys { if k.index.contains(x) { kept.insert(x.clone()) } }
+        k.index = kept
+        for x in k.segments.keys_cloned() { if !live.contains(stored_name(k.store, x)) { let _ = k.segments.remove(x) } }
+    }
+    s.known.put(id, move k)
+}
+
+// Merges and rebuilds.
+
+priv fn put_requests(requests: Vec<syncbase.core.BlockRequest>) needs { Js } {
+    put_text("need")
+    put_json(requests)
+}
+
+priv fn IndexMerge.advance(mut m: IndexMerge, move given: Supplied) -> syncbase.core.MergeStep needs { syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
+    let blobs = in_order("index merge", given, m.asked)?
+    let views: Vec<[u8]> = []
+    for b in blobs { views.push(b.view_of()) }
+    m.job.step(views)?
+}
+
+priv fn index_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
+    if op == 240 {
+        let spec = syncbase.core.IndexMergeSpec.from_json(arg(mut r)?) catch { _ => fail bad_json("spec") }
+        let k = s.known.at(r.word()?)?
+        let have = syncbase.core.FooterCache {}
+        let small: Option<(str, u64)> = .None
+        let files: Vec<syncbase.core.MergeFile> = []
+        for input in spec.inputs { files.append_cloned(input) }
+        files.append_cloned(spec.delete_sources)
+        for f in files {
+            if f.byte_size < 40 && small.is_none() { small = .Some((f.object.clone(), f.byte_size)) }
+            if k.index.contains(f.object) && s.footers.index.get_view(stored_name(k.store, f.object)) is .Some(x) { have.index.insert(f.object.clone(), x.to_owned()) }
+        }
+        if spec.interleave && !spec.delete_sources.is_empty() { fail invalid_arg("index merge: interleave is for reindex runs (no delete sources)") }
+        if small is .Some(x) { fail invalid_arg("index file '${x.0}' too small (${x.1} bytes)") }
+        put_count(s.index_merges.add(IndexMerge { job: syncbase.core.IndexMergeJob.new(spec, have)? }).to_u64())
+        return
+    }
+    if op == 241 { s.index_merges.drop(id); return }
+    if op == 243 {
+        let m = s.index_merges.at(id)?
+        let io = m.job.io
+        put_text("{\"bytes\":${io.bytes},\"deletedIds\":${m.job.deleted_count()},\"peakBlockBytes\":${io.peak_block_bytes},\"requests\":${io.requests},\"rounds\":${io.rounds}}")
+        return
+    }
+    if op == 244 {
+        let cache = r.word()?
+        let k = s.known.take(cache)?
+        k.tick += 1
+        if s.index_merges.find(id) is .Some(m) {
+            for f in m.job.files {
+                if !f.loaded || k.index.contains(f.file.object) { continue }
+                k.index.insert(f.file.object.clone())
+                s.footers.index.insert(stored_name(k.store, f.file.object), f.footer.clone())
+            }
+        }
+        k.evict(mut s.footers)
+        s.known.put(cache, move k)
+        return
+    }
+    let given = supplied_arg(mut r)?
+    let m = s.index_merges.take(id)?
+    if m.failed {
+        s.index_merges.put(id, move m)
+        fail invalid_arg("index merge already failed")
+    }
+    m.failed = true
+    let next = m.advance(given) catch { e => {
+        s.index_merges.put(id, move m)
+        fail e
+    } }
+    m.failed = false
+    m.asked = []
+    match move next {
+        .Need { requests } => {
+            put_requests(requests)
+            m.asked = requests
+        }
+        .Output { file } => {
+            put_text("output")
+            put_json(file.meta)
+            put_bytes(file.bytes)
+        }
+        .Done { stats } => {
+            put_text("done")
+            put_json(stats)
+        }
+    }
+    s.index_merges.put(id, move m)
+}
+
+priv fn row_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
+    if op == 250 {
+        let spec = syncbase.core.RowMergeSpec.from_json(arg(mut r)?) catch { _ => fail bad_json("spec") }
+        put_count(s.row_merges.add(RowMerge { job: syncbase.core.RowMergeJob.new(spec) }).to_u64())
+        return
+    }
+    if op == 251 { s.row_merges.drop(id); return }
+    if op == 253 { put_json(s.row_merges.at(id)?.job.io); return }
+    let given = supplied_arg(mut r)?
+    let m = s.row_merges.take(id)?
+    if m.failed {
+        s.row_merges.put(id, move m)
+        fail invalid_arg("row merge already failed")
+    }
+    m.failed = true
+    let next = try { m.job.step(in_order("row merge", given, m.asked)?)? } catch { e => {
+        s.row_merges.put(id, move m)
+        fail e
+    } }
+    m.failed = false
+    m.asked = []
+    match move next {
+        .Need { requests } => {
+            put_requests(requests)
+            m.asked = requests
+        }
+        .Output { bytes, meta } => {
+            put_text("output")
+            put_json(meta)
+            put_bytes(bytes)
+        }
+        .Done { stats } => {
+            put_text("done")
+            put_json(stats)
+        }
+    }
+    s.row_merges.put(id, move m)
+}
+
+priv fn RunBuilder.add_rows(mut b: RunBuilder, rows: Vec<RowArg>) fails { Refused, syncbase.core.Error } {
+    for x in rows {
+        b.job.add(b.schema, x.key, x.row, x.doc) catch {
+            syncbase.core.StoreError.Invalid | syncbase.core.StoreError.Transform => {
+                let .Some(id) = x.doc else { fail invalid_arg("reindex: live row ${x.key.model}/${x.key.id} has no document id") }
+                fail invalid_arg("reindex: document id $id of ${x.key.model} names two live rows (one is ${x.key.id})")
+            }
+            e => fail e
+        }
+    }
+}
+
+priv fn builder_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
+    if op == 260 {
+        let schema = schema_arg(arg(mut r)?, "schema")?
+        let job = if arg_opt_f64(mut r)? is .Some(n) { syncbase.core.Reindex.new(whole(n)) } else { syncbase.core.Reindex.new() }
+        put_count(s.builders.add(RunBuilder { schema, job }).to_u64())
+        return
+    }
+    if op == 261 { s.builders.drop(id); return }
+    if op == 263 { put_flag(s.builders.at(id)?.job.is_full()); return }
+    if op == 265 {
+        let b = s.builders.at(id)?
+        let x = b.job.result("")
+        put_text("{\"docs\":${b.job.docs},\"nextDocId\":${syncbase.core.utf8(syncbase.core.to_json(x.next_doc_id))?},\"runs\":${b.runs},\"stats\":${syncbase.core.utf8(syncbase.core.to_json(x.stats))?}}")
+        return
+    }
+    let data = arg(mut r)?
+    let b = s.builders.take(id)?
+    try {
+        if op == 262 {
+            let rows = row_args(data, true) catch { _ => fail bad_json("rows") }
+            b.add_rows(rows)?
+        } else if b.job.take_file(syncbase.core.utf8(data)?, b.schema)? is .Some(f) {
+            b.runs += 1
+            put_json(f.meta)
+            put_bytes(f.bytes)
+        } else { put_none() }
+    } catch { e => {
+        s.builders.put(id, move b)
+        fail e
+    } }
+    s.builders.put(id, move b)
+}
+
+// Tails and executions.
+
+priv fn tail_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error } {
+    if op == 230 {
+        let schema = schema_arg(arg(mut r)?, "schema")?
+        let tail = syncbase.core.HostTail.new(arg_text(mut r)?, mut s.layers)
+        put_count(s.tails.add(Tail { schema, tail }).to_u64())
+        return
+    }
+    let t = s.tails.take(id)?
+    if op == 231 {
+        t.tail.close(mut s.layers)
+        s.tails.drop(id)
+        return
+    }
+    try {
+        if op == 232 { t.tail.update(mut s.layers, t.schema, tail_arg(arg(mut r)?)?)? } else {
+            let rows = tail_arg(arg(mut r)?, "upserts")?
+            let removed = arg(mut r)?
+            let keys: Vec<syncbase.core.RowKey> = if is_blank(removed) { [] } else { keys_arg(removed, "removed")? }
+            t.tail.apply(mut s.layers, t.schema, rows, keys)?
+        }
+    } catch { e => {
+        s.tails.put(id, move t)
+        fail e
+    } }
+    s.tails.put(id, move t)
+}
+
+priv fn new_execution(mut s: Server, mut r: syncbase.core.Input) -> Execution fails { Refused, syncbase.core.Error } {
+    let name = arg_text(mut r)?
+    let text = arg(mut r)?
+    if s.schema.is_empty() || s.schema[0].0 != text {
+        let read = schema_arg(text, "schema")?
+        s.schema = [(text.to_vec(), read)]
+    }
+    let schema: view syncbase.core.SchemaDescriptor = s.schema[0].1
+    let spec = spec_arg(arg(mut r)?, "spec")?
+    let filter = filter_arg(arg_opt(mut r)?, "syncFilter")?
+    let limits = limits_arg(arg_opt(mut r)?)?
+    let kind: syncbase.core.QueryKind = match name {
+        "query" => .Query
+        "aggregate" => .Aggregate
+        "count" => .Count
+        _ => fail Refused { text: "unknown execution kind '$name'" }
+    }
+    let p = syncbase.core.PartitionedExecution.new(kind, schema, spec.clone(), filter, limits) catch { e => fail Refused { text: syncbase.wasm_text.query_refusal(spec, kind, schema, limits, e) } }
+    Execution { p, spec }
+}
+
+/// Copy the footers that `k` has of the files in `m` to `store`, the name of one partition.
+priv fn lend_footers(mut c: syncbase.core.FooterCache, k: KnownFooters, m: syncbase.core.Manifest, store: str) {
+    for run in m.index.runs {
+        for f in run.files {
+            let key = syncbase.core.index_object_key(f.id)
+            if !k.index.contains(key) { continue }
+            let copy: Option<syncbase.core.IndexFooter> = if c.index.get_view(stored_name(k.store, key)) is .Some(x) { .Some(x.to_owned()) } else { .None }
+            if copy is .Some(x) { c.index.insert(stored_name(store, key), x) }
+        }
+    }
+    for f in m.segments {
+        if !k.segments.contains(f.id) { continue }
+        let copy: Option<syncbase.core.SegmentFooter> = if c.segments.get_view(stored_name(k.store, f.id)) is .Some(x) { .Some(x.to_owned()) } else { .None }
+        if copy is .Some(x) { c.keep_segment(stored_name(store, f.id), x) }
+    }
+}
+
+priv fn Execution.check_new(x: Execution, id: str) fails { Refused } {
+    if x.p.parts.any({ part => part.id == id }) { fail invalid_arg("partition $id added twice") }
+    if x.p.phase != .Start { fail invalid_arg("partition added after the first step") }
+}
+
+/// `addPartition`, `addPartitionCached` and `addPartitionTail`.
+priv fn add_partition(mut s: Server, mut x: Execution, op: u32, mut r: syncbase.core.Input) fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.QueryError } {
+    let id = arg_text(mut r)?
+    if op == 272 {
+        let manifest = manifest_arg(arg(mut r)?, "manifest")?
+        let rows = tail_arg(arg(mut r)?)?
+        let cache = r.word()?
+        x.check_new(id)?
+        // Blocks and footers that it reads are its own until the host takes the footers.
+        s.serial += 1
+        let store = "E${s.serial}"
+        lend_footers(mut s.footers, s.known.at(cache)?, manifest, store)
+        x.stores.push((store.clone(), true))
+        x.p.add_partition_rows(id, manifest, rows, syncbase.core.CacheUse { store, blocks: false }, mut s.layers)?
+        return
+    }
+    let manifest = r.word()?
+    let tail: u32 = 0
+    let rows: Vec<syncbase.core.TailRow> = []
+    if op == 274 { tail = r.word()? } else { rows = tail_arg(arg(mut r)?)? }
+    let store = s.known.at(r.word()?)?.store.clone()
+    let shared = r.word()?
+    let root = arg_text(mut r)?
+    if op == 274 {
+        let model = s.tails.at(tail)?.tail.model.clone()
+        if model != x.spec.model { fail invalid_arg("partition $id: a tail of $model for a query of ${x.spec.model}") }
+    }
+    x.check_new(id)?
+    if x.shared.is_none() {
+        let c = s.caches.take(shared)?
+        c.uses += 1
+        s.caches.put(shared, move c)
+        x.shared = .Some(shared)
+    }
+    x.stores.push((store.clone(), false))
+    let use_ = syncbase.core.CacheUse { store: root, footer_store: .Some(store) }
+    if op == 274 { x.p.add_partition(id, s.manifests.at(manifest)?, s.tails.at(tail)?.tail, use_, mut s.layers)? } else {
+        x.p.add_partition_rows(id, s.manifests.at(manifest)?, rows, use_, mut s.layers)?
+    }
+}
+
+/// Take the caches of an execution to work with them. The footers of all are in them for
+/// that time; `give_caches` puts both back.
+priv fn take_caches(mut s: Server, mut x: Execution) -> SharedCaches {
+    let shared: Option<SharedCaches> = .None
+    if x.shared is .Some(i) { shared = try s.caches.take(i) }
+    let c = if move shared is .Some(kept) { kept } else { SharedCaches { c: std.mem.take(mut x.own) ?? syncbase.core.ReadCaches.new() } }
+    std.mem.swap(mut c.c.footers, mut s.footers)
+    c
+}
+priv fn give_caches(mut s: Server, mut x: Execution, move c: SharedCaches) {
+    std.mem.swap(mut c.c.footers, mut s.footers)
+    if x.shared is .Some(i) { s.caches.put(i, move c) } else { x.own = .Some(move c.c) }
+}
+
+priv fn Execution.check_supply(x: Execution, s: Supplied) fails { Refused } {
+    for i in 0..s.requests.len() {
+        let q = s.requests[i]
+        let colon: Option<u64> = try q.object.find(":")
+        let .Some(at) = colon else { fail invalid_arg("range key ${q.object} names no partition") }
+        let n = std.num.parse_u64(q.object[..at]) catch { _ => fail invalid_arg("range key ${q.object} names no partition") }
+        if n >= x.p.parts.len() { fail invalid_arg("supplied range for unknown partition $n") }
+        let key = q.object[at + 1..]
+        let own = syncbase.core.BlockRequest { object: key.clone(), offset: q.offset, len: q.len }
+        let part = x.p.parts[n]
+        let matched = if part.matched is .Some(m) { m.wants(own) } else { false }
+        if !part.exec.wants(own) && !matched { fail invalid_arg("supplied range ${q.object}@${q.offset}+${q.len} was not requested") }
+        if s.blobs[i].len() != q.len { fail Refused { text: "corrupt segment: range $key@${q.offset}+${q.len} supplied with ${s.blobs[i].len()} bytes" } }
+    }
+}
+
+priv fn step_execution(mut s: Server, mut x: Execution, given: Supplied) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.QueryError } {
+    if x.failed { fail invalid_arg("index execution already failed") }
+    if x.finished { fail invalid_arg("index execution already finished") }
+    x.failed = true
+    if x.p.parts.is_empty() { fail invalid_arg("partitioned execution has no partitions") }
+    x.check_supply(given)?
+    let views: Vec<[u8]> = []
+    for b in given.blobs { views.push(b.view_of()) }
+    let c = take_caches(mut s, mut x)
+    let step = x.p.step(given.requests, views, s.layers, mut c.c) catch { e => {
+        give_caches(mut s, mut x, move c)
+        fail e
+    } }
+    give_caches(mut s, mut x, move c)
+    x.failed = false
+    match move step {
+        .Need { requests } => put_requests(requests)
+        .Done { output } => {
+            x.finished = true
+            put_text("done")
+            if output is .Count { n } { put_text("$n"); return }
+            let .Some((head, wire)) = x.client else {
+                if output is .Query { result } { put_json(result) }
+                if output is .Aggregate { result } { put_json(result) }
+                return
+            }
+            let body = match output {
+                .Query { result } => syncbase.wasm_text.query_body(result, head, wire)
+                .Aggregate { result } => syncbase.wasm_text.aggregate_body(result, head, wire)
+                _ => fail syncbase.core.StoreError.Invalid
+            }
+            if wire { put_bytes(body) } else { put_text_bytes(body) }
+        }
+    }
+}
+
+priv fn footers_read(e: syncbase.core.IndexExecution, mut files: Vec<str>, mut segments: Vec<str>) {
+    for f in e.io.files { if f.footer != std.u64.MAX { files.push(f.object.clone()) } }
+    for f in e.io.segments { if f.footer != std.u64.MAX { segments.push(f.id.clone()) } }
+}
+
+/// Keep in `k` the footers that partition `i` read.
+priv fn absorb_execution(mut s: Server, x: Execution, i: u64, mut k: KnownFooters) {
+    if i >= x.p.parts.len() { return }
+    k.tick += 1
+    let (files, segments): (Vec<str>, Vec<str>) = ([], [])
+    let part = x.p.parts[i]
+    footers_read(part.exec, mut files, mut segments)
+    if part.matched is .Some(m) { footers_read(m, mut files, mut segments) }
+    let store = x.stores[i].0.clone()
+    let same = store == k.store
+    for key in files {
+        if k.index.contains(key) { continue }
+        if !same {
+            let copy: Option<syncbase.core.IndexFooter> = if s.footers.index.get_view(stored_name(store, key)) is .Some(f) { .Some(f.to_owned()) } else { .None }
+            let .Some(f) = copy else { continue }
+            s.footers.index.insert(stored_name(k.store, key), f)
+        } else if !s.footers.index.contains(stored_name(store, key)) { continue }
+        k.index.insert(key.clone())
+    }
+    for key in segments {
+        let weight: Option<u64> = if s.footers.segments.get_view(stored_name(store, key)) is .Some(f) { .Some(4096 + 280 * f.blocks.len()) } else { .None }
+        let .Some(w) = weight else { continue }
+        if !same && !k.segments.contains(key) {
+            let copy: Option<syncbase.core.SegmentFooter> = if s.footers.segments.get_view(stored_name(store, key)) is .Some(f) { .Some(f.to_owned()) } else { .None }
+            if copy is .Some(f) { s.footers.keep_segment(stored_name(k.store, key), f) }
+        }
+        k.segments.insert(key.clone(), (k.tick, w))
+    }
+    k.evict(mut s.footers)
+}
+
+/// What the engine says of a query that it takes no further, after giving the execution back.
+priv fn refused_step(mut s: Server, id: u32, move x: Execution, e: syncbase.core.QueryError) -> Refused {
+    let text = syncbase.wasm_text.query_refusal(x.spec, x.p.kind, x.p.schema, x.p.limits, e)
+    s.executions.put(id, move x)
+    Refused { text }
+}
+
+priv fn execution_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
+    if op == 270 {
+        put_count(s.executions.add(new_execution(mut s, mut r)?).to_u64())
+        return
+    }
+    let x = s.executions.take(id)?
+    if op == 271 {
+        close_execution(mut s, mut x)?
+        s.executions.drop(id)
+        return
+    }
+    try {
+        match op {
+            275 => step_execution(mut s, mut x, supplied_arg(mut r)?)?
+            276 => {
+                let head = arg_f64(mut r)?
+                x.client = .Some((head, r.flag()?))
+            }
+            277 => put_text_bytes(x.p.explain().to_host_json())
+            278 => {
+                let i = r.word()?.to_u64()
+                let cache = r.word()?
+                let k = s.known.take(cache)?
+                absorb_execution(mut s, x, i, mut k)
+                s.known.put(cache, move k)
+            }
+            _ => add_partition(mut s, mut x, op, mut r)?
+        }
+    } catch {
+        syncbase.core.QueryError.Invalid => { fail refused_step(mut s, id, move x, .Invalid) }
+        syncbase.core.QueryError.Limit => { fail refused_step(mut s, id, move x, .Limit) }
+        syncbase.core.QueryError.UnknownModel => { fail refused_step(mut s, id, move x, .UnknownModel) }
+        e => {
+            s.executions.put(id, move x)
+            fail e
+        }
+    }
+    s.executions.put(id, move x)
+}
+
+priv fn close_execution(mut s: Server, mut x: Execution) fails { Refused } {
+    let c = take_caches(mut s, mut x)
+    x.p.release(mut s.layers, mut c.c)
+    give_caches(mut s, mut x, move c)
+    for store in x.stores { if store.1 { drop_store(mut s.footers, store.0) } }
+    if x.shared is .Some(i) { release_caches(mut s, i)? }
+}
+
+/// JS or an execution lets go of shared caches.
+priv fn release_caches(mut s: Server, id: u32) fails { Refused } {
+    let c = s.caches.take(id)?
+    c.uses -= 1
+    if c.uses == 0 { s.caches.drop(id) } else { s.caches.put(id, move c) }
+}
+
+priv fn cache_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error } {
+    match op {
+        225 => {
+            let budget = arg_f64(mut r)?
+            put_count(s.caches.add(SharedCaches { c: syncbase.core.ReadCaches.pooled(if budget.is_finite() { whole(budget) } else { 0 }) }).to_u64())
+        }
+        226 => release_caches(mut s, id)?
+        227 => put_count(s.manifests.add(manifest_arg(arg(mut r)?, "manifest")?).to_u64())
+        _ => s.manifests.drop(id)
+    }
+}
+
+priv fn server_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    provide { syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None } {
+        if op < 220 { index_op(op, mut r)? } else if op < 225 { footer_op(mut s, op, id, mut r)? } else if op < 230 { cache_op(mut s, op, id, mut r)? }
+        else if op < 240 { tail_op(mut s, op, id, mut r)? } else if op < 250 { index_merge_op(mut s, op, id, mut r)? } else if op < 260 { row_merge_op(mut s, op, id, mut r)? }
+        else if op < 270 { builder_op(mut s, op, id, mut r)? } else { execution_op(mut s, op, id, mut r)? }
+    }
+}

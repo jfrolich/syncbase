@@ -1,0 +1,96 @@
+namespace syncbase.server
+
+/// Readers that may hold a gate at once.
+priv const SEATS: u64 = 1024
+
+/// A value that any number of threads read at once and one at a time changes. A thread that waits
+/// to change it goes before readers that come later, since it keeps the door while the readers
+/// inside leave. Its fields make it linear; the word itself would keep it on one thread.
+struct Gate<T> {
+    /// One item, taken and put back only by who has the door. The list holds the value alone, and
+    /// keeps a large one in place when it changes hands.
+    priv value: std.sync.Channel<std.sync.Shared<Vec<T>>>
+    priv door: std.sync.Semaphore = std.sync.Semaphore.new(1)
+    priv seats: std.sync.Semaphore = std.sync.Semaphore.new(SEATS)
+    priv waiting: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+}
+
+/// The door makes this impossible.
+priv fn lost<T: ?Discard>() -> T requires false { lost<T>() }
+
+priv fn Gate.put<T: std.Portable + std.Shareable>(g: Gate<T>, move s: std.sync.Shared<Vec<T>>) {
+    match g.value.try_send(move s) {
+        .Ok(_) => {}
+        .Err(e) => match e { .Full { item } | .Closed { item } => { item.release(); lost<()>() } }
+    }
+}
+priv fn Gate.take<T: std.Portable + std.Shareable>(g: Gate<T>) -> std.sync.Shared<Vec<T>> {
+    match g.value.try_recv() { .Ok(s) => move s, .Err(_) => lost<std.sync.Shared<Vec<T>>>() }
+}
+priv fn alone<T: std.Portable + std.Shareable>(move s: std.sync.Shared<Vec<T>>) -> Vec<T> {
+    match s.try_unwrap() { .Ok(v) => move v, .Err(again) => { again.release(); lost<Vec<T>>() } }
+}
+
+fn Gate.new<T: std.Portable + std.Shareable>(move value: T) -> Gate<T> {
+    let g = Gate { value: std.sync.Channel.new<std.sync.Shared<Vec<T>>>(1) }
+    let one: Vec<T> = [move value]
+    g.put(std.sync.Shared.new(move one))
+    move g
+}
+fn Gate.into_inner<T: std.Portable + std.Shareable>(move g: Gate<T>) -> T {
+    let s = g.take()
+    match g { Gate { value, .. } => for x in move value.into_vec() { x.release() } }
+    let one = alone(move s)
+    match move one.try_pop() { .Some(value) => move value, .None => lost<T>() }
+}
+
+/// Take the door and `n` seats.
+priv fn Gate.enter<T: std.Portable + std.Shareable>(g: Gate<T>, n: u64) {
+    if g.door.try_acquire(1) {
+        if g.seats.try_acquire(n) { return }
+        let _ = g.waiting.fetch_add(1,.AcqRel)
+    } else {
+        let _ = g.waiting.fetch_add(1,.AcqRel)
+        g.door.acquire(1)
+    }
+    g.seats.acquire(n)
+    let _ = g.waiting.fetch_sub(1,.AcqRel)
+}
+fn Gate.read<T: std.Portable + std.Shareable, R: ?Discard>(g: Gate<T>, f: |T| -> R from { f }) -> R {
+    g.enter(1)
+    g.seated(f)
+}
+/// The same if neither a writer nor many readers are in the way.
+fn Gate.try_read<T: std.Portable + std.Shareable, R: ?Discard>(g: Gate<T>, f: |T| -> R from { f }) -> Option<R> {
+    // Others hold the door for a moment as they pass.
+    for _ in 0..32 {
+        if g.waiting.load(.Acquire) > 0 { return .None }
+        if !g.door.try_acquire(1) { continue }
+        if g.seats.try_acquire(1) { return .Some(g.seated(f)) }
+        g.door.release(1)
+        return .None
+    }
+    .None
+}
+/// Read, with the door and a seat in hand.
+priv fn Gate.seated<T: std.Portable + std.Shareable, R: ?Discard>(g: Gate<T>, f: |T| -> R from { f }) -> R {
+    let s = g.take()
+    let mine = s.share()
+    g.put(move s)
+    g.door.release(1)
+    let r = mine.with { one => f(one[0]) }
+    mine.release()
+    g.seats.release(1)
+    r
+}
+fn Gate.write<T: std.Portable + std.Shareable, R: ?Discard>(g: Gate<T>, f: |mut T| -> R from { f }) -> R {
+    g.enter(SEATS)
+    let one = alone(g.take())
+    let r = f(mut one[0])
+    g.put(std.sync.Shared.new(move one))
+    g.seats.release(SEATS)
+    g.door.release(1)
+    r
+}
+/// Whether another thread waits at the door.
+fn Gate.wanted<T: std.Portable + std.Shareable>(g: Gate<T>) -> bool { g.waiting.load(.Acquire) > 0 }

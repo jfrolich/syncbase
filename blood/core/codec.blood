@@ -1,0 +1,233 @@
+namespace syncbase.core
+
+@derive(Copy)
+pub enum Error { Eof, InvalidTag, Corrupt, Checksum }
+
+@derive(Copy)
+pub struct Input { data: [u8], priv pos: u64 = 0 }
+
+pub fn Input.new(data: [u8]) -> Input { Input { data } }
+
+/// The number of bytes not read yet.
+pub fn Input.remaining(r: Input) -> u64 { r.data.len() - r.pos }
+
+pub fn Input.take(mut r: Input, n: u64) -> [u8] fails { Error } {
+    if r.pos > r.data.len() || n > r.data.len() - r.pos { fail .Eof }
+    let start = r.pos
+    r.pos += n
+    r.data[start..r.pos]
+}
+
+// Not by way of `take`: a call is slow until the JavaScript engine has optimized the module.
+pub fn Input.byte(mut r: Input) -> u8 fails { Error } {
+    if r.pos >= r.data.len() { fail .Eof }
+    r.pos += 1
+    r.data[r.pos - 1]
+}
+
+pub fn Input.flag(mut r: Input) -> bool fails { Error } {
+    match r.byte()? { 0 => false, 1 => true, _ => fail .InvalidTag }
+}
+
+pub fn Input.word(mut r: Input) -> u32 fails { Error } {
+    if r.pos + 4 > r.data.len() { fail .Eof }
+    r.pos += 4
+    std.bytes.load_u32_le(r.data, r.pos - 4)
+}
+
+pub fn Input.long(mut r: Input) -> u64 fails { Error } {
+    if r.pos + 8 > r.data.len() { fail .Eof }
+    r.pos += 8
+    std.bytes.load_u64_le(r.data, r.pos - 8)
+}
+
+pub fn Input.varint(mut r: Input) -> u64 fails { Error } {
+    let v: u64 = 0
+    for i in 0..10 {
+        let b = r.byte()?
+        if i == 9 && b > 1 { fail .Corrupt }
+        v |= (b & 127).to_u64() << (7 * i)
+        if b < 128 { return v }
+    }
+    fail .Corrupt
+}
+
+pub fn Input.count(mut r: Input, min_size: u64) -> u64 fails { Error } {
+    let n = r.word()?.to_u64()
+    if n > (r.data.len() - r.pos) / std.num.max(1, min_size) { fail .Eof }
+    n
+}
+
+pub fn Input.blob(mut r: Input) -> [u8] fails { Error } {
+    // `word` and `take` in one: rows are read through this.
+    let start = r.pos + 4
+    if start > r.data.len() { fail .Eof }
+    let n = std.bytes.load_u32_le(r.data, r.pos).to_u64()
+    if n > 67_108_864 { fail .Corrupt }
+    if n > r.data.len() - start { fail .Eof }
+    r.pos = start + n
+    r.data[start..r.pos]
+}
+
+pub fn utf8(data: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail .Corrupt }
+}
+
+pub fn Input.text(mut r: Input) -> str fails { Error } { utf8(r.blob()?)? }
+
+pub fn write_blob(mut w: std.bytes.Bytes, b: [u8]) {
+    w.push_u32_le(b.len().to_u32())
+    w.push_bytes(b)
+}
+
+@derive(Eq)
+pub struct RowKey { model: str, id: str }
+
+// Not derived: that goes through several calls for each text.
+impl Ord for RowKey { fn cmp(a: RowKey, b: RowKey) -> Ordering { KeyRef.of(a).compare(KeyRef.of(b)) } fn unordered(_k: RowKey) -> bool { false } }
+
+pub fn Input.key(mut r: Input) -> RowKey fails { Error } {
+    let start = r.pos
+    let mid = r.text_end(start)?
+    let model = utf8(r.data[start + 4..mid])?
+    r.pos = r.text_end(mid)?
+    RowKey { model, id: utf8(r.data[mid + 4..r.pos])? }
+}
+
+/// Where the text at `at` ends, without checking that it is one.
+@inline(always)
+fn Input.text_end(r: Input, at: u64) -> u64 fails { Error } {
+    if at > r.data.len() || r.data.len() - at < 4 { fail .Eof }
+    let n = std.bytes.load_u32_le(r.data, at).to_u64()
+    if n > 67_108_864 { fail .Corrupt }
+    if n > r.data.len() - at - 4 { fail .Eof }
+    at + 4 + n
+}
+
+pub fn RowKey.encode(k: RowKey, mut w: std.bytes.Bytes) {
+    write_blob(mut w, k.model)
+    write_blob(mut w, k.id)
+}
+
+pub fn RowKey.cmp_parts(k: RowKey, model: str, id: str) -> Ordering {
+    if k.model == model { k.id.cmp(id) } else { k.model.cmp(model) }
+}
+
+pub enum Value { Null, Bool(bool), I64(i64), F64(f64), String(str), Bytes(Vec<u8>), Json(str) }
+
+pub fn Input.value(mut r: Input) -> Value fails { Error } {
+    match r.byte()? {
+        0 => .Null
+        1 => .Bool(r.flag()?)
+        2 => .I64(r.long()?.to_i64())
+        3 => .F64(std.f64.from_bits(r.long()?))
+        4 => .String(r.text()?)
+        5 => .Bytes(copy_bytes(r.blob()?))
+        6 => .Json(r.text()?)
+        _ => fail .InvalidTag
+    }
+}
+
+/// The scalar of a field, in a buffer of its size.
+pub fn Value.encoded(v: Value) -> Vec<u8> {
+    let w = std.bytes.Bytes.with_capacity(match v { .Null => 1, .Bool(_) => 2, .I64(_) | .F64(_) => 9, .String(x) | .Json(x) => 5 + x.len(), .Bytes(x) => 5 + x.len() })
+    v.encode(mut w)
+    w.into_vec()
+}
+
+pub fn Value.encode(v: Value, mut w: std.bytes.Bytes) {
+    match v {
+        .Null => w.push_byte(0)
+        .Bool(x) => { w.push_byte(1); w.push_byte(if x { 1 } else { 0 }) }
+        .I64(x) => { w.push_byte(2); w.push_u64_le(x.to_u64()) }
+        .F64(x) => { w.push_byte(3); w.push_u64_le(x.to_bits()) }
+        .String(x) => { w.push_byte(4); write_blob(mut w, x) }
+        .Bytes(x) => { w.push_byte(5); write_blob(mut w, x) }
+        .Json(x) => { w.push_byte(6); write_blob(mut w, x) }
+    }
+}
+
+pub fn Value.to_index_key(v: Value) -> Option<str> {
+    match v {
+        .Null => .None
+        .Bool(x) => .Some(if x { "1" } else { "0" })
+        .I64(x) => .Some("$x")
+        .F64(x) => .Some(float_text(x, false))
+        .String(x) => .Some(x.clone())
+        .Bytes(x) => .Some(std.enc.hex_str(x))
+        .Json(x) => .Some(x.clone())
+    }
+}
+
+priv fn rank(v: Value) -> u8 {
+    match v { .Null => 0, .Bool(_) => 1, .I64(_) | .F64(_) => 2, .String(_) => 3, .Bytes(_) => 4, .Json(_) => 5 }
+}
+
+priv fn compare_number(i: i64, f: f64) -> Ordering {
+    if f.is_nan() || f >= 9223372036854775808.0 { return .Less }
+    if f < -9223372036854775808.0 { return .Greater }
+    let truncated = f.to_i64()
+    if i != truncated { return i.cmp(truncated) }
+    if f > truncated.to_f64() { return .Less }
+    if f < truncated.to_f64() { return .Greater }
+    .Equal
+}
+
+pub fn compare_values(a: Value, b: Value) -> Ordering {
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => x.cmp(y)
+        (.I64(x), .I64(y)) => x.cmp(y)
+        (.I64(x), .F64(y)) => compare_number(x, y)
+        (.F64(x), .I64(y)) => match compare_number(y, x) { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+        (.F64(x), .F64(y)) => {
+            if x.is_nan() || y.is_nan() { return x.is_nan().cmp(y.is_nan()) }
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        (.String(x), .String(y)) => x.cmp(y)
+        (.Bytes(x), .Bytes(y)) => x.cmp(y)
+        (.Json(x), .Json(y)) => x.cmp(y)
+        _ => rank(a).cmp(rank(b))
+    }
+}
+
+pub fn values_equal(a: Value, b: Value) -> bool { compare_values(a, b) == .Equal }
+
+// Keep the canonical Value bytes (including the scalar tag) so ties compare
+// exactly as encoded, preserving signed zero and every NaN payload.
+pub fn Input.skip_scalar(mut r: Input) fails { Error } {
+    match r.byte()? {
+        0 => {}
+        1 => { let _ = r.flag()? }
+        2 | 3 => { let _ = r.take(8)? }
+        4 | 6 => {
+            let b = r.blob()?
+            std.bytes.validate_utf8(b) catch { std.Malformed { .. } => fail .Corrupt }
+        }
+        5 => { let _ = r.blob()? }
+        _ => fail .InvalidTag
+    }
+}
+
+/// Unlike `to_vec` this copies in bulk, and to a list of exactly that size: `with_capacity` makes it
+/// up to half as large again, and a memtable holds thousands of rows.
+pub fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let w = std.bytes.Bytes.zeroed(data.len())
+    w.copy_from_slice(0, data, 0, data.len())
+    w.into_vec()
+}
+
+pub fn Input.scalar(mut r: Input) -> Vec<u8> fails { Error } {
+    let start = r.pos
+    r.skip_scalar()?
+    copy_bytes(r.data[start..r.pos])
+}
+
+/// Unsigned LEB128, 1 to 10 bytes.
+pub fn write_varint(mut w: std.bytes.Bytes, v: u64) {
+    let rest = v
+    while rest >= 128 {
+        w.push_byte((rest & 127).to_u8() | 128)
+        rest >>= 7
+    }
+    w.push_byte(rest.to_u8())
+}

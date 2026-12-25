@@ -1,0 +1,275 @@
+namespace syncbase.core
+
+/// Writes an index file list by list, in ascending key order. The frames of a list wait
+/// until it ends, because its first block names the number of its postings.
+pub struct IndexWriter {
+    priv id: str
+    priv object: str
+    priv block_size: u64
+    priv transformer: Transformer
+    priv out: std.bytes.Bytes
+    priv packer: Packer = Packer.new()
+    priv blocks: IndexTable = IndexTable {}
+
+    // The open list, if `open`: its encoded frames, and the postings of the next one.
+    priv open: bool = false
+    priv key: PostingKey = PostingKey { model: "", index: "", key: "" }
+    priv kind: ListKind = .Plain
+    priv frames: Vec<FrameEntry> = []
+    priv bodies: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv pending: Frame = Frame {}
+    priv count: u64 = 0
+    priv last_doc: u64 = 0
+
+    // The open block in its three parts, and what its footer entry will say.
+    priv table: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv headers: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv lists: u64 = 0
+    priv estimate: u64 = 0
+    priv postings: u32 = 0
+    priv first: PostingPos = PostingPos { key: PostingKey { model: "", index: "", key: "" }, doc: 0 }
+    priv last: PostingPos = PostingPos { key: PostingKey { model: "", index: "", key: "" }, doc: 0 }
+    priv bound: Option<ScoreBound> = .None
+
+    priv scratch: Frame = Frame {}
+    priv min_key: Option<PostingKey> = .None
+    priv max_key: PostingKey = PostingKey { model: "", index: "", key: "" }
+    priv doc_ranges: Vec<DocRange> = []
+    priv docs: u64 = 0
+    priv deletes: u64 = 0
+}
+
+/// A finished index file.
+pub struct IndexOutput { bytes: Vec<u8>, meta: IndexFileMeta }
+
+/// A writer of the file `id`, whose blocks are stored under `index_object_key(id)`.
+pub fn IndexWriter.new(id: str, block_size: u64 = INDEX_BLOCK_BYTES, transformer: Transformer = Transformer {}) -> IndexWriter {
+    let out = std.bytes.Bytes.new()
+    out.push_str(INDEX_MAGIC)
+    IndexWriter { id: id.clone(), object: index_object_key(id), block_size: std.num.max(block_size, 1), transformer, out }
+}
+
+/// Whether no list was finished yet that holds a posting.
+pub fn IndexWriter.is_empty(w: IndexWriter) -> bool { w.min_key.is_none() }
+
+/// Bytes written so far, and about those that wait in the open block.
+pub fn IndexWriter.size(w: IndexWriter) -> u64 { w.out.len() + w.estimate }
+
+/// End the open list and start that of `key`. Fails `Invalid` unless `key` is above
+/// every list written.
+pub fn IndexWriter.begin_list(mut w: IndexWriter, key: PostingKey) needs { BlockHost } fails { StoreError } {
+    w.end_list()?
+    if w.min_key.is_some() && w.max_key >= key { fail .Invalid }
+    w.open = true
+    w.key = key.clone()
+    w.kind = ListKind.of(key.index)
+}
+
+/// Append a posting to the list of `key`, and start that list if it is not the open one.
+/// Fails `Invalid` unless keys, and the documents of a list, ascend, and unless the
+/// payload is that of the list's kind.
+pub fn IndexWriter.add(mut w: IndexWriter, key: PostingKey, p: Posting) needs { BlockHost } fails { StoreError } {
+    if !w.open || w.key != key { w.begin_list(key)? }
+    match p.payload {
+        .None => { if w.kind != .Plain { fail .Invalid } }
+        .FullText { tf, .. } => { if w.kind != .FullText || tf == 0 { fail .Invalid } }
+        .Row { .. } => { if w.kind != .DocTable { fail .Invalid } }
+    }
+    w.check_next(p.doc)?
+    w.pending.docs.push(p.doc)
+    match p.payload {
+        .None => {}
+        .FullText { tf, len_code } => {
+            w.pending.tfs.push(tf)
+            w.pending.len_codes.push(len_code)
+        }
+        .Row(id) => w.pending.push_row(id)
+    }
+    w.pushed()
+}
+
+priv fn IndexWriter.check_next(w: IndexWriter, doc: u64) fails { StoreError } {
+    if w.count > 0 && doc <= w.last_doc { fail .Invalid }
+}
+
+/// Account for a posting added to `pending`.
+priv fn IndexWriter.pushed(mut w: IndexWriter) {
+    let n = w.pending.docs.len()
+    w.last_doc = w.pending.docs[n - 1]
+    w.count += 1
+    if n == FRAME_CAPACITY { w.flush_pending() }
+}
+
+/// Append posting `i` of `from` to the open list, which is of the same kind.
+pub fn IndexWriter.push_from(mut w: IndexWriter, from: Frame, i: u64) fails { StoreError } {
+    w.check_next(from.docs[i])?
+    w.pending.push_from(from, i)
+    w.pushed()
+}
+
+/// Append a document to the open list, which is plain.
+pub fn IndexWriter.push_doc(mut w: IndexWriter, doc: u64) fails { StoreError } {
+    w.check_next(doc)?
+    w.pending.docs.push(doc)
+    w.pushed()
+}
+
+/// Append a document to the open list, which is full-text. `tf` is at least 1.
+pub fn IndexWriter.push_term(mut w: IndexWriter, doc: u64, tf: u32, len_code: u8) fails { StoreError } {
+    w.check_next(doc)?
+    w.pending.docs.push(doc)
+    w.pending.tfs.push(tf)
+    w.pending.len_codes.push(len_code)
+    w.pushed()
+}
+
+/// Append a document and its row to the open list, which is a document table.
+pub fn IndexWriter.push_row(mut w: IndexWriter, doc: u64, id: str) fails { StoreError } {
+    w.check_next(doc)?
+    w.pending.docs.push(doc)
+    w.pending.push_row(id)
+    w.pushed()
+}
+
+/// Append an encoded frame of the open list's kind. Its body is copied as it is, unless
+/// postings are waiting and it fits beside them: then both become one frame. Answers
+/// whether it was copied.
+pub fn IndexWriter.push_frame(mut w: IndexWriter, h: FrameHeader, body: [u8]) -> bool fails { Error, StoreError } {
+    let waiting = w.pending.docs.len()
+    if waiting > 0 && waiting + h.count.to_u64() <= FRAME_CAPACITY {
+        let f = std.mem.replace(mut w.scratch, Frame {})
+        f.decode(w.kind, h, body)?
+        for i in 0..f.docs.len() { w.push_from(f, i)? }
+        w.scratch = f
+        return false
+    }
+    w.check_next(h.first_doc)?
+    w.flush_pending()
+    w.frames.push(FrameEntry { header: h, at: w.bodies.len() })
+    w.bodies.push_bytes(body)
+    w.last_doc = h.last_doc
+    w.count += h.count.to_u64()
+    true
+}
+
+priv fn IndexWriter.flush_pending(mut w: IndexWriter) {
+    if w.pending.docs.is_empty() { return }
+    let at = w.bodies.len()
+    w.frames.push(FrameEntry { header: w.pending.encode(w.kind, mut w.bodies), at })
+    w.pending.clear()
+}
+
+/// End the open list and lay its frames out in blocks. Writes nothing for a list
+/// without postings.
+pub fn IndexWriter.end_list(mut w: IndexWriter) needs { BlockHost } fails { StoreError } {
+    if !w.open { return }
+    w.flush_pending()
+    w.open = false
+    let n = w.frames.len()
+    if n == 0 { return }
+    if w.key.index == DELETE_INDEX { w.deletes += w.count } else {
+        if w.key.index == DOC_INDEX { w.docs += w.count }
+        widen_ranges(mut w.doc_ranges, w.key.model, w.frames[0].header.first_doc, w.last_doc)
+    }
+    if w.min_key.is_none() { w.min_key = .Some(w.key.clone()) }
+    w.max_key = w.key.clone()
+    let key_bytes = w.key.model.len() + w.key.index.len() + w.key.key.len() + 16
+    let first: u64 = 0 // of the frames not in a block yet
+    for i in 0..n {
+        let h = w.frames[i].header
+        // Upper bound: a count, a document, a frequency and code, a body length.
+        let size = 22 + varint_len(h.last_doc - h.first_doc) + h.body_len.to_u64()
+        if w.estimate > 0 && w.estimate + size > w.block_size {
+            if first < i { w.close_list(first, i) }
+            w.close_block()?
+            first = i
+        }
+        if first == i { w.estimate += key_bytes }
+        w.estimate += size
+    }
+    w.close_list(first, n)
+    w.frames.clear()
+    w.bodies.clear()
+    w.count = 0
+}
+
+priv fn varint_len(v: u64) -> u64 { std.num.max((64 - v.leading_zeros() + 6) / 7, 1) }
+
+/// Add frames `first..end` of the open list to the open block.
+priv fn IndexWriter.close_list(mut w: IndexWriter, first: u64, end: u64) {
+    let same_model = w.lists > 0 && w.last.key.model == w.key.model
+    let same_index = same_model && w.last.key.index == w.key.index
+    w.table.push_byte((if same_model { SAME_MODEL } else { 0 }) | (if same_index { SAME_INDEX } else { 0 }) | (if first == 0 { LIST_START } else { 0 }))
+    if !same_model {
+        write_varint(mut w.table, w.key.model.len())
+        w.table.push_str(w.key.model)
+    }
+    if !same_index {
+        write_varint(mut w.table, w.key.index.len())
+        w.table.push_str(w.key.index)
+    }
+    let shared = if w.lists > 0 { std.bytes.common_prefix_len(w.last.key.key, w.key.key) } else { 0 }
+    let key: [u8] = w.key.key
+    write_varint(mut w.table, shared)
+    write_varint(mut w.table, key.len() - shared)
+    w.table.push_bytes(key[shared..])
+    if first == 0 { write_varint(mut w.table, w.count) }
+    write_varint(mut w.table, end - first)
+
+    let after: Option<u64> = .None
+    let bound = w.frames[first].header.bound
+    for i in first..end {
+        let h = w.frames[i].header
+        h.encode(w.kind, after, mut w.headers)
+        after = .Some(h.last_doc)
+        bound = bound.widen(h.bound)
+        w.postings += h.count.to_u32()
+    }
+    let to = w.frames[end - 1].at + w.frames[end - 1].header.body_len.to_u64()
+    w.body.push_bytes(w.bodies.view_range(w.frames[first].at, to))
+    if w.lists == 0 {
+        w.first = PostingPos { key: w.key.clone(), doc: w.frames[first].header.first_doc }
+        w.bound = if w.kind is .FullText { .Some(bound) } else { .None }
+    } else { w.bound = .None }
+    w.last = PostingPos { key: w.key.clone(), doc: w.frames[end - 1].header.last_doc }
+    w.lists += 1
+}
+
+priv fn IndexWriter.close_block(mut w: IndexWriter) needs { BlockHost } fails { StoreError } {
+    if w.lists == 0 { return }
+    let raw = std.bytes.Bytes.with_capacity(10 + w.table.len() + w.headers.len() + w.body.len())
+    write_varint(mut raw, w.lists)
+    raw.push_bytes(w.table)
+    raw.push_bytes(w.headers)
+    raw.push_bytes(w.body)
+    // Packed bodies seldom compress; a reader then saves the decompression.
+    let size = w.packer.pack(raw)
+    let compressed = if size is .Some(n) { n * 8 <= raw.len() * 7 } else { false }
+    let t = w.transformer
+    let loc = if compressed { t.store(.IndexData, w.object, w.packer.packed(), mut w.out)? } else { t.store(.IndexData, w.object, raw, mut w.out)? }
+    w.blocks.push(w.first, w.last, loc, compressed, w.postings, w.bound)
+    w.table.clear()
+    w.headers.clear()
+    w.body.clear()
+    w.lists = 0
+    w.estimate = 0
+    w.postings = 0
+}
+
+/// End the last list and write the footer and trailer. Fails `Invalid` for a file
+/// without postings.
+pub fn IndexWriter.finish(move w: IndexWriter, analyzers: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()) -> IndexOutput needs { BlockHost } fails { StoreError } {
+    w.end_list()?
+    w.close_block()?
+    let .Some(min_key) = w.min_key.clone() else { fail .Invalid }
+    let footer = std.bytes.Bytes.new()
+    IndexFooter { blocks: std.mem.take(mut w.blocks) }.encode(mut footer)
+    let loc = w.transformer.store(.IndexFooter, w.object, footer, mut w.out)?
+    write_trailer(mut w.out, loc, INDEX_VERSION, 0, INDEX_MAGIC)
+    let meta = IndexFileMeta {
+        id: w.id.clone(), min_key, max_key: w.max_key.clone(), doc_ranges: std.mem.take(mut w.doc_ranges),
+        docs: w.docs, deletes: w.deletes, byte_size: w.out.len(), analyzers: analyzers.clone(), footer: loc
+    }
+    IndexOutput { bytes: std.mem.take(mut w.out).into_vec(), meta }
+}

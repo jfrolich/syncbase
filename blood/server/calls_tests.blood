@@ -1,0 +1,110 @@
+namespace syncbase.server
+
+/// Take work until there is none, and add up what was in it.
+priv fn take_all(c: Calls, me: u64) -> (u64,u64) {
+    let (n,sum): (u64,u64) = (0,0)
+    while c.take(me) is .Some(w) {
+        if w is .Join(i,_) { n += 1; sum += i }
+        w.drop()
+    }
+    (n,sum)
+}
+priv fn give(c: Calls, from: u64, pause: bool) needs { std.sys.Clock } {
+    for i in from..from+2000 { c.send(.Join(i,"")); if pause && i % 100 == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 100000 }) } }
+}
+test "each request goes to one thread, and the threads end when all is done" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for pause in [false,true] {
+            let c = Calls.new(3,1)
+            let (n,sum) = scope {
+                let t = [0u64,0u64]
+                let x = fork { take_all(c,0) }
+                let y = fork { take_all(c,1) }
+                let z = fork { take_all(c,2) }
+                let a = fork { give(c,0,pause) }
+                let b = fork { give(c,2000,pause) }
+                a.join_ok(); b.join_ok()
+                c.close()
+                for r in [x.join_ok(),y.join_ok(),z.join_ok()] { t[0] += r.0; t[1] += r.1 }
+                (t[0],t[1])
+            }
+            assert n == 4000 && sum == 3999*2000
+            // What comes later is let go of, and nobody waits.
+            c.send(.Join(1,""))
+            assert take_all(c,0).0 == 0
+            c.drop()
+        }
+    }
+}
+
+test "a thread starts when there is work and none is free" {
+    let c = Calls.new(3,1)
+    let asked = [0u64 for _ in 0..0u64]
+    // The first was started already; no more than there are desks.
+    for i in 0..5 {
+        c.send(.Join(i,""))
+        while c.more.try_recv() is .Ok(n) { asked.push(n) }
+        assert asked.len() == std.num.min(i+1,2)
+    }
+    assert asked == [1u64,2]
+    c.close()
+    assert next(c.more).is_none() && take_all(c,0).0 == 5
+    c.drop()
+    // Work for a thread that waits starts none.
+    let d = Calls.new(3,1)
+    d.idle.with { mut i => i.free.push(0) }
+    d.send(.Join(7,""))
+    assert d.more.len() == 0 && d.desks[0].len() == 1
+    d.close()
+    d.drop()
+}
+
+priv fn q(a: str, b: str) -> str { "{\"model\":\"M\",\"filter\":{\"type\":\"eq\",\"field\":\"$a\",\"value\":$b},\"limit\":20}" }
+test "queries differ in shape, not by their values" {
+    let same = shape_of(q("t","\"x\\\"y\""))
+    assert same == shape_of(q("t","\"\"")) && same != shape_of(q("u","\"x\""))
+    // Any bytes will do.
+    for bad in ["","\"","\"\\","\"value\":","\"value\":\"x"] { let _ = shape_of(bad) }
+}
+test "a query is brisk as long as those like it are, and one that was not is tried again" {
+    let p = Pace.new()
+    assert !p.is_brisk(5)
+    p.learn(5,120)
+    assert p.is_brisk(5) && !p.is_brisk(6)
+    p.learn(5,900)
+    assert p.is_brisk(5)
+    p.learn(5,120)
+    p.learn(5,900)
+    p.learn(5,900)
+    assert !p.is_brisk(5)
+    p.learn(6,120)
+    p.learn(6,5000)
+    p.learn(7,900)
+    assert !p.is_brisk(6) && !p.is_brisk(7)
+    let n: u64 = 0
+    while !p.is_brisk(5) && n < 100 { p.learn(5,100); n += 1 }
+    assert n > 9 && n < 30
+}
+test "a reactor leaves a new connection to one that has fewer, but not forever" {
+    let c = Calls.new(1,2)
+    assert c.fronts[0].wants(c.fronts) && !c.fronts[0].wants(c.fronts) && c.fronts[1].wants(c.fronts)
+    c.fronts[1].gone()
+    let n: u64 = 0
+    while !c.fronts[0].wants(c.fronts) && n < 1000 { n += 1 }
+    assert n > 0 && n < 1000 && c.fronts[0].load() == 2 && c.fronts[1].load() == 0
+    c.drop()
+}
+priv fn take(mut v: Vec<Cached>, me: u64) -> u64 { let x = pick(mut v,me); let b = x.bytes; v.push(move x); b }
+test "a thread gets its own caches again, and those that others keep borrowing change hands" {
+    let free: Vec<Cached> = [Cached.new(1),Cached.new(2)]
+    assert take(mut free,7) == 2
+    // The set used last has an owner by now, but it is the warm one.
+    assert take(mut free,8) == 2 && take(mut free,7) == 2
+    let (a,b) = (pick(mut free,7),pick(mut free,8))
+    assert a.bytes == 2 && b.bytes == 1 && b.home == 8
+    free = [move a,move b]
+    for _ in 0..3 { assert take(mut free,7) == 2 && take(mut free,8) == 1 }
+    let n: u64 = 0
+    while free.any({ c => c.home == 8 }) && n < 100 { let _ = take(mut free,9); n += 1 }
+    assert n > 3 && n < 40 && take(mut free,7) == 2
+}

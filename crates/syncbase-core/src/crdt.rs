@@ -544,6 +544,26 @@ impl FractionalOrder {
     }
 }
 
+/// Whether [`merge_builtin_crdt`] takes `update`, for one of its codecs. Its cost
+/// is that of reading the update once.
+pub(crate) fn is_builtin_update(codec_name: &str, update: &[u8]) -> bool {
+    if update.is_empty() {
+        return true;
+    }
+    let Ok(state) = decode_wire(update) else { return false };
+    let entries = |name| state.get(name).and_then(WireValue::as_object);
+    let counts = |name| entries(name).is_some_and(|all| all.iter().all(|(_, v)| v.as_f64().is_some()));
+    match codec_name {
+        PnCounter::CODEC => counts("p") && counts("n"),
+        LwwSet::CODEC => counts("adds") && counts("removes"),
+        _ => entries("positions").is_some_and(|all| {
+            all.iter().all(|(_, v)| {
+                v.get("key").and_then(WireValue::as_str).is_some() && v.get("ts").and_then(WireValue::as_f64).is_some()
+            })
+        }),
+    }
+}
+
 /// Merge full-state `SBW1` updates of a built-in codec (`pn_counter`,
 /// `lww_set`, `fractional_order`) into one compacted state, byte-identical to
 /// the TS codec's `mergeUpdates`. Empty updates are skipped.

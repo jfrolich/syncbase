@@ -1,0 +1,8 @@
+Workspace {
+    members: ["core", "trial", "yjs", "native-store", "ffi", "wasm", "wasm-text", "server", "compare/server-load", "compare/server-probe"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

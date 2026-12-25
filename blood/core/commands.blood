@@ -1,0 +1,76 @@
+namespace syncbase.core
+
+pub service CommandHost {
+    fn lookup(source: u64, key: RowKey) -> Result<Option<RowState>, Error>;
+    fn execute(handler: u32, key: RowKey, current: Option<RowState>, payload: Value) -> Result<Vec<MutationOp>, Error>;
+}
+pub struct CommandRegistry { handlers: SortedMap<str, u32> }
+pub fn CommandRegistry.new() -> CommandRegistry { CommandRegistry { handlers: SortedMap.new<str, u32>() } }
+pub fn CommandRegistry.register(mut r: CommandRegistry, name: str, id: u32) { let _ = r.handlers.insert(name.clone(), id) }
+pub fn CommandRegistry.execute(r: CommandRegistry, name: str, key: RowKey, row: Option<RowState>, payload: Value) -> Vec<MutationOp> needs { CommandHost } fails { Error } {
+    let .Some(id) = r.handlers.get_cloned(name) else { fail .Corrupt }
+    let .Ok(ops) = CommandHost.execute(id, key, row, payload) else { fail .Corrupt }
+    ops
+}
+priv struct Expansion {
+    seq: u64
+    rows: std.BTreeMap<RowKey, RowState>
+    out: Vec<MutationOp> = []
+}
+priv fn Expansion.lookup(e: Expansion, key: RowKey, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> Option<RowState> fails { Error } {
+    if e.rows.get_cloned(key) is .Some(r) { return .Some(r) }
+    let .Ok(row) = resolve(key) else { fail .Corrupt }
+    row
+}
+priv fn Expansion.push(mut e: Expansion, move op: MutationOp, resolve: |RowKey| -> Result<Option<RowState>, Error>) fails { Error } {
+    let row = e.rows.remove(op.key)
+    if row.is_none() { row = e.lookup(op.key,resolve)? }
+    let base = row ?? RowState {}
+    write_primitive_op(mut base, e.seq, op)?
+    e.rows.insert(op.key.clone(), move base)
+    e.out.push(move op)
+}
+priv fn CommandRegistry.expand_into(r: CommandRegistry, mut e: Expansion, op: MutationOp, depth: u64, resolve: |RowKey| -> Result<Option<RowState>, Error>) needs { CommandHost } fails { Error } {
+    if depth > 32 { fail .Corrupt }
+    match op.action {
+        .Command(name, payload) => {
+            let current = e.lookup(op.key,resolve)?
+            // A command must not take the fields of a row it does not have whole for all of them.
+            if current is .Some(row) && row.incomplete { current = .None }
+            let ops = r.execute(name, op.key, current, payload)?
+            for inner in ops {
+                if inner.action is .Command(_, _) { fail .Corrupt }
+                r.expand_into(mut e, inner, depth+1,resolve)?
+            }
+        }
+        .Batch(ops) => {
+            let start = e.out.len()
+            for inner in ops { r.expand_into(mut e, inner, depth+1,resolve)? }
+            if op.groups is .Some(groups) {
+                let touched = std.BTreeMap.new<RowKey, bool>()
+                for i in start..e.out.len() {
+                    let key = e.out[i].key.clone()
+                    let explicit = touched.get_cloned(key) ?? false
+                    if e.out[i].groups is .Some(g) { explicit = explicit || !g.is_empty() }
+                    touched.insert(move key, explicit)
+                }
+                let targets: Vec<RowKey> = []
+                if touched.contains(op.key) { targets.push(op.key.clone()) }
+                else { touched.for_each { key, explicit => if !explicit { targets.push(key.clone()) } } }
+                for key in move targets {
+                    e.push(MutationOp { key, action: .Patch([]), groups: .Some(groups.clone()) },resolve)?
+                }
+            }
+        }
+        _ => e.push(op.clone(),resolve)?
+    }
+}
+pub fn CommandRegistry.expand(r: CommandRegistry, op: MutationOp, seq: u64, source: u64) -> Vec<MutationOp> needs { CommandHost } fails { Error } {
+    r.expand_with(op,seq,{ key => CommandHost.lookup(source,key) })?
+}
+pub fn CommandRegistry.expand_with(r: CommandRegistry, op: MutationOp, seq: u64, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> Vec<MutationOp> needs { CommandHost } fails { Error } {
+    match op.action { .Put(_) | .Patch(_) | .Delete => return [op.clone()], _ => {} }
+    let e = Expansion { seq, rows: std.BTreeMap.new<RowKey, RowState>() }
+    r.expand_into(mut e, op, 0,resolve)?
+    move e.out
+}

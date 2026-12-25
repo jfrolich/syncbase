@@ -1,0 +1,237 @@
+namespace syncbase.core
+
+const SAME_MODEL: u8 = 1
+const SAME_INDEX: u8 = 2
+const LIST_START: u8 = 4
+
+/// A frame of a decoded block, and where its body starts in it.
+@derive(Copy)
+pub struct FrameEntry { header: FrameHeader, priv at: u64 }
+
+/// The part of one list that a block holds: the frames `first..end` of the block.
+pub struct BlockList {
+    key: PostingKey
+    kind: ListKind
+    /// The list's postings in the whole file, in the block where the list starts.
+    list_count: Option<u64>
+    first: u64
+    end: u64
+}
+
+/// A decompressed block of an index file, about 32 KB: a table of its lists, the
+/// headers of all its frames, then their bodies, which stay encoded.
+///
+///     block := varint lists, list*, frame header*, frame body*
+///     list  := u8 flags (1 same model, 2 same index as the list before, 4 starts here),
+///              [model], [index], varint shared, rest of the key,
+///              [varint postings in the file], varint frames
+pub struct IndexBlock {
+    priv raw: std.bytes.Bytes
+    lists: Vec<BlockList>
+    frames: Vec<FrameEntry>
+    /// Its size in the file it was read from.
+    stored: u64 = 0
+}
+
+/// A varint count of items of at least `min_size` bytes each.
+priv fn Input.varint_count(mut r: Input, min_size: u64) -> u64 fails { Error } {
+    let n = r.varint()?
+    if n > (r.data.len() - r.pos) / min_size { fail .Eof }
+    n
+}
+
+priv fn Input.varint_blob(mut r: Input) -> [u8] fails { Error } {
+    let n = r.varint()?
+    r.take(n)?
+}
+
+/// Checks the order of keys and documents and every length; bodies when they are read.
+pub fn IndexBlock.parse(move raw: std.bytes.Bytes) -> IndexBlock fails { Error } {
+    let lists: Vec<BlockList> = []
+    let frames: Vec<FrameEntry> = []
+    IndexBlock.parse_tables(raw, mut lists, mut frames)?
+    IndexBlock { raw, lists, frames }
+}
+
+priv fn IndexBlock.parse_tables(raw: [u8], mut lists: Vec<BlockList>, mut frames: Vec<FrameEntry>) fails { Error } {
+    let r = Input { data: raw }
+    let n = r.varint_count(6)?
+    if n == 0 { fail .Corrupt }
+    let value = std.bytes.Bytes.new()
+    let total: u64 = 0
+    for i in 0..n {
+        let flags = r.byte()?
+        if flags > 7 || (i == 0 && flags & (SAME_MODEL | SAME_INDEX) != 0) || flags & (SAME_MODEL | SAME_INDEX) == SAME_INDEX { fail .Corrupt }
+        let model = if flags & SAME_MODEL != 0 { lists[i - 1].key.model.clone() } else { utf8(r.varint_blob()?)? }
+        let index = if flags & SAME_INDEX != 0 { lists[i - 1].key.index.clone() } else { utf8(r.varint_blob()?)? }
+        let shared = r.varint()?
+        if shared > value.len() { fail .Corrupt }
+        value.truncate(shared)
+        value.push_bytes(r.varint_blob()?)
+        let key = PostingKey { model, index, key: utf8(value)? }
+        if i > 0 && key <= lists[i - 1].key { fail .Corrupt }
+        let list_count: Option<u64> = if flags & LIST_START != 0 { .Some(r.varint()?) } else { .None }
+        let count = r.varint_count(4)?
+        // Every frame counted so far has a header of at least four bytes ahead.
+        if count == 0 || total + count > (raw.len() - r.pos) / 4 { fail .Corrupt }
+        let kind = ListKind.of(key.index)
+        lists.push(BlockList { key, kind, list_count, first: total, end: total + count })
+        total += count
+    }
+    frames.reserve(total)
+    let at: u64 = 0
+    for l in lists {
+        let after: Option<u64> = .None
+        let postings: u64 = 0
+        for _ in l.first..l.end {
+            let header = r.frame_header(l.kind, after)?
+            after = .Some(header.last_doc)
+            postings += header.count.to_u64()
+            frames.push(FrameEntry { header, at })
+            at += header.body_len.to_u64()
+        }
+        if l.list_count is .Some(c) && c < postings { fail .Corrupt }
+    }
+    if at != raw.len() - r.pos { fail .Corrupt }
+    for f in mut frames { f.at += r.pos }
+}
+
+/// The key of list `i`.
+pub fn IndexBlock.key(b: IndexBlock, i: u64) -> view PostingKey { b.lists[i].key }
+
+/// The encoded body of frame `i`.
+pub fn IndexBlock.body(b: IndexBlock, i: u64) -> [u8] {
+    b.raw.view_range(b.frames[i].at, b.frames[i].at + b.frames[i].header.body_len.to_u64())
+}
+
+/// The position of `key` in `lists`.
+pub fn IndexBlock.find(b: IndexBlock, key: PostingKey) -> Option<u64> {
+    let i = b.lists.view_of().partition_point { l => l.key < key }
+    if i < b.lists.len() && b.lists[i].key == key { .Some(i) } else { .None }
+}
+
+pub fn IndexBlock.posting_count(b: IndexBlock) -> u64 {
+    let n: u64 = 0
+    for f in b.frames { n += f.header.count.to_u64() }
+    n
+}
+
+/// The score bound of a block that holds one full-text list only.
+pub fn IndexBlock.bound(b: IndexBlock) -> Option<ScoreBound> {
+    if b.lists.len() != 1 || b.lists[0].kind != .FullText { return .None }
+    let bound = b.frames[0].header.bound
+    for f in b.frames { bound = bound.widen(f.header.bound) }
+    .Some(bound)
+}
+
+/// Frames `next..end` of the block in slot `block`.
+@derive(Copy)
+pub struct ListPart { block: u64, next: u64, end: u64 }
+
+/// Walks one list over the blocks of a file, and skips frames by document or by score
+/// bound without decoding them. It holds only positions: `blocks` is a table the
+/// caller owns, and must hold the same blocks in the same slots at every call.
+///
+///     let c = ListCursor.new(key, blocks)
+///     while c.next(blocks)? is .Some(doc) { .. c.tf() .. }
+pub struct ListCursor {
+    kind: ListKind
+    priv parts: Vec<ListPart> = []
+    priv part: u64 = 0
+    /// The decoded frame; postings before `pos` were returned.
+    frame: Frame = Frame {}
+    priv pos: u64 = 0
+    /// Frames decoded so far.
+    decoded: u64 = 0
+}
+
+/// A cursor over the postings of `key` in `blocks`: blocks of one file in file order, or
+/// only those of them that matter.
+pub fn ListCursor.new(key: PostingKey, blocks: [IndexBlock]) -> ListCursor {
+    let c = ListCursor { kind: ListKind.of(key.index) }
+    for i in 0..blocks.len() { c.add(key, i, blocks[i]) }
+    c
+}
+
+/// Append the part of the list in `b`, the block in slot `slot`.
+pub fn ListCursor.add(mut c: ListCursor, key: PostingKey, slot: u64, b: IndexBlock) {
+    if b.find(key) is .Some(i) { c.add_list(slot, b.lists[i]) }
+}
+
+fn ListCursor.add_list(mut c: ListCursor, slot: u64, l: BlockList) { c.parts.push(ListPart { block: slot, next: l.first, end: l.end }) }
+
+/// The part that the next frame lies in, past parts that are used up.
+priv fn ListCursor.upcoming(mut c: ListCursor) -> Option<ListPart> {
+    while c.part < c.parts.len() {
+        if c.parts[c.part].next < c.parts[c.part].end { return .Some(c.parts[c.part]) }
+        c.part += 1
+    }
+    .None
+}
+
+/// Decode the next frame, which `upcoming` answered. A damaged frame stays the next one.
+priv fn ListCursor.load(mut c: ListCursor, p: ListPart, blocks: [IndexBlock]) fails { Error } {
+    c.pos = 0
+    errdefer c.frame.clear()
+    c.frame.decode(c.kind, blocks[p.block].frames[p.next].header, blocks[p.block].body(p.next))?
+    c.parts[c.part].next += 1
+    c.decoded += 1
+}
+
+/// The next posting's document.
+pub fn ListCursor.next(mut c: ListCursor, blocks: [IndexBlock]) -> Option<u64> fails { Error } {
+    while c.pos == c.frame.docs.len() {
+        let .Some(p) = c.upcoming() else { return .None }
+        c.load(p, blocks)?
+    }
+    c.pos += 1
+    .Some(c.frame.docs[c.pos - 1])
+}
+
+/// Move on to the first posting at or above `target`, and return its document. The
+/// cursor never moves back.
+pub fn ListCursor.seek(mut c: ListCursor, target: u64, blocks: [IndexBlock]) -> Option<u64> fails { Error } {
+    let n = c.frame.docs.len()
+    if c.pos == n || c.frame.docs[n - 1] < target {
+        c.frame.clear()
+        c.pos = 0
+        loop {
+            let .Some(p) = c.upcoming() else { return .None }
+            let frames = blocks[p.block].frames.view_of()[p.next..p.end]
+            let skip = frames.partition_point { f => f.header.last_doc < target }
+            c.parts[c.part].next += skip
+            if skip < frames.len() {
+                c.load(ListPart { next: p.next + skip, ..p }, blocks)?
+                break
+            }
+        }
+    }
+    c.pos += c.frame.docs.view_of()[c.pos..].partition_point { doc => doc < target }
+    c.next(blocks)?
+}
+
+/// Leave the current frame, skip those whose header `keep` refuses, and decode the next
+/// into `frame`. Its postings count as returned.
+pub fn ListCursor.next_frame_where(mut c: ListCursor, blocks: [IndexBlock], keep: |FrameHeader| -> bool) -> Option<FrameHeader> fails { Error } {
+    c.frame.clear()
+    c.pos = 0
+    while c.upcoming() is .Some(p) {
+        let h = blocks[p.block].frames[p.next].header
+        if keep(h) {
+            c.load(p, blocks)?
+            c.pos = c.frame.docs.len()
+            return .Some(h)
+        }
+        c.parts[c.part].next += 1
+    }
+    .None
+}
+
+/// Term frequency of the posting returned last, of a full-text list.
+pub fn ListCursor.tf(c: ListCursor) -> u32 { c.frame.tfs[c.pos - 1] }
+
+/// Field length code of the posting returned last, of a full-text list.
+pub fn ListCursor.len_code(c: ListCursor) -> u8 { c.frame.len_codes[c.pos - 1] }
+
+/// The posting returned last.
+pub fn ListCursor.posting(c: ListCursor) -> Posting fails { Error } { c.frame.posting(c.pos - 1)? }

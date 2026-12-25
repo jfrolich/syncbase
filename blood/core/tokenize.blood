@@ -1,0 +1,133 @@
+namespace syncbase.core
+
+priv fn unicode_props(cp: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = UNICODE_RUNS.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if (UNICODE_RUNS[mid] & 0x1fffff) <= cp.to_u64() { lo = mid } else { hi = mid }
+    }
+    UNICODE_RUNS[lo] >> 21
+}
+
+@inline(always)
+pub fn rust_alphanumeric(cp: u32) -> bool {
+    if cp < 128 { return (cp >= 48 && cp <= 57) || ((cp | 32) >= 97 && (cp | 32) <= 122) }
+    (unicode_props(cp) & 1) != 0
+}
+
+priv fn followed_by_case(s: str, start: u64) -> bool {
+    let i = start
+    while i < s.len() {
+        let d = std.text.decode_char_bounded(s, i, s.len())
+        let props = unicode_props(d.c)
+        if (props & 4) == 0 { return (props & 2) != 0 }
+        i += d.len
+    }
+    false
+}
+
+pub fn rust_lowercase(s: str) -> str {
+    let out: str = ""
+    if std.text.is_ascii(s) {
+        out.push(std.text.ascii_lower_str(s))
+        return out
+    }
+    let cased = false
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char_bounded(s, i, s.len())
+        i += d.len
+        let props = unicode_props(d.c)
+        if d.c == 0x3a3 && cased && !followed_by_case(s, i) { out.push("ς") }
+        else {
+            out.push_scalar(d.c + (props >> 3).to_u32() - 0x200000)
+            if d.c == 0x130 { out.push_scalar(0x307) }
+        }
+        if (props & 4) == 0 { cased = (props & 2) != 0 }
+    }
+    out
+}
+
+priv fn words(s: str, mut tokens: Vec<str>, count_only: bool) -> (u32, bool) {
+    let start: u64 = 0
+    let i: u64 = 0
+    let count: u32 = 0
+    let unicode = false
+    let upper = false
+    while i <= s.len() {
+        let b: u8 = if i < s.len() { s.byte(i) } else { 0 }
+        if b >= 128 {
+            let d = std.text.decode_char_bounded(s, i, s.len())
+            if rust_alphanumeric(d.c) { unicode = true; i += d.len; continue }
+        } else if rust_alphanumeric(b.to_u32()) {
+            if b >= 'A' && b <= 'Z' { upper = true }
+            i += 1
+            continue
+        }
+        if i > start {
+            if count != std.u32.MAX { count += 1 }
+            if !count_only {
+                if unicode || upper { tokens.push(rust_lowercase(s[start..i])) }
+                else { tokens.push(s[start..i].clone()) }
+            }
+        }
+        if i == s.len() { return (count, i > start) }
+        i += std.text.scalar_len(b)
+        start = i
+        unicode = false
+        upper = false
+    }
+    (count, false)
+}
+
+pub fn full_text_len(s: str) -> u32 {
+    let tokens: Vec<str> = []
+    words(s, mut tokens, true).0
+}
+
+pub fn tokenize_full_text(s: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let _ = words(s, mut tokens, false)
+    tokens.sort()
+    tokens.dedup()
+    tokens
+}
+
+pub fn tokenize_full_text_counts(s: str) -> (Vec<(str, u32)>, u32) {
+    let tokens: Vec<str> = []
+    let n = words(s, mut tokens, false).0
+    tokens.sort()
+    let out: Vec<(str, u32)> = []
+    for token in move tokens {
+        if !out.is_empty() && out[out.len()-1].0 == token {
+            let last = out.len()-1
+            if out[last].1 != std.u32.MAX { out[last].1 += 1 }
+        } else { out.push((move token, 1)) }
+    }
+    (move out, n)
+}
+
+pub fn full_text_query_terms(s: str, prefix: bool) -> (Vec<str>, Option<str>) {
+    let tokens: Vec<str> = []
+    let end = words(s, mut tokens, false).1
+    let last: Option<str> = .None
+    if prefix && end { let word: Option<str> = try tokens.pop(); last = move word }
+    tokens.sort()
+    tokens.dedup()
+    (move tokens, move last)
+}
+
+pub fn full_text_matches(have: Vec<str>, whole: Vec<str>, prefix: Option<str>) -> bool {
+    for t in whole { if (try have.binary_search(t)).is_err() { return false } }
+    if prefix is .Some(p) {
+        let lo: u64 = 0
+        let hi = have.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if have[mid] < p { lo = mid + 1 } else { hi = mid }
+        }
+        return lo < have.len() && have[lo].starts_with(p)
+    }
+    true
+}

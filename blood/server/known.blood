@@ -1,0 +1,102 @@
+namespace syncbase.server
+
+/// One id: where it ends in all that `Known` ever took, and its hash.
+@derive(Copy)
+priv struct KnownId { end: u64, tag: u32 }
+
+/// Client event ids that were committed, for retries; the oldest go first. A workspace that opens
+/// takes up to a million of them, so they share one text and a table of numbers, not a string and
+/// a node each.
+struct Known {
+    /// Clients choose the ids. With a hash they do not know they cannot make all fall together.
+    priv key: std.crypto.SipKey
+    /// The ids, one after the other. The first `gone` bytes are of ids that went.
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv gone: u64 = 0
+    /// How many bytes came before `text`.
+    priv dropped: u64 = 0
+    /// Oldest first. The first one's number is `first`, and the numbers wrap.
+    priv order: std.VecDeque<KnownId> = std.VecDeque.new<KnownId>()
+    priv first: u32 = 0
+    /// Open addressing: the hash in the upper half and the number in the lower, or 0. Its length
+    /// is a power of two, or 0.
+    priv slots: Vec<u64> = []
+    priv most: u64 = MOST_IDS
+}
+fn Known.new(key: std.crypto.SipKey) -> Known { Known { key } }
+
+priv fn Known.tag_of(s: Known, id: [u8]) -> u32 { s.key.hash13(id).to_u32() | 0x8000_0000 }
+/// The id at a place in `order`.
+priv fn Known.id_at(s: Known, i: u64) -> [u8] {
+    let from = if i == 0 { s.gone } else if s.order.get(i-1) is .Some(x) { x.end-s.dropped } else { 0 }
+    let to = if s.order.get(i) is .Some(x) { x.end-s.dropped } else { from }
+    s.text.view_range(from,to)
+}
+/// The slot of an id, or the empty one where it belongs. There must be one.
+priv fn Known.seek(s: Known, id: [u8], tag: u32) -> u64 {
+    let mask = s.slots.len()-1
+    let at = tag.to_u64() & mask
+    while s.slots[at] != 0 {
+        let w = s.slots[at]
+        if (w >> 32).to_u32() == tag && std.bytes.eq(s.id_at((w & 0xffff_ffff).to_u32().wrapping_sub(s.first).to_u64()),id) { break }
+        at = (at+1) & mask
+    }
+    at
+}
+fn Known.contains(s: Known, id: str) -> bool {
+    if s.order.is_empty() { return false }
+    s.slots[s.seek(id,s.tag_of(id))] != 0
+}
+
+/// Room for so many more ids.
+fn Known.reserve(mut s: Known, more: u64) {
+    let want = std.num.min(s.order.len()+more,s.most)+1
+    if want+want/2 <= s.slots.len() { return }
+    let n = std.num.max(s.slots.len(),16)
+    while n < want+want/2 { n *= 2 }
+    let old = std.mem.replace(mut s.slots,Vec.filled<u64>(n,0))
+    for w in old {
+        if w == 0 { continue }
+        let at = (w >> 32) & (n-1)
+        while s.slots[at] != 0 { at = (at+1) & (n-1) }
+        s.slots[at] = w
+    }
+}
+fn Known.add(mut s: Known, e: syncbase.core.CommittedEvent) { if e.client_event_id is .Some(id) { s.add_id(id) } }
+fn Known.add_id(mut s: Known, id: [u8]) {
+    s.reserve(1)
+    let tag = s.tag_of(id)
+    let at = s.seek(id,tag)
+    if s.slots[at] != 0 { return }
+    s.slots[at] = (tag.to_u64() << 32) | s.first.wrapping_add(s.order.len().to_u32()).to_u64()
+    s.text.push_bytes(id)
+    s.order.push_back(KnownId { end: s.dropped+s.text.len(), tag })
+    if s.order.len() > s.most { s.drop_first() }
+}
+priv fn Known.drop_first(mut s: Known) {
+    let .Some(old) = s.order.pop_front() else { return }
+    let mask = s.slots.len()-1
+    let word = (old.tag.to_u64() << 32) | s.first.to_u64()
+    let hole = old.tag.to_u64() & mask
+    while s.slots[hole] != word { hole = (hole+1) & mask }
+    // Those that follow move up unless that puts them before their place.
+    let at = hole
+    loop {
+        at = (at+1) & mask
+        let w = s.slots[at]
+        if w == 0 { break }
+        let home = (w >> 32) & mask
+        if ((at+mask+1-home) & mask) >= ((at+mask+1-hole) & mask) { s.slots[hole] = w; hole = at }
+    }
+    s.slots[hole] = 0
+    s.first = s.first.wrapping_add(1)
+    s.gone = old.end-s.dropped
+    // Each byte moves at most once for one that goes.
+    if s.gone >= 65536 && s.gone*2 >= s.text.len() {
+        let left = s.text.len()-s.gone
+        s.text.copy_within(0,s.gone,left)
+        s.text.truncate(left)
+        s.dropped += s.gone
+        s.gone = 0
+    }
+}

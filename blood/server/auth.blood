@@ -1,0 +1,87 @@
+namespace syncbase.server
+
+pub enum Auth { Dev, Jwt(str) }
+pub struct User { user_id: str, workspace_id: str, sync_groups: Vec<str> }
+
+/// Whether a sync group may have this name: lists of them are joined with commas.
+fn valid_group(name: str) -> bool { name != "" && !name.contains(",") }
+
+fn signed(input: str, secret: str) -> str {
+    let tag = std.crypto.hmac_sha256(secret,input)
+    "$input.${std.enc.base64_str(tag,.UrlNoPad)}"
+}
+
+pub fn sign_token(claims: syncbase.core.Json, secret: str) -> str {
+    let header = std.enc.base64_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}",.UrlNoPad)
+    let payload = std.enc.base64_str(claims.encode(),.UrlNoPad)
+    signed("$header.$payload",secret)
+}
+
+priv fn token_part(part: str) -> syncbase.core.Json fails { std.Malformed, syncbase.core.Error } {
+    syncbase.core.Json.parse(std.enc.base64_decode_vec(part,.UrlNoPad)?)?
+}
+
+// Verify the exact encoded bytes, never a reserialization of the parsed claims.
+priv fn checked(token: str, secret: str, now: f64) -> User fails { std.Malformed, syncbase.core.Error } {
+    let parts = std.text.split(token,".")
+    if parts.len() != 3 || token_part(parts[0])?.string_field("alg")? != "HS256" { fail syncbase.core.Error.Corrupt }
+    let sig = std.enc.base64_decode_vec(parts[2],.UrlNoPad)?
+    let bytes: [u8] = token
+    if !std.crypto.hmac_sha256_verify(secret,bytes[..parts[0].len()+1+parts[1].len()],sig) { fail syncbase.core.Error.Corrupt }
+    let claims = token_part(parts[1])?
+    let user_id = claims.string_field("sub")?
+    let workspace_id = claims.string_field("workspaceId")?
+    if user_id == "" || workspace_id == "" { fail syncbase.core.Error.Corrupt }
+    let sync_groups = claims.member("syncGroups")?.strings()?
+    if !sync_groups.all({ g => valid_group(g) }) { fail syncbase.core.Error.Corrupt }
+    let roles = claims.get("roles")
+    if !(roles is .Missing) { let _ = roles.strings()? }
+    let exp = claims.get("exp")
+    if !(exp is .Missing) {
+        let seconds = match exp.value() {
+            .I64(n) => n.to_f64(), .F64(n) => n, _ => fail syncbase.core.Error.Corrupt
+        }
+        if seconds < now { fail syncbase.core.Error.Corrupt }
+    }
+    User { user_id, workspace_id, sync_groups }
+}
+
+pub fn verify_token(token: str, secret: str, now: f64) -> Option<User> {
+    try { .Some(checked(token,secret,now)?) } catch {
+        std.Malformed { .. } => .None
+        syncbase.core.Error.Corrupt | syncbase.core.Error.InvalidTag | syncbase.core.Error.Eof | syncbase.core.Error.Checksum => .None
+    }
+}
+
+fn first(items: Vec<(str,str)>, key: str) -> Option<str> {
+    for item in items { if item.0 == key { return .Some(item.1.clone()) } }
+    .None
+}
+
+/// The groups of a user, or those of them that a client asked for (none: public rows only).
+fn narrow(groups: Vec<str>, asked: Option<Vec<str>>) -> Vec<str> {
+    if asked is .Some(list) { [g.clone() for g in list if groups.contains(g)] } else { groups.clone() }
+}
+
+pub fn Auth.authenticate(auth: Auth, headers: Vec<(str,str)>, query: Vec<(str,str)>, now: f64) -> Option<User> {
+    if auth is .Jwt(secret) {
+        if first(headers,"authorization") is .Some(h) && h.starts_with("Bearer ") {
+            let token = std.text.trim(h[7..])
+            if token != "" { return verify_token(token,secret,now) }
+        }
+        let .Some(token) = first(query,"token") else { return .None }
+        return verify_token(token,secret,now)
+    }
+    let user_id = first(query,"user")
+    if user_id is .None { user_id = first(headers,"x-user") }
+    let .Some(id) = user_id else { return .None }
+    let workspace_id = first(query,"workspace") ?? (first(headers,"x-workspace") ?? "default")
+    let sync_groups: Vec<str> = []
+    let groups = first(query,"groups")
+    if groups is .None { groups = first(headers,"x-groups") }
+    if groups is .Some(g) {
+        if g != "" { for part in std.text.split(g,",") { sync_groups.push(std.text.trim(part)) } }
+    } else { sync_groups.push("user:$id") }
+    if !sync_groups.all({ g => valid_group(g) }) { return .None }
+    .Some(User { user_id: id.clone(), workspace_id, sync_groups })
+}

@@ -1,0 +1,41 @@
+namespace syncbase.core
+
+// Stale commands may be skipped during a rebase, but a failed read must
+// abort it. Keep the two failures separate even during command expansion.
+@derive(Copy, Eq)
+pub enum OverlayError { Read, Invalid }
+/// The rows that a pending write gives over those of `resolve`. A row that now belongs to another
+/// partition (two rows with one id) keeps the write out: their fields never mix. `fresh`: the write was
+/// not accepted before, and so may still be refused.
+priv fn stage_one(p: PendingMutation, fresh: bool, seq: u64, schema: SchemaDescriptor, commands: CommandRegistry, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost, CrdtHost } fails { OverlayError } {
+    let read_failed = false
+    let op = p.op
+    let staged = std.BTreeMap.new<RowKey,RowState>()
+    if p.partition.is_some() {
+        let .Ok(own) = resolve(op.key) else { fail .Read }
+        if own is .Some(row) && row.visible() && row.is_foreign(p.partition) { return staged }
+    }
+    let expanded = commands.expand_with(op,seq,{ key =>
+        let result = resolve(key)
+        if result.is_err() { read_failed = true }
+        result
+    }) catch { _ => { if read_failed { fail .Read }; fail .Invalid } }
+    for prim in expanded {
+        if write_error(schema,prim).is_some() || (fresh && crdt_error(schema,prim).is_some()) { fail .Invalid }
+        let row = staged.remove(prim.key)
+        if row.is_none() {
+            let .Ok(found) = resolve(prim.key) else { fail .Read }
+            let base = move found ?? RowState {}
+            if base.is_foreign(p.partition) {
+                if base.visible() { continue }
+                base = RowState {}
+            }
+            if p.partition is .Some(name) { base.partitioned = true; base.partition = name.clone() }
+            row = .Some(move base)
+        }
+        let value = row ?? RowState {}
+        write_primitive_op(mut value,seq,prim) catch { _ => fail .Invalid }
+        staged.insert(prim.key.clone(),move value)
+    }
+    staged
+}

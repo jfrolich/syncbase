@@ -1,0 +1,191 @@
+namespace syncbase.server_probe
+
+priv fn elapsed(start: u64, n: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    if n > 1 { std.sys.Stdio.eprintln("${std.sys.Clock.now()-start}") }
+}
+
+priv fn texts(list: Vec<str>) -> syncbase.core.Json { .Array([syncbase.core.Json.String(s.clone()) for s in list]) }
+priv fn count(n: u64) -> syncbase.core.Json { .Number(.I64(n.to_i64())) }
+priv fn field_type(t: syncbase.core.FieldType) -> str {
+    match t { .String => "string", .Number => "number", .Boolean => "boolean", .Bytes => "bytes", .Json => "json", .Crdt => "crdt" }
+}
+priv fn strategy(s: syncbase.core.LoadStrategy) -> str {
+    match s { .Instant => "instant", .Placeholder => "placeholder", .Partial => "partial", .Explicit => "explicit", .Local => "local" }
+}
+priv fn schema_json(x: syncbase.server.LoadedSchema) -> str {
+    let models: Vec<(str,syncbase.core.Json)> = []
+    x.descriptor.models.for_each { name,m =>
+        let fields: Vec<syncbase.core.Json> = []
+        for f in m.fields {
+            let crdt: syncbase.core.Json = if f.crdt_codec is .Some(c) { .String(c.clone()) } else { .Null }
+            fields.push(.Object([("name",.String(f.name.clone())),("fieldType",.String(field_type(f.field_type))),("indexed",.Bool(f.indexed)),
+                ("lazy",.Bool(f.lazy)),("crdtCodec",crdt),("fullText",.Bool(f.full_text))]))
+        }
+        let indexes: Vec<syncbase.core.Json> = []
+        for i in m.indexes { indexes.push(.Object([("name",.String(i.name.clone())),("fields",texts(i.fields))])) }
+        models.push((name.clone(),.Object([("name",.String(m.name.clone())),("loadStrategy",.String(strategy(m.load_strategy))),("fields",.Array(fields)),
+            ("indexes",.Array(indexes)),("allowedSyncGroupPrefixes",texts(m.allowed_sync_group_prefixes))])))
+    }
+    let descriptor: syncbase.core.Json = .Object([("models",.Object(models))])
+    let out: syncbase.core.Json = .Object([("descriptor",descriptor),("schemaVersion",count(x.schema_version.to_u64())),("minClientVersion",count(x.min_client_version.to_u64()))])
+    out.encode()
+}
+priv fn check(q: syncbase.core.Json) -> str fails { syncbase.core.Error } {
+    let now = match q.get("now").value() { .I64(n) => n.to_f64(), .F64(n) => n, _ => 0.0 }
+    let .Some(u) = syncbase.server.verify_token(q.string_field("token")?,q.string_field("secret")?,now) else { return "null" }
+    let out: syncbase.core.Json = .Object([("userId",.String(u.user_id)),("workspaceId",.String(u.workspace_id)),("syncGroups",texts(u.sync_groups))])
+    out.encode()
+}
+
+priv fn audience_json(a: syncbase.server.Audience) -> syncbase.core.Json {
+    .Object([("groups",texts(a.groups)),("hashes",.Array([count(h.to_u64()) for h in a.hashes]))])
+}
+priv fn audience_of(j: syncbase.core.Json) -> syncbase.server.Audience fails { syncbase.core.Error } {
+    let hashes: Vec<u32> = []
+    for h in j.get("hashes").array()? { hashes.push(h.word()?) }
+    syncbase.server.Audience { groups: j.get("groups").strings()?, hashes }
+}
+priv fn op_of(j: syncbase.core.Json) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
+    syncbase.core.CommittedEvent.parse(.Object([("seq",.Number(.I64(1))),("op",j.clone())]))?.op
+}
+priv fn op_json(op: syncbase.core.MutationOp) -> syncbase.core.Json fails { syncbase.core.Error } {
+    syncbase.core.Json.parse(syncbase.core.CommittedEvent.new(1,.None,op.clone()).to_json())?.get("op")
+}
+/// Whom an event is for, as `{ after, routes: [{ model, id, before, after, full }] }`.
+priv fn groups_json(g: syncbase.server.EventGroups) -> syncbase.core.Json fails { syncbase.core.Error } {
+    let routes: Vec<syncbase.core.Json> = []
+    for r in g.routes {
+        let before: syncbase.core.Json = if r.before is .Some(b) { audience_json(b) } else { .Null }
+        let full: syncbase.core.Json = if r.full is .Some(op) { op_json(op)? } else { .Null }
+        routes.push(.Object([("model",.String(r.key.model.clone())),("id",.String(r.key.id.clone())),("before",before),("after",audience_json(r.after)),("full",full)]))
+    }
+    .Object([("after",texts(g.after)),("routes",.Array(routes))])
+}
+priv fn groups_of(j: syncbase.core.Json) -> syncbase.server.EventGroups fails { syncbase.core.Error } {
+    let g = syncbase.server.EventGroups { after: j.get("after").strings()? }
+    for r in j.get("routes").array()? {
+        let before: Option<syncbase.server.Audience> = if r.get("before") is .Object(_) { .Some(audience_of(r.get("before"))?) } else { .None }
+        let full: Option<syncbase.core.MutationOp> = if r.get("full") is .Object(_) { .Some(op_of(r.get("full"))?) } else { .None }
+        let key = syncbase.core.RowKey { model: r.string_field("model")?, id: r.string_field("id")? }
+        g.routes.push(syncbase.server.Route { key, before, after: audience_of(r.get("after"))?, full })
+    }
+    g
+}
+
+// One JSON request per line over one open log, as the Rust twin answers them.
+priv fn step(mut log: syncbase.server.ServerWal, line: [u8]) -> str needs { std.sys.Fs } fails { syncbase.core.Error, syncbase.core.ObjectError } {
+    let q = syncbase.core.Json.parse(line)?
+    let op = q.string_field("op")?
+    if op == "stage" {
+        log.stage_groups(q.get("seq").unsigned()?,groups_of(q.get("groups"))?)
+    } else if op == "append" {
+        let events: Vec<syncbase.core.CommittedEvent> = []
+        for e in q.get("events").array()? { events.push(syncbase.core.CommittedEvent.parse(e)?) }
+        log.append(events)?
+    } else if op == "sync" { log.sync()? }
+    else {
+        let items: Vec<str> = []
+        for h in log.read_history(q.get("seq").unsigned()?)? {
+            let groups = if h.groups is .Some(g) { ",\"groups\":${groups_json(g)?.encode()}" } else { "" }
+            items.push("{\"event\":${h.event.to_json()}$groups}")
+        }
+        return "[${std.text.join(items,",")}]"
+    }
+    "null"
+}
+priv fn session(mut log: syncbase.server.ServerWal) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let from: u64 = 0
+    loop {
+        while from < data.len() && data.view_of()[from] != 10 { from += 1 }
+        if from == data.len() {
+            if std.sys.Stdio.read_in(mut data)? == 0 { return }
+            continue
+        }
+        let answer: Option<str> = try step(mut log,data.view_of()[..from])
+        data.consume(from+1)
+        from = 0
+        std.sys.Stdio.write_out(if answer is .Some(v) { "{\"ok\":$v}\n" } else { "{\"error\":\"\"}\n" })?
+    }
+}
+
+priv fn run(op: str, root: str, text: str, n: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, syncbase.core.Error, syncbase.core.ObjectError } {
+    if op == "sign" { return syncbase.core.copy_bytes(syncbase.server.sign_token(syncbase.core.Json.parse(text)?,"key")) }
+    if op == "verify" {
+        if syncbase.server.verify_token(text,"key",42.0) is .Some(_) { return [49] }
+        return [48]
+    }
+    if op == "check" { return syncbase.core.copy_bytes(check(syncbase.core.Json.parse(text)?)?) }
+    if op == "schema" { return syncbase.core.copy_bytes(schema_json(syncbase.server.load_schema(text)?)) }
+    if op == "json" || op == "bin" || op == "wire" {
+        let data = if op == "wire" { std.sys.Fs.read(root)? } else { syncbase.core.copy_bytes(text) }
+        let out: Vec<u8> = []
+        let start = std.sys.Clock.now()
+        for _ in 0..n { out = syncbase.server.emit(syncbase.server.parse_body(data,op == "wire")?,op != "json") }
+        elapsed(start,n)
+        return out
+    }
+    if op == "put" || op == "get" {
+        provide { syncbase.native_store.FsObjectStore(syncbase.native_store.open(root)?) } {
+            if op == "put" { syncbase.core.ObjectStore.put(text,text)? }
+            return syncbase.core.ObjectStore.get(text)?
+        }
+    }
+    let log = syncbase.server.ServerWal.open(root,op == "sync" || text == "sync")?
+    defer log.close()
+    if op == "log" { session(mut log)?; return [] }
+    provide { syncbase.native_store.FsWalStore(root.clone()) } {
+        if op == "read" || op == "lines" {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(91)
+            if op == "read" {
+                for h in log.read_history(0)? {
+                    if out.len() > 1 { out.push_byte(44) }
+                    out.push_bytes(h.event.to_json())
+                }
+            } else {
+                for r in syncbase.core.WalStore.read_from(0)? {
+                    if out.len() > 1 { out.push_byte(44) }
+                    out.push_bytes(r.event)
+                }
+            }
+            out.push_byte(93)
+            return out.into_vec()
+        }
+        let event = syncbase.native_store.event(text)?
+        let start = std.sys.Clock.now()
+        let events: Vec<syncbase.core.CommittedEvent> = [event]
+        for _ in 0..n {
+            let seq = events[0].seq
+            if op == "jsonl" {
+                syncbase.core.WalStore.append([syncbase.core.WalRecord { seq, event: syncbase.core.copy_bytes(events[0].to_json()) }])?
+            } else {
+                log.stage_groups(seq,syncbase.server.EventGroups { after: ["g"] })
+                log.append(events)?
+                log.sync()?
+            }
+            events[0].seq += 1
+        }
+        elapsed(start,n)
+    }
+    []
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args = std.os.args()
+        if args.len() >= 1 && args[0] == "serve" {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+                let rt = syncbase.server.Runtime.new(args[1],syncbase.server.Options { auth: .Dev })
+                let ok = provide { syncbase.server.Dup } { syncbase.server.serve(rt,"127.0.0.1",19451) }
+                rt.close()
+                return if ok { 0 } else { 1 }
+            }
+        }
+        if args.len() != 4 { return 2 }
+        let result: Option<Vec<u8>> = try run(args[0],args[1],args[2],std.num.parse_u64(args[3]) ?? 1)
+        let .Some(out) = result else { return 1 }
+        if (try std.sys.Stdio.write_out(out)) is .Err(_) { return 2 }
+        0
+    }
+}

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{Error, Result};
 use crate::layer::MemLayer;
 use crate::mutation::{
-    apply_primitive_op, write_error, CommandRegistry, LocalWrite, MutationOp, PendingMutation, Route,
+    apply_primitive_op, check_crdt_op, write_error, CommandRegistry, LocalWrite, MutationOp, PendingMutation, Route,
 };
 use crate::schema::SchemaDescriptor;
 use crate::value::{RowBytes, RowKey, RowState};
@@ -148,13 +148,13 @@ impl OptimisticOverlay {
         let eff_seq = confirmed_head_seq.saturating_add(local_seq);
         let at = self.pending.partition_point(|p| p.local_seq <= local_seq);
         let touched = if at == self.pending.len() {
-            let staged = stage_one(&self.layer, &pending, eff_seq, schema, commands, &base_lookup)??;
+            let staged = stage_one(&self.layer, &pending, eff_seq, schema, commands, true, &base_lookup)??;
             pending.rows = unnamed_rows(&pending.op, &staged);
             self.pending.push(pending.clone());
             commit_staged(&mut self.layer, staged, schema)
         } else {
             let (below, _) = replay(&self.pending[..at], confirmed_head_seq, schema, commands, &base_lookup)?;
-            let staged = stage_one(&below, &pending, eff_seq, schema, commands, &base_lookup)??;
+            let staged = stage_one(&below, &pending, eff_seq, schema, commands, true, &base_lookup)??;
             pending.rows = unnamed_rows(&pending.op, &staged);
             let mut all = self.pending.clone();
             all.insert(at, pending.clone());
@@ -262,7 +262,7 @@ where
     let mut touched = BTreeSet::new();
     for p in pending {
         let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
-        if let Ok(staged) = stage_one(&layer, p, eff_seq, schema, commands, base_lookup)? {
+        if let Ok(staged) = stage_one(&layer, p, eff_seq, schema, commands, false, base_lookup)? {
             touched.extend(commit_staged(&mut layer, staged, schema));
         }
     }
@@ -274,12 +274,14 @@ where
 /// carries read failures; the inner one carries command/validation failures.
 /// A row that now belongs to another partition (two rows with one ID) keeps
 /// the write out: their fields never mix.
+/// `new`: the write was not accepted before, and so may still be refused.
 fn stage_one<F>(
     layer: &MemLayer,
     pending: &PendingMutation,
     eff_seq: u64,
     schema: &SchemaDescriptor,
     commands: &CommandRegistry,
+    new: bool,
     base_lookup: &F,
 ) -> Result<Result<Staged>>
 where
@@ -322,6 +324,12 @@ where
     for prim in &expanded {
         if let Some(reason) = write_error(schema, prim) {
             return Ok(Err(Error::Validation(reason)));
+        }
+        if new {
+            // Only builds that merge Yjs updates look at them.
+            if let Err(e) = check_crdt_op(schema, prim, cfg!(feature = "yrs")) {
+                return Ok(Err(e));
+            }
         }
         let key = prim.row_key();
         if !staged.contains_key(&key) {

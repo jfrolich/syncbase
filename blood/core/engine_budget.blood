@@ -1,0 +1,61 @@
+namespace syncbase.core
+
+pub service StepClock { fn expired(id: u64) -> bool; }
+pub layer StepClock.Unlimited: StepClock { fn expired(id: u64) -> bool { false } }
+
+@derive(Copy)
+pub struct StepBudget {
+    priv left: u64, priv clock: Option<u64> = .None, priv since_check: u64 = 0, priv used: bool = false
+}
+pub fn StepBudget.units(n: u64) -> StepBudget { StepBudget { left: std.num.max(n,1) } }
+pub fn StepBudget.unlimited() -> StepBudget { StepBudget.units(std.u64.MAX) }
+pub fn StepBudget.timed(id: u64) -> StepBudget { StepBudget { left: std.u64.MAX, clock: .Some(id) } }
+pub fn StepBudget.exhausted(b: StepBudget) -> bool needs { StepClock } {
+    if b.left == 0 { return true }
+    if b.clock is .Some(id) { return StepClock.expired(id) }
+    false
+}
+pub fn StepBudget.spend(mut b: StepBudget, n: u64) -> bool needs { StepClock } {
+    b.used = true
+    b.left = b.left.saturating_sub(n)
+    if b.left == 0 { return false }
+    if b.clock is .Some(id) {
+        b.since_check += std.num.min(n, std.u32.MAX.to_u64())
+        if b.since_check >= 8 { b.since_check = 0; return !StepClock.expired(id) }
+    }
+    true
+}
+// The first phase boundary must always pass, even on an expired clock.
+pub fn StepBudget.check(mut b: StepBudget) -> bool needs { StepClock } {
+    if !b.used { b.used = true; return true }
+    b.left = b.left.saturating_sub(1)
+    b.since_check = 0
+    !b.exhausted()
+}
+pub fn StepBudget.alone(mut b: StepBudget) -> bool needs { StepClock } {
+    if b.clock.is_none() { return b.check() }
+    if b.used { return false }
+    b.used = true
+    b.left = b.left.saturating_sub(1)
+    b.since_check = 0
+    true
+}
+
+@derive(Eq)
+pub enum JobRequest { Flush, Checkpoint, Compact(u64), IndexMerge(bool), Evict(Vec<RowKey>,Option<Vec<str>>) }
+@derive(Copy, Eq)
+pub enum JobKind { Flush, Checkpoint, Compact, IndexMerge, Evict }
+pub fn JobKind.name(k: JobKind) -> str {
+    match k { .Flush => "flush", .Checkpoint => "checkpoint", .Compact => "compact", .IndexMerge => "indexMerge", .Evict => "evict" }
+}
+pub struct JobDone { kind: JobKind, affected: Vec<AffectedRow> = [], segment: Option<SegmentMeta> = .None }
+pub enum JobStep { Idle, Running(JobKind), Done(JobDone) }
+
+priv fn select_due_job(running: bool, frozen: bool, followup: Option<JobRequest>, runs: Vec<IndexRun>, logged: u64, rows: u64) -> Option<JobRequest> {
+    if running { return .None }
+    if frozen { return .Some(.Flush) }
+    if followup.is_some() { return followup.clone() }
+    if pick_run_job(runs, INDEX_FAN_IN, false).is_some() { return .Some(.IndexMerge(false)) }
+    if logged > 2 * rows + 1024 { return .Some(.Checkpoint) }
+    .None
+}

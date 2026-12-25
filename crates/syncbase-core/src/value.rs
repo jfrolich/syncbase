@@ -167,6 +167,20 @@ impl CrdtFieldState {
         self.updates.retain(|(s, _)| *s > covered);
     }
 
+    /// The state of a field written at `seq` that held a scalar of
+    /// `scalar_seq` (at most `seq`) before: the scalar replaced the earlier
+    /// updates, so this state covers them. The scalar's own sequence is left
+    /// open when `seq` is the same event.
+    pub(crate) fn cover_scalar(&mut self, scalar_seq: u64, seq: u64) {
+        let covered = scalar_seq.min(seq.saturating_sub(1));
+        if self.checkpoint_covered_seq >= covered {
+            return;
+        }
+        self.checkpoint.clear();
+        self.checkpoint_covered_seq = covered;
+        self.updates.retain(|(s, _)| *s > covered);
+    }
+
     pub fn encode(&self, w: &mut BinWriter) {
         w.write_u64(self.checkpoint_covered_seq);
         w.write_bytes(&self.checkpoint);
@@ -325,7 +339,10 @@ impl RowState {
 
     /// Join-semilattice merge (commutative, associative, idempotent): per-field
     /// LWW for scalars with a deterministic tie-break, commutative merge for
-    /// CRDT fields, max for sequence watermarks and tombstones.
+    /// CRDT fields, max for sequence watermarks and tombstones. Between a scalar
+    /// and a CRDT version of one field (its type changed) the newer write wins,
+    /// and a CRDT that wins drops the updates the scalar had replaced
+    /// ([`CrdtFieldState::cover_scalar`]), so the order of versions never matters.
     pub fn merge_from(&mut self, other: &RowState) {
         self.updated_seq = self.updated_seq.max(other.updated_seq);
         // The engine never merges rows of two partitions. Data stored before that rule can hold
@@ -353,6 +370,21 @@ impl RowState {
                     (FieldValue::Crdt(a), FieldValue::Crdt(b)) => {
                         a.merge_from(b);
                         existing.seq = existing.seq.max(other_entry.seq);
+                    }
+                    (FieldValue::Crdt(a), FieldValue::Scalar(_))
+                        if existing.seq >= other_entry.seq =>
+                    {
+                        a.cover_scalar(other_entry.seq, existing.seq);
+                    }
+                    (FieldValue::Scalar(_), FieldValue::Crdt(b))
+                        if other_entry.seq >= existing.seq =>
+                    {
+                        let mut state = b.clone();
+                        state.cover_scalar(existing.seq, other_entry.seq);
+                        *existing = FieldEntry {
+                            seq: other_entry.seq,
+                            value: FieldValue::Crdt(state),
+                        };
                     }
                     _ => {
                         let replace = other_entry.seq > existing.seq

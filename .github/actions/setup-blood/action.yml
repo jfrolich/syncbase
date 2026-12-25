@@ -1,0 +1,14 @@
+name: Set up Blood
+description: The pinned Blood compiler, wasm-ld on Linux, and the packages that blood/ uses
+runs:
+  using: composite
+  steps:
+    # Blood calls Clang, which the runners have, and wasm-ld, which they do not.
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq lld
+    - shell: bash
+      run: ./scripts/install-blood.sh && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+    - shell: bash
+      working-directory: blood
+      run: $HOME/.blood/bin/blood pkg fetch

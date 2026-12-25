@@ -1,0 +1,180 @@
+/// Rows that a host collected and no index file holds yet, ready for queries. A host that
+/// keeps them between queries has only those indexed that changed.
+namespace syncbase.core
+
+/// A row, deleted ones too, and what is known of its flushed version: the document, and how
+/// many tokens each of its full-text fields has, if any, ascending by field.
+pub struct TailRow { key: RowKey, row: RowState, flushed_doc_id: Option<u64> = .None, flushed_lens: Vec<(str, u32)> = [] }
+
+priv struct SharedLayer { layer: MemLayer, uses: u32 }
+
+/// The layers of host tails. A query goes on with the rows it began with while the host
+/// changes a tail, so a layer in use by several is copied before it is changed.
+pub struct HostLayers { priv slots: Vec<SharedLayer> = [], priv free: Vec<u64> = [] }
+
+pub fn HostLayers.new() -> HostLayers { HostLayers {} }
+
+fn HostLayers.add(mut h: HostLayers, move layer: MemLayer) -> u64 {
+    let x = SharedLayer { layer, uses: 1 }
+    let at = h.free.try_pop() ?? h.slots.len()
+    if at == h.slots.len() { h.slots.push(x) } else { h.slots[at] = x }
+    at
+}
+
+fn HostLayers.get(h: HostLayers, at: u64) -> view MemLayer { h.slots[at].layer }
+fn HostLayers.share(mut h: HostLayers, at: u64) { h.slots[at].uses += 1 }
+
+fn HostLayers.release(mut h: HostLayers, at: u64) {
+    h.slots[at].uses -= 1
+    if h.slots[at].uses > 0 { return }
+    h.slots[at].layer = MemLayer.new()
+    h.free.push(at)
+}
+
+/// How many layers are in use.
+pub fn HostLayers.len(h: HostLayers) -> u64 { h.slots.len() - h.free.len() }
+
+priv struct Superseded { doc: u64, lens: Vec<(str, u32)> }
+
+/// The unflushed rows of one model in one store.
+pub struct HostTail {
+    model: str
+    /// In `HostLayers`.
+    priv layer: u64
+    priv masked: DocSet64 = DocSet64 {}
+    priv stats: SortedMap<str, FieldStats> = SortedMap.new<str, FieldStats>()
+    /// By row id.
+    priv flushed: SortedMap<str, Superseded> = SortedMap.new<str, Superseded>()
+    /// How many rows name each document.
+    priv uses: SortedMap<u64, u32> = SortedMap.new<u64, u32>()
+}
+
+pub fn HostTail.new(model: str, mut h: HostLayers) -> HostTail { HostTail { model: model.clone(), layer: h.add(MemLayer.new()) } }
+
+/// Give the layer back; the tail may not be used again.
+pub fn HostTail.close(t: HostTail, mut h: HostLayers) { h.release(t.layer) }
+
+/// Hold exactly `rows`; those of other models are left out.
+pub fn HostTail.update(mut t: HostTail, mut h: HostLayers, schema: SchemaDescriptor, rows: Vec<TailRow>) fails { Error } {
+    let names = SortedMap.new<str, bool>()
+    let twice = false
+    for r in rows { if r.key.model == t.model && names.insert(r.key.id.clone(), true).is_some() { twice = true } }
+    let stale = twice
+    let gone: Vec<RowKey> = []
+    let l = h.get(t.layer)
+    let p = l.first()
+    while !l.at_end(p) {
+        let key = l.key_at(p)
+        if !names.contains(key.id) { gone.push(key) }
+        p = l.next(p)
+    }
+    if stale || !gone.is_empty() {
+        // Rows leave together, in a flush.
+        h.release(t.layer)
+        t.layer = h.add(MemLayer.new())
+    }
+    t.masked = DocSet64 {}
+    t.stats.clear()
+    t.flushed.clear()
+    t.uses.clear()
+    t.apply(mut h, schema, rows, [])?
+}
+
+/// Take out the rows `removed`, then add each of `rows` or put it in the place of the one
+/// with its key.
+pub fn HostTail.apply(mut t: HostTail, mut h: HostLayers, schema: SchemaDescriptor, rows: Vec<TailRow>, removed: Vec<RowKey>) fails { Error } {
+    for key in removed {
+        if key.model != t.model { continue }
+        t.unmask(key.id)
+        if h.get(t.layer).contains_key(key) {
+            t.own_layer(mut h)
+            let _ = h.slots[t.layer].layer.remove(key, schema)?
+        }
+    }
+    for r in rows {
+        if r.key.model != t.model { continue }
+        t.unmask(r.key.id)
+        if r.flushed_doc_id is .Some(doc) { t.mask(r.key.id, doc, r.flushed_lens) }
+        if h.get(t.layer).get(r.key) is .Some(old) && old.bytes == encode_row(r.row) { continue }
+        t.own_layer(mut h)
+        h.slots[t.layer].layer.upsert(r.key, r.row, schema)?
+    }
+}
+
+/// Make sure that no query reads the layer.
+priv fn HostTail.own_layer(mut t: HostTail, mut h: HostLayers) {
+    if h.slots[t.layer].uses == 1 { return }
+    let copy = h.slots[t.layer].layer.clone()
+    h.release(t.layer)
+    t.layer = h.add(copy)
+}
+
+/// The flushed document `doc` with fields of these lengths is superseded.
+priv fn HostTail.mask(mut t: HostTail, id: str, doc: u64, lens: Vec<(str, u32)>) {
+    let _ = t.masked.insert(doc)
+    let n: u32 = if t.uses.get_view(doc) is .Some(x) { x.to_owned() } else { 0 }
+    let _ = t.uses.insert(doc, n + 1)
+    for f in lens { t.stats.add(f.0, FieldStats { docs: 1, tokens: f.1.to_u64() }) }
+    t.flushed.insert_new(id.clone(), Superseded { doc, lens: lens.clone() })
+}
+
+priv fn HostTail.unmask(mut t: HostTail, id: str) {
+    let .Some(old) = t.flushed.remove(id) else { return }
+    let n: u32 = if t.uses.get_view(old.doc) is .Some(x) { x.to_owned() } else { 1 }
+    if n > 1 { let _ = t.uses.insert(old.doc, n - 1) } else {
+        let _ = t.uses.remove(old.doc)
+        let _ = t.masked.remove(old.doc)
+    }
+    for f in old.lens {
+        t.stats.take(f.0, FieldStats { docs: 1, tokens: f.1.to_u64() })
+        if t.stats.stats_of(f.0).docs == 0 { let _ = t.stats.remove(f.0) }
+    }
+}
+
+/// The rows of a tail as they are now, for one query. Every snapshot is released once.
+struct TailSnapshot { layer: u64, masked: DocSet64, stats: SortedMap<str, FieldStats> }
+
+fn HostTail.snapshot(t: HostTail, mut h: HostLayers) -> TailSnapshot {
+    h.share(t.layer)
+    TailSnapshot { layer: t.layer, masked: t.masked.clone(), stats: t.stats.clone() }
+}
+
+fn TailSnapshot.tail(s: TailSnapshot, h: HostLayers) -> Tail {
+    let layers: Vec<view MemLayer> = []
+    layers.push(move h.get(s.layer))
+    Tail { layers, masked: s.masked.clone(), stats: s.stats.clone() }
+}
+
+priv fn TailRow.of(j: Json) -> TailRow fails { Error } {
+    let key = j.member("key")?
+    let out = TailRow { key: RowKey { model: key.string_field("model")?, id: key.string_field("id")? }, row: RowState.of(j.member("row")?)? }
+    let doc = j.member("flushedDocId")?
+    if !doc.is_absent() { out.flushed_doc_id = .Some(doc.unsigned()?) }
+    let lens = j.member("flushedLens")?
+    if lens is .Missing { return out }
+    let .Object(list) = lens else { fail .Corrupt }
+    let by_field = SortedMap.new<str, u32>()
+    for e in list { let _ = by_field.insert(e.0.clone(), e.1.word()?) }
+    while by_field.pop_last() is .Some(e) { out.flushed_lens.push(e) }
+    out.flushed_lens.reverse()
+    out
+}
+
+/// Read a JSON list of tail rows.
+pub fn tail_rows_from_json(data: [u8]) -> Vec<TailRow> fails { Error } { [TailRow.of(x)? for x in Json.parse(data)?.array()?] }
+
+impl ToJson for TailRow {
+    fn write_json(x: TailRow, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "key", x.key)
+        put_field(mut w, "row", x.row)
+        put_field(mut w, "flushedDocId", x.flushed_doc_id)
+        if !x.flushed_lens.is_empty() {
+            w.key("flushedLens")
+            w.begin_object()
+            for f in x.flushed_lens { put_field(mut w, f.0, f.1) }
+            w.end_object()
+        }
+        w.end_object()
+    }
+}

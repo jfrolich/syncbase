@@ -1,0 +1,232 @@
+namespace syncbase.server
+
+pub const BINARY_MIME: str = "application/x-syncbase-bin"
+pub struct Options {
+    auth: Auth
+    schema_version: u32 = 1
+    min_client_version: u32 = 1
+    schema: syncbase.core.SchemaDescriptor = syncbase.core.SchemaDescriptor.new()
+    cache_bytes: u64 = 268435456
+    flush_rows: u64 = 8192
+    compact_l0: u64 = 4
+    job_step_us: u64 = 500
+    max_group_mutations: u64 = 20000
+    wal_fsync: bool = true
+    delta_retain: u64 = 50000
+    /// Sets of caches per workspace: that many reads run at once.
+    readers: u64 = 4
+    /// For the hashes of client event ids and row ids, which clients choose: random in a server.
+    id_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16])
+    /// Groups of threads that write and run jobs, each for a share of the workspaces.
+    lanes: u64 = 4
+    /// Threads that answer requests.
+    workers: u64 = 8
+    /// Threads that read requests, each for the connections it took, and answer the shortest.
+    reactors: u64 = 1
+}
+/// The answer to a call: `body` is the whole message, or `error` why there is none.
+struct Answer { status: u16 = 200, body: Vec<u8> = [], error: str = "", plain: bool = false }
+fn Answer.of(move o: Out) -> Answer { match o { Out { bytes, .. } => Answer { body: bytes.into_vec() } } }
+fn Answer.refuse(status: u16, error: str) -> Answer { Answer { status, error: error.clone() } }
+priv fn decode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == 37 && i+2 < data.len() && std.enc.hex_nibble(data[i+1]) is .Some(a) && std.enc.hex_nibble(data[i+2]) is .Some(b) {
+            out.push_byte(a*16+b); i += 3
+        } else { out.push_byte(if data[i] == 43 { 32 } else { data[i] }); i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+pub fn query_pairs(data: [u8]) -> Vec<(str,str)> {
+    let pairs: Vec<(str,str)> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let end = pos
+        while end < data.len() && data[end] != 38 { end += 1 }
+        if end > pos {
+            let mid = pos
+            while mid < end && data[mid] != 61 { mid += 1 }
+            let value = if mid == end { "" } else { decode(data[mid+1..end]) }
+            pairs.push((decode(data[pos..mid]),value))
+        }
+        pos = end+1
+    }
+    pairs
+}
+
+priv fn response(status: u16, move bytes: Vec<u8>, mime: str) -> http.Outcome {
+    .Reply(http.Response.bytes(status,move bytes).with_content_type(mime).with_header("access-control-allow-origin","*"))
+}
+fn plain(status: u16, text: str) -> http.Outcome { response(status,syncbase.core.copy_bytes(text),"text/plain") }
+fn send_body(status: u16, move body: Vec<u8>, binary: bool) -> http.Outcome { response(status,move body,if binary { BINARY_MIME } else { "application/json" }) }
+fn reply(status: u16, v: syncbase.core.WireValue, binary: bool) -> http.Outcome { send_body(status,emit(v,binary),binary) }
+fn send_answer(move a: Answer, binary: bool) -> http.Outcome {
+    if a.status == 200 { return send_body(200,a.body,binary) }
+    if a.plain { return plain(a.status,a.error) }
+    reply(a.status,.Object([("error",.String(a.error))]),binary)
+}
+fn upgrade_required(opts: Options, v: f64, ws: bool) -> Option<syncbase.core.WireValue> {
+    if !v.is_finite() || v >= opts.min_client_version.to_f64() { return .None }
+    let reason = "Client schema v${syncbase.core.float_text(v,false)} is below minimum supported v${opts.min_client_version}"
+    .Some(syncbase.core.WireValue.Object([
+        (if ws { "type" } else { "error" },.String("upgrade_required")),
+        ("serverSchemaVersion",syncbase.core.WireValue.number(opts.schema_version.to_f64())),
+        ("minClientSchemaVersion",syncbase.core.WireValue.number(opts.min_client_version.to_f64())),
+        ("reason",.String(reason))]))
+}
+
+/// The answer to a request, or the commit that will answer it and whether in binary.
+enum Routed { Done(http.Outcome), Commit(User,Vec<Mutation>,bool) }
+
+priv fn who(opts: Options, req: http.Request) -> Option<User> needs { std.sys.Clock } {
+    let headers: Vec<(str,str)> = []
+    for name in ["authorization","x-user","x-groups","x-workspace"] {
+        if req.header(name) is .Some(s) { headers.push((name.clone(),s.clone())) }
+    }
+    opts.auth.authenticate(headers,query_pairs(req.query()),std.num.max(0i64,std.sys.Clock.wall().ns/1000000000).to_f64())
+}
+priv fn outdated(opts: Options, req: http.Request, query: Vec<(str,str)>) -> Option<syncbase.core.WireValue> {
+    let version = req.header("x-syncbase-schema-version") ?? (first(query,"schemaVersion") ?? "")
+    let .Ok(v) = try std.num.parse_f64(version) else { return .None }
+    upgrade_required(opts,v,false)
+}
+priv fn wants_binary(req: http.Request) -> bool { (req.header("accept") ?? "").contains(BINARY_MIME) }
+
+/// Who asks, with the groups that a GET request names in its query, or why it is refused.
+enum Caller { User(User), Refused(http.Outcome) }
+priv fn caller(opts: Options, req: http.Request, query: Vec<(str,str)>) -> Caller needs { std.sys.Clock } {
+    let .Some(user) = who(opts,req) else { return .Refused(plain(401,"Unauthorized")) }
+    if first(query,"syncGroups") is .Some(list) {
+        let asked = std.text.split(list,",")
+        if list != "" && asked.any({ g => g == "" }) { return .Refused(send_answer(Answer.refuse(400,"invalid sync group name"),wants_binary(req))) }
+        if req.method() is .Get { user.sync_groups = narrow(user.sync_groups,.Some(asked)) }
+    }
+    if outdated(opts,req,query) is .Some(reason) { return .Refused(reply(426,reason,wants_binary(req))) }
+    .User(user)
+}
+
+/// Answer a request on a thread that may wait.
+fn route(rt: Runtime, req: http.Request) -> Routed needs { std.sys.Fs, std.sys.Clock } {
+    let get = req.method() is .Get
+    let post = req.method() is .Post
+    let path = std.text.from_utf8_lossy(req.path())
+    let binary = wants_binary(req)
+    // These ask for no token.
+    if rt.opts.auth is .Dev && ((post && (path == "/_admin/flush" || path == "/_admin/settle")) || (get && path == "/_admin/describe")) {
+        let result = rt.command(path[8..].clone(),req.header("x-workspace"))
+        return .Done(reply(200,.Object([("result",.String(result))]),binary))
+    }
+    if !path.starts_with("/sync/") { return .Done(plain(404,"Not Found")) }
+    let query = query_pairs(req.query())
+    let user = match caller(rt.opts,req,query) { .User(u) => move u, .Refused(out) => return .Done(move out) }
+    let is_bin = (req.header("content-type") ?? "").contains(BINARY_MIME)
+    let body: syncbase.core.WireValue = .Object([])
+    if req.body_bytes().len() > 0 {
+        let .Ok(parsed) = try parse_body(req.body_bytes(),is_bin) else { return .Done(reply(400,.Object([("error",.String("invalid request body"))]),binary)) }
+        body = move parsed
+    }
+    let groups = match (try sync_groups(body.get("syncGroups"))) { .Ok(asked) => narrow(user.sync_groups,asked), .Err(e) => return .Done(send_answer(Answer.refuse(400,e.reason),binary)) }
+    let read = path == "/sync/delta" || path == "/sync/bootstrap" || path == "/sync/partial"
+    let write = path == "/sync/query" || path == "/sync/aggregate" || path == "/sync/explain" || path == "/sync/mutate" || path == "/sync/partial-batch"
+    if !(post && (read || write)) && !(get && read) { return .Done(plain(404,"Not Found")) }
+    // What a user may write does not depend on what a client reads.
+    if path != "/sync/mutate" { user.sync_groups = groups }
+    match dispatch(rt,user,path[6..].clone(),query,move body,.None,binary) {
+        .Commit(mutations) => .Commit(user,mutations,binary)
+        .Answer(a) => .Done(send_answer(move a,binary))
+    }
+}
+
+/// The answer to a point read, or to a client that catches up and missed nothing, if nothing makes
+/// it wait, neither a lock nor the disk: `None` leaves the request, or what is wrong with it, to
+/// the request threads.
+fn read_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
+    if req.body_bytes().len() > 0 && std.bytes.cmp(req.body_bytes(),"{}") != .Equal { return .None }
+    let path = std.text.from_utf8_lossy(req.path())
+    if path == "/sync/partial" {
+        let query = query_pairs(req.query())
+        let (model,id) = (first(query,"model")?,first(query,"value")?)
+        let index = first(query,"index")?
+        if (index != "id" && index != "_id") || first(query,"limit").is_some() || first(query,"cursor").is_some() || rt.opts.schema.get_model(model) is .None { return .None }
+        return answer_here(rt,req,query,{ s,user,binary => s.point_here(model,id,user.sync_groups,rt.opts.schema_version,binary) })
+    }
+    if path == "/sync/delta" {
+        let query = query_pairs(req.query())
+        if first(query,"subscriptions").is_some() || first(query,"through").is_some() { return .None }
+        let after = (try std.num.parse_f64(first(query,"lastSeq")?)).ok()?
+        if !after.is_finite() || after < 0.0 { return .None }
+        return answer_here(rt,req,query,{ s,_,binary => s.nothing_after(count_of(after),binary) })
+    }
+    .None
+}
+/// The same for a query, if it is likely to be short: it takes less time than to have a thread do it.
+fn query_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
+    let body: Option<syncbase.core.WireValue> = try parse_body(req.body_bytes(),(req.header("content-type") ?? "").contains(BINARY_MIME))
+    answer_here(rt,req,query_pairs(req.query()),{ s,user,binary =>
+        match query_of(rt.opts,user,"query",body?) {
+            .Ok(pair) => s.read_now("query",pair.1,pair.0.sync_groups,rt.opts.schema_version,binary)
+            .Err(_) => .None
+        }
+    })
+}
+priv fn answer_here(rt: Runtime, req: http.Request, query: Vec<(str,str)>, f: |Space,User,bool| -> Option<Out>) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
+    let user = match caller(rt.opts,req,query) { .User(u) => move u, .Refused(_) => return .None }
+    let space = rt.spaces.find(user.workspace_id)?
+    let binary = wants_binary(req)
+    let o = space.with { s => f(s,user,binary) }
+    let_go(move space)
+    .Some(send_answer(Answer.of(o?),binary))
+}
+
+/// Bodies longer than this are read only for callers who may send them.
+priv const FREE_BODY: u64 = 65536
+/// Handshakes whose connection has yet to arrive.
+priv const MOST_PENDING: u64 = 4096
+
+layer Routes(rt: Runtime, front: u64): http.Exchange needs { std.sys.Clock, std.sys.Net } {
+    let pending: std.sync.Mutex<std.BTreeMap<u64,Session>> = std.sync.Mutex.new(std.BTreeMap.new<u64,Session>())
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,"/sync/ws",1,http.RoutePolicy { route_kind: .Upgrade })?
+        b.add(.Get,"/health",5)?
+        b.add_with_plan(.Get,"/*path",2,.Worker { max_bytes: .Some(67108864) })?
+        b.add_with_plan(.Post,"/*path",3,.Worker { max_bytes: .Some(67108864) })?
+        b.add(.Options,"/*path",4)?
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !(req.method() is .Post) { return .Proceed }
+        let n: Option<u64> = try std.num.parse_u64(req.header("content-length") ?? "")
+        if (n ?? std.u64.MAX) <= FREE_BODY || who(rt.opts,req).is_some() { return .Proceed }
+        .Reply(http.Response.bytes(401,syncbase.core.copy_bytes("Unauthorized")).with_content_type("text/plain").with_header("access-control-allow-origin","*"))
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if req.method() is .Options {
+            return .Reply(http.Response.no_content().with_header("access-control-allow-origin","*")
+                .with_header("access-control-allow-methods","GET, POST, OPTIONS")
+                .with_header("access-control-allow-headers","content-type, authorization, accept, x-user, x-syncbase-schema-version"))
+        }
+        let path = std.text.from_utf8_lossy(req.path())
+        if !(req.method() is .Get) || (path != "/health" && path != "/sync/ws") { return plain(404,"Not Found") }
+        if path == "/health" { return response(200,syncbase.core.copy_bytes("{\"ok\":true}"),"application/json") }
+        let query = query_pairs(req.query())
+        let user = match caller(rt.opts,req,query) { .User(u) => move u, .Refused(out) => return move out }
+        let id = meta.conn_id.raw()
+        let upgrade = handshake(req,id)
+        if upgrade is .Upgrade { head, .. } && head.status == 101 {
+            let client_id = first(query,"clientId") ?? "conn-${std.sys.Clock.wall().ns/1000000}"
+            let last = count_of(std.num.parse_f64(first(query,"lastSeq") ?? "") ?? 0.0)
+            pending.with { mut map =>
+                if map.len() >= MOST_PENDING { let _ = map.pop_first() }
+                map.insert(id,Session { user: user.clone(), client_id: client_id.clone(), last })
+            }
+        }
+        upgrade
+    }
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let .Some(s) = pending.with { mut map => map.remove(flight.raw()) } else { return .Some(move detached) }
+        // The thread of the WebSockets has it from here.
+        rt.calls.fronts[front].gone()
+        rt.post.add(Socket.new(move detached,move s))
+        .None
+    }
+}

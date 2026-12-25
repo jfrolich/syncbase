@@ -1,0 +1,111 @@
+namespace syncbase.trial
+
+layer TrialClock(calls: u64): syncbase.core.StepClock {
+    fn expired(id: u64) -> bool {
+        let n = std.hot.box_take<u64>(calls)+1
+        std.hot.box_put(calls,n)
+        n >= id
+    }
+}
+priv fn write_pending(items: Vec<syncbase.core.PendingMutation>, mut w: std.bytes.Bytes) {
+    w.push_u32_le(items.len().to_u32())
+    for p in items {
+        w.push_u64_le(p.local_seq)
+        syncbase.core.write_blob(mut w,p.client_event_id)
+        syncbase.core.write_blob(mut w,p.op.to_json())
+        syncbase.core.write_blob(mut w,p.partition ?? "-")
+        w.push_u32_le(p.rows.len().to_u32())
+        for key in p.rows { key.encode(mut w) }
+    }
+}
+priv fn overlay_step(mut ov: syncbase.core.OptimisticOverlay, schema: syncbase.core.SchemaDescriptor,
+    commands: syncbase.core.CommandRegistry, mut r: syncbase.core.Input, mut w: std.bytes.Bytes,
+    code: u8, head: u64, move id: str, resolve: |syncbase.core.RowKey| -> Result<Option<syncbase.core.RowState>,syncbase.core.Error>) -> Vec<syncbase.core.RowKey> needs { syncbase.core.CommandHost } fails { syncbase.core.Error } {
+    match code {
+        0 => {
+            let pair = provide { syncbase.core.CrdtHost.None } { ov.push_local(move id,local_write(mut r)?,head,schema,commands,resolve)? }
+            return move pair.1
+        }
+        1 => {
+            let settled = std.BTreeSet.new<str>()
+            let _ = settled.insert(move id)
+            return ov.rebase(settled,head,schema,commands,resolve)?
+        }
+        2 => ov.materialized.clear()
+        3 => write_pending(ov.drop_pending_where { p => p.client_event_id == id },mut w)
+        4 => ov.materialized.reindex(schema)?
+        _ => {
+            let key = syncbase.core.RowKey { model: "m", id }
+            if ov.replay_key(key,head,schema,commands,resolve)? is .Some(row) { w.push_byte(1); row.encode(mut w) }
+            else { w.push_byte(0) }
+        }
+    }
+    []
+}
+priv fn overlays(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.CommandHost } fails { syncbase.core.Error } {
+    let ov = syncbase.core.OptimisticOverlay.new()
+    let schema = engine_schema()
+    let commands = syncbase.core.CommandRegistry.new()
+    commands.register("append",7)
+    let base = r.row()?
+    for _ in 0..r.byte()?.to_u64() {
+        attempt_overlay(mut ov,schema,commands,base,mut r,mut w)?
+        write_pending(ov.pending,mut w)
+        write_overlay_rows(ov.materialized,mut w)
+    }
+}
+priv fn attempt_overlay(mut ov: syncbase.core.OptimisticOverlay, schema: syncbase.core.SchemaDescriptor,
+    commands: syncbase.core.CommandRegistry, base: syncbase.core.RowState, mut r: syncbase.core.Input,
+    mut w: std.bytes.Bytes) needs { syncbase.core.CommandHost } fails { syncbase.core.Error } {
+    let code = r.byte()?
+    let head = r.long()?
+    let id = r.text()?
+    let refused = r.flag()?
+    let result = try overlay_step(mut ov,schema,commands,mut r,mut w,code,head,move id,{ _ =>
+        if refused { .Err(.Corrupt) } else { .Ok(.Some(base.clone())) }
+    })
+    if move result is .Ok(keys) {
+        w.push_byte(1)
+        w.push_u32_le(keys.len().to_u32())
+        for key in keys { key.encode(mut w) }
+    } else { w.push_byte(0) }
+}
+priv fn write_overlay_rows(mem: syncbase.core.MemLayer, mut w: std.bytes.Bytes) {
+    w.push_u32_le(mem.len().to_u32())
+    let at = mem.first()
+    while !mem.at_end(at) {
+        mem.key_at(at).encode(mut w)
+        w.push_bytes(mem.row_at(at).bytes)
+        at = mem.next(at)
+    }
+}
+priv fn engine_call(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    if op == 1 {
+        let frame = syncbase.core.decode_update(data)?
+        w.push_bytes(syncbase.core.encode_update(frame.0,frame.1)?)
+        return
+    }
+    let r = syncbase.core.Input.new(data)
+    if op == 2 { provide { Commands } { overlays(mut r,mut w)? }; return }
+    if op == 3 { provide { Commands } { staged_batches(mut r,mut w)? }; return }
+    let n = r.byte()?.to_u64()
+    let b = if r.flag()? { syncbase.core.StepBudget.timed(n) } else { syncbase.core.StepBudget.units(n) }
+    let calls = std.hot.box_new<u64>(0)
+    defer std.hot.box_drop<u64>(calls)
+    provide { TrialClock(calls) } {
+        for _ in 0..r.byte()?.to_u64() {
+            let more = match r.byte()? { 0 => b.check(), 1 => b.alone(), 2 => b.exhausted(), x => b.spend((x-3).to_u64()) }
+            w.push_byte(if more { 1 } else { 0 })
+        }
+    }
+    let total = std.hot.box_take<u64>(calls)
+    std.hot.box_put(calls,total)
+    w.push_byte(total.to_u8())
+}
+@export("sb_engine")
+pub fn sb_engine(op: u32, data: [u8], mut out: [u8]) -> i64 {
+    let w = std.bytes.Bytes.new()
+    if (try engine_call(op,data,mut w)).is_err() { return -1 }
+    if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out,w) }
+    w.len().to_i64()
+}

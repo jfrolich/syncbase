@@ -1,0 +1,68 @@
+namespace syncbase.core
+
+priv struct CompactJob {
+    remove_ids: Vec<str>, watermark: u64, options: SegmentOptions
+    stream: SegmentMerge, cache: BlockCache = BlockCache.new(0)
+    writer: Option<SegmentWriter>
+    outputs: Vec<(SegmentMeta,SegmentFooter)> = []
+    written: Vec<str> = []
+    sealed: bool = false
+}
+
+// Never prune a tombstone when an older schema's segment stays behind.
+priv fn start_compact(mut e: SyncbaseEngine, watermark: u64) -> Option<CompactJob>
+    needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let newest: u32 = 1
+    for s in e.manifest.segments { newest = std.num.max(newest,s.schema_version) }
+    let ids: Vec<str> = []
+    for s in e.manifest.segments { if std.num.max(s.schema_version,1) == newest { ids.push(s.id.clone()) } }
+    if ids.len() < 2 { return .None }
+    let prune = if ids.len() == e.manifest.segments.len() { watermark } else { 0 }
+    let cache = BlockCache.new(0)
+    let segments: Vec<StoredSegment> = []
+    for id in ids { segments.push(StoredSegment.open_kept(id,e.transformer,e.caches.footers,mut cache)?) }
+    let id = engine_object_id("seg-l1",mut e.next_segment_num,e.manifest.generation+1)?
+    let options = SegmentOptions { level: 1, schema_version: newest, transformer: e.transformer }
+    .Some(CompactJob { remove_ids: move ids, watermark: prune, options, stream: SegmentMerge.new(move segments),
+        cache, writer: .Some(SegmentWriter.new(id,options)) })
+}
+
+priv fn seal_compact_output(mut j: CompactJob, move writer: SegmentWriter)
+    needs { BlockHost, ObjectStore } fails { StoreError, ObjectError } {
+    let out = writer.finish()?
+    j.written.push(out.meta.id.clone())
+    ObjectStore.put(out.meta.id,out.bytes)?
+    j.outputs.push((move out.meta,move out.footer))
+}
+
+priv fn compact_walk(mut e: SyncbaseEngine, mut j: CompactJob, mut budget: StepBudget) -> bool
+    needs { BlockHost, ObjectStore, CrdtHost, StepClock } fails { Error, StoreError, ObjectError } {
+    if j.sealed { return true }
+    let .Some(writer) = j.writer.take() else { fail Error.Corrupt }
+    while j.stream.next(mut j.cache)? is .Some(item) {
+        let packed = compact_packed(item.key,move item.row,e.schema,e.crdts)?
+        let prune = !packed.visible && packed.deleted_at() is .Some(at) && at <= j.watermark
+        if !prune { writer.push(item.key,packed,item.doc)? }
+        if writer.row_count() >= 8192 {
+            seal_compact_output(mut j,move writer)?
+            let id = engine_object_id("seg-l1",mut e.next_segment_num,e.manifest.generation+1)?
+            j.writer = .Some(SegmentWriter.new(id,j.options))
+            return false
+        }
+        if !budget.spend(1) { j.writer = .Some(move writer); return false }
+    }
+    if !budget.check() { j.writer = .Some(move writer); return false }
+    if writer.row_count() > 0 || j.outputs.is_empty() { seal_compact_output(mut j,move writer)? }
+    j.sealed = true
+    budget.check()
+}
+
+priv fn compact_manifest(mut e: SyncbaseEngine, mut j: CompactJob) needs { WalStore } fails { ObjectError } {
+    let next = e.manifest.clone()
+    let outputs = [item.0.clone() for item in j.outputs]
+    let generation = next.generation
+    next.apply_compaction(generation,j.remove_ids,move outputs,.Some(j.watermark))?
+    save_files(next,mut j.written)?
+    e.manifest = move next
+    e.followup = .Some(.IndexMerge(true))
+}

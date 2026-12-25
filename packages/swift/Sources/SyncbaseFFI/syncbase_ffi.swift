@@ -1683,8 +1683,9 @@ public func FfiConverterTypeSyncbaseNativeEngine_lower(_ value: SyncbaseNativeEn
 /**
  * A `yrs::Doc` holding named text and XML fragment fields. Text indexes count
  * UTF-16 code units, matching Yjs in JS and native string indexes in
- * Swift/Kotlin. Every edit returns the v1 binary update to send to other
- * replicas (or append as a `CrdtUpdate` on a `yrs` CRDT field).
+ * Swift/Kotlin; an index inside a character means the end of it. Every edit
+ * returns the v1 binary update to send to other replicas (or append as a
+ * `CrdtUpdate` on a `yrs` CRDT field).
  */
 public protocol YrsDocumentProtocol : AnyObject {
     
@@ -1809,8 +1810,9 @@ public protocol YrsDocumentProtocol : AnyObject {
 /**
  * A `yrs::Doc` holding named text and XML fragment fields. Text indexes count
  * UTF-16 code units, matching Yjs in JS and native string indexes in
- * Swift/Kotlin. Every edit returns the v1 binary update to send to other
- * replicas (or append as a `CrdtUpdate` on a `yrs` CRDT field).
+ * Swift/Kotlin; an index inside a character means the end of it. Every edit
+ * returns the v1 binary update to send to other replicas (or append as a
+ * `CrdtUpdate` on a `yrs` CRDT field).
  */
 open class YrsDocument:
     YrsDocumentProtocol {

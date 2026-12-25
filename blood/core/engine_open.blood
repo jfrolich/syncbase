@@ -1,0 +1,135 @@
+namespace syncbase.core
+
+pub fn SyncbaseEngine.open(move schema: SchemaDescriptor, transformer: Transformer = Transformer {}) -> SyncbaseEngine
+    needs { ObjectStore, BlockHost, WalStore, CommandHost } fails { Error, ObjectError, StoreError } {
+    let m = WalStore.load_manifest()?
+    let num = std.num.max(m.generation,m.segments.len())
+    if num == std.u64.MAX { fail Error.Corrupt }
+    let deleted = load_delete_sets(m.index.runs,m.index.next_doc_id.keys_cloned(),transformer)?
+    sweep_orphans(m)
+    let caches = ReadCaches.new()
+    for s in m.segments { caches.load_segment(s.id,m,transformer)? }
+    let events = WalStore.read_events(m.replay_from())?
+    let logged = events.len()
+    let unreplayed: Option<Unreplayed> = if logged > 0 || !m.replay.is_empty() { .Some(Unreplayed { events: move events, records: m.replay.clone() }) } else { .None }
+    let e = SyncbaseEngine { schema, manifest: move m, transformer, next_segment_num: num+1, deleted, caches: move caches,
+        replay_logged: logged, unreplayed: move unreplayed }
+    // If it waits for a command, the caller registers that on the opened engine.
+    let _ = replay_ready(mut e)?
+    e
+}
+
+pub fn SyncbaseEngine.reset_confirmed_state(mut e: SyncbaseEngine) -> Vec<AffectedRow>
+    needs { ObjectStore, BlockHost, WalStore, CommandHost } fails { Error, ObjectError, StoreError } {
+    e.abandon_job()
+    e.followup = .None
+    let touched: Vec<RowKey> = []
+    for pair in move e.export_confirmed_rows(true)? { touched.push(move pair.0) }
+    let next = reset_manifest(e.manifest)?
+    let obsolete = engine_objects(e.manifest,true)
+    e.manifest = move next
+    e.memtable.clear()
+    e.frozen = .None
+    e.bases = FlushedBases {}
+    e.replay_logged = 0
+    e.unreplayed = .None
+    e.log_ahead = false
+    e.deleted.clear()
+    e.caches.clear()
+    delete_objects(obsolete)
+    after_rebase(mut e,move touched)?
+}
+
+pub fn SyncbaseEngine.import_segment(mut e: SyncbaseEngine, data: [u8], id: str, level: u8) -> SegmentMeta
+    needs { ObjectStore, BlockHost, WalStore, CommandHost, CrdtHost } fails { Error, ObjectError, StoreError } {
+    e.finish_jobs()?
+    if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
+    if engine_objects(e.manifest,true).contains(id) { fail Error.Corrupt }
+    release_id(mut e,id)
+    let num = e.next_segment_num
+    let next = e.manifest.clone()
+    next.generation += 1
+    let deleted = e.deleted.clone()
+    let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
+    let broken: Option<ObjectError> = .None
+    let staged = stage_incoming(data,id,level,e.schema,e.transformer,mut next,mut deleted,mut num,
+        { key => flushed_lookup(e.manifest,e.transformer,mut cache,key,mut broken) },{ key => e.memtable.contains_key(key) }) catch { err => { e.caches = move cache; store_failure(broken)?; fail err } }
+    e.caches = move cache
+    next.head_seq = std.num.max(next.head_seq,staged.meta.max_seq)
+    next.segments.push(staged.meta.clone())
+    WalStore.save_manifest(next)?
+    e.manifest = move next
+    e.next_segment_num = num
+    e.deleted = move deleted
+    e.caches.keep_segment(id,move staged.footer)
+    refresh_memtable(mut e,move staged.refresh)?
+    let touched: Vec<RowKey> = []
+    rebase_overlays(mut e,mut touched,std.BTreeSet.new<str>())?
+    run_due_jobs(mut e)?
+    move staged.meta
+}
+
+priv fn refresh_all_bases(mut e: SyncbaseEngine) needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
+    e.bases = FlushedBases {}
+    let refresh: Vec<(RowKey,RowState,Option<u64>)> = []
+    let broken: Option<ObjectError> = .None
+    let at = e.memtable.first()
+    while !e.memtable.at_end(at) {
+        let key = e.memtable.key_at(at)
+        let .Ok(found) = flushed_lookup(e.manifest,e.transformer,mut e.caches,key,mut broken) else { store_failure(broken)?; fail Error.Corrupt }
+        if move found.row is .Some(row) {
+            let doc: Option<u64> = if row.visible() { found.doc } else { .None }
+            refresh.push((move key,move row,doc))
+        } else { insert_base(mut e.bases,e.schema,move key,.None)? }
+        at = e.memtable.next(at)
+    }
+    refresh_memtable(mut e,move refresh)?
+}
+
+pub fn SyncbaseEngine.compact_all_with_migrations(mut e: SyncbaseEngine, move schema: SchemaDescriptor,
+    version: u32, move migrations: Vec<MigrationIR>, watermark: u64) -> Option<SegmentMeta>
+    needs { ObjectStore, BlockHost, WalStore, CommandHost, CrdtHost } fails { Error, ObjectError, StoreError } {
+    e.finish_jobs()?
+    if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
+    e.followup = .None
+    e.schema = move schema
+    e.memtable.reindex(e.schema)?
+    e.overlay.materialized.reindex(e.schema)?
+    for name in move e.named.keys_cloned() {
+        let .Some(ov) = e.named.remove(name) else { fail Error.Corrupt }
+        let result = try ov.materialized.reindex(e.schema)
+        let _ = e.named.insert(move name,move ov)
+        if result.is_err() { fail Error.Corrupt }
+    }
+    relens(mut e.bases,e.schema)?
+    let target = std.num.max(version,1)
+    let next = e.manifest.clone()
+    next.schema_version = target
+    let num = e.next_segment_num
+    if next.segments.len() < 2 && !next.segments.any({ s => s.schema_version < target }) {
+        next.generation += 1
+        let obsolete = reindex_keeping_ids(e.schema,e.transformer,e.caches.footers,mut next,mut num)?
+        WalStore.save_manifest(next)?
+        e.manifest = move next
+        e.next_segment_num = num
+        e.deleted.clear()
+        delete_objects(obsolete)
+        return .None
+    }
+    let opts = CompactOptions { schema_version: .Some(target), migrations, transformer: e.transformer, tombstone_watermark: watermark }
+    let out = rewrite_migrated(e.schema,e.crdts,opts,mut next,mut num)?
+    WalStore.save_manifest(next)?
+    e.manifest = move next
+    e.next_segment_num = num
+    e.deleted.clear()
+    e.caches.keep_segment(out.0.id,move out.0.footer)
+    for id in out.1 {
+        let _ = (try ObjectStore.delete(id)).is_ok()
+        let _ = e.caches.forget_segment(id)
+    }
+    delete_objects(out.2)
+    refresh_all_bases(mut e)?
+    let touched: Vec<RowKey> = []
+    rebase_overlays(mut e,mut touched,std.BTreeSet.new<str>())?
+    .Some(e.manifest.segments[0].clone())
+}

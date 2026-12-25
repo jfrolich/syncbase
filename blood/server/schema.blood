@@ -1,0 +1,62 @@
+namespace syncbase.server
+
+pub struct LoadedSchema { descriptor: syncbase.core.SchemaDescriptor, schema_version: u32 = 1, min_client_version: u32 = 1 }
+
+priv fn version(j: syncbase.core.Json) -> u32 {
+    let n = j.unsigned() ?? 1
+    std.num.max(1u64,n).to_u32()
+}
+priv fn codec(name: str) -> str {
+    let s = std.text.replace(std.text.lower(std.text.trim(name)),"-","_")
+    if s == "yrs" || s == "yjs" { return "yrs" }
+    if s == "pn_counter" || s == "lww_set" || s == "fractional_order" { return s }
+    name.clone()
+}
+priv fn kind(s: str) -> syncbase.core.FieldType fails { syncbase.core.Error } {
+    if s == "int" || s == "float" { return .Number }
+    if s == "bool" { return .Boolean }
+    if s == "bytes" { return .Bytes }
+    if s == "json" { return .Json }
+    if s == "string" || s == "enum" || s == "ref" { return .String }
+    fail .Corrupt
+}
+priv fn strategy(j: syncbase.core.Json) -> syncbase.core.LoadStrategy fails { syncbase.core.Error } {
+    if j is .Missing { return .Instant }
+    let s = j.text()?
+    if s == "instant" { return .Instant }
+    if s == "placeholder" { return .Placeholder }
+    if s == "partial" { return .Partial }
+    if s == "explicit" { return .Explicit }
+    if s == "local" { return .Local }
+    fail .Corrupt
+}
+priv fn list_or_empty(j: syncbase.core.Json) -> Vec<str> fails { syncbase.core.Error } {
+    if j is .Missing { return [] }
+    j.strings()?
+}
+pub fn load_schema(data: [u8]) -> LoadedSchema fails { syncbase.core.Error } {
+    let raw = syncbase.core.Json.parse(data)?
+    let locked = !(raw.get("lockfileVersion") is .Missing)
+    if !locked && raw.get("irVersion") is .Missing {
+        return LoadedSchema { descriptor: syncbase.core.SchemaDescriptor.from_json(data)? }
+    }
+    let ir = if locked { raw.member("ir")? } else { raw.clone() }
+    let descriptor = syncbase.core.SchemaDescriptor.new()
+    for model in ir.member("models")?.array()? {
+        let m = syncbase.core.ModelSchema { name: model.string_field("name") ?? "", load_strategy: strategy(model.get("loadStrategy"))?,
+            allowed_sync_group_prefixes: list_or_empty(model.get("allowedSyncGroupPrefixes"))? }
+        for f in (model.get("fields").array() ?? []) {
+            m.fields.push(syncbase.core.FieldSchema { name: f.string_field("name") ?? "", field_type: kind(f.string_field("kind")?)?,
+                indexed: f.get("indexed") is .Bool(true), lazy: f.get("lazy") is .Bool(true), full_text: f.get("fullText") is .Bool(true) })
+        }
+        for f in (model.get("crdtFields").array() ?? []) {
+            m.fields.push(syncbase.core.FieldSchema { name: f.string_field("name") ?? "", field_type: .Crdt,
+                lazy: !(f.get("lazy") is .Bool(false)), crdt_codec: .Some(codec(f.string_field("codec") ?? "")) })
+        }
+        for i in (model.get("indexes").array() ?? []) {
+            m.indexes.push(syncbase.core.IndexSchema { name: i.string_field("name") ?? "", fields: list_or_empty(i.get("fields"))? })
+        }
+        descriptor.add_model(move m)
+    }
+    LoadedSchema { descriptor, schema_version: version(raw.get("schemaVersion")), min_client_version: version(raw.get("minClientVersion")) }
+}

@@ -1,0 +1,183 @@
+namespace syncbase.core
+
+priv fn keyed_row(data: [u8]) -> Packed fails { Error } {
+    let r = Input { data }
+    let _ = r.key()?
+    r.packed()?
+}
+
+test "key and v5 partitioned scalar row match hand-derived bytes" {
+    let expected: Vec<u8> = [
+        1,0,0,0,109, 1,0,0,0,97,
+        2,1,0,0,0,0,0,0, 4, 1,0,0,0,112,
+        3,0,0,0,0,0,0,0, 4,0,0,0,0,0,0,0,
+        1,0,0,0, 1,0,0,0,103,
+        1,0,0,0, 1,0,0,0,120, 5,0,0,0,0,0,0,0, 0,1,1]
+    let r = Input { data: expected }
+    let key = r.key()?
+    let row = r.row()?
+    assert key.model == "m" && key.id == "a"
+    assert row.updated == 258 && row.partition == "p" && row.recreated == 3
+    assert row.groups_seq == 4 && row.groups[0] == "g"
+    assert row.fields[0].name == "x" && row.fields[0].seq == 5
+    let w = std.bytes.Bytes.new()
+    key.encode(mut w)
+    row.encode(mut w)
+    assert w.into_vec() == expected
+    for i in 0..expected.len() { assert (try keyed_row(expected.view_of()[..i])).is_err() }
+    expected[expected.len() - 1] = 2
+    assert (try keyed_row(expected)).is_err()
+}
+
+test "packed rows canonicalize groups and keep the last duplicate field" {
+    let row = RowState { groups: ["z", "a", "z"], fields: [
+        FieldEntry { name: "b", seq: 9, scalar: [0] },
+        FieldEntry { name: "a", seq: 8, scalar: [0] },
+        FieldEntry { name: "b", seq: 2, scalar: [1, 1] }] }
+    let w = std.bytes.Bytes.new()
+    row.encode(mut w)
+    let r = Input { data: w }
+    let packed = r.packed()?
+    let expected = RowState { groups: ["a", "z"], fields: [
+        FieldEntry { name: "a", seq: 8, scalar: [0] },
+        FieldEntry { name: "b", seq: 2, scalar: [1, 1] }] }
+    assert packed.bytes == Packed.encode(expected).bytes
+}
+
+test "equal sequence compares scalar wire bytes, not decoded integers" {
+    let a = RowState { partitioned: true, partition: "a", groups: ["z"],
+        fields: [FieldEntry { name: "x", seq: 9, scalar: [2,0,1,0,0,0,0,0,0] }] }
+    let b = RowState { partitioned: true, partition: "b", groups: ["a"],
+        fields: [FieldEntry { name: "x", seq: 9, scalar: [2,1,0,0,0,0,0,0,0] }] }
+    a.merge_from(b)?
+    assert a.fields[0].scalar[1] == 1
+    assert a.partition == "b" && a.groups[0] == "z"
+}
+
+test "delete wins ties; only a newer put revives; completeness joins" {
+    let row = RowState { incomplete: true, updated: 8 }
+    row.merge_from(RowState { incomplete: true, updated: 9 })?
+    assert !row.visible()
+    row.merge_from(RowState { recreated: 4 })?
+    assert row.visible()
+    row.merge_from(RowState { deleted: true, deleted_at: 4 })?
+    row.merge_from(RowState { updated: 10, incomplete: true })?
+    assert !row.visible()
+    row.merge_from(RowState { recreated: 5 })?
+    assert row.visible() && !row.deleted && row.updated == 10
+}
+
+test "CRDT checkpoint, duplicate deltas and equal-sequence ordering" {
+    let a = RowState { fields: [FieldEntry { name: "x", seq: 7, crdt: CrdtFieldState {
+        updates: [Update { seq: 2, bytes: [0] }, Update { seq: 7, bytes: [2] }] } }] }
+    let b = RowState { fields: [FieldEntry { name: "x", seq: 6, crdt: CrdtFieldState {
+        covered: 3, checkpoint: [99], updates: [Update { seq: 7, bytes: [1] }, Update { seq: 7, bytes: [2] }] } }] }
+    a.merge_from(b)?
+    let w = std.bytes.Bytes.new()
+    a.encode(mut w)
+    let expected: Vec<u8> = [1,0,0,0, 1,0,0,0,120, 7,0,0,0,0,0,0,0, 1,
+        3,0,0,0,0,0,0,0, 1,0,0,0,99, 2,0,0,0,
+        7,0,0,0,0,0,0,0, 1,0,0,0,1, 7,0,0,0,0,0,0,0, 1,0,0,0,2]
+    assert std.bytes.cmp(w.view_of()[29..], expected) == .Equal
+    let r = Input { data: w }
+    assert r.row()?.fields[0].crdt.updates.len() == 2
+}
+
+test "a field whose type changed merges alike in any order" {
+    let versions: Vec<RowState> = [
+        RowState { fields: [FieldEntry { name: "x", seq: 3, crdt: CrdtFieldState { updates: [Update { seq: 3, bytes: [3] }] } }] },
+        RowState { fields: [FieldEntry { name: "x", seq: 5, scalar: [0] }] },
+        RowState { fields: [FieldEntry { name: "x", seq: 6, crdt: CrdtFieldState { updates: [Update { seq: 6, bytes: [6] }] } }] }]
+    let orders: [[u64; 3]; 6] = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]
+    for order in orders {
+        let row = RowState {}
+        for i in order { row.merge_from(versions[i])? }
+        let f = row.fields[0]
+        assert f.scalar.is_empty() && f.crdt.covered == 5 && f.crdt.updates.len() == 1 && f.crdt.updates[0].seq == 6
+    }
+}
+
+test "packed rows join like decoded ones" {
+    let rows: Vec<RowState> = []
+    for bits in 0..64 {
+        for seq in 1..4 {
+            let row = RowState { updated: seq, recreated: bits & 3, groups_seq: seq / 2, groups: ["g"], incomplete: bits & 4 != 0 }
+            if bits & 8 != 0 { row.deleted = true; row.deleted_at = seq }
+            if bits & 16 != 0 { row.partitioned = true; row.partition = if seq == 2 { "q" } else { "pp" } }
+            if bits & 32 != 0 { row.groups = ["a", "g"] }
+            for name in ["a", "ab", "b", "c"] {
+                let n = name.len() + bits + seq
+                if n % 3 != 0 { row.fields.push(FieldEntry { name: name.clone(), seq: n % 4, scalar: [2, (bits % 5).to_u8(), 0, 0, 0, 0, 0, 0, 0] }) }
+            }
+            if bits == 21 { row.fields.insert(0, FieldEntry { name: "0", seq, crdt: CrdtFieldState { updates: [Update { seq, bytes: [2] }] } })? }
+            if bits == 42 { row.fields.push(FieldEntry { name: "d", seq: 2, scalar: [1, 1] }) }
+            if bits == 63 { row.fields.push(FieldEntry { name: "d", seq, crdt: CrdtFieldState { covered: seq, checkpoint: [1], updates: [] } }) }
+            rows.push(move row)
+        }
+    }
+    for a in rows {
+        let left = Packed.encode(a)
+        for b in rows {
+            let both = a.clone()
+            both.merge_from(b)?
+            let want = Packed.encode(both)
+            let got = left.view().joined(Packed.encode(b).view())?
+            assert got.bytes == want.bytes && got.visible == want.visible && got.crdts == want.crdts
+            let changed = left.view().changed_scalars(Packed.encode(b).view())?
+            assert changed.is_some() == (a.groups == b.groups)
+            if changed is .Some(names) { for name in ["0", "a", "ab", "b", "c", "d"] { assert names.contains(name) != a.same_scalar(b, name) } }
+        }
+    }
+}
+
+test "packed CRDT fields join like decoded ones" {
+    let states: Vec<CrdtFieldState> = []
+    for covered in 0..4 {
+        for bits in 0..32 {
+            let c = CrdtFieldState { covered, checkpoint: if bits & 1 != 0 { [covered.to_u8(), 1] } else { [] } }
+            if bits & 2 != 0 { c.updates.push(Update { seq: 2, bytes: [1] }) }
+            if bits & 4 != 0 { c.updates.push(Update { seq: 2, bytes: [1, 0] }) }
+            if bits & 8 != 0 { c.updates.push(Update { seq: 3, bytes: [] }) }
+            // Out of order, and with bit 2 also twice.
+            if bits & 16 != 0 { c.updates.push(Update { seq: 2, bytes: [1] }) }
+            states.push(move c)
+        }
+    }
+    for i in 0..states.len() {
+        let a = RowState { fields: [FieldEntry { name: "c", seq: i % 3, crdt: states[i].clone() }] }
+        for j in 0..states.len() {
+            let b = RowState { fields: [FieldEntry { name: "c", seq: j % 5, crdt: states[j].clone() }] }
+            let both = a.clone()
+            both.merge_from(b)?
+            let got = Packed.encode(a).view().joined(Packed.encode(b).view())?
+            assert got.bytes == encode_row(both) && got.crdts
+        }
+    }
+}
+
+test "a NaN counts as a changed scalar" {
+    let zero: f64 = 0.0
+    let numbers: Vec<(f64, bool)> = [(zero / zero, true), (1.5, false)]
+    for (x, differs) in numbers {
+        let value = std.bytes.Bytes.new()
+        value.push_byte(3)
+        value.push_u64_le(x.to_bits())
+        let row = Packed.encode(RowState { fields: [FieldEntry { name: "n", seq: 1, scalar: value.into_vec() }] })
+        let changed = row.view().changed_scalars(row.view())? ?? []
+        assert changed.len() == (if differs { 1 } else { 0 })
+    }
+}
+
+test "the parts of a packed row are those of the decoded one" {
+    let row = RowState { updated: 9, deleted: true, deleted_at: 7, partitioned: true, partition: "p", recreated: 3, groups_seq: 4, groups: ["a", "gé"], fields: [
+        FieldEntry { name: "c", seq: 8, scalar: [], crdt: CrdtFieldState { checkpoint: [1, 2], covered: 2, updates: [Update { seq: 5, bytes: [3] }] } },
+        FieldEntry { name: "x", seq: 5, scalar: [1, 1] }
+    ] }
+    let p = Packed.encode(row)
+    let x = p.view().parts()?
+    assert x.updated == 9 && x.deleted && x.deleted_at == 7 && x.recreated == 3 && x.groups_seq == 4
+    assert [utf8(p.bytes[g.0..g.1])? for g in x.groups] == row.groups
+    assert [utf8(p.bytes[f.name.0..f.name.1])? for f in x.fields] == ["c", "x"]
+    assert x.fields[0].crdt && x.fields[0].seq == 8 && !x.fields[1].crdt && x.fields[1].seq == 5
+    assert p.bytes[x.fields[1].value.0..x.fields[1].value.1] == [1, 1]
+}

@@ -1,0 +1,180 @@
+namespace syncbase.core
+
+/// A row key within a buffer that holds it encoded.
+@derive(Copy)
+pub struct KeyRef { model: [u8], id: [u8] }
+
+pub fn KeyRef.of(k: RowKey) -> KeyRef from { k } { KeyRef { model: k.model, id: k.id } }
+
+pub fn KeyRef.key(k: KeyRef) -> RowKey fails { Error } { RowKey { model: utf8(k.model)?, id: utf8(k.id)? } }
+
+pub fn KeyRef.compare(a: KeyRef, b: KeyRef) -> Ordering {
+    let order = text_order(a.model, b.model)
+    if order == .Equal { text_order(a.id, b.id) } else { order }
+}
+
+/// `std.bytes.cmp` without a call for the short texts that keys are made of.
+@inline(always)
+fn text_order(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i + 8 <= n {
+        let (x, y) = (std.bytes.load_u64_le(a, i), std.bytes.load_u64_le(b, i))
+        if x != y { return x.swap_bytes().cmp(y.swap_bytes()) }
+        i += 8
+    }
+    if n >= 8 {
+        // The last eight, of which the first are known to be equal.
+        let (x, y) = (std.bytes.load_u64_le(a, n - 8), std.bytes.load_u64_le(b, n - 8))
+        if x != y { return x.swap_bytes().cmp(y.swap_bytes()) }
+    } else if n >= 4 {
+        // The same with two times four.
+        let x = (std.bytes.load_u32_le(a, 0).swap_bytes().to_u64() << 32) | std.bytes.load_u32_le(a, n - 4).swap_bytes().to_u64()
+        let y = (std.bytes.load_u32_le(b, 0).swap_bytes().to_u64() << 32) | std.bytes.load_u32_le(b, n - 4).swap_bytes().to_u64()
+        if x != y { return x.cmp(y) }
+    } else {
+        while i < n {
+            if a[i] != b[i] { return a[i].cmp(b[i]) }
+            i += 1
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+/// What the footer of a segment says of one block.
+@derive(Copy)
+pub struct Entry {
+    first: KeyRef
+    last: KeyRef
+    offset: u64
+    size: u32
+    crc: u32
+    rows: u32
+    compressed: bool
+}
+
+/// The blocks of a segment, ascending by key, as its footer has them: a query opens every
+/// segment it reads, but looks at few of the blocks.
+@derive(Default)
+pub struct BlockTable {
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where each block starts in `raw`.
+    priv starts: Vec<u32> = []
+}
+
+const ENTRY_TAIL: u64 = 21
+
+@inline
+pub fn BlockTable.len(t: BlockTable) -> u64 { t.starts.len() }
+
+@inline
+pub fn BlockTable.is_empty(t: BlockTable) -> bool { t.starts.is_empty() }
+
+/// The key at `at`, which `Input.block_table` has checked, and where it ends.
+@inline(always)
+priv fn key_at(raw: [u8], at: u64) -> (KeyRef, u64) from { raw } {
+    let mid = at + 4 + std.bytes.load_u32_le(raw, at).to_u64()
+    let end = mid + 4 + std.bytes.load_u32_le(raw, mid).to_u64()
+    (KeyRef { model: raw[at + 4..mid], id: raw[mid + 4..end] }, end)
+}
+
+pub fn BlockTable.at(t: BlockTable, i: u64) -> Entry {
+    let raw = t.raw.view_of()
+    let (first, mid) = key_at(raw, t.starts[i].to_u64())
+    let (last, end) = key_at(raw, mid)
+    let tail = raw[end..end + ENTRY_TAIL]
+    Entry {
+        first, last,
+        offset: std.bytes.load_u64_le(tail, 0), size: std.bytes.load_u32_le(tail, 8), crc: std.bytes.load_u32_le(tail, 12),
+        rows: std.bytes.load_u32_le(tail, 16), compressed: tail[20] == 1
+    }
+}
+
+pub fn BlockTable.push(mut t: BlockTable, first: RowKey, last: RowKey, loc: FooterLoc, rows: u32, compressed: bool) {
+    t.starts.push(t.raw.len().to_u32())
+    first.encode(mut t.raw)
+    last.encode(mut t.raw)
+    t.raw.push_u64_le(loc.offset)
+    t.raw.push_u32_le(loc.len)
+    t.raw.push_u32_le(loc.crc32)
+    t.raw.push_u32_le(rows)
+    t.raw.push_byte(if compressed { 1 } else { 0 })
+}
+
+/// Whether `key` lies between the first and the last key of block `i`.
+fn BlockTable.spans(t: BlockTable, i: u64, key: KeyRef) -> bool {
+    if i >= t.len() { return false }
+    let raw = t.raw.view_of()
+    let (first, mid) = key_at(raw, t.starts[i].to_u64())
+    first.compare(key) != .Greater && key_at(raw, mid).0.compare(key) != .Less
+}
+
+/// The number of blocks whose last key is below `key`, or also at it.
+pub fn BlockTable.below(t: BlockTable, key: KeyRef, inclusive: bool) -> u64 {
+    let raw = t.raw.view_of()
+    let lo: u64 = 0
+    let hi = t.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let order = key_at(raw, key_at(raw, t.starts[mid].to_u64()).1).0.compare(key)
+        if order == .Less || (inclusive && order == .Equal) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+test "keys within a buffer are ordered as others are" {
+    let ids = ["", "a", "abc", "abd", "abcd", "abce", "abcda", "abcdef", "abddef", "abcdeg", "abcdefg", "abcdefgh", "abcdefgi", "abcdefghi", "abcdefghij", "abcdefghik", "abcdefghijklmnop", "abcdefghijklmnoq", "abcdefghijklmnopq", "é", "éabcdefgh", "zzzzzzzzz"]
+    for x in ids {
+        assert is_ascii(x) == std.bytes.is_ascii(x)
+        for y in ids {
+            assert text_order(x, y) == x.cmp(y)
+            let (a, b) = (RowKey { model: x.clone(), id: y.clone() }, RowKey { model: y.clone(), id: x.clone() })
+            assert KeyRef.of(a).compare(KeyRef.of(b)) == a.cmp(b)
+        }
+    }
+}
+
+/// Whether all bytes are ASCII.
+@inline(always)
+priv fn is_ascii(d: [u8]) -> bool {
+    let high: u64 = 0
+    let i: u64 = 0
+    while i + 8 <= d.len() { high |= std.bytes.load_u64_le(d, i); i += 8 }
+    if i > 0 { high |= std.bytes.load_u64_le(d, d.len() - 8) } else { while i < d.len() { high |= d[i].to_u64(); i += 1 } }
+    high & 0x8080_8080_8080_8080 == 0
+}
+
+/// Read `n` blocks and check them: the texts, that no range ends before it starts, and that
+/// each lies above the one before it, since reads search them and stream them in order.
+pub fn Input.block_table(mut r: Input, n: u64) -> BlockTable fails { Error } {
+    let from = r.pos
+    let starts: Vec<u32> = Vec.with_capacity(n)
+    let above: Option<KeyRef> = .None
+    let data = r.data
+    let at = from
+    for _ in 0..n {
+        let a = at
+        starts.push((a - from).to_u32())
+        let b = r.text_end(a)?
+        let c = r.text_end(b)?
+        let d = r.text_end(c)?
+        let end = r.text_end(d)?
+        // With the lengths of the texts, which are ASCII too but for long ones.
+        if !is_ascii(data[a + 4..end]) {
+            for text in [data[a + 4..b], data[b + 4..c], data[c + 4..d], data[d + 4..end]] {
+                if !std.bytes.is_valid_utf8(text) { fail .Corrupt }
+            }
+        }
+        at = end + ENTRY_TAIL
+        if at > data.len() { fail .Eof }
+        if data[at - 1] > 1 { fail .InvalidTag }
+        let first = KeyRef { model: data[a + 4..b], id: data[b + 4..c] }
+        let last = KeyRef { model: data[c + 4..d], id: data[d + 4..end] }
+        if last.compare(first) == .Less { fail .Corrupt }
+        if above is .Some(k) && first.compare(k) != .Greater { fail .Corrupt }
+        above = .Some(last)
+    }
+    let raw = std.bytes.Bytes.from_vec(copy_bytes(data[from..at]))
+    r.pos = at
+    BlockTable { raw, starts }
+}

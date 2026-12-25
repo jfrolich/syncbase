@@ -1,0 +1,105 @@
+namespace syncbase.core
+
+// Floats count as the same by value, so 0.0 and -0.0 do. Two NaNs do too, or a result
+// that holds one would be sent again on every rerun.
+priv fn same_value(a: Value, b: Value) -> bool {
+    if a is .F64(x) && b is .F64(y) { return x == y || (x != x && y != y) }
+    to_json(a).into_vec() == to_json(b).into_vec()
+}
+priv fn same_columns(a: AggregateRow, b: AggregateRow) -> bool {
+    if a.columns.len() != b.columns.len() { return false }
+    let same = true
+    a.columns.for_each { name, x =>
+        if b.columns.get_view(name) is .Some(y) { same = same && same_value(x,y) } else { same = false }
+    }
+    same
+}
+priv fn same_cursor(a: QueryCursor, b: QueryCursor) -> bool {
+    if a.sort_values.len() != b.sort_values.len() { return false }
+    for i in 0..a.sort_values.len() { if !same_value(a.sort_values[i],b.sort_values[i]) { return false } }
+    let left = a.clone(); let right = b.clone()
+    left.sort_values = []; right.sort_values = []
+    to_json(left).into_vec() == to_json(right).into_vec()
+}
+priv fn same_result(a: SubResult, b: SubResult) -> bool {
+    if a.ids != b.ids || a.count != b.count || a.total != b.total || a.has_next != b.has_next ||
+        a.error != b.error || a.aggregate.is_some() != b.aggregate.is_some() || a.scores != b.scores { return false }
+    if a.aggregate is .Some(p) && b.aggregate is .Some(q) {
+        if p.total_groups != q.total_groups || p.has_next != q.has_next || p.groups.len() != q.groups.len() { return false }
+        for i in 0..p.groups.len() { if !same_columns(p.groups[i],q.groups[i]) { return false } }
+    }
+    if a.next_cursor is .Some(x) && b.next_cursor is .Some(y) { return same_cursor(x,y) }
+    a.next_cursor.is_none() && b.next_cursor.is_none()
+}
+
+// Prioritize new subscriptions. Among already answered subscriptions,
+// continue just after the last one run, wrapping once at the end.
+priv fn schedule(t: Tab) -> Vec<u64> {
+    let first: Vec<u64> = []
+    let head: Vec<u64> = []
+    let tail: Vec<u64> = []
+    for i in 0..t.subs.len() {
+        let s = t.subs[i]
+        if !s.dirty || keeps_result(s) { continue }
+        if s.last.is_none() { first.push(i) }
+        else if t.resume_after is .Some(last) && s.req.sub_id <= last { tail.push(i) }
+        else { head.push(i) }
+    }
+    for i in head { first.push(i) }
+    for i in tail { first.push(i) }
+    first
+}
+priv fn rerun(mut t: Tab, i: u64, mut d: Delivery, e: SyncbaseEngine, mut c: ReadCaches)
+    needs { ObjectStore, BlockHost, CommandHost } {
+    t.resume_after = .Some(t.subs[i].req.sub_id)
+    t.subs[i].dirty = false
+    d.reruns += 1
+    let s = t.subs[i]
+    let pair = match s.remote {
+        .Answered(r) => (r.clone(),remote_rows(t,e,s,r,mut c))
+        .Window(facts) => window_result(e,s.req,facts,s.window_adj,mut c)
+        _ => run_subscription(e,s.req,mut c)
+    }
+    let result = move pair.0
+    // Nothing to show before the server's first answer: the tab keeps waiting.
+    if s.remote is .LocalFirst && !shows(s) && result.ids.is_empty() && result.error.is_none() { return }
+    if is_short(s,result) { t.subs[i].keep = true; return }
+    let members = std.BTreeSet.new<str>()
+    for id in result.ids { let _ = members.insert(id.clone()) }
+    let rows = holds_rows(s)
+    let which = s.which.clone()
+    let same = s.last is .Some(prev) && same_result(prev,result)
+    t.subs[i].lost = false
+    t.subs[i].members = move members
+    if rows {
+        for item in move pair.1 { deliver_row(mut t,mut d,(which.clone(),move item.0),move item.1) }
+    }
+    if !same {
+        d.changed += 1
+        d.header.results.push(result.clone())
+        t.subs[i].last = .Some(move result)
+    }
+}
+pub fn LiveTable.take_update_within(mut l: LiveTable, e: SyncbaseEngine, tab: u32, clock: Option<u64>, mut c: ReadCaches)
+    -> Option<Vec<u8>> needs { ObjectStore, BlockHost, CommandHost, StepClock } fails { Error } {
+    let .Some(t) = l.tabs.remove(tab) else { return .None }
+    let d = Delivery { header: UpdateHeader { epoch: l.epoch, applied_local_seq: t.sent } }
+    let order = schedule(t)
+    t.resume_after = .None
+    for i in order {
+        if d.reruns > 0 && expired(clock) { d.partial = true; break }
+        rerun(mut t,i,mut d,e,mut c)
+    }
+    touched_rows(mut t,mut d,e,mut c,l.chunk,clock)
+    shown_rows(mut t,mut d,e,mut c)
+    prune_held(mut t,mut d,l.max_held)
+    l.stats.reruns += d.reruns
+    l.stats.changed_results += d.changed
+    let result = try finish_delivery(mut t,move d)
+    let _ = l.tabs.insert(tab,move t)
+    match move result { .Ok(bytes) => bytes, .Err(err) => fail err }
+}
+pub fn LiveTable.take_update(mut l: LiveTable, e: SyncbaseEngine, tab: u32, mut c: ReadCaches)
+    -> Option<Vec<u8>> needs { ObjectStore, BlockHost, CommandHost } fails { Error } {
+    provide { StepClock.Unlimited } { l.take_update_within(e,tab,.None,mut c)? }
+}

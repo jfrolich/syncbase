@@ -62,5 +62,7 @@ Not supported yet: on-demand scopes, awareness, live queries and pages the serve
 
 ```bash
 bun install
-./scripts/test-kotlin.sh   # builds syncbase-ffi, runs the JVM tests, some against real servers (CI: native-kotlin)
+./scripts/test-kotlin.sh   # builds syncbase-ffi and syncbase-server, runs the JVM tests, some against real servers (CI: native-kotlin)
 ```
+
+With `SYNCBASE_FFI=blood` it uses the Blood ports of both. `syncbase-server` gives a client the groups its token names; only with `--dev-auth` does it take `syncGroups` from the client.

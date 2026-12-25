@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import {
+  MigrationRegistry,
   Model,
   type ModelClass,
   type MutationOp,
@@ -41,6 +42,12 @@ async function cached<T>(store: SyncedStore, read: () => T): Promise<T> {
 }
 
 describe("@syncbase/client query builder, schema migrations & sync-group revocation", () => {
+  test("a registry refuses a migration that does not raise the version", () => {
+    for (const toVersion of [0, 1]) {
+      expect(() => new MigrationRegistry([{ fromVersion: 1, toVersion, up: (row) => row }])).toThrow("must be > fromVersion");
+    }
+  });
+
   test("SyncbaseQuery supports where, whereIn, whereRange, search, orderBy, offset, limit, first, count", async () => {
     const store = hostStore(["team:eng", "team:design"]);
     const rows = [

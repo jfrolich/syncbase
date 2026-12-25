@@ -291,19 +291,19 @@ fn canonical_encoding_preserves_total_order() {
     // 2026-08-20 is a Thursday -> week starts Monday 2026-08-17.
     let ms = parse_iso8601_utc_ms("2026-08-20T14:35:22.500Z").unwrap();
     assert_eq!(
-        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Hour)),
+        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Hour).unwrap()),
         "2026-08-20T14:00:00Z"
     );
     assert_eq!(
-        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Day)),
+        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Day).unwrap()),
         "2026-08-20T00:00:00Z"
     );
     assert_eq!(
-        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Week)),
+        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Week).unwrap()),
         "2026-08-17T00:00:00Z"
     );
     assert_eq!(
-        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Month)),
+        format_iso8601_utc_ms(date_trunc_utc_ms(ms, TimeBucket::Month).unwrap()),
         "2026-08-01T00:00:00Z"
     );
 }
@@ -817,4 +817,24 @@ mod properties {
         ]
     }
 
+}
+
+/// The start of a bucket before the first `i64` wrapped around to the year
+/// 292278994.
+#[test]
+fn a_time_bucket_before_the_first_time_is_none() {
+    for bucket in [TimeBucket::Hour, TimeBucket::Day, TimeBucket::Week, TimeBucket::Month] {
+        assert_eq!(date_trunc_utc_ms(i64::MIN, bucket), None, "{bucket:?}");
+        assert!(date_trunc_utc_ms(i64::MAX, bucket).is_some_and(|ms| ms > 0), "{bucket:?}");
+        let first = date_trunc_utc_ms(i64::MIN + 40 * 86_400_000, bucket).unwrap();
+        assert_eq!(date_trunc_utc_ms(first, bucket), Some(first), "{bucket:?}");
+    }
+}
+
+/// A character across the end of the day or the second stopped the process.
+#[test]
+fn a_date_text_cut_by_a_character_is_not_a_date() {
+    for text in ["2026-01-1é", "2026-01-é", "2026-01-01T00:00:0é", "2026-01-01T00:00:0éZ", "é26-01-01", "2026-01-01é00:00:00"] {
+        assert_eq!(parse_iso8601_utc_ms(text), None, "{text}");
+    }
 }

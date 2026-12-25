@@ -1,0 +1,156 @@
+/// `YrsDocument`.
+namespace syncbase.ffi
+
+const DOC_KEY: std.hot.BoxKey<syncbase.yjs.YrsDocument> = std.hot.box_key<syncbase.yjs.YrsDocument>()
+
+/// The host let go of the document for the last time. After a trap there is nothing in the box.
+fn drop_document(raw: u64) {
+    if move std.hot.try_box_lease<syncbase.yjs.YrsDocument>(raw, DOC_KEY) is .Claimed(pair) {
+        let (lease, _) = move pair
+        std.hot.box_retire(move lease)
+    }
+}
+
+fn on_document(op: u32, this: u64, x: Given) -> Answer needs { C, State, std.Unsafe } fails { Failure } {
+    if op == OP_DOC_FROM_UPDATE {
+        let id = State.random()
+        if id == 0 { fail .Panic("the system has no random numbers") }
+        let d = syncbase.yjs.YrsDocument.from_update(id, blob_in(x.a)) catch { e => fail yjs_refusal(e) }
+        return give(move d, DOC_KEY)?
+    }
+    let raw = enter(this, false) catch { _ => fail Failure.Panic("the document was lost when an earlier call broke off") }
+    if raw == 0 { return first_call(op, this, x)? }
+    let (lease, d) = take(raw, DOC_KEY)?
+    let result = try document_call(mut d, op, x)
+    std.hot.box_restore(move lease, move d)
+    State.object_unlock(this, 0)
+    match move result { .Ok(a) => a, .Err(e) => fail e }
+}
+
+/// A call to a document that `boundary.c` made, which has a client id and no Blood value yet.
+priv fn first_call(op: u32, this: u64, x: Given) -> Answer needs { C, State, std.Unsafe } fails { Failure } {
+    let d = syncbase.yjs.YrsDocument.new(State.object_client(this))
+    let result = try document_call(mut d, op, x)
+    let boxed = std.hot.try_box_new_shared_with_key<syncbase.yjs.YrsDocument>(move d, DOC_KEY)
+    if boxed is .Ok(raw) { State.object_made(this, raw) }
+    State.object_unlock(this, 0)
+    // Nobody hears of what the call did, so the document stays as it was.
+    if boxed.is_err() { fail .Panic("no room for another object") }
+    match move result { .Ok(a) => a, .Err(e) => fail e }
+}
+
+/// The field that most calls name first.
+priv fn field_of(op: u32, x: Given) -> str fails { Failure } { if op <= OP_DOC_ENCODE_DIFF { "" } else { text(x.a)? } }
+
+priv fn second_text(op: u32, x: Given) -> str fails { Failure } {
+    match op {
+        OP_DOC_SET_TEXT | OP_DOC_INSERT_TEXT | OP_DOC_XML_REPLACE_FRAGMENT_JSON | OP_DOC_XML_RESOLVE_RELATIVE_POSITION_JSON => text(x.b)?
+        _ => ""
+    }
+}
+
+/// What the interface has no error for.
+priv fn impossible(e: syncbase.yjs.Error) -> Failure { .Panic(yjs_refusal(e).message()) }
+
+priv fn document_call(mut d: syncbase.yjs.YrsDocument, op: u32, x: Given) -> Answer needs { C, std.Unsafe } fails { Failure } {
+    let (i, n) = (x.n[0].to_u32(), x.n[1].to_u32())
+    let (field, y) = (field_of(op, x)?, second_text(op, x)?)
+    match op {
+        OP_DOC_CLIENT_ID => .Number(d.client_id())
+        OP_DOC_APPLY_UPDATE => { d.apply_update(blob_in(x.a)) catch { e => fail yjs_refusal(e) }; .Nothing }
+        OP_DOC_ENCODE_STATE_AS_UPDATE => .Blob(d.encode_state_as_update() catch { e => fail impossible(e) })
+        OP_DOC_ENCODE_STATE_VECTOR => .Blob(d.encode_state_vector())
+        OP_DOC_ENCODE_DIFF => .Blob(d.encode_diff(blob_in(x.a)) catch { e => fail yjs_refusal(e) })
+        OP_DOC_GET_TEXT => plain_text(d, field)
+        OP_DOC_SET_TEXT => .Blob(d.set_text(field, y) catch { e => fail impossible(e) })
+        OP_DOC_INSERT_TEXT => .Blob(d.insert_text(field, i, y) catch { e => fail impossible(e) })
+        OP_DOC_DELETE_TEXT => .Blob(d.delete_text(field, i, n) catch { e => fail impossible(e) })
+        OP_DOC_GET_XML_FRAGMENT_JSON => .Text(d.get_xml_fragment_json(field) catch { e => fail impossible(e) })
+        OP_DOC_GET_XML_FRAGMENT_PLAIN_TEXT => .Text(d.get_xml_fragment_plain_text(field) catch { e => fail impossible(e) })
+        OP_DOC_XML_REPLACE_FRAGMENT_JSON => .Blob(d.xml_replace_fragment_json(field, y) catch { e => fail nodes_refusal(x.b) ?? impossible(e) })
+        OP_DOC_XML_RESOLVE_RELATIVE_POSITION_JSON => .MaybeText(d.xml_resolve_relative_position_json(field, y) catch { _ => fail json_failure(x.b) })
+        _ => at_path(mut d, op, x, field, path_in(x.b))?
+    }
+}
+
+/// `get_text`, copied once. The document took its text only as UTF-8.
+priv fn plain_text(d: syncbase.yjs.YrsDocument, field: str) -> Answer needs { C, std.Unsafe } {
+    let b = room(d.text_size(field))
+    d.each_text(field, { run =>
+        let _ = C.copy_in(std.ffi.MutPtr.from_raw<u8>(b.data.raw() + b.len), run)
+        b.len += run.len()
+    })
+    .Ready(b)
+}
+
+/// The calls about one node: the field is in `a`, the path in `b`.
+priv fn at_path(mut d: syncbase.yjs.YrsDocument, op: u32, x: Given, field: str, path: Vec<u32>) -> Answer fails { Failure } {
+    let (i, n) = (x.n[0].to_u32(), x.n[1].to_u32())
+    let y: str = if x.c.is_empty() { "" } else { text(x.c)? }
+    match op {
+        OP_DOC_XML_INSERT_NODES_JSON => .Blob(d.xml_insert_nodes_json(field, path, i, y) catch { e => fail nodes_refusal(x.c) ?? path_refusal(d, field, path, .Parent, e) })
+        OP_DOC_XML_DELETE_CHILDREN => .Blob(d.xml_delete_children(field, path, i, n) catch { e => fail path_refusal(d, field, path, .Parent, e) })
+        OP_DOC_XML_SET_ELEMENT_ATTR => {
+            let value = text(x.d)?
+            .Blob(d.xml_set_element_attr(field, path, y, value) catch { e => fail json_problem(x.d) ?? path_refusal(d, field, path, .Element, e) })
+        }
+        OP_DOC_XML_TEXT_INSERT => {
+            let marks = maybe_owned(x.d)?
+            .Blob(d.xml_text_insert(field, path, i, y, marks) catch { e => fail marks_refusal(maybe_text(x.d)) ?? path_refusal(d, field, path, .Text, e) })
+        }
+        OP_DOC_XML_TEXT_DELETE => .Blob(d.xml_text_delete(field, path, i, n) catch { e => fail path_refusal(d, field, path, .Text, e) })
+        OP_DOC_XML_TEXT_FORMAT => .Blob(d.xml_text_format(field, path, i, n, y) catch { e => fail marks_refusal(.Some(x.c)) ?? path_refusal(d, field, path, .Text, e) })
+        OP_DOC_XML_RELATIVE_POSITION_JSON => .MaybeText(d.xml_relative_position_json(field, path, i, if x.n[1] == 0 { 0 } else { -1 }) catch { e => fail path_refusal(d, field, path, .Any, e) })
+        _ => fail Failure.Panic("no such method: $op")
+    }
+}
+
+/// What a path must lead to.
+@derive(Copy, Eq)
+priv enum Target { Parent, Element, Text, Any }
+
+/// Why `path` cannot be used, or `e` if it can.
+priv fn path_refusal(d: syncbase.yjs.YrsDocument, field: str, path: Vec<u32>, want: Target, e: syncbase.yjs.Error) -> Failure {
+    if path.is_empty() && want != .Parent { return .Yrs("xml node path must not be empty") }
+    let nodes = syncbase.core.Json.parse(d.get_xml_fragment_json(field) ?? "[]") ?? syncbase.core.Json.Null
+    for at in 0..path.len() {
+        let i = path[at].to_u64()
+        let count = if nodes is .Array(items) { items.len() } else { 0 }
+        if i >= count { return .Yrs("xml path index $i out of bounds") }
+        let node: syncbase.core.Json = if nodes is .Array(items) { items[i].clone() } else { .Null }
+        let kind = node.string_field("kind") ?? ""
+        if at + 1 == path.len() && want != .Parent {
+            if want == .Element && kind != "element" { return .Yrs("target xml node is not an element") }
+            if want == .Text && kind != "text" { return .Yrs("target xml node is not an XmlText") }
+        } else if kind != "element" { return .Yrs("xml node at index $i is not an element") }
+        nodes = node.get("children")
+    }
+    yjs_refusal(e)
+}
+
+priv fn marks_refusal(json: Option<[u8]>) -> Option<Failure> {
+    let .Some(data) = json else { return .None }
+    let j = parse(data) catch { e => return .Some(e) }
+    if j is .Object(_) { .None } else { .Some(.InvalidJson("expected JSON object for marks")) }
+}
+
+priv fn nodes_refusal(data: [u8]) -> Option<Failure> {
+    let j = parse(data) catch { e => return .Some(e) }
+    let good = if j is .Array(items) { !items.any({ x => !is_node(x) }) } else { is_node(j) }
+    if good { .None } else { .Some(misshapen()) }
+}
+
+priv fn is_node(j: syncbase.core.Json) -> bool {
+    let kind = j.string_field("kind") ?? ""
+    if kind == "element" {
+        let (attrs, kids) = (j.get("attrs"), j.get("children"))
+        if !(j.get("tag") is .String(_)) || !(attrs is .Missing | .Object(_)) { return false }
+        return match kids { .Missing => true, .Array(items) => !items.any({ x => !is_node(x) }), _ => false }
+    }
+    if kind != "text" { return false }
+    match j.get("deltas") {
+        .Missing => true
+        .Array(items) => !items.any({ x => !(x.get("insert") is .String(_)) || !(x.get("attrs") is .Missing | .Null | .Object(_)) })
+        _ => false
+    }
+}

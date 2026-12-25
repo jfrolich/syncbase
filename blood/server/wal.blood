@@ -1,0 +1,237 @@
+namespace syncbase.server
+
+pub const PREALLOC_BYTES: u64 = 4194304
+
+/// One file of the log.
+struct LogFile { path: str, number: u64 }
+/// The file that was synced last.
+linear struct Held { fd: Option<std.os.Fd> = .None, number: u64 = 0 }
+
+pub linear struct ServerWal {
+    priv root: str
+    priv files: Vec<(u64,str)>
+    priv fsync: bool
+    priv current: Option<std.os.Fd> = .None
+    /// How often one was opened: a name can come back.
+    priv opened: u64 = 0
+    priv used: u64 = 0
+    priv allocated: u64 = 0
+    priv last: u64 = 0
+    /// A write failed: what follows `used` is not zero.
+    priv torn: bool = false
+    /// A sync failed: nothing proves any more that what was written before it is on the disk.
+    broken: bool = false
+    /// Begin another file once this many bytes are used.
+    priv rotate: u64 = 16777216
+    /// The log as `read_first` found it, until something reads or changes it.
+    priv first: Option<Vec<History>> = .None
+    priv record: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whom the events that are about to come are for, by seq.
+    priv staged: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
+    priv saved: Option<syncbase.core.Manifest> = .None
+    ids: SavedIds
+    /// The ids that were saved when the log was opened.
+    old_ids: OldIds
+}
+
+pub fn ServerWal.open(root: str, fsync: bool) -> ServerWal from {} needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let dir = syncbase.native_store.open("$root/wal")?
+    let files: Vec<(u64,str)> = []
+    let entries = std.sys.Fs.list_lossless(dir) catch { _ => fail .Storage }
+    for entry in entries.entries {
+        let name = std.text.strip_suffix(entry.name,".wal") catch { std.NotFound { .. } => continue }
+        let first = std.text.parse_u64(name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        files.push((first,"$dir/${entry.name}"))
+    }
+    files.sort_by_key { f => f.0 }
+    let (ids,old_ids) = SavedIds.open(root)?
+    ServerWal { root: root.clone(), files, fsync, ids, old_ids }
+}
+
+fn close_file(move f: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move f { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}
+pub fn ServerWal.close(move log: ServerWal) needs { std.sys.Fs } {
+    match log { ServerWal { current, .. } => close_file(move current) }
+}
+pub fn ServerWal.sync(log: ServerWal) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    if log.fsync && log.current is .Some(fd) { std.sys.Fs.sync(fd,.Ordered) catch { _ => fail .Storage } }
+}
+/// The file that a sync of the last append is for.
+fn ServerWal.to_sync(log: ServerWal) -> Option<LogFile> {
+    if log.fsync && log.current.is_some() { return .Some(LogFile { path: log.files[log.files.len()-1].1.clone(), number: log.opened }) }
+    .None
+}
+pub fn ServerWal.stage_groups(mut log: ServerWal, seq: u64, move groups: EventGroups) { log.staged.insert(seq,move groups) }
+/// What was staged, back from the log.
+pub fn ServerWal.take_staged(mut log: ServerWal) -> std.BTreeMap<u64,EventGroups> { std.mem.replace(mut log.staged,std.BTreeMap.new<u64,EventGroups>()) }
+
+fn write_all_at(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let n = std.sys.Fs.write_at(fd, at+pos, data[pos..]) catch { _ => fail .Storage }
+        if n == 0 { fail .Storage }
+        pos += n
+    }
+}
+
+pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedEvent>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    if events.len() == 0 { return }
+    log.first = .None
+    log.record.clear()
+    log.record.push_u64_le(0)
+    encode_events(mut log.record, events, log.staged) catch { _ => fail .Storage }
+    let len = log.record.len()-8
+    if len > 4294967295 { fail .Storage }
+    let crc = std.hash.crc32(log.record.view_of()[8..])
+    log.record.put_u32_le(0,len.to_u32())
+    log.record.put_u32_le(4,crc)
+    if log.torn && log.current is .Some(fd) {
+        std.sys.Fs.truncate(fd,log.used) catch { _ => fail .Storage }
+        log.allocated = log.used
+        log.torn = false
+    }
+    if log.used >= log.rotate && log.current is .Some(fd) {
+        std.sys.Fs.sync(fd,.Ordered) catch { _ => { log.broken = true; fail .Storage } }
+        close_file(std.mem.replace(mut log.current,.None))
+    }
+    if log.current is .None {
+        let first = events[0].seq
+        let dir = "${log.root}/wal"
+        let name = ""
+        name.push_u64_pad_start(first,20,std.text.Char(48))
+        let path = "$dir/$name.wal"
+        let file = std.sys.Fs.open(path,.ReadWriteCreateTrunc) catch { _ => fail .Storage }
+        syncbase.native_store.sync_dir(dir) catch { e => { std.sys.Fs.close_quiet(move file); fail e } }
+        if log.files.len() == 0 || log.files[log.files.len()-1].1 != path { log.files.push((first,path)) }
+        close_file(std.mem.replace(mut log.current,.Some(move file)))
+        log.opened += 1
+        log.used = 0
+        log.allocated = 0
+        log.torn = false
+    }
+    let .Some(fd) = log.current else { fail .Storage }
+    log.torn = true
+    let end = log.used + log.record.len()
+    if log.fsync && end > log.allocated {
+        let zeros = std.bytes.Bytes.zeroed(1048576)
+        let to = ((end-1)/PREALLOC_BYTES+1)*PREALLOC_BYTES
+        while log.allocated < to {
+            write_all_at(fd,log.allocated,zeros.view_of())?
+            log.allocated += zeros.len()
+        }
+    }
+    write_all_at(fd,log.used,log.record.view_of())?
+    log.torn = false
+    log.used = end
+    log.last = std.num.max(log.last,events[events.len()-1].seq)
+    for e in events { log.ids.keep(e) }
+}
+
+priv fn scan(path: str, last: bool, cut: bool, after: u64, mut out: Vec<History>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let .Some(bytes) = syncbase.native_store.read_optional(path)? else { return }
+    let data = bytes.view_of()
+    let at: u64 = 0
+    while data.len()-at >= 8 {
+        let len = std.bytes.load_u32_le(data,at).to_u64()
+        if len == 0 || len > data.len()-at-8 { break }
+        let payload = data[at+8..at+8+len]
+        if std.hash.crc32(payload) != std.bytes.load_u32_le(data,at+4) { break }
+        let events = decode_payload(payload) catch { _ => fail .Storage }
+        for entry in move events { if entry.event.seq > after { out.push(move entry) } }
+        at += len+8
+    }
+    if !zero_from(data,at) {
+        if !last { fail .Storage }
+        if cut {
+            let fd = std.sys.Fs.open(path,.WriteOnly) catch { _ => fail .Storage }
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd,at) catch { _ => fail .Storage }
+            std.sys.Fs.sync(fd,.Stable) catch { _ => fail .Storage }
+        }
+    }
+}
+priv fn zero_from(data: [u8], from: u64) -> bool {
+    let at = from
+    while data.len()-at >= 8 && std.bytes.load_u64_le(data,at) == 0 { at += 8 }
+    while at < data.len() && data[at] == 0 { at += 1 }
+    at == data.len()
+}
+
+/// What an engine that opens replays. The whole log is kept for `read_history`, which follows.
+fn ServerWal.read_first(mut log: ServerWal, after: u64) -> Vec<syncbase.core.CommittedEvent> needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    // A write that failed asks what the log kept.
+    if log.current.is_some() { return [move h.event for h in move log.read_history(after)?] }
+    let all = log.read_history(0)?
+    let out = [h.event.clone() for h in all if h.event.seq > after]
+    log.first = .Some(move all)
+    out
+}
+pub fn ServerWal.read_history(mut log: ServerWal, after: u64) -> Vec<History> needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    if std.mem.replace(mut log.first,.None) is .Some(all) && after == 0 { return all }
+    let out: Vec<History> = []
+    for i in 0..log.files.len() {
+        let last = i+1 == log.files.len()
+        if !last && (after == std.u64.MAX || log.files[i+1].0 <= after+1) { continue }
+        scan(log.files[i].1,last,last && log.current is .None,after,mut out)?
+    }
+    if out.len() > 0 { log.last = std.num.max(log.last,out[out.len()-1].event.seq) }
+    out
+}
+
+/// The files that may hold events after `after`, to read without the lock of the log.
+fn ServerWal.files_after(log: ServerWal, after: u64) -> Vec<(u64,str)> {
+    let out: Vec<(u64,str)> = []
+    for i in 0..log.files.len() {
+        if i+1 < log.files.len() && log.files[i+1].0 <= after+1 { continue }
+        out.push(log.files[i].clone())
+    }
+    out
+}
+fn read_files(files: Vec<(u64,str)>, after: u64) -> Vec<History> needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let out: Vec<History> = []
+    // The writer may have added to the last one, or begun another, since.
+    for i in 0..files.len() { scan(files[i].1,i+1 == files.len(),false,after,mut out)? }
+    out
+}
+/// The newest event the log holds.
+fn ServerWal.last_seq(log: ServerWal) -> u64 { log.last }
+
+pub fn ServerWal.trim_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    // The oldest files that hold only events up to `seq`, and the last event of those.
+    let (covered,last): (u64,u64) = (0,0)
+    if log.last > 0 && log.last <= seq { covered = log.files.len(); last = log.last }
+    else { while covered+1 < log.files.len() && (seq == std.u64.MAX || log.files[covered+1].0 <= seq+1) { covered += 1; last = log.files[covered].0.saturating_sub(1) } }
+    if covered == 0 { return }
+    // From the log to the files of ids: a crash leaves them in one or the other.
+    log.ids.save(last)?
+    let removed: u64 = 0
+    defer {
+        log.first = .None
+        let i: u64 = 0
+        log.files.retain { _ => i += 1; i > removed }
+    }
+    while removed < covered {
+        if removed+1 == log.files.len() { close_file(std.mem.replace(mut log.current,.None)) }
+        std.sys.Fs.remove(log.files[removed].1) catch { e => { if !(e.kind is .NotFound) { fail .Storage } } }
+        removed += 1
+    }
+}
+
+pub fn ServerWal.load_manifest(mut log: ServerWal) -> syncbase.core.Manifest needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let m = provide { syncbase.native_store.FsWalStore(log.root.clone()) } { syncbase.core.WalStore.load_manifest()? }
+    log.saved = .Some(m.clone())
+    m
+}
+/// Whether two manifests differ in nothing but the head.
+priv fn same(a: syncbase.core.Manifest, b: syncbase.core.Manifest) -> bool {
+    a.generation == b.generation && a.flushed_seq == b.flushed_seq && a.tombstone_watermark == b.tombstone_watermark &&
+        a.schema_version == b.schema_version && a.replica == b.replica && a.replay == b.replay &&
+        a.segments == b.segments && a.index == b.index
+}
+pub fn ServerWal.save_manifest(mut log: ServerWal, m: syncbase.core.Manifest) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    // The log gives the head after a restart: a commit alone saves nothing.
+    if log.saved is .Some(old) && same(old,m) { return }
+    provide { syncbase.native_store.FsWalStore(log.root.clone()) } { syncbase.core.WalStore.save_manifest(m)? }
+    log.saved = .Some(m.clone())
+}

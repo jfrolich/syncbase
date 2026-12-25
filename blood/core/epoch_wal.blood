@@ -1,0 +1,161 @@
+namespace syncbase.core
+
+pub struct ObjectEpochWalStore { prefix: str }
+pub struct Takeover {
+    manifest: Versioned<ManifestV2>, events: Vec<CommittedEvent>, head_seq: u64, next_batch_num: u64
+}
+priv enum Slot { Empty, Seal, Batch(EpochWalBatch) }
+priv struct EpochListing {
+    floor: u64 = 0, markers: Vec<u64> = [], slots: std.BTreeMap<u64,u64> = std.BTreeMap.new<u64,u64>()
+}
+priv fn ObjectEpochWalStore.dir(w: ObjectEpochWalStore, epoch: u64) -> str { "${w.prefix}/wal/e${padded(epoch,10)}/" }
+pub fn ObjectEpochWalStore.batch_key(w: ObjectEpochWalStore, epoch: u64, num: u64) -> str { "${w.dir(epoch)}${padded(num,10)}.sbwal" }
+priv fn ObjectEpochWalStore.marker(w: ObjectEpochWalStore, epoch: u64, num: u64) -> str { "${w.dir(epoch)}trim-${padded(num,10)}" }
+priv fn slot_number(s: str) -> Option<u64> {
+    let digits = if s.starts_with("+") { s[1..] } else { s }
+    if digits.is_empty() { return .None }
+    let bytes: [u8] = digits
+    for b in bytes { if b < 48 || b > 57 { return .None } }
+    .Some(std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+}
+priv fn ObjectEpochWalStore.list_epoch(w: ObjectEpochWalStore, epoch: u64) -> EpochListing needs { ObjectStore } fails { ObjectError } {
+    let dir = w.dir(epoch)
+    let listing = EpochListing {}
+    for entry in ObjectStore.list_after(dir, .None, .None)? {
+        if !entry.key.starts_with(dir) { fail .Storage }
+        let name = entry.key[dir.len()..]
+        if name.ends_with(".sbwal") && slot_number(name[..name.len()-6]) is .Some(n) {
+            listing.slots.insert(n, entry.size)
+        } else if name.starts_with("trim-") && slot_number(name[5..]) is .Some(n) {
+            listing.markers.push(n)
+            if n > listing.floor { listing.floor = n }
+        }
+    }
+    listing
+}
+priv fn ObjectEpochWalStore.read_slot(w: ObjectEpochWalStore, epoch: u64, num: u64) -> Slot needs { ObjectStore } fails { ObjectError, Error } {
+    let data = ObjectStore.get(w.batch_key(epoch,num)) catch { ObjectError.NotFound => return .Empty, e => fail e }
+    if data.is_empty() { return .Seal }
+    let batch = EpochWalBatch.from_json(data)?
+    if batch.epoch != epoch || batch.batch_num != num { fail ObjectError.Storage }
+    .Batch(move batch)
+}
+
+// On an uncertain PUT, the slot itself is the receipt. A different id or
+// a seal means we lost the slot, even if the original PUT timed out.
+pub fn ObjectEpochWalStore.append(w: ObjectEpochWalStore, epoch: u64, num: u64, batch: EpochWalBatch) needs { ObjectStore } fails { ObjectError, Error, EpochError } {
+    if batch.epoch != epoch || batch.batch_num != num || num == 0 || batch.events.is_empty() || batch.first_seq > batch.last_seq { fail EpochError.Invalid }
+    let data = batch.to_json()
+    let key = w.batch_key(epoch,num)
+    for attempt in 0..3 {
+        let _ = ObjectStore.put_if(key, data, .IfAbsent) catch {
+            e => {
+                if e != .Conflict && e != .Storage { fail e }
+                match w.read_slot(epoch,num)? {
+                    .Batch(found) => { if found.batch_id == batch.batch_id { return }; fail EpochError.Fenced(epoch) }
+                    .Seal => fail EpochError.Fenced(epoch)
+                    .Empty => { if attempt == 2 { fail e }; continue }
+                }
+            }
+        }
+        return
+    }
+}
+pub fn ObjectEpochWalStore.seal_and_recover_epoch(w: ObjectEpochWalStore, epoch: u64, after_seq: u64) -> Vec<EpochWalBatch> needs { ObjectStore } fails { ObjectError, Error } {
+    for _ in 0..10000 {
+        let listing = w.list_epoch(epoch)?
+        if listing.floor == std.u64.MAX { fail ObjectError.Storage }
+        let gap = listing.floor + 1
+        while (listing.slots.get_cloned(gap) ?? 0) > 0 {
+            if gap == std.u64.MAX { fail ObjectError.Storage }
+            gap += 1
+        }
+        if !listing.slots.contains(gap) {
+            let _ = ObjectStore.put_if(w.batch_key(epoch,gap), b"", .IfAbsent) catch { ObjectError.Conflict => continue, e => fail e }
+        }
+        let batches: Vec<EpochWalBatch> = []
+        let relist = for num in listing.floor+1..gap {
+            match move w.read_slot(epoch,num)? {
+                .Batch(b) => { if b.last_seq > after_seq { batches.push(move b) } }
+                .Empty => break true
+                .Seal => fail ObjectError.Storage
+            }
+        } else { false }
+        if !relist { return move batches }
+    }
+    fail ObjectError.Storage
+}
+pub fn ObjectEpochWalStore.takeover_fencing(w: ObjectEpochWalStore, key: str, epoch: u64, old_epoch: u64, flushed: u64) -> Takeover needs { ObjectStore } fails { ObjectError, Error, EpochError } {
+    if epoch == 0 || old_epoch > epoch { fail EpochError.Fenced(epoch) }
+    let events: Vec<CommittedEvent> = []
+    let last = flushed
+    let start = if old_epoch == 0 { 1 } else { old_epoch }
+    for old in start..epoch {
+        for batch in move w.seal_and_recover_epoch(old,flushed)? {
+            for event in move batch.events {
+                if event.seq > last { last = event.seq; events.push(move event) }
+            }
+        }
+    }
+    let id = "carry-e$epoch"
+    let next_batch_num: u64 = 1
+    match move w.read_slot(epoch,1)? {
+        .Seal => fail EpochError.Fenced(epoch)
+        .Batch(carry) => {
+            if carry.batch_id != id { fail EpochError.Invalid }
+            // A lost manifest response: no earlier epoch was scanned.
+            if epoch == old_epoch { events = move carry.events }
+            next_batch_num = 2
+        }
+        .Empty => {
+            if !events.is_empty() {
+                let carry = EpochWalBatch { batch_id: id, epoch, batch_num: 1, first_seq: events[0].seq, last_seq: last, events: move events }
+                w.append(epoch,1,carry)?
+                events = move carry.events
+                next_batch_num = 2
+            }
+        }
+    }
+    let manifest = fence_root(key,epoch)?
+    let head_seq = manifest.value.flushed_seq
+    let kept: Vec<CommittedEvent> = []
+    for event in move events {
+        if event.seq <= manifest.value.flushed_seq { continue }
+        if head_seq == std.u64.MAX || event.seq != head_seq + 1 { fail ObjectError.Storage }
+        head_seq = event.seq
+        kept.push(move event)
+    }
+    Takeover { manifest, events: kept, head_seq, next_batch_num }
+}
+pub fn ObjectEpochWalStore.trim_through_batch(w: ObjectEpochWalStore, epoch: u64, through: u64) needs { ObjectStore } fails { ObjectError, EpochError } {
+    let listing = w.list_epoch(epoch)?
+    let entries = listing.slots.range_cloned(.Unbounded, .Included(through))
+    if through <= listing.floor && entries.is_empty() { return }
+    for pair in entries { if pair.1 == 0 { fail EpochError.Fenced(epoch) } }
+    // Persist the floor before deleting anything: a partial trim is recoverable.
+    if through > listing.floor { ObjectStore.put(w.marker(epoch,through), b"")? }
+    for pair in entries { ObjectStore.delete(w.batch_key(epoch,pair.0))? }
+    for n in listing.markers { if n < through { ObjectStore.delete(w.marker(epoch,n))? } }
+}
+pub fn ObjectEpochWalStore.trim(w: ObjectEpochWalStore, epoch: u64, seq: u64) needs { ObjectStore } fails { ObjectError, Error, EpochError } {
+    let listing = w.list_epoch(epoch)?
+    let through = listing.floor
+    while through != std.u64.MAX && (listing.slots.get_cloned(through+1) ?? 0) > 0 {
+        let .Batch(b) = w.read_slot(epoch,through+1)? else { break }
+        if b.last_seq > seq { break }
+        through += 1
+    }
+    if through != listing.floor { w.trim_through_batch(epoch,through)? }
+}
+pub fn ObjectEpochWalStore.purge_sealed_epochs(w: ObjectEpochWalStore, below: u64) needs { ObjectStore } fails { ObjectError } {
+    let dir = "${w.prefix}/wal/e"
+    for entry in ObjectStore.list_after(dir,.None,.None)? {
+        if !entry.key.starts_with(dir) { fail .Storage }
+        let path = entry.key[dir.len()..]
+        let i = path.find("/") catch { std.NotFound { .. } => continue }
+        let .Some(epoch) = slot_number(path[..i]) else { continue }
+        if epoch >= below { continue }
+        let name = path[i+1..]
+        if (name.ends_with(".sbwal") && entry.size > 0) || name.starts_with("trim-") { ObjectStore.delete(entry.key)? }
+    }
+}

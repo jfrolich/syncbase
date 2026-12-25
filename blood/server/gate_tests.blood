@@ -1,0 +1,32 @@
+namespace syncbase.server
+
+priv fn bump(g: Gate<(u64,u64)>) { for _ in 0..500 { g.write({ mut v => v.0 += 1; v.1 += 1 }) } }
+priv fn torn(g: Gate<(u64,u64)>) -> u64 {
+    let n: u64 = 0
+    for _ in 0..500 { if !g.read({ v => v.0 == v.1 }) { n += 1 } }
+    n
+}
+test "a gate keeps writers alone and readers whole" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let g = Gate.new<(u64,u64)>((0u64,0u64))
+        let seen = scope {
+            let a = fork { bump(g) }
+            let b = fork { torn(g) }
+            let c = fork { bump(g) }
+            let d = fork { torn(g) }
+            a.join_ok(); c.join_ok()
+            b.join_ok()+d.join_ok()
+        }
+        assert seen == 0 && !g.wanted()
+        let last = g.into_inner()
+        assert last.0 == 1000 && last.1 == 1000
+    }
+}
+fn engine_gate(g: Gate<syncbase.core.SyncbaseEngine>) -> u64 { g.read({ e => e.head_seq() }) }
+test "a reader that must not wait passes other readers, but not a writer" {
+    let g = Gate.new(1u64)
+    let inside = g.read { n => (n,g.try_read { m => m }) }
+    let behind = g.write { mut n => n = 2; g.try_read { m => m } }
+    assert inside.0 == 1 && inside.1 == .Some(1) && behind.is_none() && g.try_read({ m => m }) == .Some(2)
+    let _ = g.into_inner()
+}

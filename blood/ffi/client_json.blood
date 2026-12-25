@@ -1,0 +1,789 @@
+/// The web client's JSON shapes (what the Syncbase server speaks, and what a native app reads
+/// and writes) to and from the engine's, as `@syncbase/client`'s `engine-binding.ts` and
+/// `host-sync.ts` convert them.
+///
+/// Client values are plain JSON: `"dots"`, `3`, `true`, arrays and objects. Bytes arrive as
+/// `{"__u8": [..]}` (server JSON), `{"$bytes": [..]}` or, in an op's `update` and `checkpoint`,
+/// a plain array; they leave as `{"$bytes": [..]}`. Engine values are `{"t": .., "v": ..}`.
+///
+/// Everything is written straight to its text, with the keys of each object ascending.
+namespace syncbase.ffi
+
+/// The value of `key`; of equal keys the last counts.
+fn member(j: view syncbase.core.Json, key: str) -> Option<view syncbase.core.Json> {
+    let .Object(entries) = j else { return .None }
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i].0 == key { return .Some(entries[i].1) }
+    }
+    .None
+}
+
+priv fn string_in(j: syncbase.core.Json) -> Option<view str> {
+    if j is .String(s) { return .Some(s) }
+    .None
+}
+
+priv fn items_in(j: syncbase.core.Json) -> Option<[syncbase.core.Json]> {
+    if j is .Array(items) { return .Some(items.view_of()) }
+    .None
+}
+
+fn text_of(j: Option<view syncbase.core.Json>) -> Option<view str> {
+    let .Some(v) = j else { return .None }
+    string_in(v)
+}
+
+fn count_of(j: Option<view syncbase.core.Json>) -> Option<u64> {
+    let .Some(v) = j else { return .None }
+    let n: Option<u64> = try v.unsigned()
+    n
+}
+
+fn list_of(j: Option<view syncbase.core.Json>) -> Option<[syncbase.core.Json]> {
+    let .Some(v) = j else { return .None }
+    items_in(v)
+}
+
+fn is_true(j: Option<view syncbase.core.Json>) -> bool {
+    if j is .Some(v) { if v is .Bool(b) { return b } }
+    false
+}
+
+/// The places of the entries that count, by key.
+fn by_key(entries: [(str, syncbase.core.Json)]) -> Vec<u64> {
+    let (out, ascending): (Vec<u64>, bool) = ([i for i in 0..entries.len()], true)
+    for i in 1..entries.len() { if entries[i - 1].0 >= entries[i].0 { ascending = false } }
+    if ascending { return out }
+    out.sort_by { a, b => if entries[a].0 == entries[b].0 { b.cmp(a) } else { entries[a].0.cmp(entries[b].0) } }
+    let unique: Vec<u64> = []
+    for i in out { if unique.is_empty() || entries[unique[unique.len() - 1]].0 != entries[i].0 { unique.push(i) } }
+    unique
+}
+
+/// `j` as serde_json writes a `Value`.
+fn put(mut w: std.json.Writer, j: syncbase.core.Json) {
+    match j {
+        .Missing | .Null => w.null()
+        .Bool(b) => w.bool(b)
+        .Number(n) => { if n is .I64(i) { w.i64(i) } else { assert (try w.raw(j.encode())).is_ok() } }
+        .String(s) => w.str(s)
+        .Array(items) => {
+            w.begin_array()
+            for x in items { put(mut w, x) }
+            w.end_array()
+        }
+        .Object(entries) => {
+            w.begin_object()
+            for i in by_key(entries.view_of()) {
+                w.key(entries[i].0)
+                put(mut w, entries[i].1)
+            }
+            w.end_object()
+        }
+    }
+}
+
+fn json_text(j: syncbase.core.Json) -> str {
+    let w = std.json.Writer.new()
+    put(mut w, j)
+    w.finish()
+}
+
+/// `j`, or `other` if there is none.
+fn put_or(mut w: std.json.Writer, name: str, j: Option<view syncbase.core.Json>, other: syncbase.core.Json = .Null) {
+    w.key(name)
+    if j is .Some(v) { put(mut w, v) } else { put(mut w, other) }
+}
+
+priv fn put_present(mut w: std.json.Writer, name: str, j: Option<view syncbase.core.Json>) { if j is .Some(v) { w.key(name); put(mut w, v) } }
+
+fn put_list(mut w: std.json.Writer, bytes: [u8]) {
+    w.begin_array()
+    for b in bytes { w.u64(b.to_u64()) }
+    w.end_array()
+}
+
+fn put_bytes(mut w: std.json.Writer, bytes: [u8]) {
+    w.begin_object()
+    w.key("$$bytes")
+    put_list(mut w, bytes)
+    w.end_object()
+}
+
+/// Bytes in any client form.
+fn bytes_in(j: Option<view syncbase.core.Json>) -> Option<Vec<u8>> {
+    let .Some(v) = j else { return .None }
+    let inner = v
+    if v is .Object(entries) {
+        if entries.len() != 1 || (entries[0].0 != "__u8" && entries[0].0 != "$$bytes") { return .None }
+        inner = entries[0].1
+    }
+    let .Array(items) = inner else { return .None }
+    let out: Vec<u8> = Vec.with_capacity(items.len())
+    for x in items {
+        let n = count_of(.Some(x)) ?? 256
+        if n > 255 { return .None }
+        out.push(n.to_u8())
+    }
+    .Some(out)
+}
+
+fn required_bytes(j: Option<view syncbase.core.Json>, what: str) -> Vec<u8> fails { Failure } {
+    let .Some(b) = bytes_in(j) else { fail invalid("$what must be bytes") }
+    b
+}
+
+fn begin_value(mut w: std.json.Writer, t: str) {
+    w.begin_object()
+    w.field_str("t", t)
+    if t != "Null" { w.key("v") }
+}
+
+/// A client's value as the engine's. What JavaScript takes for an integer is one.
+fn put_engine_value(mut w: std.json.Writer, j: Option<view syncbase.core.Json>) {
+    if j is .Some(x) { put_as_engine(mut w, x) } else { begin_value(mut w, "Null"); w.end_object() }
+}
+
+priv fn put_as_engine(mut w: std.json.Writer, x: view syncbase.core.Json) {
+    match x {
+        .Missing | .Null => begin_value(mut w, "Null")
+        .Bool(b) => { begin_value(mut w, "Bool"); w.bool(b) }
+        .String(s) => { begin_value(mut w, "String"); w.str(s) }
+        .Number(n) => {
+            let f: f64 = match n { .F64(f) => f, _ => (count_of(.Some(x)) ?? 0).to_f64() }
+            if n is .I64(i) { begin_value(mut w, "I64"); w.i64(i) }
+            else if f.is_finite() && f == f.trunc() && f.abs() < 9.2e18 { begin_value(mut w, "I64"); w.i64(f.to_i64()) }
+            else { begin_value(mut w, "F64"); assert (try w.raw(syncbase.core.float_text(f, true))).is_ok() }
+        }
+        _ => {
+            if x is .Object(_) && bytes_in(.Some(x)) is .Some(b) { begin_value(mut w, "Bytes"); put_list(mut w, b) }
+            else { begin_value(mut w, "Json"); w.str(json_text(x)) }
+        }
+    }
+    w.end_object()
+}
+
+/// An engine's value as a client's.
+fn put_client_value(mut w: std.json.Writer, v: view syncbase.core.Json) fails { Failure } {
+    let .Some(t) = text_of(member(v, "t")) else { fail invalid("engine value without `t`") }
+    let inner = member(v, "v")
+    match t {
+        "Null" => w.null()
+        "Bool" | "I64" | "F64" | "String" => { if inner is .Some(x) { put(mut w, x) } else { w.null() } }
+        "Bytes" => put_bytes(mut w, bytes_in(inner) ?? [])
+        "Json" => put(mut w, parse(text_of(inner) ?? "null")?)
+        _ => fail invalid("unknown engine value type $t")
+    }
+}
+
+/// The same for a value that is not in JSON.
+fn put_plain(mut w: std.json.Writer, v: syncbase.core.Value) fails { Failure } {
+    match v {
+        .Null => w.null()
+        .Bool(b) => w.bool(b)
+        .I64(i) => w.i64(i)
+        .F64(f) => { assert (try w.raw(syncbase.core.float_text(f, true))).is_ok() }
+        .String(s) => w.str(s)
+        .Bytes(b) => put_bytes(mut w, b)
+        .Json(s) => put(mut w, parse(s)?)
+    }
+}
+
+/// Every field of `fields`, if that is an object, by `each`.
+priv fn put_fields(mut w: std.json.Writer, fields: Option<view syncbase.core.Json>, engine: bool) fails { Failure } {
+    w.key("fields")
+    w.begin_object()
+    if fields is .Some(f) {
+        if f is .Object(entries) {
+            for i in by_key(entries.view_of()) {
+                w.key(entries[i].0)
+                if engine { put_engine_value(mut w, .Some(entries[i].1)) } else { put_client_value(mut w, entries[i].1)? }
+            }
+        }
+    }
+    w.end_object()
+}
+
+/// A server's `{seq, kind, value}` as the engine's `{seq, value}`.
+priv fn put_engine_entry(mut w: std.json.Writer, name: str, entry: view syncbase.core.Json) fails { Failure } {
+    w.key(name)
+    w.begin_object()
+    w.field_u64("seq", count_of(member(entry, "seq")) ?? 0)
+    w.key("value")
+    w.begin_object()
+    w.key("data")
+    let value = member(entry, "value")
+    let crdt = text_of(member(entry, "kind")) is .Some(k) && k == "crdt"
+    if crdt {
+        let .Some(c) = value else { fail invalid("crdt field $name without value") }
+        w.begin_object()
+        w.key("checkpoint")
+        put_list(mut w, bytes_in(member(c, "checkpoint")) ?? [])
+        w.field_u64("checkpoint_covered_seq", count_of(member(c, "checkpointCoveredSeq")) ?? 0)
+        w.key("updates")
+        w.begin_array()
+        if list_of(member(c, "updates")) is .Some(updates) {
+            for u in updates {
+                w.begin_array()
+                w.u64(count_of(member(u, "seq")) ?? 0)
+                put_list(mut w, required_bytes(member(u, "bytes"), "crdt update")?)
+                w.end_array()
+            }
+        }
+        w.end_array()
+        w.end_object()
+    } else { put_engine_value(mut w, value) }
+    w.field_str("kind", if crdt { "Crdt" } else { "Scalar" })
+    w.end_object()
+    w.end_object()
+}
+
+/// A server's `RowState` as the engine's.
+priv fn put_engine_row(mut w: std.json.Writer, row: view syncbase.core.Json) fails { Failure } {
+    w.begin_object()
+    put_or(mut w, "deleted_at", member(row, "deletedAt"))
+    w.key("fields")
+    w.begin_object()
+    if member(row, "fields") is .Some(f) {
+        if f is .Object(entries) { for i in by_key(entries.view_of()) { put_engine_entry(mut w, entries[i].0, entries[i].1)? } }
+    }
+    w.end_object()
+    if is_true(member(row, "incomplete")) { w.field_bool("incomplete", true) }
+    if text_of(member(row, "partition")) is .Some(p) { w.field_str("partition", p) }
+    w.field_u64("recreated_seq", count_of(member(row, "recreatedSeq")) ?? 0)
+    put_or(mut w, "sync_groups", member(row, "syncGroups"), .Array([]))
+    w.field_u64("sync_groups_seq", count_of(member(row, "syncGroupsSeq")) ?? 0)
+    w.field_u64("updated_seq", count_of(member(row, "updatedSeq")) ?? 0)
+    w.end_object()
+}
+
+/// `[{key, row}]` of `/sync/bootstrap` and `/sync/partial` as what `hydrate_rows` takes.
+fn rows_from_server(j: syncbase.core.Json) -> str fails { Failure } {
+    let .Some(rows) = list_of(.Some(j)) else { fail invalid("rows must be an array") }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for r in rows {
+        let .Some(key) = member(r, "key") else { fail invalid("row without key") }
+        let .Some(row) = member(r, "row") else { fail invalid("row without row") }
+        w.begin_array()
+        put(mut w, key)
+        put_engine_row(mut w, row)?
+        w.end_array()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// The CRDT fields of a row as an app reads them: checkpoint (if any) and updates.
+priv fn put_parts(mut w: std.json.Writer, data: Option<view syncbase.core.Json>) {
+    w.begin_array()
+    if data is .Some(d) {
+        if bytes_in(member(d, "checkpoint")) is .Some(cp) && !cp.is_empty() { put_bytes(mut w, cp) }
+        if list_of(member(d, "updates")) is .Some(updates) {
+            for u in updates { if u is .Array(pair) { if pair.len() > 1 && bytes_in(.Some(pair[1])) is .Some(b) { put_bytes(mut w, b) } } }
+        }
+    }
+    w.end_array()
+}
+
+/// An engine row as an app reads it: `{model, id, fields, crdt}`.
+priv fn put_app_row(mut w: std.json.Writer, model: Option<view syncbase.core.Json>, id: Option<view syncbase.core.Json>, row: Option<view syncbase.core.Json>) fails { Failure } {
+    let none: Vec<(str, syncbase.core.Json)> = []
+    let entries = none.view_of()
+    if row is .Some(r) { if member(r, "fields") is .Some(f) { if f is .Object(list) { entries = list.view_of() } } }
+    let order = by_key(entries)
+    let nothing: syncbase.core.Json = .Missing
+    w.begin_object()
+    for crdts in [true, false] {
+        w.key(if crdts { "crdt" } else { "fields" })
+        w.begin_object()
+        for i in order {
+            let value = member(entries[i].1, "value") ?? nothing
+            if (text_of(member(value, "kind")) is .Some(k) && k == "Crdt") != crdts { continue }
+            w.key(entries[i].0)
+            if crdts { put_parts(mut w, member(value, "data")) } else { put_client_value(mut w, member(value, "data") ?? nothing)? }
+        }
+        w.end_object()
+    }
+    put_or(mut w, "id", id)
+    put_or(mut w, "model", model)
+    w.end_object()
+}
+
+/// The same for a row that is not in JSON.
+fn app_row(key: syncbase.core.RowKey, row: syncbase.core.RowState) -> str fails { Failure } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("crdt")
+    w.begin_object()
+    for f in row.fields {
+        if !f.scalar.is_empty() { continue }
+        w.key(f.name)
+        w.begin_array()
+        if !f.crdt.checkpoint.is_empty() { put_bytes(mut w, f.crdt.checkpoint) }
+        for u in f.crdt.updates { put_bytes(mut w, u.bytes) }
+        w.end_array()
+    }
+    w.end_object()
+    w.key("fields")
+    put_scalars(mut w, row)?
+    w.field_str("id", key.id)
+    w.field_str("model", key.model)
+    w.end_object()
+    w.finish()
+}
+
+/// The scalar fields of a row, plain.
+fn put_scalars(mut w: std.json.Writer, row: syncbase.core.RowState) fails { Failure } {
+    w.begin_object()
+    for f in row.fields {
+        if f.scalar.is_empty() { continue }
+        let r = syncbase.core.Input.new(f.scalar)
+        w.key(f.name)
+        put_plain(mut w, r.value() catch { _ => fail Failure.Engine("corrupt segment: field ${f.name}") })?
+    }
+    w.end_object()
+}
+
+/// The engine's `[[key, row]]` as app rows.
+fn rows_from_engine(j: syncbase.core.Json) -> str fails { Failure } {
+    let .Some(rows) = list_of(.Some(j)) else { fail invalid("rows must be an array of [key, row]") }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for r in rows {
+        let (key, row): (Option<view syncbase.core.Json>, Option<view syncbase.core.Json>) = (.None, .None)
+        if r is .Array(pair) {
+            if pair.len() > 0 { key = .Some(pair[0]) }
+            if pair.len() > 1 { row = .Some(pair[1]) }
+        }
+        let nothing: syncbase.core.Json = .Missing
+        let k = key ?? nothing
+        put_app_row(mut w, member(k, "model"), member(k, "id"), row)?
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// An engine `QueryResult` as `{rows, total?, hasNext}` with app rows.
+fn query_result_from_engine(j: syncbase.core.Json, model: str) -> str fails { Failure } {
+    let name: syncbase.core.Json = .String(model.clone())
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_or(mut w, "hasNext", member(j, "hasNext"), .Bool(false))
+    w.key("rows")
+    w.begin_array()
+    if list_of(member(j, "hits")) is .Some(hits) {
+        for hit in hits {
+            let row = member(hit, "row")
+            if row is .Some(r) && !(r is .Null) { put_app_row(mut w, .Some(name), member(hit, "id"), row)?; continue }
+            w.begin_object()
+            w.key("crdt")
+            w.begin_object()
+            w.end_object()
+            put_fields(mut w, member(hit, "fields"), false)?
+            put_or(mut w, "id", member(hit, "id"))
+            w.field_str("model", model)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    if member(j, "total") is .Some(total) && !(total is .Null) { put_or(mut w, "total", .Some(total)) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn put_groups(mut w: std.json.Writer, op: view syncbase.core.Json, put_op: bool) {
+    let groups = member(op, "syncGroups")
+    if list_of(groups).is_none() { groups = .None }
+    put_or(mut w, "sync_groups", groups, if put_op { .Array([]) } else { .Null })
+}
+
+/// The kind of an op; it has a model and an id too.
+priv fn op_kind(op: view syncbase.core.Json) -> view str fails { Failure } {
+    let .Some(kind) = text_of(member(op, "op")) else { fail invalid("op without `op`") }
+    if text_of(member(op, "model")).is_none() { fail invalid("op without model") }
+    if text_of(member(op, "id")).is_none() { fail invalid("op without id") }
+    kind
+}
+
+/// A client's op as the engine's. `groups` takes the place of missing sync groups.
+fn put_engine_op(mut w: std.json.Writer, op: view syncbase.core.Json, groups: Option<view syncbase.core.Json> = .None) fails { Failure } {
+    let kind = op_kind(op)?
+    let (id, model) = (member(op, "id"), member(op, "model"))
+    w.begin_object()
+    match kind {
+        "put" | "patch" => {
+            put_fields(mut w, member(op, "fields"), true)?
+            put_or(mut w, "id", id)
+        }
+        "delete" => put_or(mut w, "id", id)
+        "crdtUpdate" => {
+            put_or(mut w, "field", member(op, "field"))
+            put_or(mut w, "id", id)
+        }
+        "crdtCheckpoint" => {
+            w.key("checkpoint")
+            put_list(mut w, required_bytes(member(op, "checkpoint"), "crdtCheckpoint.checkpoint")?)
+            w.field_u64("covered_seq", count_of(member(op, "coveredSeq")) ?? 0)
+            put_or(mut w, "field", member(op, "field"))
+            put_or(mut w, "id", id)
+        }
+        "command" | "batch" => put_or(mut w, "id", id)
+        _ => fail invalid("unknown op $kind")
+    }
+    put_or(mut w, "model", model)
+    if kind == "command" { put_or(mut w, "name", member(op, "name")) }
+    w.field_str("op", kind)
+    if kind == "batch" {
+        let .Some(ops) = list_of(member(op, "ops")) else { fail invalid("batch without ops") }
+        w.key("ops")
+        w.begin_array()
+        for x in ops { put_engine_op(mut w, x)? }
+        w.end_array()
+    }
+    put_present(mut w, "partition", member(op, "partition"))
+    if kind == "command" {
+        w.key("payload")
+        put_engine_value(mut w, member(op, "payload"))
+    }
+    put_present(mut w, "route", member(op, "route"))
+    if groups is .Some(g) { put_or(mut w, "sync_groups", .Some(g)) } else { put_groups(mut w, op, kind == "put") }
+    if kind == "crdtUpdate" {
+        w.key("update")
+        put_list(mut w, required_bytes(member(op, "update"), "crdtUpdate.update")?)
+    }
+    w.end_object()
+}
+
+fn op_from_client(j: view syncbase.core.Json) -> str fails { Failure } {
+    let w = std.json.Writer.new()
+    put_engine_op(mut w, j)?
+    w.finish()
+}
+
+/// An engine's op as a client's, for `partition` if there is one.
+fn put_client_op(mut w: std.json.Writer, op: view syncbase.core.Json, partition: Option<view syncbase.core.Json> = .None) fails { Failure } {
+    let kind = op_kind(op)?
+    let (id, model) = (member(op, "id"), member(op, "model"))
+    w.begin_object()
+    match kind {
+        "put" | "patch" => put_fields(mut w, member(op, "fields"), false)?
+        "delete" | "command" | "batch" => {}
+        "crdtUpdate" => put_or(mut w, "field", member(op, "field"))
+        "crdtCheckpoint" => {
+            w.key("checkpoint")
+            put_bytes(mut w, required_bytes(member(op, "checkpoint"), "checkpoint")?)
+            put_or(mut w, "coveredSeq", member(op, "covered_seq"), .Number(.I64(0)))
+            put_or(mut w, "field", member(op, "field"))
+        }
+        _ => fail invalid("unknown op $kind")
+    }
+    put_or(mut w, "id", id)
+    put_or(mut w, "model", model)
+    if kind == "command" { put_or(mut w, "name", member(op, "name")) }
+    w.field_str("op", kind)
+    if kind == "batch" {
+        let .Some(ops) = list_of(member(op, "ops")) else { fail invalid("batch without ops") }
+        w.key("ops")
+        w.begin_array()
+        for x in ops { put_client_op(mut w, x)? }
+        w.end_array()
+    }
+    put_present(mut w, "partition", partition)
+    if kind == "command" {
+        w.key("payload")
+        if member(op, "payload") is .Some(p) { put_client_value(mut w, p)? } else { w.null() }
+    }
+    let groups = member(op, "sync_groups")
+    if list_of(groups).is_some() { put_or(mut w, "syncGroups", groups) }
+    else if kind == "put" { put_or(mut w, "syncGroups", .None, .Array([])) }
+    if kind == "crdtUpdate" {
+        w.key("update")
+        put_bytes(mut w, required_bytes(member(op, "update"), "update")?)
+    }
+    w.end_object()
+}
+
+/// The engine's pending mutations as the server's `mutate` frame wants them.
+fn mutations_from_engine(j: syncbase.core.Json) -> str fails { Failure } {
+    let .Some(pending) = list_of(.Some(j)) else { fail invalid("pending mutations must be an array") }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for m in pending {
+        w.begin_object()
+        put_or(mut w, "clientEventId", member(m, "clientEventId"))
+        put_or(mut w, "localSeq", member(m, "localSeq"), .Number(.I64(0)))
+        let .Some(op) = member(m, "op") else { fail invalid("pending mutation without op") }
+        w.key("op")
+        put_client_op(mut w, op, member(m, "partition"))?
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Tell the engine to drop the pending write `id`.
+priv fn settle(mut w: std.json.Writer, id: view syncbase.core.Json, reason: str) {
+    let .String(s) = id else { return }
+    w.begin_object()
+    w.field_str("clientEventId", s)
+    w.field_str("reason", reason)
+    w.end_object()
+}
+
+/// The engine's batch for a server's (`delta` frame or `/sync/delta` page) over a replica at
+/// `head`, or none if it changes nothing. Writes the server answered as already committed
+/// (`ackedClientEventIds`) or carried by an event the replica already holds settle like rejected
+/// ones, so the engine drops them from the pending queue. `head` tells nothing of the events of a
+/// partition: the engine has their positions.
+fn batch_from_server(j: syncbase.core.Json, head: u64) -> Option<str> fails { Failure } {
+    let (events, settled, max): (std.json.Writer, std.json.Writer, u64) = (std.json.Writer.new(), std.json.Writer.new(), head)
+    let none: Vec<syncbase.core.Json> = []
+    events.begin_array()
+    settled.begin_array()
+    for r in list_of(member(j, "rejected")) ?? none.view_of() { put(mut settled, r) }
+    for id in list_of(member(j, "ackedClientEventIds")) ?? none.view_of() { settle(mut settled, id, "already_committed") }
+    let nothing: syncbase.core.Json = .Null
+    let (partition, vector) = (text_of(member(j, "partitionId")), member(j, "partitionSeqs"))
+    for ev in list_of(member(j, "events")) ?? none.view_of() {
+        let primary = member(ev, "clientEventId") ?? nothing
+        let .Some(seq) = count_of(member(ev, "seq")) else { fail invalid("event without seq") }
+        if seq <= head && partition.is_none() && vector.is_none() { settle(mut settled, primary, "already_committed"); continue }
+        max = std.num.max(max, seq)
+        let .Some(op) = member(ev, "op") else { fail invalid("event without op") }
+        // A put without groups keeps the row's: on a replica without the row it would make an
+        // ungrouped one, so it takes the event's effective groups.
+        let groups: Option<view syncbase.core.Json> = .None
+        if text_of(member(op, "op")) is .Some(k) && k == "put" && (list_of(member(op, "syncGroups")) ?? none.view_of()).is_empty() && !(list_of(member(ev, "syncGroups")) ?? none.view_of()).is_empty() { groups = member(ev, "syncGroups") }
+        events.begin_object()
+        put_or(mut events, "clientEventId", .Some(primary))
+        events.key("op")
+        put_engine_op(mut events, op, groups)?
+        let own = member(ev, "partitionId")
+        put_present(mut events, "partitionId", if own.is_some() { own } else { member(j, "partitionId") })
+        events.field_u64("seq", seq)
+        events.end_object()
+    }
+    events.end_array()
+    settled.end_array()
+    let (a, b) = (events.finish(), settled.finish())
+    let head_seq = std.num.max(count_of(member(j, "headSeq")) ?? 0, max)
+    if a.len() == 2 && b.len() == 2 && head_seq <= head && partition.is_none() && vector.is_none() { return .None }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    assert (try w.field_raw("events", a)).is_ok()
+    if member(j, "evictedKeys") is .Some(keys) {
+        w.key("evictedKeys")
+        if partition is .Some(name) && list_of(.Some(keys)) is .Some(items) {
+            w.begin_array()
+            for x in items { put_eviction(mut w, x, name)? }
+            w.end_array()
+        } else { put(mut w, keys) }
+    }
+    w.field_u64("headSeq", head_seq)
+    if vector is .Some(v) { w.key("partitionSeqs"); put(mut w, v) }
+    else if partition is .Some(name) {
+        w.key("partitionSeqs")
+        w.begin_object()
+        put_or(mut w, name, member(j, "headSeq"))
+        w.end_object()
+    }
+    assert (try w.field_raw("rejected", b)).is_ok()
+    w.end_object()
+    .Some(w.finish())
+}
+
+/// A key that a page of the partition `name` takes away, which names its partition from here on.
+priv fn put_eviction(mut w: std.json.Writer, x: view syncbase.core.Json, name: str) fails { Failure } {
+    if member(x, "partitionId").is_some() { put(mut w, x); return }
+    let none: Vec<(str, syncbase.core.Json)> = []
+    let entries = none.view_of()
+    if x is .Object(list) { entries = list.view_of() }
+    // Rust panics here, which ends the app.
+    else if !(x is .Null) { fail invalid("evicted key must be an object") }
+    let done = false
+    w.begin_object()
+    for i in by_key(entries) {
+        if !done && entries[i].0 > "partitionId" { w.field_str("partitionId", name); done = true }
+        w.key(entries[i].0)
+        put(mut w, entries[i].1)
+    }
+    if !done { w.field_str("partitionId", name) }
+    w.end_object()
+}
+
+priv fn put_bound(mut w: std.json.Writer, f: view syncbase.core.Json, name: str) {
+    w.key(name)
+    let x = member(f, name)
+    if x.is_some() { put_engine_value(mut w, x) } else { w.null() }
+}
+
+priv fn put_engine_filter(mut w: std.json.Writer, f: view syncbase.core.Json) fails { Failure } {
+    let .Some(t) = text_of(member(f, "type")) else { fail invalid("filter without type") }
+    let none: Vec<syncbase.core.Json> = []
+    w.begin_object()
+    match t {
+        "all" => {}
+        "eq" | "ne" | "exists" | "in" | "notIn" => put_or(mut w, "field", member(f, "field"))
+        "range" => {
+            put_or(mut w, "field", member(f, "field"))
+            for name in ["gt", "gte", "lt", "lte"] { put_bound(mut w, f, name) }
+        }
+        "prefix" => {
+            put_or(mut w, "field", member(f, "field"))
+            put_or(mut w, "prefix", member(f, "prefix"))
+        }
+        "text" => {
+            put_or(mut w, "field", member(f, "field"))
+            if is_true(member(f, "prefix")) { w.field_bool("prefix", true) }
+            put_or(mut w, "query", member(f, "query"))
+        }
+        "and" | "or" => {
+            w.key("clauses")
+            w.begin_array()
+            for c in list_of(member(f, "clauses")) ?? none.view_of() { put_engine_filter(mut w, c)? }
+            w.end_array()
+        }
+        "not" => {
+            let .Some(c) = member(f, "clause") else { fail invalid("not without clause") }
+            w.key("clause")
+            put_engine_filter(mut w, c)?
+        }
+        _ => fail invalid("unknown filter type $t")
+    }
+    w.field_str("type", t)
+    if t == "eq" || t == "ne" {
+        w.key("value")
+        put_engine_value(mut w, member(f, "value"))
+    }
+    if t == "in" || t == "notIn" {
+        w.key("values")
+        w.begin_array()
+        for v in list_of(member(f, "values")) ?? none.view_of() { put_engine_value(mut w, .Some(v)) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn present(j: Option<view syncbase.core.Json>) -> bool { if j is .Some(v) { !(v is .Null) } else { false } }
+
+/// A client's `QuerySpec` (plain filter values, the shape `/sync/query` takes) as the engine's,
+/// without cursors and aggregates.
+fn query_spec_from_client(j: syncbase.core.Json) -> str fails { Failure } {
+    if present(member(j, "after")) || present(member(j, "aggregate")) { fail invalid("cursors and aggregates are not supported in client query specs") }
+    let .Some(model) = text_of(member(j, "model")) else { fail invalid("query spec without model") }
+    let none: Vec<syncbase.core.Json> = []
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_null("after")
+    w.field_null("aggregate")
+    w.key("filter")
+    if member(j, "filter") is .Some(f) && !(f is .Null) { put_engine_filter(mut w, f)? } else { w.null() }
+    put_or(mut w, "includeTotal", member(j, "includeTotal"), .Bool(false))
+    put_or(mut w, "limit", member(j, "limit"))
+    w.field_str("model", model)
+    put_or(mut w, "offset", member(j, "offset"))
+    put_or(mut w, "select", member(j, "select"))
+    w.key("sort")
+    w.begin_array()
+    for s in list_of(member(j, "sort")) ?? none.view_of() {
+        w.begin_object()
+        put_or(mut w, "direction", member(s, "direction"), .String("asc"))
+        put_or(mut w, "field", member(s, "field"))
+        put_or(mut w, "nulls", member(s, "nulls"), .String("last"))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn field_type(kind: str) -> str fails { Failure } {
+    match kind {
+        "int" | "float" => "number"
+        "bool" => "boolean"
+        "bytes" => "bytes"
+        "json" => "json"
+        "string" | "enum" | "ref" => "string"
+        _ => fail invalid("unknown field kind '$kind' in the schema lockfile")
+    }
+}
+
+priv fn put_codec(mut w: std.json.Writer, codec: str) {
+    let name = syncbase.core.normalize_crdt_codec(codec)
+    match name {
+        "yjs" | "yrs" => w.str("yrs")
+        "pn_counter" | "lww_set" | "fractional_order" => w.str(name)
+        _ => w.str(codec)
+    }
+}
+
+priv fn put_model(mut w: std.json.Writer, m: view syncbase.core.Json) fails { Failure } {
+    let none: Vec<syncbase.core.Json> = []
+    w.begin_object()
+    put_or(mut w, "allowedSyncGroupPrefixes", member(m, "allowedSyncGroupPrefixes"), .Array([]))
+    w.key("fields")
+    w.begin_array()
+    for f in list_of(member(m, "fields")) ?? none.view_of() {
+        w.begin_object()
+        w.field_str("fieldType", field_type(text_of(member(f, "kind")) ?? "")?)
+        if is_true(member(f, "fullText")) { w.field_bool("fullText", true) }
+        w.field_bool("indexed", is_true(member(f, "indexed")))
+        w.field_bool("lazy", is_true(member(f, "lazy")))
+        put_or(mut w, "name", member(f, "name"))
+        w.end_object()
+    }
+    for c in list_of(member(m, "crdtFields")) ?? none.view_of() {
+        w.begin_object()
+        w.key("crdtCodec")
+        put_codec(mut w, text_of(member(c, "codec")) ?? "")
+        w.field_str("fieldType", "crdt")
+        w.field_bool("indexed", false)
+        let lazy = member(c, "lazy")
+        w.field_bool("lazy", if lazy is .Some(x) { if x is .Bool(b) { b } else { true } } else { true })
+        put_or(mut w, "name", member(c, "name"))
+        w.end_object()
+    }
+    w.end_array()
+    w.key("indexes")
+    w.begin_array()
+    for i in list_of(member(m, "indexes")) ?? none.view_of() {
+        w.begin_object()
+        put_or(mut w, "fields", member(i, "fields"))
+        put_or(mut w, "name", member(i, "name"))
+        w.end_object()
+    }
+    w.end_array()
+    put_or(mut w, "loadStrategy", member(m, "loadStrategy"))
+    put_or(mut w, "name", member(m, "name"))
+    w.end_object()
+}
+
+/// The engine's `SchemaDescriptor` of a `syncbase.lock.json`.
+fn schema_from_lockfile(j: syncbase.core.Json) -> str fails { Failure } {
+    let ir = member(j, "ir")
+    let models: Option<[syncbase.core.Json]> = .None
+    if ir is .Some(x) { models = list_of(member(x, "models")) }
+    let version = count_of(member(j, "lockfileVersion")) ?? 0
+    if version != 1 || models.is_none() { fail invalid("not a syncbase.lock.json this version reads: write it with 'syncbase lock'") }
+    let by_name = std.BTreeMap.new<str, str>()
+    let none: Vec<syncbase.core.Json> = []
+    for m in models ?? none.view_of() {
+        let .Some(name) = text_of(member(m, "name")) else { fail invalid("model without name") }
+        let w = std.json.Writer.new()
+        put_model(mut w, m)?
+        by_name.insert(name.to_owned(), w.finish())
+    }
+    let (out, first): (str, bool) = ("{\"models\":{", true)
+    by_name.for_each { name, model =>
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(name))
+        out.push(":")
+        out.push(model)
+    }
+    out.push("}}")
+    out
+}

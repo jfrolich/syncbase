@@ -1,0 +1,187 @@
+namespace syncbase.core
+
+// Two rows: m/a, m/ab. The second shares one byte; the first has doc ID 128.
+priv fn two_rows(bad_tail: bool = false) -> Vec<u8> {
+    let block = std.bytes.Bytes.new()
+    block.push_bytes(b"\x02\x00\x00\x00\x00\x01m\x01a")
+    block.resize(42, 0)
+    block.push_bytes(b"\x01\x80\x01\x02\x01b")
+    block.resize(82, 0)
+    let f = std.bytes.Bytes.new()
+    f.push_u32_le(8)
+    f.push_u64_le(0)
+    f.push_u64_le(0)
+    f.push_u64_le(2)
+    f.push_u32_le(if bad_tail { 2 } else { 1 })
+    f.push_bytes(b"\x01\x00\x00\x00m\x01\x00\x00\x00a")
+    f.push_bytes(b"\x01\x00\x00\x00m\x02\x00\x00\x00ab")
+    f.push_u64_le(8)
+    f.push_u32_le(82)
+    f.push_u32_le(std.hash.crc32(block))
+    f.push_u32_le(2)
+    f.push_byte(0)
+    if bad_tail {
+        for _ in 0..2 { f.push_bytes(b"\x01\x00\x00\x00m\x01\x00\x00\x00z") }
+        f.push_u64_le(std.u64.MAX)
+        f.push_u32_le(82)
+        f.push_u32_le(0)
+        f.push_u32_le(1)
+        f.push_byte(0)
+    }
+    f.push_u32_le(0)
+    f.push_u32_le(1)
+    f.push_byte(1)
+    f.push_u64_le(0x53424b424c4f4f4d)
+    f.push_u32_le(1)
+    let lanes: [u32; 8] = [0x40000001,0x10000200,0x100002,0x80040,0x21000,0x20400000,0x20800,0x8000100]
+    for lane in lanes { f.push_u32_le(lane) }
+    let w = std.bytes.Bytes.new()
+    w.push_str("SBSEG001")
+    w.push_bytes(block)
+    w.push_bytes(f)
+    w.push_u64_le(90)
+    w.push_u32_le(f.len().to_u32())
+    w.push_u32_le(std.hash.crc32(f))
+    w.push_u32_le(8)
+    w.push_u32_le(1)
+    w.push_str("SBSEG001")
+    w.into_vec()
+}
+
+/// The ids of a page of model "m", or `None` when it cannot be read.
+priv fn page_ids(objects: u64, id: str, after: Option<str>, limit: u64) -> Option<Vec<str>> {
+    let (schema, manifest, mem, caches) = (SchemaDescriptor.new(), Manifest.new(), MemLayer.new(), ReadCaches.new())
+    manifest.segments.push(SegmentMeta { id: id.clone(), level: 0, min_seq: 0, max_seq: 0, min_key: .None, max_key: .None, byte_size: 0, row_count: 2, sync_groups: [], schema_version: 1, footer: FooterLoc { offset: 0, len: 0, crc32: 0 } })
+    provide { BlockHost.None, ObjectStore.Memory(objects) } {
+        let v = ReadView { schema, manifest, memtable: MemStack.new(.None, mem) }
+        let rows: Option<Vec<(RowKey, Packed)>> = try v.scan_range("m", after, .None, .Some(limit), .None, mut caches)
+        if rows is .Some(rs) { .Some([r.0.id.clone() for r in rs]) } else { .None }
+    }
+}
+
+test "a scan reads only the blocks that its page needs" {
+    let objects = std.hot.box_new<MemoryObjects>(MemoryObjects.new())
+    defer std.hot.box_drop<MemoryObjects>(objects)
+    let m = std.hot.box_take<MemoryObjects>(objects)
+    let _ = m.put("s", two_rows(true)) // its second block lies nowhere
+    let bytes = two_rows()
+    bytes[8] ^= 1
+    let _ = m.put("damaged", bytes)
+    std.hot.box_put(objects, move m)
+    assert page_ids(objects, "s", .None, 0) == .Some([])
+    assert page_ids(objects, "s", .None, 2) == .Some(["a", "ab"])
+    assert page_ids(objects, "s", .None, 3) == .None
+    assert page_ids(objects, "s", .Some("ac"), 3) == .None
+    assert page_ids(objects, "damaged", .Some("ab"), 3) == .None
+    assert page_ids(objects, "damaged", .Some("ac"), 3) == .Some([])
+}
+
+test "segments cut short and with one byte changed" {
+    provide { BlockHost.None } {
+        let bytes = two_rows()
+        for i in 0..bytes.len() {
+            let cut: Option<Segment> = try Segment.read(bytes.view_of()[..i])
+            assert cut.is_none()
+            bytes[i] ^= 1
+            let s: Option<Segment> = try Segment.read(bytes)
+            // As Rust, do not read the leading magic or compare the trailer's schema version.
+            let unread = i < 8 || (i >= bytes.len() - 12 && i < bytes.len() - 8)
+            assert s.is_some() == (unread || i < 90)
+            if s is .Some(x) {
+                let b: Option<Block> = try x.load(0)
+                assert b.is_some() == unread
+            }
+            bytes[i] ^= 1
+        }
+    }
+}
+
+test "prefix may split a UTF-8 codepoint, but reconstructed keys must ascend and validate" {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x02\x00\x00\x00\x00\x01m\x02\xc3\xa8")
+    b.resize(44, 0)
+    b.push_bytes(b"\x02\x01\xa9")
+    b.resize(81, 0)
+    assert decode_block(exact_copy(b))?.id(1)? == "é"
+    let bytes = b.into_vec()
+    bytes[46] = 0xa8
+    assert (try decode_block(exact_copy(bytes))).is_err()
+    bytes[46] = 0xff
+    assert (try decode_block(exact_copy(bytes))).is_err()
+    bytes[44] = 4
+    assert (try decode_block(exact_copy(bytes))).is_err()
+}
+
+test "long prefix chains share earlier suffixes and validate the split codepoint" {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x04\x00\x00\x00\x00\x01m\x1aabcdefghijklmnopqrstuvwx\xc3\xa8")
+    b.resize(b.len() + 34, 0)
+    let split = b.len() + 2
+    b.push_bytes(b"\x1a\x01\xa9")
+    b.resize(b.len() + 34, 0)
+    b.push_bytes(b"\x1b\x01a")
+    b.resize(b.len() + 34, 0)
+    b.push_bytes(b"\x1b\x01b")
+    b.resize(b.len() + 34, 0)
+    let block = decode_block(exact_copy(b))?
+    assert block.id(3)? == "abcdefghijklmnopqrstuvwxéb"
+    let bytes = b.into_vec()
+    bytes[split] = 0xc4
+    assert (try decode_block(exact_copy(bytes))).is_err()
+}
+
+test "bounded LZ4 overlaps and hostile lengths" {
+    let raw = unpack(b"\x10\x00\x00\x00\x16a\x01\x00\x50bcdef")?
+    assert std.bytes.cmp(raw, "aaaaaaaaaaabcdef") == .Equal
+    assert (try unpack(b"\xff\xff\xff\xff\x00")).is_err()
+    // As in Rust, the size prefix is an upper bound and bytes after the last row are ignored.
+    assert std.bytes.cmp(unpack(b"\x02\x00\x00\x00\x10a")?, "a") == .Equal
+    assert decode_block(exact_copy(b"\x00\x00\x00\x00x"))?.rows.len() == 0
+    assert (try unpack(b"\x01\x00\x00\x00\x10a\x00")).is_err()
+    assert (try unpack(b"\x10\x00\x00\x00\x00\x00\x00")).is_err()
+    let r = Input { data: b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02" }
+    assert (try r.varint()).is_err()
+    let s = Input { data: b"\xff\xff\xff\xff" }
+    assert (try s.blob()).is_err()
+}
+
+test "a row merge takes exactly the ranges it asked for, and is over after a failure" {
+    provide { BlockHost.None, CrdtHost.None } {
+        let w = SegmentWriter.new("a")
+        w.push(RowKey { model: "M", id: "x" }, Packed.encode(RowState { updated: 1 }), .None)?
+        let file = w.finish()?
+        let loc = file.meta.footer
+        let footer = copy_bytes(file.bytes.view_range(loc.offset, loc.offset + loc.len.to_u64()))
+        let spec = RowMergeSpec { inputs: [[RowMergeFile { object: "a", byte_size: file.bytes.len(), footer: .Some(loc) }]], id_prefix: "m", max_segment_bytes: 1000 }
+        for wrong in 0..3 {
+            let job = RowMergeJob.new(spec.clone())
+            let first = job.step([])?
+            assert first is .Need(_)
+            let bad: Vec<Vec<u8>> = match wrong { 0 => [], 1 => [copy_bytes(footer.view_range(1, footer.len()))], _ => [footer.clone(), footer.clone()] }
+            let failed: Option<RowMergeStep> = try job.step(bad)
+            assert failed.is_none()
+            let again: Option<RowMergeStep> = try job.step([footer.clone()])
+            assert again.is_none()
+        }
+        // Windows are taken apart by the offsets of the footer.
+        let f = file.footer
+        assert (try f.check_layout(loc.offset)).is_ok()
+        f.blocks.raw.put_u64_le(f.blocks.raw.len() - 21, 7)
+        assert (try f.check_layout(loc.offset)).is_err()
+        f.blocks.raw.put_u64_le(f.blocks.raw.len() - 21, std.u64.MAX)
+        assert (try f.check_layout(loc.offset)).is_err()
+    }
+}
+
+test "a hint does not change which block may hold a key" {
+    let t = BlockTable {}
+    for i in 1u64..5 { t.push(RowKey { model: "m", id: "${i}b" }, RowKey { model: "m", id: "${i}d" }, FooterLoc { offset: 0, len: 0, crc32: 0 }, 1, false) }
+    let f = SegmentFooter { min_seq: 0, max_seq: 0, row_count: 4, blocks: t, sync_groups: [], schema_version: 1, bloom: .None }
+    for i in 0u64..6 {
+        for end in ["a", "b", "c", "d", "e"] {
+            let key = RowKey { model: "m", id: "$i$end" }
+            let want: Option<u64> = if i > 0 && i < 5 && end != "a" && end != "e" { .Some(i - 1) } else { .None }
+            for near in 0u64..6 { assert f.block_for(key, near) == want }
+        }
+    }
+}

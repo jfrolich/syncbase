@@ -1,0 +1,495 @@
+/// Steps in the life of a whole store, for `compare/store.ts`. The files are objects of the
+/// host; the runner holds the manifest as JSON text and passes it in, so that it can hand a
+/// store to the other engine between any two steps. Mirrored by `compare/rust/src/history.rs`.
+namespace syncbase.trial
+
+priv fn read_texts(mut r: syncbase.core.Input) -> Vec<str> fails { syncbase.core.Error } {
+    let n = r.count(4)?
+    let out: Vec<str> = []
+    for _ in 0..n { out.push(r.text()?) }
+    out
+}
+
+// A field with a codec is a CRDT field. The model `p` is loaded in parts.
+priv fn read_schema(mut r: syncbase.core.Input) -> syncbase.core.SchemaDescriptor fails { syncbase.core.Error } {
+    let s = syncbase.core.SchemaDescriptor.new()
+    let n = r.word()?
+    for _ in 0..n {
+        let m = syncbase.core.ModelSchema { name: r.text()? }
+        if m.name == "p" { m.load_strategy = .Partial }
+        let fields = r.word()?
+        for _ in 0..fields {
+            let f = syncbase.core.FieldSchema { name: r.text()?, field_type: .String, indexed: r.flag()?, full_text: r.flag()? }
+            if r.flag()? { f.field_type = .Crdt; f.crdt_codec = .Some(r.text()?) }
+            m.fields.push(f)
+        }
+        let indexes = r.word()?
+        for _ in 0..indexes { m.indexes.push(syncbase.core.IndexSchema { name: r.text()?, fields: read_texts(mut r)? }) }
+        s.add_model(m)
+    }
+    s
+}
+
+/// What every step gets.
+priv struct Store {
+    transformer: syncbase.core.Transformer
+    schema: syncbase.core.SchemaDescriptor
+    version: u32
+    segments: Vec<syncbase.core.SegmentMeta>
+    index: syncbase.core.ServerIndex
+    levels: Option<syncbase.core.IndexLevels>
+}
+
+priv fn read_store(mut r: syncbase.core.Input) -> Store fails { syncbase.core.Error } {
+    Store {
+        transformer: syncbase.core.Transformer { id: r.word()? }, schema: read_schema(mut r)?, version: r.word()?,
+        segments: segments_of(r.blob()?)?, index: syncbase.core.ServerIndex.from_json(r.blob()?)?,
+        levels: if r.flag()? { .Some(syncbase.core.IndexLevels.from_json(r.blob()?)?) } else { .None }
+    }
+}
+
+priv fn Store.ids(s: Store) -> Vec<str> { [m.id.clone() for m in s.segments] }
+
+priv fn Store.open(s: Store, mut cache: syncbase.core.BlockCache) -> Vec<syncbase.core.StoredSegment> needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let out: Vec<syncbase.core.StoredSegment> = []
+    for id in s.ids() { out.push(syncbase.core.StoredSegment.open(id, s.transformer, mut cache)?) }
+    out
+}
+
+/// Every row with its largest document id; nothing is dropped or folded.
+priv fn Store.merge(s: Store, mut cache: syncbase.core.BlockCache) -> syncbase.core.SegmentMerge needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    syncbase.core.SegmentMerge.new(s.open(mut cache)?)
+}
+
+priv fn put_json<T: syncbase.core.ToJson>(mut w: std.bytes.Bytes, x: T) { syncbase.core.write_blob(mut w, syncbase.core.to_json(x)) }
+
+priv fn history(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    match op {
+        8 => flush(mut r, mut w)?
+        9 => compact(mut r, mut w)?
+        10 => merge_rows(mut r, mut w)?
+        11 => index_job(mut r, mut w)?
+        12 => rebase(mut r, mut w)?
+        13 => reindex(mut r, mut w)?
+        14 => check(mut r, mut w)?
+        15 => dump_store(mut r, mut w)?
+        16 => evict(mut r, mut w)?
+        17 => read_segment(mut r, mut w)?
+        18 => index_json(mut r, mut w)?
+        19 => write_in_steps(mut r, mut w)?
+        _ => fail syncbase.core.StoreError.Invalid
+    }
+}
+
+/// The versions of a row in the segments, merged, and the largest document id stored with one.
+priv fn stored_row(segments: Vec<syncbase.core.StoredSegment>, key: syncbase.core.RowKey, mut cache: syncbase.core.BlockCache) -> Option<(syncbase.core.RowState, Option<u64>)> needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let out: Option<(syncbase.core.RowState, Option<u64>)> = .None
+    for s in segments {
+        let .Some(x) = s.get(key, mut cache)? else { continue }
+        if std.mem.take(mut out) is .Some(old) {
+            let row = old.0.clone()
+            row.merge_from(x.row.decode()?)?
+            out = .Some((row, syncbase.core.larger(old.1, x.doc)))
+        } else { out = .Some((x.row.decode()?, x.doc)) }
+    }
+    out
+}
+
+/// Consolidate rows over what the store holds, and apply that to the index.
+priv fn flush(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let s = read_store(mut r)?
+    let (segment_id, file_id) = (r.text()?, r.text()?)
+    let options = syncbase.core.SegmentOptions { block_size: r.word()?.to_u64(), schema_version: s.version, transformer: s.transformer }
+    let cache = syncbase.core.BlockCache.new(100_000)
+    let segments = s.open(mut cache)?
+    let rows: Vec<syncbase.core.ConsolidationRow> = []
+    let n = r.word()?
+    for _ in 0..n {
+        let key = r.key()?
+        let row = r.row()?
+        let old = stored_row(segments, key, mut cache)?
+        if old is .Some(o) {
+            let full = o.0.clone()
+            full.merge_from(row)?
+            row = full
+        }
+        rows.push(syncbase.core.ConsolidationRow { key, row, old })
+    }
+    let fingerprint = syncbase.core.schema_fingerprint(s.schema, s.version)
+    let c = syncbase.core.consolidate(s.schema, s.index, fingerprint, rows, segment_id, options, file_id)?
+    syncbase.core.ObjectStore.put(segment_id, c.segment.bytes)?
+    if c.index_file is .Some(bytes) { syncbase.core.ObjectStore.put(syncbase.core.index_object_key(file_id), bytes)? }
+    put_json(mut w, c.segment.meta)
+    put_json(mut w, c.update)
+    let update = syncbase.core.IndexUpdate.from_json(syncbase.core.to_json(c.update))?
+    put_json(mut w, s.index.apply_update(update)?)
+    for doc in c.docs { put_doc(mut w, doc) }
+}
+
+/// Compact the segments given into one, in one of the two ways there are.
+priv fn compact(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let s = read_store(mut r)?
+    let opts = syncbase.core.CompactOptions { tombstone_watermark: r.long()?, transformer: s.transformer }
+    if r.flag()? { opts.schema_version = .Some(r.word()?) }
+    if r.flag()? { opts.migrations = syncbase.core.SchemaIR.from_json(r.blob()?)?.migrations.clone() }
+    let (id, level, stream) = (r.text()?, r.byte()?, r.flag()?)
+    let crdts = syncbase.core.CrdtRegistry.new()
+    if stream {
+        let file = syncbase.core.compact_segments(s.ids(), s.schema, crdts, opts, id, level)?
+        syncbase.core.ObjectStore.put(id, file.bytes)?
+        put_json(mut w, file.meta)
+        return
+    }
+    let c = syncbase.core.compact_segment_rows(s.ids(), s.schema, crdts, opts)?
+    let sw = syncbase.core.SegmentWriter.new(id, syncbase.core.SegmentOptions { level, schema_version: c.schema_version, transformer: s.transformer })
+    for x in c.rows { sw.push(x.key, x.row, x.doc)? }
+    let file = sw.finish()?
+    syncbase.core.ObjectStore.put(id, file.bytes)?
+    put_json(mut w, file.meta)
+}
+
+priv fn read_opt_key(mut r: syncbase.core.Input) -> Option<syncbase.core.RowKey> fails { syncbase.core.Error } { if r.flag()? { .Some(r.key()?) } else { .None } }
+priv fn read_opt_long(mut r: syncbase.core.Input) -> Option<u64> fails { syncbase.core.Error } { if r.flag()? { .Some(r.long()?) } else { .None } }
+
+/// How many steps a job may take before it is dropped, and the next goes on from its last
+/// output: ever one more, so that jobs end after every number of steps.
+priv fn first_limit(interrupt: bool) -> u64 { if interrupt { 1 } else { std.u64.MAX } }
+
+priv fn merge_rows(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let transformer = syncbase.core.Transformer { id: r.word()? }
+    if r.flag()? {
+        let spec = syncbase.core.RowMergeSpec.from_json(r.blob()?)?
+        spec.options.transformer = transformer
+        run_row_merge(spec, r.flag()?, mut w)?
+        return
+    }
+    let schema = read_schema(mut r)?
+    let options = syncbase.core.SegmentOptions { level: r.byte()?, block_size: r.word()?.to_u64(), schema_version: r.word()?, transformer }
+    let spec = syncbase.core.RowMergeSpec { inputs: [], options, id_prefix: r.text()?, max_segment_bytes: r.long()?, read_ahead_bytes: r.long()?, max_sync_groups: r.word()?.to_u64() }
+    let chains = r.word()?
+    for _ in 0..chains {
+        let files: Vec<syncbase.core.RowMergeFile> = []
+        let n = r.word()?
+        for _ in 0..n {
+            let (object, located, max_key) = (r.text()?, r.flag()?, read_opt_key(mut r)?)
+            let byte_size = syncbase.core.ObjectStore.size(object)?
+            let footer: Option<syncbase.core.FooterLoc> = if located { .Some(syncbase.core.segment_footer_loc(syncbase.core.ObjectStore.get_range(object, byte_size - 32, 32)?, byte_size)?) } else { .None }
+            files.push(syncbase.core.RowMergeFile { object, byte_size, footer, max_key })
+        }
+        spec.inputs.push(files)
+    }
+    spec.tombstone_watermark = read_opt_long(mut r)?
+    let deeper = r.word()?
+    for _ in 0..deeper { spec.deeper.push(syncbase.core.KeyRange { first: r.key()?, last: r.key()? }) }
+    spec.dedup_before_seq = read_opt_long(mut r)?
+    spec.dedup_before_ms = read_opt_long(mut r)?
+    if r.flag()? { spec.fold_crdts = .Some(schema) }
+    run_row_merge(spec, r.flag()?, mut w)?
+}
+
+priv fn run_row_merge(move spec: syncbase.core.RowMergeSpec, interrupt: bool, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let limit = first_limit(interrupt)
+    let log = std.bytes.Bytes.new()
+    loop {
+        let job = syncbase.core.RowMergeJob.new(spec.clone())
+        let supplied: Vec<Vec<u8>> = []
+        let steps: u64 = 0
+        let done = false
+        while !done && steps < limit {
+            steps += 1
+            match move job.step(std.mem.take(mut supplied))? {
+                .Need(requests) => {
+                    put_json(mut log, requests)
+                    for q in requests { supplied.push(syncbase.core.ObjectStore.get_range(q.object, q.offset, q.len)?) }
+                }
+                .Output { bytes, meta } => {
+                    syncbase.core.ObjectStore.put(meta.segment.id, bytes)?
+                    put_json(mut w, meta)
+                    spec.resume_after = meta.segment.max_key.clone()
+                    spec.outputs_before = job.outputs
+                }
+                .Done(_) => { done = true }
+            }
+        }
+        put_json(mut log, job.stats)
+        put_json(mut log, job.io)
+        log.push_u64_le(job.outputs)
+        if done { break }
+        if limit < std.u64.MAX { limit += 1 }
+    }
+    w.push_u32_le(0)
+    w.push_bytes(log)
+}
+
+/// Run a merge of index files, stored as they come.
+priv fn run_index_merge(move spec: syncbase.core.IndexMergeSpec, interrupt: bool) -> Vec<syncbase.core.IndexFileMeta> needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let out: Vec<syncbase.core.IndexFileMeta> = []
+    let limit = first_limit(interrupt)
+    loop {
+        let job = syncbase.core.IndexMergeJob.new(spec.clone())?
+        let read: Vec<Vec<u8>> = []
+        let steps: u64 = 0
+        while steps < limit {
+            steps += 1
+            let supplied: Vec<[u8]> = []
+            for b in read { supplied.push(b.view_of()) }
+            let step = job.step(supplied)?
+            read.clear()
+            match move step {
+                .Need(requests) => for q in requests { read.push(syncbase.core.ObjectStore.get_range(q.object, q.offset, q.len)?) }
+                .Output(file) => {
+                    syncbase.core.ObjectStore.put(syncbase.core.index_object_key(file.meta.id), file.bytes)?
+                    spec.resume_after = .Some(file.meta.max_key.clone())
+                    spec.outputs_before = job.outputs
+                    out.push(file.meta.clone())
+                }
+                .Done(_) => return out
+            }
+        }
+        limit += 1
+    }
+}
+
+priv fn put_layout(mut w: std.bytes.Bytes, x: syncbase.core.IndexLayout) {
+    put_json(mut w, x.runs)
+    w.push_byte(if x.levels.is_some() { 1 } else { 0 })
+    if x.levels is .Some(l) { put_json(mut w, l) }
+}
+
+/// The compaction step that is due, if one is.
+priv fn index_job(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let s = read_store(mut r)?
+    let (fan_in, force) = (r.word()?.to_u64(), r.flag()?)
+    let (target, ahead, prefix, interrupt) = (r.long()?, r.long()?, r.text()?, r.flag()?)
+    let runs = s.index.resolve_runs(s.levels)?
+    // Whether a step is due shows without the files of the runs.
+    w.push_byte(if syncbase.core.pick_run_job(s.index.runs, fan_in, force).is_some() { 1 } else { 0 })
+    let .Some(job) = syncbase.core.pick_run_job(runs, fan_in, force) else { return }
+    let kept = job.to_json(runs)
+    syncbase.core.write_blob(mut w, kept)
+    let job = syncbase.core.RunJob.from_json(kept, runs)?
+    let made = job.merge_spec(runs, s.schema, prefix, target)
+    made.read_ahead_bytes = ahead
+    put_json(mut w, made)
+    let spec = syncbase.core.IndexMergeSpec.from_json(syncbase.core.to_json(made))?
+    spec.transformer = s.transformer
+    let outputs = run_index_merge(spec, interrupt)?
+    w.push_byte(match job.kind { .Merge => 0, .Reclaim => 1, .Force => 2 })
+    w.push_u32_le(job.input_ids.len().to_u32())
+    for id in job.input_ids { put_str(mut w, id) }
+    put_layout(mut w, s.index.after_job(s.levels, job, outputs)?)
+}
+
+/// Join a layout with what landed in the index since.
+priv fn rebase(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncbase.core.Error, syncbase.core.StoreError } {
+    let (base, current) = (syncbase.core.ServerIndex.from_json(r.blob()?)?, syncbase.core.ServerIndex.from_json(r.blob()?)?)
+    let layout = syncbase.core.ServerIndex.from_json(r.blob()?)?
+    let replaced = read_texts(mut r)?
+    let levels: Option<str> = if r.flag()? { .Some(r.text()?) } else { .None }
+    let built: Option<syncbase.core.Reindexed> = .None
+    if r.flag()? {
+        let x = syncbase.core.ServerIndex.from_json(r.blob()?)?
+        built = .Some(syncbase.core.Reindexed { stats: x.stats.clone(), next_doc_id: x.next_doc_id.clone(), schema: x.schema.clone() })
+    }
+    if syncbase.core.rebase_index(base, current, layout.runs, replaced, levels, built)? is .Some(x) { put_json(mut w, x) }
+}
+
+/// Build the index anew from the rows: files of `budget` bytes, joined in one merge or two.
+priv fn reindex(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let s = read_store(mut r)?
+    let (budget, target, prefix, interrupt) = (r.long()?, r.long()?, r.text()?, r.flag()?)
+    let x = syncbase.core.Reindex.new(budget)
+    let files: Vec<Vec<syncbase.core.IndexFileMeta>> = []
+    let cache = syncbase.core.BlockCache.new(0)
+    let m = s.merge(mut cache)?
+    let rows: u64 = 0
+    loop {
+        let row = m.next(mut cache)?
+        if row is .Some(q) {
+            x.add(s.schema, q.key, q.row.decode()?, q.doc)?
+            rows += 1
+        }
+        if !x.is_full() && row.is_some() { continue }
+        if x.take_file("$prefix-r${files.len()}", s.schema, s.transformer)? is .Some(f) {
+            syncbase.core.ObjectStore.put(syncbase.core.index_object_key(f.meta.id), f.bytes)?
+            files.push([f.meta.clone()])
+        }
+        if row.is_none() { break }
+    }
+    if files.len() > 3 {
+        let (some, half): (Vec<Vec<syncbase.core.IndexFileMeta>>, u64) = ([], files.len() / 2)
+        for i in half..files.len() { some.push(files[i].clone()) }
+        files.truncate(half)
+        let spec = syncbase.core.reindex_merge_spec(some, s.schema, "$prefix-a", target)
+        spec.transformer = s.transformer
+        files.push(run_index_merge(spec, interrupt)?)
+    }
+    let spec = syncbase.core.reindex_merge_spec(files, s.schema, "$prefix-b", target)
+    spec.transformer = s.transformer
+    let outputs = run_index_merge(spec, interrupt)?
+    w.push_u64_le(x.docs)
+    put_layout(mut w, s.index.after_reindex(outputs))
+    let made = x.result(syncbase.core.schema_fingerprint(s.schema, s.version))
+    put_json(mut w, syncbase.core.ServerIndex { next_doc_id: made.next_doc_id.clone(), stats: made.stats.clone(), schema: made.schema.clone() })
+}
+
+priv fn rule_number(x: syncbase.core.CheckRule) -> u8 {
+    match x {
+        .SegmentMissing => 0, .SegmentSize => 1, .SegmentDamaged => 2, .FileMissing => 3, .FileSize => 4, .FileDamaged => 5, .FileEntry => 6
+        .RunShape => 7, .ListOrder => 8, .DeleteInRange => 9, .DocumentInTwoRuns => 10, .DeadCount => 11, .RowWithoutDocument => 12
+        .LiveDocumentDeleted => 13, .SharedDocument => 14, .NextDocument => 15, .LostDocument => 16, .Postings => 17, .Stats => 18
+    }
+}
+
+/// The report, or the number of the rule that the store breaks.
+priv fn check(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError } {
+    let s = read_store(mut r)?
+    let exact = r.flag()?
+    let segments = s.segments.clone()
+    let m = s.index.to_manifest(s.levels, segments, 0, s.version)?
+    let report = syncbase.core.check_index(m, s.schema, exact, s.transformer) catch {
+        syncbase.core.CheckFailure { rule, .. } => {
+            w.push_byte(rule_number(rule))
+            return
+        }
+        _ => ?
+    }
+    w.push_bytes(syncbase.core.to_json(report))
+}
+
+/// Every row, merged, and every list of every run.
+priv fn dump_store(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let s = read_store(mut r)?
+    let cache = syncbase.core.BlockCache.new(0)
+    let m = s.merge(mut cache)?
+    while m.next(mut cache)? is .Some(x) {
+        x.key.encode(mut w)
+        w.push_bytes(x.row.bytes)
+        put_doc(mut w, x.doc)
+    }
+    for run in s.index.resolve_runs(s.levels)? {
+        w.push_u32_le(0xffff_ffff)
+        for f in run.files {
+            let object = syncbase.core.index_object_key(f.id)
+            let bytes = syncbase.core.ObjectStore.get(object)?
+            for l in syncbase.core.IndexFile.read(bytes, object, s.transformer)?.read_all()? {
+                l.key.encode(mut w)
+                put_postings(mut w, l.postings)?
+            }
+        }
+    }
+}
+
+/// Take every row of a partition out of the store, as a client that leaves the partition does:
+/// the other rows go into one segment, and a new run names the documents that left.
+priv fn evict(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let s = read_store(mut r)?
+    let (partition, segment_id, file_id) = (r.text()?, r.text()?, r.text()?)
+    let runs = s.index.resolve_runs(s.levels)?
+    let deleted = syncbase.core.load_delete_sets(runs, s.schema.models.keys_cloned(), s.transformer)?
+    put_json(mut w, deleted)
+    let changes = syncbase.core.DocChanges.new(s.index.next_doc_id, s.index.stats)
+    let cache = syncbase.core.BlockCache.new(0)
+    let sw = syncbase.core.SegmentWriter.new(segment_id, syncbase.core.SegmentOptions { level: 1, schema_version: s.version, transformer: s.transformer })
+    let kept: Vec<(syncbase.core.RowKey, syncbase.core.RowState)> = []
+    let m = s.merge(mut cache)?
+    while m.next(mut cache)? is .Some(x) {
+        let row = x.row.decode()?
+        if row.partitioned && row.partition == partition {
+            if !row.is_deleted() && x.doc is .Some(doc) { changes.remove(s.schema, x.key, row, doc)? }
+            continue
+        }
+        sw.push(x.key, x.row, x.doc)?
+        kept.push((x.key.clone(), row))
+    }
+    let file = sw.finish()?
+    syncbase.core.ObjectStore.put(segment_id, file.bytes)?
+    put_json(mut w, file.meta)
+    let gone = changes.deleted()
+    let made = changes.build_file(file_id, s.schema, s.transformer)?
+    syncbase.core.publish_index_file(mut runs, mut deleted, made, gone)?
+    put_json(mut w, deleted)
+    put_json(mut w, syncbase.core.ServerIndex { runs, next_doc_id: changes.next_doc_id(), stats: changes.stats(), schema: s.index.schema.clone() })
+    put_json(mut w, syncbase.core.recount_stats(s.schema, kept)?)
+}
+
+/// Point reads and scans of a stored segment, through a cache.
+priv fn read_segment(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let transformer = syncbase.core.Transformer { id: r.word()? }
+    let id = r.text()?
+    let cache = syncbase.core.BlockCache.new(r.long()?)
+    let s = syncbase.core.StoredSegment.open(id, transformer, mut cache)?
+    let n = r.word()?
+    for _ in 0..n {
+        if r.flag()? {
+            let key = r.key()?
+            let x = s.get(key, mut cache, if r.flag()? { .Gc } else { .Main })?
+            w.push_byte(if x.is_some() { 1 } else { 0 })
+            if x is .Some(q) {
+                w.push_bytes(q.row.bytes)
+                put_doc(mut w, q.doc)
+            }
+            continue
+        }
+        let model = r.text()?
+        let start: Option<str> = if r.flag()? { .Some(r.text()?) } else { .None }
+        let end: Option<str> = if r.flag()? { .Some(r.text()?) } else { .None }
+        for x in s.scan(model, start, end, mut cache)? {
+            x.0.encode(mut w)
+            w.push_bytes(x.1.bytes)
+        }
+        w.push_u32_le(0xffff_ffff)
+    }
+}
+
+/// Index every row, `times` over, and write the file in steps of `budget` units of work.
+priv fn write_in_steps(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let s = read_store(mut r)?
+    let (times, budget) = (r.word()?, r.long()?)
+    let changes = syncbase.core.DocChanges.new(s.index.next_doc_id, std.BTreeMap.new<str, std.BTreeMap<str, syncbase.core.FieldStats>>())
+    for _ in 0..times {
+        let cache = syncbase.core.BlockCache.new(0)
+        let m = s.merge(mut cache)?
+        while m.next(mut cache)? is .Some(x) { put_doc(mut w, changes.apply(s.schema, x.key, .None, x.row.decode()?)?) }
+    }
+    w.push_u64_le(changes.lists())
+    let .Some(out) = changes.file_writer("steps", s.schema, s.transformer)? else { return }
+    loop {
+        let spent: u64 = 0
+        let done = out.write_while({ pace =>
+            match pace {
+                .Spent(n) => {
+                    w.push_u64_le(n)
+                    spent += n
+                    spent < budget
+                }
+                .Large => {
+                    w.push_u64_le(0)
+                    spent == 0
+                }
+            }
+        })?
+        if done { break }
+        w.push_u64_le(std.u64.MAX)
+    }
+    let file = out.finish()?
+    for l in syncbase.core.IndexFile.read(file.bytes, syncbase.core.index_object_key("steps"), s.transformer)?.read_all()? {
+        l.key.encode(mut w)
+        put_postings(mut w, l.postings)?
+    }
+}
+
+/// JSON of the index's parts: what is read, written again.
+priv fn index_json(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    match r.byte()? {
+        0 => put_json(mut w, syncbase.core.ServerIndex.from_json(r.blob()?)?)
+        1 => put_json(mut w, syncbase.core.IndexLevels.from_json(r.blob()?)?)
+        3 => put_json(mut w, syncbase.core.SchemaDescriptor.from_json(r.blob()?)?)
+        4 => put_json(mut w, syncbase.core.IndexMergeSpec.from_json(r.blob()?)?)
+        5 => {
+            let runs = syncbase.core.ServerIndex.from_json(r.blob()?)?.runs.clone()
+            syncbase.core.write_blob(mut w, syncbase.core.RunJob.from_json(r.blob()?, runs)?.to_json(runs))
+        }
+        _ => put_json(mut w, syncbase.core.IndexUpdate.from_json(r.blob()?)?)
+    }
+}

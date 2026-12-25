@@ -1,0 +1,118 @@
+namespace syncbase.core
+
+priv fn hydration_bases(mem: MemStack, rows: Vec<(RowKey,RowState)>, lookup: |RowKey| -> Result<ResolvedRow,Error>) -> Vec<ResolvedRow> fails { Error } {
+    let bases: Vec<ResolvedRow> = []
+    for pair in rows {
+        if mem.contains_key(pair.0) { bases.push(ResolvedRow { row: .None }) }
+        else {
+            let .Ok(base) = lookup(pair.0) else { fail .Corrupt }
+            bases.push(move base)
+        }
+    }
+    bases
+}
+
+/// What a reopened store still has to replay, in order: the log, and the replay records, each
+/// after the events up to its `seq`. `event` and `record` are the next ones.
+priv struct Unreplayed {
+    events: Vec<CommittedEvent> = []
+    records: Vec<ReplayRecord> = []
+    event: u64 = 0
+    record: u64 = 0
+}
+
+priv fn replay_record(mut e: SyncbaseEngine, record: ReplayRecord, mut cache: ReadCaches, mut broken: Option<ObjectError>)
+    needs { ObjectStore, BlockHost } fails { ObjectError, Error } {
+    if record.count > std.u32.MAX.to_u64() || record.count > std.u64.MAX-e.replay_logged { fail Error.Corrupt }
+    let bytes = ObjectStore.get(record.object)?
+    if record.kind == .Evict { remove_from_memtable(mut e,decode_replay_keys(bytes)?)? }
+    else {
+        let rows = decode_rows(bytes)?
+        let bases = hydration_bases(mem_stack(e.frozen,e.memtable),rows,{ key => flushed_lookup(e.manifest,e.transformer,mut cache,key,mut broken) })?
+        merge_hydrated(mut e,move rows,move bases)?
+    }
+    e.replay_logged += record.count
+}
+
+// Record sequence numbers identify the last event *before* the record.
+// Loading a persisted head does not suppress events: only a checkpoint or
+// a flush proves that their rows have already been recovered.
+//
+// An item counts as replayed only once it is, so a failure (a store that does not answer) can be
+// tried again. False when the next event holds a command that has no handler yet.
+priv fn replay_in(mut e: SyncbaseEngine, mut left: Unreplayed, mut cache: ReadCaches, mut broken: Option<ObjectError>) -> bool
+    needs { ObjectStore, BlockHost, CommandHost } fails { ObjectError, Error } {
+    loop {
+        let more = left.event < left.events.len()
+        if left.record < left.records.len() && (!more || left.records[left.record].seq < left.events[left.event].seq) {
+            replay_record(mut e,left.records[left.record],mut cache,mut broken)?
+            left.record += 1
+            continue
+        }
+        if !more { return true }
+        let event = left.events[left.event]
+        if unknown_command(e.commands,event.op).is_some() { return false }
+        let staged = StagedRows {}
+        let mem = mem_stack(e.frozen,e.memtable)
+        // What is stored is stored: a store of the Rust version opens with all it holds.
+        let clashes = Clashes {}
+        provide { CrdtHost.None } { let _ = stage_event(mut staged,event,e.schema,e.commands,e.manifest.replica,mut clashes,{ key =>
+            resolve_write(mem,e.manifest,e.transformer,mut cache,key,mut broken)
+        })? }
+        let _ = commit_staged(mut e,move staged)?
+        e.manifest.head_seq = std.num.max(e.manifest.head_seq,event.seq)
+        left.event += 1
+    }
+}
+
+priv fn replay_ready(mut e: SyncbaseEngine) -> bool
+    needs { ObjectStore, BlockHost, CommandHost } fails { ObjectError, Error } {
+    if e.unreplayed.is_none() { return true }
+    replay_left(mut e)?
+}
+@inline(never)
+priv fn replay_left(mut e: SyncbaseEngine) -> bool
+    needs { ObjectStore, BlockHost, CommandHost } fails { ObjectError, Error } {
+    let .Some(left) = e.unreplayed.take() else { return true }
+    let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
+    let broken: Option<ObjectError> = .None
+    let done = replay_in(mut e,mut left,mut cache,mut broken) catch { err => {
+        e.caches = move cache
+        e.unreplayed = .Some(move left)
+        store_failure(broken)?
+        fail err
+    } }
+    e.caches = move cache
+    if !done { e.unreplayed = .Some(move left) }
+    done
+}
+
+/// Replay what `open` had to leave: logs written before events were logged with their commands
+/// expanded can hold a command, and its handler is registered after the store is opened. Reads
+/// miss the rows of that event and the ones after it until then. `register_command` goes on with
+/// the replay, and every write finishes it first. Fails while a handler is missing, which
+/// `missing_command` names.
+pub fn SyncbaseEngine.finish_replay(mut e: SyncbaseEngine) needs { ObjectStore, BlockHost, CommandHost } fails { ObjectError, Error } {
+    if !replay_ready(mut e)? { fail Error.Corrupt }
+}
+/// The command the replay waits for.
+pub fn SyncbaseEngine.missing_command(e: SyncbaseEngine) -> Option<str> {
+    let .Some(left) = e.unreplayed else { return .None }
+    if left.event == left.events.len() { return .None }
+    unknown_command(e.commands,left.events[left.event].op)
+}
+/// Register the handler of a command. A store whose log waits for it goes on with its replay.
+pub fn SyncbaseEngine.register_command(mut e: SyncbaseEngine, name: str, id: u32) needs { ObjectStore, BlockHost, CommandHost } {
+    e.commands.register(name,id)
+    // The next write reports what is still missing.
+    let _: Option<bool> = try replay_ready(mut e)
+}
+
+/// An event as the log keeps it: with its commands replaced by the ops they came down to, so that
+/// a replay needs no handler and does not depend on what the handler does by then.
+priv fn expanded_event(ev: CommittedEvent, move ops: Vec<MutationOp>) -> CommittedEvent {
+    let out = ev.clone()
+    // Groups a batch assigned are ops of the expansion.
+    if unknown_command(CommandRegistry.new(),ev.op).is_some() { out.op = MutationOp { key: ev.op.key.clone(), action: .Batch(move ops) } }
+    out
+}

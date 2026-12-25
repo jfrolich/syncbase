@@ -1,0 +1,233 @@
+namespace syncbase.server
+
+/// Who sees a row: its groups, none if all do, and the hashes of the slices it is in.
+pub struct Audience { groups: Vec<str> = [], hashes: Vec<u32> = [] }
+/// What an event did to who sees a row. `full` is the whole row, for those it may be new to.
+pub struct Route { key: syncbase.core.RowKey, before: Option<Audience> = .None, after: Audience, full: Option<syncbase.core.MutationOp> = .None }
+/// The groups of the event's own row after it, and each row it wrote.
+pub struct EventGroups { after: Vec<str> = [], routes: Vec<Route> = [] }
+pub struct History { event: syncbase.core.CommittedEvent, groups: Option<EventGroups> = .None }
+
+fn shares(mine: Vec<str>, list: Vec<str>) -> bool {
+    for g in list { if mine.contains(g) { return true } }
+    false
+}
+/// The slices that a client subscribed to, in order; none stands for all.
+struct Slices { hashes: Vec<u32> = [] }
+fn Slices.of(move hashes: Vec<u32>) -> Slices { hashes.sort(); hashes.dedup(); Slices { hashes } }
+fn Slices.contains(s: Slices, h: u32) -> bool {
+    let (lo,hi): (u64,u64) = (0,s.hashes.len())
+    while lo < hi { let mid = (lo+hi)/2; if s.hashes[mid] < h { lo = mid+1 } else { hi = mid } }
+    lo < s.hashes.len() && s.hashes[lo] == h
+}
+priv fn Audience.has(a: Audience, groups: Vec<str>, slices: Slices) -> bool {
+    if !a.groups.is_empty() && !shares(groups,a.groups) { return false }
+    slices.hashes.is_empty() || a.hashes.any { h => slices.contains(h) }
+}
+
+/// A row of an event for a reader: as the event wrote it, or whole.
+@derive(Copy, Eq)
+struct Pick { record: u64, route: u64, full: bool }
+/// What a reader sees of events, taken in ascending order: live or when it catches up.
+struct Seen {
+    picks: Vec<Pick> = []
+    /// Rows that left the reader's view, and when.
+    lost: std.BTreeMap<syncbase.core.RowKey,u64> = std.BTreeMap.new<syncbase.core.RowKey,u64>()
+    /// An event does not say whom it is for: the reader must load everything again.
+    blind: bool = false
+}
+/// Take the event `h`, number `i`; whether the reader sees any of it.
+fn Seen.take(mut s: Seen, i: u64, h: History, groups: Vec<str>, slices: Slices) -> bool {
+    let .Some(g) = h.groups else { s.blind = true; return false }
+    if g.routes.is_empty() { s.blind = true; return false }
+    let any = false
+    for k in 0..g.routes.len() {
+        let had = if g.routes[k].before is .Some(b) { b.has(groups,slices) } else { false }
+        if !g.routes[k].after.has(groups,slices) {
+            if had { s.lost.insert(g.routes[k].key.clone(),h.event.seq) }
+            continue
+        }
+        if !s.lost.is_empty() { let _ = s.lost.remove(g.routes[k].key) }
+        // Who had the row gets the event as it is, unless it must learn of other groups.
+        let full = g.routes[k].full.is_some() && (!had || (!g.routes[k].after.groups.is_empty() && g.routes[k].before is .Some(b) && b.groups != g.routes[k].after.groups))
+        if !full && h.event.op.action is .Batch(ops) && !ops.any({ o => o.key == g.routes[k].key }) { continue }
+        s.picks.push(Pick { record: i, route: k, full })
+        any = true
+    }
+    any
+}
+/// The rows that left, in the order in which they did.
+fn Seen.evicted(s: Seen) -> Vec<syncbase.core.RowKey> {
+    if s.lost.is_empty() { return [] }
+    let lost: Vec<(u64,syncbase.core.RowKey)> = []
+    s.lost.for_each { k,n => lost.push((n,k.clone())) }
+    lost.sort_by_key { pair => pair.0 }
+    [pair.1.clone() for pair in lost]
+}
+
+priv fn strings(mut w: std.bytes.Bytes, list: Vec<str>) {
+    syncbase.core.write_varint(mut w, list.len())
+    for s in list { syncbase.core.write_blob(mut w, s) }
+}
+priv fn optional_strings(mut w: std.bytes.Bytes, list: Option<Vec<str>>) {
+    if list is .Some(values) { w.push_byte(1); strings(mut w, values) } else { w.push_byte(0) }
+}
+priv fn optional_text(mut w: std.bytes.Bytes, text: Option<str>) {
+    if text is .Some(s) { w.push_byte(1); syncbase.core.write_blob(mut w, s) } else { w.push_byte(0) }
+}
+
+priv fn write_op(mut w: std.bytes.Bytes, op: syncbase.core.MutationOp, depth: u64) fails { syncbase.core.Error } {
+    if depth > 128 { fail .Corrupt }
+    w.push_byte(match op.action {
+        .Put(_) => 0, .Patch(_) => 1, .Delete => 2, .CrdtUpdate(_,_) => 3,
+        .CrdtCheckpoint(_,_,_) => 4, .Command(_,_) => 5, .Batch(_) => 6
+    })
+    op.key.encode(mut w)
+    match op.action {
+        .Put(f) | .Patch(f) => {
+            let ordered = for i in 1..std.num.max(f.len(),1) { if f[i-1].0 >= f[i].0 { break false } } else { true }
+            if ordered {
+                syncbase.core.write_varint(mut w, f.len())
+                for pair in f { syncbase.core.write_blob(mut w, pair.0); pair.1.encode(mut w) }
+            } else {
+            let order = std.BTreeMap.new<str, u64>()
+            for i in 0..f.len() { order.insert(f[i].0.clone(), i) }
+            syncbase.core.write_varint(mut w, order.len())
+            order.for_each { key, i => syncbase.core.write_blob(mut w, key); f[i].1.encode(mut w) }
+            }
+        }
+        .Delete => {}
+        .CrdtUpdate(k,b) => { syncbase.core.write_blob(mut w,k); syncbase.core.write_blob(mut w,b) }
+        .CrdtCheckpoint(k,b,n) => {
+            syncbase.core.write_blob(mut w,k); syncbase.core.write_blob(mut w,b); syncbase.core.write_varint(mut w,n)
+        }
+        .Command(k,v) => { syncbase.core.write_blob(mut w,k); v.encode(mut w) }
+        .Batch(ops) => {
+            syncbase.core.write_varint(mut w,ops.len())
+            for child in ops { write_op(mut w, child, depth+1)? }
+        }
+    }
+    if op.action is .Put(_) { strings(mut w, op.sync_groups() ?? []) } else { optional_strings(mut w, op.groups) }
+}
+
+priv fn audience(mut w: std.bytes.Bytes, a: Audience) {
+    strings(mut w,a.groups)
+    syncbase.core.write_varint(mut w,a.hashes.len())
+    for h in a.hashes { w.push_u32_le(h) }
+}
+/// The start of a list of events, and the version of its form.
+priv const MAGIC_EVENTS: [u8; 4] = [83,66,69,4]
+/// The form is described at `encode_events` in `crates/syncbase-server/src/wal.rs`.
+pub fn encode_events(mut w: std.bytes.Bytes, events: Vec<syncbase.core.CommittedEvent>, staged: std.BTreeMap<u64,EventGroups>) fails { syncbase.core.Error } {
+    w.push_bytes(MAGIC_EVENTS)
+    syncbase.core.write_varint(mut w, events.len())
+    for e in events {
+        syncbase.core.write_varint(mut w,e.seq)
+        optional_text(mut w,e.client_event_id)
+        write_op(mut w,e.op,0)?
+        optional_strings(mut w,e.sync_groups)
+        optional_text(mut w,e.partition_id)
+        let .Some(g) = staged.get_view(e.seq) else { strings(mut w,[]); syncbase.core.write_varint(mut w,0); continue }
+        strings(mut w,g.after)
+        syncbase.core.write_varint(mut w,g.routes.len())
+        for r in g.routes {
+            r.key.encode(mut w)
+            if r.before is .Some(b) { w.push_byte(1); audience(mut w,b) } else { w.push_byte(0) }
+            audience(mut w,r.after)
+            if r.full is .Some(op) { w.push_byte(1); write_op(mut w,op,0)? } else { w.push_byte(0) }
+        }
+    }
+}
+
+priv fn read_strings(mut r: syncbase.core.Input) -> Vec<str> fails { syncbase.core.Error } {
+    let out: Vec<str> = []
+    let n = r.varint()?
+    for _ in 0..n { out.push(r.text()?) }
+    out
+}
+priv fn maybe_strings(mut r: syncbase.core.Input) -> Option<Vec<str>> fails { syncbase.core.Error } {
+    if r.flag()? { return .Some(read_strings(mut r)?) }
+    .None
+}
+priv fn maybe_text(mut r: syncbase.core.Input) -> Option<str> fails { syncbase.core.Error } {
+    if r.flag()? { return .Some(r.text()?) }
+    .None
+}
+/// By name, the last of each: how a map would hold them.
+priv fn last_of_each(move pairs: Vec<(str,syncbase.core.Value)>) -> Vec<(str,syncbase.core.Value)> {
+    let fields = std.BTreeMap.new<str,syncbase.core.Value>()
+    for pair in move pairs { let (k,v) = move pair; fields.insert(move k,move v) }
+    let out: Vec<(str,syncbase.core.Value)> = []
+    while fields.pop_first() is .Some(pair) { out.push(move pair) }
+    out
+}
+priv fn read_op(mut r: syncbase.core.Input, depth: u64) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
+    if depth > 128 { fail .Corrupt }
+    let tag = r.byte()?
+    let key = r.key()?
+    let action: syncbase.core.Action = match tag {
+        0 | 1 => {
+            let pairs: Vec<(str,syncbase.core.Value)> = []
+            let ordered = true
+            let n = r.varint()?
+            for _ in 0..n {
+                let name = r.text()?
+                if !pairs.is_empty() && pairs[pairs.len()-1].0 >= name { ordered = false }
+                pairs.push((name,r.value()?))
+            }
+            if !ordered { pairs = last_of_each(move pairs) }
+            if tag == 0 { .Put(pairs) } else { .Patch(pairs) }
+        }
+        2 => .Delete
+        3 => .CrdtUpdate(r.text()?,syncbase.core.copy_bytes(r.blob()?))
+        4 => .CrdtCheckpoint(r.text()?,syncbase.core.copy_bytes(r.blob()?),r.varint()?)
+        5 => .Command(r.text()?,r.value()?)
+        6 => {
+            let ops: Vec<syncbase.core.MutationOp> = []
+            let n = r.varint()?
+            for _ in 0..n { ops.push(read_op(mut r,depth+1)?) }
+            .Batch(ops)
+        }
+        _ => fail .InvalidTag
+    }
+    let groups: Option<Vec<str>> = if tag == 0 { .Some(read_strings(mut r)?) } else { maybe_strings(mut r)? }
+    syncbase.core.MutationOp { key, action, groups }
+}
+
+priv fn read_audience(mut r: syncbase.core.Input) -> Audience fails { syncbase.core.Error } {
+    let a = Audience { groups: read_strings(mut r)? }
+    let n = r.varint()?
+    for _ in 0..n { a.hashes.push(r.word()?) }
+    a
+}
+priv fn read_route(mut r: syncbase.core.Input) -> Route fails { syncbase.core.Error } {
+    let key = r.key()?
+    let before: Option<Audience> = if r.flag()? { .Some(read_audience(mut r)?) } else { .None }
+    let after = read_audience(mut r)?
+    let full: Option<syncbase.core.MutationOp> = if r.flag()? { .Some(read_op(mut r,0)?) } else { .None }
+    Route { key, before, after, full }
+}
+pub fn decode_payload(data: [u8]) -> Vec<History> fails { syncbase.core.Error } {
+    let out: Vec<History> = []
+    if data.len() < 4 || !std.bytes.eq(data[..3],MAGIC_EVENTS[..3]) {
+        for j in syncbase.core.Json.parse(data)?.array()? { out.push(History { event: syncbase.core.CommittedEvent.parse(j)? }) }
+        return out
+    }
+    // Written by another version of the server.
+    if data[3] != MAGIC_EVENTS[3] { fail .Corrupt }
+    let r = syncbase.core.Input.new(data[4..])
+    let n = r.varint()?
+    for _ in 0..n {
+        let seq = r.varint()?
+        let id = maybe_text(mut r)?
+        let event = syncbase.core.CommittedEvent.new(seq, move id, read_op(mut r,0)?)
+        event.sync_groups = maybe_strings(mut r)?
+        event.partition_id = maybe_text(mut r)?
+        let groups = EventGroups { after: read_strings(mut r)? }
+        let routes = r.varint()?
+        for _ in 0..routes { groups.routes.push(read_route(mut r)?) }
+        out.push(History { event, groups: .Some(groups) })
+    }
+    let _ = r.byte() catch { syncbase.core.Error.Eof => return out, e => fail e }
+    fail .Corrupt
+}

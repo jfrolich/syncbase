@@ -354,11 +354,22 @@ fn equality_candidates(key: &str) -> Vec<Value> {
 /// into one part per field in more than 64 ways (the caller reads every row
 /// with the fields).
 fn equality_filter(fields: &[String], key: &str) -> Option<FilterExpr> {
-    let eq = |field: &str, part: &str| FilterExpr::Or {
-        clauses: equality_candidates(part)
-            .into_iter()
-            .map(|value| FilterExpr::Eq { field: field.to_string(), value })
-            .collect(),
+    let eq = |field: &str, part: &str| {
+        // A filter cannot name `NaN` or an infinity: every row with the
+        // field, when a number prints as `part`. Other spellings of them
+        // ("nan", "infinity") are no number's key.
+        let odd = |v: &Value| matches!(v, Value::F64(f) if !f.is_finite());
+        let values = equality_candidates(part);
+        if values.iter().any(|v| odd(v) && v.to_index_key().as_deref() == Some(part)) {
+            return FilterExpr::Exists { field: field.to_string() };
+        }
+        FilterExpr::Or {
+            clauses: values
+                .into_iter()
+                .filter(|v| !odd(v))
+                .map(|value| FilterExpr::Eq { field: field.to_string(), value })
+                .collect(),
+        }
     };
     if fields.len() == 1 {
         return Some(eq(&fields[0], key));
@@ -486,7 +497,7 @@ pub fn outside<O: ObjectStore>(
 /// [`scan_frame`] of one equality key of an `indexed` field: its ordered
 /// list read at the key of each value that prints as `key` (the old list's
 /// rows, RFC 0004 section 10.6), the rows lent where they are and encoded
-/// in row id order (a point's order), without the query, row copies and
+/// in row id order (a point's order, reversed when descending), without the query, row copies and
 /// sort of [`derived_scan`] (RFC 0004 section 10.9). `None` for a compound
 /// index, a range, a limit or a key whose ordered form is lossy.
 fn derived_point_frame<O: ObjectStore>(
@@ -537,6 +548,9 @@ fn derived_point_frame<O: ObjectStore>(
     if execs.len() > 1 {
         rows.sort_by(|a, b| a.0.cmp(b.0));
         rows.dedup_by(|a, b| a.0 == b.0);
+    }
+    if spec.descending {
+        rows.reverse();
     }
     let mut w = crate::codec::BinWriter::new();
     w.write_u32(rows.len() as u32);

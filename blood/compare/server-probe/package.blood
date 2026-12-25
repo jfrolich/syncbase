@@ -1,0 +1,11 @@
+Package {
+    name: "syncbase.server_probe"
+    entry: "syncbase.server_probe.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio]
+    deps: [
+        Dep { name: "syncbase.core", caps: [] }
+        Dep { name: "syncbase.native_store", caps: [.Fs] }
+        Dep { name: "syncbase.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
+    ]
+    ffi: Ffi { symbols: ["dup"] }
+}

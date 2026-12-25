@@ -1,0 +1,50 @@
+namespace syncbase.server
+
+priv fn execute(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<str>, analyze: bool, version: u32, binary: bool) -> Out
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError, syncbase.core.QueryError } {
+    let v = e.confirmed_view()
+    let head = e.head_seq()
+    let filter = syncbase.core.SyncFilter { sync_groups: groups.clone() }
+    if kind == "explain" {
+        let x = v.explain(spec,.Some(filter),analyze,mut c)?
+        let .Object(entries) = parse_json(x.to_host_json().view_of())? else { fail syncbase.core.Error.Corrupt }
+        entries.push(("headSeq",syncbase.core.WireValue.number(head.to_f64())))
+        let o = Out.message(binary)
+        o.wire(.Object(move entries))
+        return o
+    }
+    if kind == "aggregate" { return aggregate_result(v.aggregate(spec,.Some(filter),mut c)?,head,binary) }
+    let x = v.query(spec,.Some(filter),mut c)?
+    if kind != "partial" { return query_result(x,head,binary)? }
+    let rows = Items.new(binary)
+    for h in x.hits { if h.row is .Some(row) { rows.row(spec.model,h.id,row.view())? } }
+    rows_result(rows,head,version,x.next_cursor)?
+}
+
+fn Space.read(s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<str>, analyze: bool, version: u32, binary: bool) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+    let head: u64 = 0
+    let answer = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
+        s.look { e,mut c => head = e.head_seq(); try { Answer.of(execute(e,mut c,kind,spec,groups,analyze,version,binary)?) } catch {
+            syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => Answer.refuse(400,"invalid query")
+            syncbase.core.Error.Corrupt | syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Checksum |
+            syncbase.core.ObjectError.NotFound | syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.ObjectError.Storage |
+            syncbase.core.StoreError.Invalid | syncbase.core.StoreError.Transform => error_answer()
+        } }
+    }
+    if s.durable(head) { answer } else { error_answer() }
+}
+/// The answer to a query if nothing makes it wait, neither a lock nor the disk, and it succeeds.
+fn Space.read_now(s: Space, kind: str, body: ReadBody, groups: Vec<str>, version: u32, binary: bool) -> Option<Out> {
+    if s.failed.load(.Acquire) { return .None }
+    let head: u64 = 0
+    let got: Option<Option<Option<Out>>> = provide { InMemory, syncbase.core.BlockHost.None } {
+        s.caches.try_lend { mut c => s.engine.try_read { e =>
+            c.settle(e.manifest)
+            head = e.head_seq()
+            let o: Option<Out> = try execute(e,mut c.reads,kind,body.spec,groups,body.analyze,version,binary)
+            o
+        } }
+    }
+    if s.head() < head { return .None }
+    (got?)?
+}

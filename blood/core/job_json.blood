@@ -1,0 +1,445 @@
+/// The JSON in which hosts keep and pass jobs: schemas, compaction steps and merge specs, as
+/// serde_json writes them. A transformer is never in it: the host sets it after reading.
+namespace syncbase.core
+
+priv const LOAD_STRATEGIES: [str; 5] = ["instant", "placeholder", "partial", "explicit", "local"]
+priv const FIELD_TYPES: [str; 6] = ["string", "number", "boolean", "bytes", "json", "crdt"]
+priv const RUN_JOB_KINDS: [str; 3] = ["merge", "reclaim", "force"]
+
+/// The position in `names` of the string that comes next.
+priv fn json_variant(mut p: JsonReader, names: [str]) -> u64 fails { std.json.Bad } {
+    let s = p.read_str()?
+    for i in 0..names.len() { if s == names[i] { return i } }
+    fail refuse(p, "a known name")
+}
+
+priv fn json_opt_str(mut p: JsonReader) -> Option<str> fails { std.json.Bad } { if json_null(mut p)? { .None } else { .Some(p.read_str()?) } }
+priv fn json_opt_u64(mut p: JsonReader) -> Option<u64> fails { std.json.Bad } { if json_null(mut p)? { .None } else { .Some(p.read_u64()?) } }
+priv fn json_opt_row_key(mut p: JsonReader) -> Option<RowKey> fails { std.json.Bad } { if json_null(mut p)? { .None } else { .Some(json_row_key(mut p)?) } }
+priv fn json_opt_posting_key(mut p: JsonReader) -> Option<PostingKey> fails { std.json.Bad } { if json_null(mut p)? { .None } else { .Some(json_posting_key(mut p)?) } }
+
+priv const FIELD_SCHEMA_FIELDS: [str; 6] = ["name", "fieldType", "indexed", "lazy", "crdtCodec", "fullText"]
+
+priv fn json_field_schema(mut p: JsonReader) -> FieldSchema fails { std.json.Bad } {
+    let out = FieldSchema { name: "", field_type: .String }
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, FIELD_SCHEMA_FIELDS, mut seen)? is .Some(i) {
+        match i {
+            0 => { out.name = p.read_str()? }
+            1 => { out.field_type = match json_variant(mut p, FIELD_TYPES)? { 0 => .String, 1 => .Number, 2 => .Boolean, 3 => .Bytes, 4 => .Json, _ => .Crdt } }
+            2 => { out.indexed = p.read_bool()? }
+            3 => { out.lazy = p.read_bool()? }
+            4 => { out.crdt_codec = json_opt_str(mut p)? }
+            _ => { out.full_text = p.read_bool()? }
+        }
+    }
+    json_require(p, seen, 2)?
+    out
+}
+
+priv const INDEX_SCHEMA_FIELDS: [str; 2] = ["name", "fields"]
+
+priv fn json_index_schema(mut p: JsonReader) -> IndexSchema fails { std.json.Bad } {
+    let out = IndexSchema { name: "", fields: [] }
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, INDEX_SCHEMA_FIELDS, mut seen)? is .Some(i) {
+        if i == 0 { out.name = p.read_str()? } else { out.fields = json_strs(mut p)? }
+    }
+    json_require(p, seen, 2)?
+    out
+}
+
+priv const MODEL_SCHEMA_FIELDS: [str; 5] = ["name", "loadStrategy", "fields", "indexes", "allowedSyncGroupPrefixes"]
+
+priv fn json_model_schema(mut p: JsonReader) -> ModelSchema fails { std.json.Bad } {
+    let out = ModelSchema { name: "" }
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, MODEL_SCHEMA_FIELDS, mut seen)? is .Some(i) {
+        let inside = false
+        match i {
+            0 => { out.name = p.read_str()? }
+            1 => { out.load_strategy = match json_variant(mut p, LOAD_STRATEGIES)? { 0 => .Instant, 1 => .Placeholder, 2 => .Partial, 3 => .Explicit, _ => .Local } }
+            2 => { while json_item(mut p, mut inside)? { out.fields.push(json_field_schema(mut p)?) } }
+            3 => { while json_item(mut p, mut inside)? { out.indexes.push(json_index_schema(mut p)?) } }
+            _ => { out.allowed_sync_group_prefixes = json_strs(mut p)? }
+        }
+    }
+    json_require(p, seen, 1)?
+    out
+}
+
+priv const SCHEMA_FIELDS: [str; 1] = ["models"]
+
+pub fn json_schema(mut p: JsonReader) -> SchemaDescriptor fails { std.json.Bad } {
+    let out = SchemaDescriptor.new()
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, SCHEMA_FIELDS, mut seen)?.is_some() {
+        let inside = false
+        while json_key(mut p, mut inside)? is .Some(name) { let _ = out.models.insert(name, json_model_schema(mut p)?) }
+    }
+    json_require(p, seen, 1)?
+    out
+}
+
+impl ToJson for FieldSchema {
+    fn write_json(x: FieldSchema, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "name", x.name)
+        w.field_str("fieldType", FIELD_TYPES[match x.field_type { .String => 0u64, .Number => 1, .Boolean => 2, .Bytes => 3, .Json => 4, .Crdt => 5 }])
+        put_field(mut w, "indexed", x.indexed)
+        put_field(mut w, "lazy", x.lazy)
+        put_field(mut w, "crdtCodec", x.crdt_codec)
+        put_field(mut w, "fullText", x.full_text)
+        w.end_object()
+    }
+}
+
+impl ToJson for IndexSchema {
+    fn write_json(x: IndexSchema, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "name", x.name)
+        put_field(mut w, "fields", x.fields)
+        w.end_object()
+    }
+}
+
+impl ToJson for ModelSchema {
+    fn write_json(x: ModelSchema, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "name", x.name)
+        w.field_str("loadStrategy", LOAD_STRATEGIES[match x.load_strategy { .Instant => 0u64, .Placeholder => 1, .Partial => 2, .Explicit => 3, .Local => 4 }])
+        put_field(mut w, "fields", x.fields)
+        put_field(mut w, "indexes", x.indexes)
+        put_field(mut w, "allowedSyncGroupPrefixes", x.allowed_sync_group_prefixes)
+        w.end_object()
+    }
+}
+
+impl ToJson for SchemaDescriptor {
+    fn write_json(x: SchemaDescriptor, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "models", x.models)
+        w.end_object()
+    }
+}
+
+pub fn SchemaDescriptor.from_json(data: [u8]) -> SchemaDescriptor fails { Error } {
+    let p = json_pull(data)
+    let x = json_schema(mut p) catch { _ => fail .Corrupt }
+    json_end(p) catch { _ => fail .Corrupt }
+    x
+}
+
+/// Ranges `[first, last]` by model, each model with any number.
+priv fn json_keep_deletes(mut p: JsonReader) -> Vec<DocRange> fails { std.json.Bad } {
+    let (map, inside) = (std.BTreeMap.new<str, Vec<(u64, u64)>>(), false)
+    while json_key(mut p, mut inside)? is .Some(model) {
+        let (ranges, within): (Vec<(u64, u64)>, bool) = ([], false)
+        while json_item(mut p, mut within)? { ranges.push(json_pair(mut p)?) }
+        map.insert(model, ranges)
+    }
+    let out: Vec<DocRange> = []
+    map.for_each { model, ranges => for r in ranges { out.push(DocRange { model: model.clone(), first: r.0, last: r.1 }) } }
+    out
+}
+
+priv fn by_model(ranges: Vec<DocRange>) -> std.BTreeMap<str, Vec<(u64, u64)>> {
+    let out = std.BTreeMap.new<str, Vec<(u64, u64)>>()
+    for r in ranges {
+        let of = out.remove(r.model) ?? []
+        of.push((r.first, r.last))
+        out.insert(r.model.clone(), of)
+    }
+    out
+}
+
+priv const RUN_JOB_FIELDS: [str; 5] = ["kind", "inputs", "tier", "keepDeletes", "whole"]
+
+/// A job as JSON holds it, with its input runs in place of their positions in `runs`.
+pub fn RunJob.to_json(j: RunJob, runs: Vec<IndexRun>) -> std.bytes.Bytes {
+    let w = JsonWriter.new()
+    w.begin_object()
+    w.field_str("kind", RUN_JOB_KINDS[match j.kind { .Merge => 0u64, .Reclaim => 1, .Force => 2 }])
+    w.key("inputs")
+    w.begin_array()
+    for i in j.first..j.end { IndexRun.write_json(runs[i], mut w) }
+    w.end_array()
+    put_field(mut w, "tier", j.tier)
+    put_field(mut w, "keepDeletes", by_model(j.keep_deletes))
+    put_field(mut w, "whole", j.whole)
+    w.end_object()
+    w.finish_bytes()
+}
+
+/// Read a job picked from `runs`. Fails `Corrupt` unless its inputs follow each other there.
+pub fn RunJob.from_json(data: [u8], runs: Vec<IndexRun>) -> RunJob fails { Error } {
+    let p = json_pull(data)
+    let (job, inputs) = json_run_job(mut p) catch { _ => fail .Corrupt }
+    json_end(p) catch { _ => fail .Corrupt }
+    if inputs.is_empty() { fail .Corrupt }
+    let .Some(first) = runs.find_index({ r => r.id == inputs[0].id }) else { fail .Corrupt }
+    job.first = first
+    job.end = first + inputs.len()
+    if job.end > runs.len() { fail .Corrupt }
+    for i in 0..inputs.len() {
+        if runs[first + i].id != inputs[i].id { fail .Corrupt }
+        job.input_ids.push(inputs[i].id.clone())
+    }
+    job
+}
+
+priv fn json_run_job(mut p: JsonReader) -> (RunJob, Vec<IndexRun>) fails { std.json.Bad } {
+    let out = RunJob { kind: .Merge, first: 0, end: 0, input_ids: [], tier: 0, keep_deletes: [], whole: false }
+    let inputs: Vec<IndexRun> = []
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, RUN_JOB_FIELDS, mut seen)? is .Some(i) {
+        match i {
+            0 => { out.kind = match json_variant(mut p, RUN_JOB_KINDS)? { 0 => .Merge, 1 => .Reclaim, _ => .Force } }
+            1 => { inputs = json_index_runs(mut p)? }
+            2 => { out.tier = json_u8(mut p)? }
+            3 => { out.keep_deletes = json_keep_deletes(mut p)? }
+            _ => { out.whole = p.read_bool()? }
+        }
+    }
+    json_require(p, seen, 5)?
+    (out, inputs)
+}
+
+priv const MERGE_FILE_FIELDS: [str; 4] = ["key", "byteSize", "footer", "maxKey"]
+
+priv fn json_merge_files(mut p: JsonReader) -> Vec<MergeFile> fails { std.json.Bad } {
+    let (out, inside): (Vec<MergeFile>, bool) = ([], false)
+    while json_item(mut p, mut inside)? {
+        let f = MergeFile { object: "", byte_size: 0, footer: FooterLoc { offset: 0, len: 0, crc32: 0 }, max_key: .None }
+        let seen: u64 = 0
+        p.enter_object()?
+        while json_field(mut p, MERGE_FILE_FIELDS, mut seen)? is .Some(i) {
+            match i {
+                0 => { f.object = p.read_str()? }
+                1 => { f.byte_size = p.read_u64()? }
+                2 => { f.footer = json_footer_loc(mut p)? }
+                _ => { f.max_key = json_opt_posting_key(mut p)? }
+            }
+        }
+        json_require(p, seen, 3)?
+        out.push(f)
+    }
+    out
+}
+
+impl ToJson for MergeFile {
+    fn write_json(x: MergeFile, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "key", x.object)
+        put_field(mut w, "byteSize", x.byte_size)
+        put_field(mut w, "footer", x.footer)
+        if x.max_key is .Some(k) { put_field(mut w, "maxKey", k) }
+        w.end_object()
+    }
+}
+
+priv const INDEX_MERGE_FIELDS: [str; 11] = ["inputs", "idPrefix", "deleteSources", "models", "targetFileBytes", "analyzers", "keepDeletes", "interleave", "readAheadBytes", "resumeAfterKey", "startOutputNum"]
+
+pub fn json_index_merge_spec(mut p: JsonReader) -> IndexMergeSpec fails { std.json.Bad } {
+    let out = IndexMergeSpec { inputs: [], id_prefix: "" }
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, INDEX_MERGE_FIELDS, mut seen)? is .Some(i) {
+        match i {
+            0 => {
+                let inside = false
+                while json_item(mut p, mut inside)? { out.inputs.push(json_merge_files(mut p)?) }
+            }
+            1 => { out.id_prefix = p.read_str()? }
+            2 => { out.delete_sources = json_merge_files(mut p)? }
+            3 => { out.models = json_strs(mut p)? }
+            4 => { out.target_file_bytes = p.read_u64()? }
+            5 => { out.analyzers = json_names(mut p)? }
+            6 => { out.keep_deletes = if json_null(mut p)? { .None } else { .Some(json_keep_deletes(mut p)?) } }
+            7 => { out.interleave = p.read_bool()? }
+            8 => { out.read_ahead_bytes = p.read_u64()? }
+            9 => { out.resume_after = json_opt_posting_key(mut p)? }
+            _ => { out.outputs_before = json_u32(mut p)?.to_u64() }
+        }
+    }
+    json_require(p, seen, 2)?
+    out
+}
+
+/// Without `transformer` and `step_limit`, which are the host's.
+impl ToJson for IndexMergeSpec {
+    fn write_json(x: IndexMergeSpec, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "inputs", x.inputs)
+        put_field(mut w, "deleteSources", x.delete_sources)
+        put_field(mut w, "models", x.models)
+        put_field(mut w, "targetFileBytes", x.target_file_bytes)
+        put_field(mut w, "analyzers", x.analyzers)
+        if x.keep_deletes is .Some(keep) { put_field(mut w, "keepDeletes", by_model(keep)) } else {
+            w.key("keepDeletes")
+            w.null()
+        }
+        put_field(mut w, "interleave", x.interleave)
+        put_field(mut w, "readAheadBytes", x.read_ahead_bytes)
+        put_field(mut w, "idPrefix", x.id_prefix)
+        if x.resume_after is .Some(k) { put_field(mut w, "resumeAfterKey", k) }
+        put_field(mut w, "startOutputNum", x.outputs_before)
+        w.end_object()
+    }
+}
+
+pub fn IndexMergeSpec.from_json(data: [u8]) -> IndexMergeSpec fails { Error } {
+    let p = json_pull(data)
+    let x = json_index_merge_spec(mut p) catch { _ => fail .Corrupt }
+    json_end(p) catch { _ => fail .Corrupt }
+    x
+}
+
+priv const ROW_MERGE_FILE_FIELDS: [str; 7] = ["key", "byteSize", "footer", "maxKey", "dedupMaxKey", "minKey", "dedupMinKey"]
+
+priv fn json_row_merge_files(mut p: JsonReader) -> Vec<RowMergeFile> fails { std.json.Bad } {
+    let (out, inside): (Vec<RowMergeFile>, bool) = ([], false)
+    while json_item(mut p, mut inside)? {
+        let f = RowMergeFile { object: "", byte_size: 0 }
+        let dedup: Option<RowKey> = .None
+        let seen: u64 = 0
+        p.enter_object()?
+        while json_field(mut p, ROW_MERGE_FILE_FIELDS, mut seen)? is .Some(i) {
+            match i {
+                0 => { f.object = p.read_str()? }
+                1 => { f.byte_size = p.read_u64()? }
+                2 => { f.footer = if json_null(mut p)? { .None } else { .Some(json_footer_loc(mut p)?) } }
+                3 => { f.max_key = json_opt_row_key(mut p)? }
+                4 => { dedup = json_opt_row_key(mut p)? }
+                _ => { let _ = json_opt_row_key(mut p)? } // no reader needs it
+            }
+        }
+        json_require(p, seen, 2)?
+        // A manifest may list the dedup rows of a segment apart from its other rows.
+        let above = if f.max_key is .Some(a) && dedup is .Some(b) { b > a } else { false }
+        if above { f.max_key = dedup }
+        out.push(f)
+    }
+    out
+}
+
+priv const KEY_RANGE_FIELDS: [str; 2] = ["minKey", "maxKey"]
+
+priv fn json_key_range(mut p: JsonReader) -> KeyRange fails { std.json.Bad } {
+    let out = KeyRange { first: RowKey { model: "", id: "" }, last: RowKey { model: "", id: "" } }
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, KEY_RANGE_FIELDS, mut seen)? is .Some(i) {
+        if i == 0 { out.first = json_row_key(mut p)? } else { out.last = json_row_key(mut p)? }
+    }
+    json_require(p, seen, 2)?
+    out
+}
+
+priv const ROW_MERGE_FIELDS: [str; 17] = [
+    "inputs", "targetLevel", "maxSegmentBytes", "idPrefix", "schemaVersion", "blockSize", "readAheadBytes", "maxSyncGroups", "startOutputNum",
+    "tombstoneWatermark", "pruneTombstones", "deeperRanges", "dedupBeforeSeq", "dedupBeforeCreatedAtMs", "compactBuiltinCrdts", "schema", "resumeAfterKey"
+]
+
+/// Row merges are made by hosts, so nothing here writes one.
+pub fn json_row_merge_spec(mut p: JsonReader) -> RowMergeSpec fails { std.json.Bad } {
+    let out = RowMergeSpec { inputs: [], id_prefix: "", max_segment_bytes: 0 }
+    let (watermark, prunes, folds) = (0u64, false, false)
+    let schema: Option<SchemaDescriptor> = .None
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, ROW_MERGE_FIELDS, mut seen)? is .Some(i) {
+        let inside = false
+        match i {
+            0 => { while json_item(mut p, mut inside)? { out.inputs.push(json_row_merge_files(mut p)?) } }
+            1 => { out.options.level = json_u8(mut p)? }
+            2 => { out.max_segment_bytes = p.read_u64()? }
+            3 => { out.id_prefix = p.read_str()? }
+            4 => { out.options.schema_version = json_u32(mut p)? }
+            5 => { if !json_null(mut p)? { out.options.block_size = json_u32(mut p)?.to_u64() } }
+            6 => { out.read_ahead_bytes = p.read_u64()? }
+            7 => { out.max_sync_groups = json_u32(mut p)?.to_u64() }
+            8 => { out.outputs_before = json_u32(mut p)?.to_u64() }
+            9 => { watermark = p.read_u64()? }
+            10 => { prunes = p.read_bool()? }
+            11 => { while json_item(mut p, mut inside)? { out.deeper.push(json_key_range(mut p)?) } }
+            12 => { out.dedup_before_seq = json_opt_u64(mut p)? }
+            13 => { out.dedup_before_ms = json_opt_u64(mut p)? }
+            14 => { folds = p.read_bool()? }
+            15 => { schema = if json_null(mut p)? { .None } else { .Some(json_schema(mut p)?) } }
+            _ => { out.resume_after = json_opt_row_key(mut p)? }
+        }
+    }
+    json_require(p, seen, 4)?
+    if prunes { out.tombstone_watermark = .Some(watermark) }
+    if folds { out.fold_crdts = schema }
+    out
+}
+
+pub fn RowMergeSpec.from_json(data: [u8]) -> RowMergeSpec fails { Error } {
+    let p = json_pull(data)
+    let x = json_row_merge_spec(mut p) catch { _ => fail .Corrupt }
+    json_end(p) catch { _ => fail .Corrupt }
+    x
+}
+
+impl ToJson for BlockRequest {
+    fn write_json(x: BlockRequest, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "key", x.object)
+        put_field(mut w, "offset", x.offset)
+        put_field(mut w, "len", x.len)
+        w.end_object()
+    }
+}
+
+/// The statistics the Wasm host passes on, which leave out `deletes_dropped`.
+impl ToJson for MergeStats {
+    fn write_json(x: MergeStats, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "filesWritten", x.files_written)
+        put_field(mut w, "framesCopied", x.frames_copied)
+        put_field(mut w, "framesDecoded", x.frames_decoded)
+        put_field(mut w, "postingsDropped", x.postings_dropped)
+        w.end_object()
+    }
+}
+
+impl ToJson for MergeIo {
+    fn write_json(x: MergeIo, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "rounds", x.rounds)
+        put_field(mut w, "requests", x.requests)
+        put_field(mut w, "bytes", x.bytes)
+        put_field(mut w, "peakBlockBytes", x.peak_block_bytes)
+        w.end_object()
+    }
+}
+
+impl ToJson for RowMergeStats {
+    fn write_json(x: RowMergeStats, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "rowsIn", x.rows_in)
+        put_field(mut w, "rowsOut", x.rows_out)
+        put_field(mut w, "prunedTombstones", x.pruned_tombstones)
+        put_field(mut w, "expiredDedups", x.expired_dedups)
+        put_field(mut w, "segmentsWritten", x.segments_written)
+        w.end_object()
+    }
+}
+
+impl ToJson for RowMergeIo {
+    fn write_json(x: RowMergeIo, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "rounds", x.rounds)
+        put_field(mut w, "requests", x.requests)
+        put_field(mut w, "bytes", x.bytes)
+        put_field(mut w, "peakWindowBytes", x.peak_window_bytes)
+        w.end_object()
+    }
+}

@@ -1,0 +1,101 @@
+namespace syncbase.yjs
+
+const KEY: std.hot.BoxKey<YrsDocument> = std.hot.box_key<YrsDocument>()
+
+/// Zero if no more documents fit.
+@export("yjs_open")
+pub fn open(client: u32) -> u64 {
+    let .Ok(h) = std.hot.try_box_new_shared_with_key<YrsDocument>(YrsDocument.new(client), KEY) else { return 0 }
+    h
+}
+
+@export("yjs_close")
+pub fn close(h: u64) {
+    let .Claimed(pair) = std.hot.try_box_lease<YrsDocument>(h, KEY) else { return }
+    let (lease, _) = move pair
+    std.hot.box_retire(move lease)
+}
+
+priv fn path_input(data: [u8]) -> Vec<u32> fails { Error } {
+    std.json.decode_bytes<Vec<u32>>(data) catch { std.json.Bad { .. } => fail .Invalid }
+}
+
+priv fn run(mut d: Doc, op: u32, index: u32, len: u32, data: [u8]) -> Vec<u8> fails { Error } {
+    match op {
+        0 => {
+            let inputs: Vec<Vec<u8>> = []
+            let pos: u64 = 0
+            while pos < data.len() {
+                if data.len() - pos < 4 { fail .Invalid }
+                let n = std.bytes.load_u32_le(data, pos).to_u64()
+                pos += 4
+                if n > data.len() - pos { fail .Invalid }
+                inputs.push(copied(data[pos..pos + n]))
+                pos += n
+            }
+            merge_updates_v1(inputs)?
+        }
+        1 => { d.apply_update(data)?; [] }
+        2 => d.encode_state_as_update()?
+        3 => d.encode_state_vector()
+        4 => d.encode_diff(data)?
+        6 => d.insert_text("body", index, text(data)?)?
+        7 => d.delete_text("body", index, len)?
+        8 => d.set_text("body", text(data)?)?
+        9 => {
+            let out = std.bytes.Bytes.new()
+            d.write_xml_json("xml", mut out)?
+            out.into_vec()
+        }
+        10 => copied(d.get_xml_fragment_plain_text("xml")?)
+        11 => {
+            let assoc: i8 = if len == 0 { 0 } else { -1 }
+            let pos = d.xml_relative_position_json("xml", path_input(data)?, index, assoc)?
+            match pos { .Some(s) => copied(s), .None => [] }
+        }
+        12 => {
+            let pos = d.xml_resolve_relative_position_json("xml", text(data)?)?
+            match pos { .Some(s) => copied(s), .None => [] }
+        }
+        13 => d.xml_replace_fragment_json("xml", text(data)?)?
+        14 => d.xml_text_delete("xml", path_input(data)?, index, len)?
+        15 => d.xml_delete_children("xml", path_input(data)?, index, len)?
+        16 | 17 | 18 | 19 => {
+            let args = std.json.decode_bytes<Vec<str>>(data) catch { std.json.Bad { .. } => fail .Invalid }
+            if args.len() < 2 { fail .Invalid }
+            let path = path_input(args[0])?
+            match op {
+                16 => d.xml_insert_nodes_json("xml", path, index, args[1])?
+                17 => {
+                    if args.len() != 3 { fail .Invalid }
+                    d.xml_set_element_attr("xml", path, args[1], args[2])?
+                }
+                18 => {
+                    let marks: Option<str> = if args.len() == 3 { .Some(args[2].clone()) } else { .None }
+                    d.xml_text_insert("xml", path, index, args[1], marks)?
+                }
+                _ => d.xml_text_format("xml", path, index, len, args[1])?
+            }
+        }
+        _ => fail .Invalid
+    }
+}
+
+@export("yjs_call")
+pub fn call(h: u64, op: u32, index: u32, len: u32, data: [u8], mut out: [u8]) -> i32 {
+    let .Claimed(pair) = std.hot.try_box_lease<YrsDocument>(h, KEY) else { return -3 }
+    let (lease, d) = move pair
+    if op == 5 {
+        // Straight to the reader, without a copy between.
+        let size = d.doc[0].text_size("body")
+        if size <= out.len() { d.doc[0].copy_text("body", mut out) }
+        std.hot.box_restore(move lease, move d)
+        return if size <= out.len() { size.to_i32() } else { -2 }
+    }
+    let result = try run(mut d.doc[0], op, index, len, data)
+    std.hot.box_restore(move lease, move d)
+    let .Ok(bytes) = result else { return -1 }
+    if bytes.len() > out.len() { return -2 }
+    let _ = std.slice.copy_bytes(mut out, bytes)
+    bytes.len().to_i32()
+}

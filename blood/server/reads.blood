@@ -1,0 +1,93 @@
+namespace syncbase.server
+
+pub struct ReadBody {
+    spec: syncbase.core.QuerySpec
+    sync_groups: Option<Vec<str>> = .None
+    analyze: bool = false
+}
+
+// Only tag scalar slots, not structural fields such as limits, cursor versions
+// and measure names. The core reader then checks the same AST as native calls.
+priv fn tagged(v: syncbase.core.WireValue) -> syncbase.core.WireValue fails { syncbase.core.Error } {
+    parse_json(syncbase.core.to_json(query_value(v)).view_of())?
+}
+priv fn translate(v: syncbase.core.WireValue, context: str) -> syncbase.core.WireValue fails { syncbase.core.Error } {
+    let .Object(fields) = v else { fail .Corrupt }
+    let kind = if context == "filter" && v.get("type") is .Some(t) && t is .String(s) { s.clone() } else { "" }
+    let out: Vec<(str,syncbase.core.WireValue)> = []
+    for (k,x) in fields {
+        if x is .Undefined { continue }
+        if context == "spec" && k == "analyze" { continue }
+        if (context == "spec" || context == "aggregate") && x is .Null { continue }
+        let y: syncbase.core.WireValue = .Null
+        if context == "spec" && (k == "filter" || k == "after" || k == "aggregate") {
+            y = translate(x,k)?
+        } else if (context == "aggregate" && k == "having") || (kind == "not" && k == "clause") {
+            y = translate(x,"filter")?
+        } else if (kind == "eq" || kind == "ne") && k == "value" {
+            y = tagged(x)?
+        } else if kind == "range" && (k == "gt" || k == "lt" || k == "gte" || k == "lte") {
+            if x is .Null { continue }
+            y = tagged(x)?
+        } else if ((kind == "in" || kind == "notIn") && k == "values") || (context == "after" && k == "sortValues") || ((kind == "and" || kind == "or") && k == "clauses") {
+            let .Array(items) = x else { fail .Corrupt }
+            let values: Vec<syncbase.core.WireValue> = []
+            for item in items {
+                values.push(if k == "clauses" { translate(item,"filter")? } else { tagged(item)? })
+            }
+            y = .Array(move values)
+        } else { y = x.clone() }
+        out.push((k.clone(),move y))
+    }
+    .Object(move out)
+}
+
+pub fn query_spec(v: syncbase.core.WireValue) -> syncbase.core.QuerySpec fails { syncbase.core.Error } {
+    syncbase.core.QuerySpec.from_json(to_json(translate(v,"spec")?))?
+}
+
+pub fn read_body(body: syncbase.core.WireValue) -> ReadBody fails { syncbase.core.Error } {
+    let spec = if body.get("model") is .Some(m) && m is .String(_) { query_spec(body)? }
+        else if body.get("spec") is .Some(s) { query_spec(s)? } else { fail .Corrupt }
+    if spec.model == "" { fail .Corrupt }
+    let read = ReadBody { spec }
+    read.sync_groups = sync_groups(body.get("syncGroups")) catch { _ => fail .Corrupt }
+    if body.get("analyze") is .Some(a) && !(a is .Undefined) {
+        let .Bool(b) = a else { fail .Corrupt }
+        read.analyze = b
+    }
+    read
+}
+
+priv fn typed(model: syncbase.core.ModelSchema, field: str, raw: str) -> syncbase.core.WireValue {
+    for f in model.fields {
+        if f.name != field { continue }
+        if f.field_type is .Number && (try std.num.parse_f64(std.text.trim(raw))) is .Ok(n) && n.is_finite() { return syncbase.core.WireValue.number(n) }
+        if f.field_type is .Boolean { return .Bool(raw == "1" || raw == "true") }
+        break
+    }
+    .String(raw.clone())
+}
+
+pub fn partial_spec(schema: syncbase.core.SchemaDescriptor, model: str, index: str, key: str, limit: Option<f64>, cursor: Option<syncbase.core.WireValue>) -> syncbase.core.QuerySpec fails { syncbase.core.Error } {
+    let .Some(m) = schema.get_model(model) else { fail .Corrupt }
+    let id = index == "id" || index == "_id"
+    let fields: Vec<str> = [if id { "_id" } else { index.clone() }]
+    if !id {
+        for i in m.indexes { if i.name == index && i.fields.len() != 0 { fields = i.fields.clone(); break } }
+    }
+    let parts: Vec<str> = [key.clone()]
+    if fields.len() > 1 { parts = std.text.split(key,"\u{1f}") }
+    let clauses: Vec<syncbase.core.WireValue> = []
+    for i in 0..fields.len() {
+        let raw = if i < parts.len() { parts[i].clone() } else { "" }
+        let value: syncbase.core.WireValue = if id { .String(raw) } else { typed(m,fields[i],raw) }
+        clauses.push(.Object([("type",.String("eq")),("field",.String(fields[i].clone())),("value",value)]))
+    }
+    let filter: syncbase.core.WireValue = if clauses.len() == 1 { clauses[0].clone() } else { .Object([("type",.String("and")),("clauses",.Array(clauses))]) }
+    let spec: Vec<(str,syncbase.core.WireValue)> = [("model",.String(model.clone())),("filter",filter),
+        ("sort",.Array([.Object([("field",.String("_id")),("direction",.String("asc"))])]))]
+    if limit is .Some(n) { spec.push(("limit",syncbase.core.WireValue.number(n))) }
+    if cursor is .Some(c) { spec.push(("after",c.clone())) }
+    query_spec(.Object(spec))?
+}

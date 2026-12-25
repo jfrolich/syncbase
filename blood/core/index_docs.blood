@@ -1,0 +1,443 @@
+/// From rows to index files. Every live version of a row is a document with an id of its
+/// own. A write that changes what the index says of a row gives it a new document, and
+/// names the old one in the delete lists of the file it writes.
+namespace syncbase.core
+
+/// The analyzer recorded for every full-text field: `tokenize_full_text`.
+pub const ANALYZER_ID: str = "word_v0"
+
+/// The key of a posting list within its model.
+@derive(Eq, Ord)
+pub struct EntryKey { index: str, key: str }
+
+/// What the index holds of one live row version; equal for versions that need no new document.
+@derive(Eq)
+pub struct DocEntries {
+    /// Lists that carry no payload, ascending.
+    plain: Vec<EntryKey> = []
+    /// Lists of tokens, ascending, each with the token's count and its field's length.
+    text: Vec<(EntryKey, u32, u32)> = []
+    /// Tokens in each full-text field that has one, ascending by field.
+    field_lens: Vec<(str, u32)> = []
+}
+
+/// The lists without payload that hold `row`, ascending; none hold a deleted row. Those that
+/// surely hold `other` too, a row that is not deleted either, may be left out.
+pub fn plain_entries(schema: SchemaDescriptor, model: str, row: RowState, other: Option<view RowState> = .None) -> Vec<EntryKey> fails { Error } {
+    let out: Vec<EntryKey> = []
+    if row.is_deleted() { return out }
+    let same_groups = if other is .Some(o) { o.groups == row.groups } else { false }
+    let keys = schema.extract_plain_index_keys(model, row, other)?
+    out.reserve(keys.len() + if same_groups { 0 } else { std.num.max(row.groups.len(), 1) })
+    for k in move keys { out.push(EntryKey { index: move k.0, key: move k.1 }) }
+    if !same_groups {
+        if row.groups.is_empty() { out.push(EntryKey { index: SYNC_GROUP_INDEX, key: "" }) }
+        for g in row.groups { out.push(EntryKey { index: SYNC_GROUP_INDEX, key: g.clone() }) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// The entries of `row`; `None` for a deleted row.
+pub fn DocEntries.of(schema: SchemaDescriptor, model: str, row: RowState) -> Option<DocEntries> fails { Error } {
+    if row.is_deleted() { return .None }
+    let e = DocEntries { plain: plain_entries(schema, model, row)? }
+    if schema.get_model(model) is .Some(m) {
+        for f in m.fields {
+            if !f.full_text || e.field_lens.any({ x => x.0 == f.name }) { continue }
+            let .Some(.String(text)) = row.scalar_field(f.name)? else { continue }
+            let (tokens, len) = tokenize_full_text_counts(text)
+            if tokens.is_empty() { continue }
+            e.field_lens.push((f.name.clone(), len))
+            for t in tokens { e.text.push((EntryKey { index: full_text_index_name(f.name), key: t.0.clone() }, t.1, len)) }
+        }
+    }
+    e.text.sort_by { a, b => a.0.cmp(b.0) }
+    e.field_lens.sort_by { a, b => a.0.cmp(b.0) }
+    .Some(e)
+}
+
+/// The analyzer of every full-text field, by `<model>.<field>`.
+pub fn schema_analyzers(schema: SchemaDescriptor) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    schema.models.for_each { _, m =>
+        for f in m.fields { if f.full_text { out.insert("${m.name}.${f.name}", ANALYZER_ID.clone()) } }
+    }
+    out
+}
+
+const NO_ENTRY: u32 = 0xffff_ffff
+
+/// A posting, and the next one of its list. `extra` is a count of tokens, or the place of a row id.
+@derive(Copy)
+priv struct PoolEntry { doc: u64, extra: u32, next: u32, len_code: u8 }
+
+/// A list, from its first posting to its last.
+@derive(Copy)
+priv struct PoolList { first: u32, last: u32, count: u32, sorted: bool }
+
+/// The lists of one index of a model, by key.
+priv struct PoolGroup { model: str, index: str, lists: SortedMap<str, PoolList> }
+
+/// Entries of one buffer. A single one would be copied as it grows, in one long step that
+/// holds it twice.
+const POOL_CHUNK: u64 = 8192
+
+/// Postings in the order they come, by list. They are linked, so that the many short lists
+/// of a flush cost no allocation each.
+pub struct PostingPool {
+    priv groups: Vec<PoolGroup> = []
+    priv count: u64 = 0
+    /// Full but for the last.
+    priv chunks: Vec<Vec<PoolEntry>> = []
+    priv rows: Vec<str> = []
+}
+
+priv fn PostingPool.entry(p: PostingPool, i: u32) -> PoolEntry { p.chunks[i.to_u64() / POOL_CHUNK][i.to_u64() % POOL_CHUNK] }
+
+/// Number of lists.
+pub fn PostingPool.len(p: PostingPool) -> u64 { p.count }
+
+priv fn PostingPool.group(mut p: PostingPool, model: str, index: str) -> u64 {
+    for i in 0..p.groups.len() { if p.groups[i].index == index && p.groups[i].model == model { return i } }
+    p.groups.push(PoolGroup { model: model.clone(), index: index.clone(), lists: SortedMap.new<str, PoolList>() })
+    p.groups.len() - 1
+}
+
+/// Add a posting to the list of `key`. Fails `Invalid` when 2^32 are held.
+pub fn PostingPool.add(mut p: PostingPool, model: str, index: str, key: str, posting: Posting) fails { StoreError } {
+    if p.chunks.is_empty() || p.chunks[p.chunks.len() - 1].len() == POOL_CHUNK { p.chunks.push(Vec.with_capacity(POOL_CHUNK)) }
+    let chunk = p.chunks.len() - 1
+    let place = chunk * POOL_CHUNK + p.chunks[chunk].len()
+    if place >= NO_ENTRY.to_u64() { fail .Invalid }
+    let at = place.to_u32()
+    let e = PoolEntry { doc: posting.doc, extra: 0, next: NO_ENTRY, len_code: 0 }
+    match posting.payload {
+        .None => {}
+        .FullText { tf, len_code } => {
+            e.extra = tf
+            e.len_code = len_code
+        }
+        .Row(id) => {
+            e.extra = p.rows.len().to_u32()
+            p.rows.push(id.clone())
+        }
+    }
+    let g = p.group(model, index)
+    let place = p.groups[g].lists.seek(key)
+    if p.groups[g].lists.is_at(place, key) {
+        let list: PoolList = p.groups[g].lists.value(place).to_owned()
+        let last = list.last.to_u64()
+        if p.entry(list.last).doc >= e.doc { list.sorted = false }
+        p.chunks[last / POOL_CHUNK][last % POOL_CHUNK].next = at
+        list.last = at
+        list.count += 1
+        let _ = p.groups[g].lists.replace_at(place, list)
+    } else {
+        p.groups[g].lists.insert_at(place, key.clone(), PoolList { first: at, last: at, count: 1, sorted: true })
+        p.count += 1
+    }
+    p.chunks[chunk].push(e)
+}
+
+/// Add every posting of the document `doc`: the row `id` of `model` with the entries `e`.
+pub fn PostingPool.add_doc(mut p: PostingPool, model: str, id: str, doc: u64, e: DocEntries) fails { StoreError } {
+    p.add(model, DOC_INDEX, "", Posting { doc, payload: .Row(id.clone()) })?
+    for k in e.plain { p.add(model, k.index, k.key, Posting { doc })? }
+    for t in e.text { p.add(model, t.0.index, t.0.key, Posting { doc, payload: .FullText { tf: t.1, len_code: encode_field_len(t.2) } })? }
+}
+
+/// Postings of one unit of work, and of a list that should start a step.
+const LIST_UNIT_POSTINGS: u64 = 256
+const LARGE_LIST: u64 = 2048
+
+/// What `PoolWriter.write_while` asks.
+@derive(Copy, Eq)
+pub enum ListPace {
+    /// So many units of work were done: go on?
+    Spent(u64),
+    /// A list so long that it should be the first work of a step comes next: go on?
+    Large,
+}
+
+/// Writes the lists of a pool as an index file, in steps.
+pub struct PoolWriter {
+    priv pool: PostingPool
+    /// The groups by model and index, and the next list to write.
+    priv order: Vec<u64>
+    priv group: u64 = 0
+    priv place: Place = Place { chunk: 0, at: 0 }
+    priv out: IndexWriter
+    priv analyzers: std.BTreeMap<str, str>
+}
+
+pub fn PoolWriter.new(move pool: PostingPool, id: str, schema: SchemaDescriptor, transformer: Transformer = Transformer {}) -> PoolWriter {
+    let order: Vec<u64> = [i for i in 0..pool.groups.len()]
+    order.sort_by { a, b => pool.groups[a].model.cmp(pool.groups[b].model).then(pool.groups[a].index.cmp(pool.groups[b].index)) }
+    PoolWriter { pool, order, out: IndexWriter.new(id, INDEX_BLOCK_BYTES, transformer), analyzers: schema_analyzers(schema) }
+}
+
+/// Work while `more` says so; true once every list is written.
+pub fn PoolWriter.write_while(mut w: PoolWriter, more: |ListPace| -> bool) -> bool needs { BlockHost } fails { StoreError } {
+    while w.group < w.order.len() {
+        let g = w.order[w.group]
+        if w.pool.groups[g].lists.at_end(w.place) {
+            w.group += 1
+            w.place = Place { chunk: 0, at: 0 }
+            continue
+        }
+        let list: PoolList = w.pool.groups[g].lists.value(w.place).to_owned()
+        let count = list.count.to_u64()
+        if count >= LARGE_LIST && !more(.Large) { return false }
+        w.write_list(g, list)?
+        w.place = w.pool.groups[g].lists.next(w.place)
+        if !more(.Spent(1 + count / LIST_UNIT_POSTINGS)) { return w.group + 1 == w.order.len() && w.pool.groups[g].lists.at_end(w.place) }
+    }
+    true
+}
+
+priv fn PoolWriter.write_list(mut w: PoolWriter, g: u64, list: PoolList) needs { BlockHost } fails { StoreError } {
+    let key = PostingKey { model: w.pool.groups[g].model.clone(), index: w.pool.groups[g].index.clone(), key: w.pool.groups[g].lists.key(w.place).to_owned() }
+    let kind = ListKind.of(key.index)
+    w.out.begin_list(key)?
+    let at = list.first
+    if list.sorted {
+        while at != NO_ENTRY {
+            let e = w.pool.entry(at)
+            w.pool.write_entry(e, kind, mut w.out)?
+            at = e.next
+        }
+        return
+    }
+    let entries: Vec<PoolEntry> = []
+    while at != NO_ENTRY {
+        let e = w.pool.entry(at)
+        entries.push(e)
+        at = e.next
+    }
+    entries.sort_by { a, b => a.doc.cmp(b.doc) }
+    for e in entries { w.pool.write_entry(e, kind, mut w.out)? }
+}
+
+priv fn PostingPool.write_entry(p: PostingPool, e: PoolEntry, kind: ListKind, mut out: IndexWriter) fails { StoreError } {
+    match kind {
+        .Plain => out.push_doc(e.doc)?
+        .FullText => out.push_term(e.doc, e.extra, e.len_code)?
+        .DocTable => out.push_row(e.doc, p.rows[e.extra.to_u64()])?
+    }
+}
+
+/// End the file, after `write_while` answered true. The pool must have held a posting.
+pub fn PoolWriter.finish(move w: PoolWriter) -> IndexOutput needs { BlockHost } fails { StoreError } {
+    let analyzers = w.analyzers.clone()
+    let out = std.mem.replace(mut w.out, IndexWriter.new(""))
+    out.finish(analyzers)?
+}
+
+/// Write a pool as the index file `id`; `None` for an empty one.
+pub fn PostingPool.write(move p: PostingPool, id: str, schema: SchemaDescriptor, transformer: Transformer = Transformer {}) -> Option<IndexOutput> needs { BlockHost } fails { StoreError } {
+    if p.len() == 0 { return .None }
+    let w = PoolWriter.new(p, id, schema, transformer)
+    let _ = w.write_while({ _ => true })?
+    .Some(w.finish()?)
+}
+
+/// What a write changes for one model.
+struct ModelChanges { model: str, next: Option<u64>, deleted: DocSet64 = DocSet64 {}, stats: Vec<(str, FieldStats)> = [] }
+
+/// What one write changes in the index. Give it every row once; documents are numbered in
+/// that order.
+pub struct DocChanges { priv pool: PostingPool = PostingPool {}, models: Vec<ModelChanges> = [] }
+
+/// The statistics of every model by name.
+priv fn stats_of(s: std.BTreeMap<str, FieldStats>) -> Vec<(str, FieldStats)> {
+    let out: Vec<(str, FieldStats)> = []
+    s.for_each { field, x => out.push((field.clone(), x)) }
+    out
+}
+
+/// Changes to an index with these counters and statistics.
+pub fn DocChanges.new(next_doc_id: std.BTreeMap<str, u64>, stats: std.BTreeMap<str, std.BTreeMap<str, FieldStats>>) -> DocChanges {
+    let c = DocChanges {}
+    next_doc_id.for_each { model, next => c.models.push(ModelChanges { model: model.clone(), next: .Some(next) }) }
+    stats.for_each { model, s =>
+        let i = c.model(model)
+        c.models[i].stats = stats_of(s)
+    }
+    c
+}
+
+fn DocChanges.model(mut c: DocChanges, name: str) -> u64 {
+    if c.models.find_index({ m => m.model == name }) is .Some(i) { return i }
+    c.models.push(ModelChanges { model: name.clone(), next: .None })
+    c.models.len() - 1
+}
+
+/// Count a document in or out of its fields' statistics. Never goes below zero.
+fn count_doc(mut stats: Vec<(str, FieldStats)>, field_lens: Vec<(str, u32)>, added: bool) {
+    for f in field_lens {
+        let i = stats.find_index({ s => s.0 == f.0 }) ?? stats.len()
+        if i == stats.len() { stats.push((f.0.clone(), FieldStats {})) }
+        let (docs, tokens) = (stats[i].1.docs, stats[i].1.tokens)
+        let len = f.1.to_u64()
+        stats[i].1 = if added { FieldStats { docs: docs.saturating_add(1), tokens: tokens.saturating_add(len) } } else { FieldStats { docs: docs.saturating_sub(1), tokens: tokens.saturating_sub(len) } }
+    }
+}
+
+/// Write the row `key` as `row`. `old` is its flushed version with its document, if that is
+/// live. Answers the document of the new version: the old one if the index says the same of
+/// both, else a new one; `None` for a deleted row.
+pub fn DocChanges.apply(mut c: DocChanges, schema: SchemaDescriptor, key: RowKey, old: Option<(RowState, u64)>, row: RowState) -> Option<u64> fails { Error, StoreError } {
+    let entries = DocEntries.of(schema, key.model, row)?
+    let m = c.model(key.model)
+    if old is .Some(o) {
+        let before = DocEntries.of(schema, key.model, o.0)?
+        if before.is_some() && before == entries { return .Some(o.1) }
+        c.delete(m, o.1)
+        if before is .Some(b) { count_doc(mut c.models[m].stats, b.field_lens, false) }
+    }
+    let .Some(e) = entries else { return .None }
+    let doc = c.models[m].next ?? 0
+    if doc == std.u64.MAX { fail StoreError.Invalid }
+    c.models[m].next = .Some(doc + 1)
+    c.pool.add_doc(key.model, key.id, doc, e)?
+    count_doc(mut c.models[m].stats, e.field_lens, true)
+    .Some(doc)
+}
+
+/// Take a live row that leaves the store out of the index.
+pub fn DocChanges.remove(mut c: DocChanges, schema: SchemaDescriptor, key: RowKey, row: RowState, doc: u64) fails { Error } {
+    // Its postings go with its document, so only the lengths of its texts are asked for.
+    let field_lens = full_text_lens(schema, key.model, row)?
+    let m = c.model(key.model)
+    c.delete(m, doc)
+    count_doc(mut c.models[m].stats, field_lens, false)
+}
+
+priv fn DocChanges.delete(mut c: DocChanges, m: u64, doc: u64) { let _ = c.models[m].deleted.insert(doc) }
+
+/// The documents this write supersedes, by model.
+pub fn DocChanges.deleted(c: DocChanges) -> std.BTreeMap<str, DocSet64> {
+    let out = std.BTreeMap.new<str, DocSet64>()
+    for m in c.models { if !m.deleted.is_empty() { out.insert(m.model.clone(), m.deleted.clone()) } }
+    out
+}
+
+pub fn DocChanges.next_doc_id(c: DocChanges) -> std.BTreeMap<str, u64> {
+    let out = std.BTreeMap.new<str, u64>()
+    for m in c.models { if m.next is .Some(n) { out.insert(m.model.clone(), n) } }
+    out
+}
+
+pub fn DocChanges.stats(c: DocChanges) -> std.BTreeMap<str, std.BTreeMap<str, FieldStats>> {
+    let out = std.BTreeMap.new<str, std.BTreeMap<str, FieldStats>>()
+    for m in c.models {
+        let fields = std.BTreeMap.new<str, FieldStats>()
+        for s in m.stats { if (s.1 != FieldStats {}) { fields.insert(s.0.clone(), s.1) } }
+        if !fields.is_empty() { out.insert(m.model.clone(), fields) }
+    }
+    out
+}
+
+/// Number of posting lists the file will hold, delete lists aside: a measure of the work left.
+pub fn DocChanges.lists(c: DocChanges) -> u64 { c.pool.len() }
+
+/// Take the postings out, with the delete lists, to write them in steps as the index file
+/// `id`: a new run of tier 0. `None` when the write changes nothing in the index files.
+pub fn DocChanges.file_writer(mut c: DocChanges, id: str, schema: SchemaDescriptor, transformer: Transformer = Transformer {}) -> Option<PoolWriter> fails { StoreError } {
+    let pool = std.mem.replace(mut c.pool, PostingPool {})
+    for m in c.models {
+        let at = m.deleted.seek(0)
+        while m.deleted.next(mut at) is .Some(doc) { pool.add(m.model, DELETE_INDEX, "", Posting { doc })? }
+    }
+    if pool.len() == 0 { return .None }
+    .Some(PoolWriter.new(pool, id, schema, transformer))
+}
+
+/// `file_writer` in one go.
+pub fn DocChanges.build_file(mut c: DocChanges, id: str, schema: SchemaDescriptor, transformer: Transformer = Transformer {}) -> Option<IndexOutput> needs { BlockHost } fails { StoreError } {
+    let .Some(w) = c.file_writer(id, schema, transformer)? else { return .None }
+    let _ = w.write_while({ _ => true })?
+    .Some(w.finish()?)
+}
+
+/// The statistics of these rows, counted anew.
+pub fn recount_stats(schema: SchemaDescriptor, rows: Vec<(RowKey, RowState)>) -> std.BTreeMap<str, std.BTreeMap<str, FieldStats>> fails { Error } {
+    let c = DocChanges {}
+    for r in rows {
+        let .Some(e) = DocEntries.of(schema, r.0.model, r.1)? else { continue }
+        let m = c.model(r.0.model)
+        count_doc(mut c.models[m].stats, e.field_lens, true)
+    }
+    c.stats()
+}
+
+/// One list of a stored index file. Reads its blocks only.
+priv fn read_stored_list(object: str, footer: IndexFooter, key: PostingKey, t: Transformer) -> Frame needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let (first, end) = footer.blocks_for(key)
+    let blocks: Vec<IndexBlock> = []
+    for i in first..end { blocks.push(footer.read_block(i, ObjectStore.get_range(object, footer.blocks.at(i).offset, footer.blocks.at(i).size.to_u64())?, object, t)?) }
+    let c = ListCursor.new(key, blocks)
+    let out = Frame {}
+    while c.next(blocks)?.is_some() { out.push_from(c.frame, c.pos - 1) }
+    out
+}
+
+/// Read the trailer and the footer of the index file stored under `object`.
+pub fn IndexFooter.open(object: str, t: Transformer = Transformer {}) -> IndexFooter needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let size = ObjectStore.size(object)?
+    if size < 8 + TRAILER_BYTES { fail Error.Corrupt }
+    let loc = index_footer_loc(ObjectStore.get_range(object, size - TRAILER_BYTES, TRAILER_BYTES)?, size)?
+    IndexFooter.read(ObjectStore.get_range(object, loc.offset, loc.len.to_u64())?, loc, object, t)?
+}
+
+/// The deleted documents of `models`, from the delete lists of all files of `runs`.
+pub fn load_delete_sets(runs: Vec<IndexRun>, models: Vec<str>, t: Transformer = Transformer {}) -> SortedMap<str, DocSet64> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let out = SortedMap.new<str, DocSet64>()
+    for r in runs {
+        for f in r.files {
+            if f.deletes == 0 { continue }
+            let object = index_object_key(f.id)
+            let footer = IndexFooter.open(object, t)?
+            for model in models {
+                let key = PostingKey { model: model.clone(), index: DELETE_INDEX, key: "" }
+                if key < f.min_key || key > f.max_key { continue }
+                let list = read_stored_list(object, footer, key, t)?
+                if list.docs.is_empty() { continue }
+                let set = out.remove(model) ?? DocSet64 {}
+                for doc in list.docs { let _ = set.insert(doc) }
+                let _ = out.insert(model.clone(), set)
+            }
+        }
+    }
+    out
+}
+
+/// Add the documents of `more` to `sets`.
+pub fn extend_delete_sets(mut sets: SortedMap<str, DocSet64>, more: std.BTreeMap<str, DocSet64>) {
+    more.for_each { model, ids =>
+        let set = sets.remove(model) ?? DocSet64 {}
+        set.union_with(ids)
+        let _ = sets.insert(model.clone(), set)
+    }
+}
+
+/// Count each of the superseded documents with the run that holds it.
+pub fn add_dead_sets(mut runs: Vec<IndexRun>, gone: std.BTreeMap<str, DocSet64>) {
+    gone.for_each { model, ids =>
+        let at = ids.seek(0)
+        while ids.next(mut at) is .Some(doc) { add_dead(mut runs, model, doc) }
+    }
+}
+
+/// Store the file of a write and add it to `runs` and `deleted`, the state after the write.
+/// They become true only with the manifest the caller saves next.
+pub fn publish_index_file(mut runs: Vec<IndexRun>, mut deleted: SortedMap<str, DocSet64>, move file: Option<IndexOutput>, gone: std.BTreeMap<str, DocSet64>) needs { ObjectStore } fails { ObjectError } {
+    add_dead_sets(mut runs, gone)
+    extend_delete_sets(mut deleted, gone)
+    if move file is .Some(f) {
+        ObjectStore.put(index_object_key(f.meta.id), f.bytes)?
+        if IndexRun.new(0, [f.meta]) is .Some(run) { runs.push(run) }
+    }
+}

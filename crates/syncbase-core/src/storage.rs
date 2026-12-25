@@ -378,15 +378,16 @@ impl ObjectStore for MemoryObjectStore {
             .map
             .get(key)
             .ok_or_else(|| Error::NotFound(key.to_string()))?;
-        let start = offset as usize;
-        let end = start.saturating_add(len);
-        if start > data.len() || end > data.len() {
-            return Err(Error::CorruptSegment(format!(
-                "range {start}..{end} out of bounds for '{key}' (len {})",
+        // An offset past `usize` (4 GB on wasm32) is past the end, not a
+        // place near the start.
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let range = data.get(start..start.saturating_add(len));
+        range.map(<[u8]>::to_vec).ok_or_else(|| {
+            Error::CorruptSegment(format!(
+                "range {offset}+{len} out of bounds for '{key}' (len {})",
                 data.len()
-            )));
-        }
-        Ok(data[start..end].to_vec())
+            ))
+        })
     }
 
     fn len(&self, key: &str) -> Result<u64> {
@@ -743,7 +744,7 @@ impl WalStore for MemoryWalStore {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use fs::{FsObjectStore, FsWalStore};
+pub use fs::{create_dir_durable, FsObjectStore, FsWalStore};
 
 /// Durable file-system stores for native hosts (iOS/Android/desktop/server).
 #[cfg(not(target_arch = "wasm32"))]
@@ -771,6 +772,10 @@ mod fs {
 
     /// Fsync a directory on POSIX so renames, creates, and unlinks survive power loss.
     fn sync_dir(dir: &Path) -> Result<()> {
+        // The parent of a relative path of one part.
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        #[cfg(test)]
+        tests::SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
         #[cfg(unix)]
         {
             let f = File::open(dir).map_err(|e| io_err(&dir.display().to_string(), e))?;
@@ -780,6 +785,21 @@ mod fs {
         #[cfg(not(unix))]
         let _ = dir;
         Ok(())
+    }
+
+    /// Create `dir` and the directories it lies in, and sync each into the one
+    /// that holds it: a power loss would otherwise take a new directory away
+    /// with every synced file in it.
+    pub fn create_dir_durable(dir: &Path) -> Result<()> {
+        let mut holders = Vec::new();
+        let mut at = dir;
+        while !at.as_os_str().is_empty() && !at.exists() {
+            let Some(up) = at.parent() else { break };
+            holders.push(up);
+            at = up;
+        }
+        fs::create_dir_all(dir).map_err(|e| io_err(&dir.display().to_string(), e))?;
+        holders.into_iter().try_for_each(sync_dir)
     }
 
     /// Write `data` to `path` atomically (unique temp file + fsync + rename + parent dir fsync).
@@ -857,7 +877,7 @@ mod fs {
     impl FsObjectStore {
         pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
             let root = root.into();
-            fs::create_dir_all(&root).map_err(|e| io_err(&root.display().to_string(), e))?;
+            create_dir_durable(&root)?;
             Ok(Self {
                 root,
                 cas_lock: Mutex::new(()),
@@ -998,19 +1018,26 @@ mod fs {
         manifest_path: PathBuf,
         /// One file per unconfirmed write, named by its number.
         pending_dir: PathBuf,
-        lock: Mutex<()>,
+        /// Held by every call on the log. What a failed append left after this
+        /// length is still in the file.
+        lock: Mutex<Option<u64>>,
+        /// Bytes the log can still take before a write fails half way.
+        #[cfg(test)]
+        room: Mutex<Option<usize>>,
     }
 
     impl FsWalStore {
         pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
             let root = root.into();
             let pending_dir = root.join("pending");
-            fs::create_dir_all(&pending_dir).map_err(|e| io_err(&pending_dir.display().to_string(), e))?;
+            create_dir_durable(&pending_dir)?;
             Ok(Self {
                 pending_dir,
                 wal_path: root.join("wal.jsonl"),
                 manifest_path: root.join("manifest.json"),
-                lock: Mutex::new(()),
+                lock: Mutex::new(None),
+                #[cfg(test)]
+                room: Mutex::new(None),
             })
         }
 
@@ -1085,8 +1112,36 @@ mod fs {
             self.pending_dir.join(format!("{local_seq}.json"))
         }
 
-        fn guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
-            self.lock.lock().map_err(|e| Error::Storage(e.to_string()))
+        fn guard(&self) -> Result<std::sync::MutexGuard<'_, Option<u64>>> {
+            let mut g = self.lock.lock().map_err(|e| Error::Storage(e.to_string()))?;
+            self.cut(&mut g)?;
+            Ok(g)
+        }
+
+        /// Cut off what a failed append left.
+        fn cut(&self, torn: &mut Option<u64>) -> Result<()> {
+            if let Some(end) = *torn {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&self.wal_path)
+                    .and_then(|f| f.set_len(end))
+                    .map_err(|e| io_err(&self.wal_path.display().to_string(), e))?;
+                *torn = None;
+            }
+            Ok(())
+        }
+
+        fn write(&self, f: &mut File, bytes: &[u8]) -> std::io::Result<()> {
+            #[cfg(test)]
+            if let Some(room) = self.room.lock().unwrap().as_mut() {
+                if bytes.len() > *room {
+                    f.write_all(&bytes[..*room])?;
+                    *room = 0;
+                    return Err(ErrorKind::StorageFull.into());
+                }
+                *room -= bytes.len();
+            }
+            f.write_all(bytes)
         }
     }
 
@@ -1095,9 +1150,8 @@ mod fs {
             if events.is_empty() {
                 return Ok(());
             }
-            let _g = self.guard()?;
+            let mut torn = self.guard()?;
             let ctx = self.wal_path.display().to_string();
-            let existed = self.wal_path.exists();
             let mut buf = Vec::new();
             for ev in events {
                 encode_wal_line(ev, &mut buf)?;
@@ -1107,12 +1161,19 @@ mod fs {
                 .append(true)
                 .open(&self.wal_path)
                 .map_err(|e| io_err(&ctx, e))?;
-            f.write_all(&buf).map_err(|e| io_err(&ctx, e))?;
-            f.sync_all().map_err(|e| io_err(&ctx, e))?;
-            if !existed {
+            let end = f.metadata().map_err(|e| io_err(&ctx, e))?.len();
+            // An empty log may be new, or its maker failed to sync its name.
+            if end == 0 {
                 if let Some(parent) = self.wal_path.parent() {
                     sync_dir(parent)?;
                 }
+            }
+            if let Err(e) = self.write(&mut f, &buf).and_then(|()| f.sync_all()) {
+                // The caller may append these again: leave neither whole records
+                // nor a torn one. If this fails too, the next call tries again.
+                *torn = Some(end);
+                let _ = self.cut(&mut torn);
+                return Err(io_err(&ctx, e));
             }
             Ok(())
         }
@@ -1189,7 +1250,59 @@ mod fs {
         use super::*;
         use crate::mutation::MutationOp;
         use crate::value::Value;
+        use std::cell::RefCell;
         use std::collections::BTreeMap;
+
+        thread_local! {
+            /// Every directory this thread synced.
+            pub(super) static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn temp(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "syncbase-{name}-{}-{}",
+                std::process::id(),
+                TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            dir
+        }
+
+        #[test]
+        fn a_new_directory_is_synced_into_the_one_that_holds_it() {
+            let dir = temp("dirs");
+            let synced = || SYNCED.with(|s| s.take());
+            FsObjectStore::open(dir.join("a/objects")).unwrap();
+            assert_eq!(synced(), [dir.join("a"), dir.clone(), dir.parent().unwrap().into()]);
+            let wal = FsWalStore::open(dir.join("a/log")).unwrap();
+            assert_eq!(synced(), [dir.join("a/log"), dir.join("a")]);
+            FsObjectStore::open(dir.join("a/objects")).unwrap();
+            assert!(synced().is_empty());
+            // The log's own name, once.
+            wal.append(&[sample_event(1, "x")]).unwrap();
+            wal.append(&[sample_event(2, "x")]).unwrap();
+            assert_eq!(synced(), [dir.join("a/log")]);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn none_of_an_append_that_failed_stays_in_the_log() {
+            let dir = temp("append");
+            let wal = FsWalStore::open(&dir).unwrap();
+            wal.append(&[sample_event(1, "a")]).unwrap();
+            let line = fs::metadata(dir.join("wal.jsonl")).unwrap().len() as usize;
+            // It stops within the first record, or with one whole record written.
+            for room in [10, line + 10] {
+                *wal.room.lock().unwrap() = Some(room);
+                assert!(wal.append(&[sample_event(2, "b"), sample_event(3, "b")]).is_err());
+                *wal.room.lock().unwrap() = None;
+                let seqs: Vec<u64> = wal.read_from(0).unwrap().iter().map(|e| e.seq).collect();
+                assert_eq!(seqs, [1]);
+            }
+            wal.append(&[sample_event(2, "b")]).unwrap();
+            assert_eq!(wal.read_from(0).unwrap().len(), 2);
+            let _ = fs::remove_dir_all(&dir);
+        }
 
         fn sample_event(seq: u64, title: &str) -> CommittedEvent {
             let mut fields = BTreeMap::new();

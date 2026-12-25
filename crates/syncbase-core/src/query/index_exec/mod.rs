@@ -54,6 +54,7 @@ mod tests;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1494,20 +1495,26 @@ impl HostTail {
         &self.model
     }
 
-    /// Hold exactly `rows` (those of another model are skipped).
+    /// Hold exactly `rows` (those of another model are skipped; of a key
+    /// given twice the last row counts).
     pub fn update(&mut self, schema: &SchemaDescriptor, rows: Vec<TailRow>) {
         let rows: Vec<TailRow> = rows.into_iter().filter(|t| t.key.model == self.model).collect();
         self.masked = DocSet64::new();
         self.masked_stats.clear();
         self.flushed.clear();
         self.masked_refs.clear();
-        for t in &rows {
-            self.mask(&t.key, t.flushed_doc_id, &t.flushed_lens);
-        }
         // Rows only ever leave together (a flush), so a row that left, or
         // a key given twice, starts the layer over.
         let keys: BTreeSet<&RowKey> = rows.iter().map(|t| &t.key).collect();
-        let kept = keys.len() == rows.len() && self.layer.rows().keys().all(|k| keys.contains(k));
+        let twice = keys.len() < rows.len();
+        for t in &rows {
+            if twice {
+                // The last copy of a key counts, for its flushed version too.
+                self.unmask(&t.key);
+            }
+            self.mask(&t.key, t.flushed_doc_id, &t.flushed_lens);
+        }
+        let kept = !twice && self.layer.rows().keys().all(|k| keys.contains(k));
         if !kept {
             self.layer = Arc::default();
         }
@@ -2279,7 +2286,7 @@ impl<'t> IndexExecution<'t> {
             Mode::Query => {}
         }
         let window = match self.spec.limit {
-            Some(l) => format!("k={}", self.spec.offset.unwrap_or(0) + l + 1),
+            Some(l) => format!("k={}", self.spec.offset.unwrap_or(0).saturating_add(l).saturating_add(1)),
             None => "all".into(),
         };
         let rest = if self.rest_needs_rows() {
@@ -2755,7 +2762,8 @@ impl<'t> IndexExecution<'t> {
             let key = index_object_key(&self.files[i].id);
             let shared = self.shared_footers.as_ref().and_then(|c| c.index.get(&key));
             if let Some(f) = self.cache.index.get(&key).or(shared) {
-                if self.cache_hits.insert(key.clone()) {
+                // One this execution read itself is found here too.
+                if !self.objects_seen.contains(&key) && self.cache_hits.insert(key.clone()) {
                     self.io.footer_cache_hits += 1;
                 }
                 out.push(f.clone());
@@ -2813,7 +2821,7 @@ impl<'t> IndexExecution<'t> {
         let shared = self.shared_footers.as_ref().and_then(|c| c.segments.get(&seg.id));
         if let Some(f) = self.cache.segments.get(&seg.id).or(shared) {
             let f = f.clone();
-            if !self.cache_hits.contains(&seg.id) {
+            if !self.objects_seen.contains(&seg.id) && !self.cache_hits.contains(&seg.id) {
                 self.cache_hits.insert(seg.id.clone());
                 self.io.footer_cache_hits += 1;
             }
@@ -3019,20 +3027,24 @@ impl<'t> IndexExecution<'t> {
     }
 
     /// Key of this execution's [`FlushedAuth`] in the shared caches: the
-    /// storage root, the model, its index files and the caller's groups.
+    /// storage root, the model, its index files and the caller's groups. The
+    /// length of each part precedes it: a group may hold any character, so no
+    /// separator tells the groups `["a", "b"]` from one that contains it.
     fn auth_key(&self) -> String {
-        let mut key = self.cache_key(&self.spec.model);
-        for f in &self.files {
-            key.push('\x1f');
-            key.push_str(&f.id);
+        fn part(key: &mut String, s: &str) {
+            let _ = write!(key, "{}:{s}", s.len());
         }
-        key.push('\x1e');
+        let mut key = String::new();
+        part(&mut key, &self.cache_key(&self.spec.model));
+        let _ = write!(key, "{}/", self.files.len());
+        for f in &self.files {
+            part(&mut key, &f.id);
+        }
         match &self.sync_filter {
             None => key.push('*'),
             Some(sf) => {
                 for g in &sf.sync_groups {
-                    key.push('\x1f');
-                    key.push_str(g);
+                    part(&mut key, g);
                 }
             }
         }

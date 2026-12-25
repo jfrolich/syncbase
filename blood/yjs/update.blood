@@ -1,0 +1,205 @@
+namespace syncbase.yjs
+
+@derive(Copy, Eq, Ord)
+pub struct Deletion { id: Id, end: u64 }
+
+/// Reads the delete set at the end of an update. Yjs and yrs ignore bytes after it.
+priv fn read_deletes(mut r: Reader, mut deletes: Vec<Deletion>) fails { Error } {
+    for _ in 0..r.num()? {
+        let client = r.client()?
+        let count = r.num()?
+        if count > (r.data.len() - r.pos) / 2 { fail .Invalid }
+        for _ in 0..count {
+            let clock = r.num()?
+            let end = clock + r.num()?
+            if end > 4_294_967_295 { fail .Invalid }
+            if end > clock { deletes.push(Deletion { id: Id.of(client, clock), end }) }
+        }
+    }
+}
+
+/// Sort numbers whose upper half is the key and whose lower half is a place, unless they are sorted.
+priv fn sort_places(mut keys: [u64]) {
+    for i in 1..keys.len() { if keys[i - 1] > keys[i] { std.slice.sort_u64(mut keys); return } }
+}
+
+/// By client, then by clock. Two sorts of plain numbers take less time than one that compares ranges.
+priv fn sort_deletions(mut ds: Vec<Deletion>) {
+    let keys = Vec.with_capacity<u64>(ds.len())
+    for i in 0..ds.len() { keys.push(ds[i].id.client() << 32 | i) }
+    sort_places(mut keys[..])
+    let from: u64 = 0
+    while from < keys.len() {
+        let to = from + 1
+        while to < keys.len() && (keys[to] >> 32) == (keys[from] >> 32) { to += 1 }
+        if to - from > 1 {
+            for k in from..to { keys[k] = ds[keys[k] & 0xffff_ffff].id.clock() << 32 | (keys[k] & 0xffff_ffff) }
+            sort_places(mut keys[from..to])
+        }
+        from = to
+    }
+    ds = [ds[k & 0xffff_ffff] for k in keys]
+}
+
+/// Sort the ranges, and join those that touch.
+priv fn normalize(mut ds: Vec<Deletion>) {
+    for i in 1..ds.len() { if ds[i - 1].id > ds[i].id { sort_deletions(mut ds); break } }
+    let n: u64 = 0
+    for i in 0..ds.len() {
+        let d = ds[i]
+        if n > 0 && ds[n - 1].id.client() == d.id.client() && d.id.clock() <= ds[n - 1].end {
+            let end = std.num.max(ds[n - 1].end, d.end)
+            ds[n - 1].end = end
+        } else {
+            ds[n] = d
+            n += 1
+        }
+    }
+    ds.truncate(n)
+}
+
+/// Of deletions that `normalize` has seen.
+priv fn write_deletes(deletes: [Deletion], mut w: Out) {
+    let clients: u64 = 0
+    for i in 0..deletes.len() {
+        if i == 0 || deletes[i].id.client() != deletes[i - 1].id.client() { clients += 1 }
+    }
+    put(mut w, clients)
+    let start: u64 = 0
+    while start < deletes.len() {
+        let client = deletes[start].id.client()
+        let end = start + 1
+        while end < deletes.len() && deletes[end].id.client() == client { end += 1 }
+        w.room(20 * (end - start + 1))
+        let at = put_at(mut w.buf, w.at, client)
+        at = put_at(mut w.buf, at, end - start)
+        for i in start..end {
+            at = put_at(mut w.buf, at, deletes[i].id.clock())
+            at = put_at(mut w.buf, at, deletes[i].end - deletes[i].id.clock())
+        }
+        w.at = at
+        start = end
+    }
+}
+
+/// A block of an update that is merged: clients from high to low, then clocks, then the updates.
+@derive(Copy)
+priv struct Part { client: u32, clock: u32, size: u32, input: u32, from: u32, to: u32 }
+
+@inline(always)
+priv fn Part.order(p: Part) -> u64 { ((4_294_967_295 - p.client).to_u64() << 32) | p.clock.to_u64() }
+priv fn Part.end(p: Part) -> u64 { p.clock.to_u64() + p.size.to_u64() }
+
+/// Parts that are in order already.
+@derive(Copy, Eq, Ord)
+priv struct Run { order: u64, from: u64, to: u64 }
+
+priv fn sort_parts(mut parts: Vec<Part>) {
+    // Most updates go on where one before them ended, so there are few runs.
+    let runs: Vec<Run> = []
+    let from: u64 = 0
+    for i in 1..parts.len() + 1 {
+        if i < parts.len() && parts[i].client == parts[i - 1].client && parts[i].clock >= parts[i - 1].clock { continue }
+        runs.push(Run { order: parts[from].order(), from, to: i })
+        from = i
+    }
+    runs.sort_unstable()
+    for k in 1..runs.len() {
+        // Two that overlap.
+        if parts[runs[k - 1].to - 1].order() >= runs[k].order { parts.sort_by { a, b => a.order().cmp(b.order()) }; return }
+    }
+    let out = Vec.with_capacity<Part>(parts.len())
+    for r in runs { for i in r.from..r.to { out.push(parts[i]) } }
+    parts = move out
+}
+
+pub fn merge_updates_v1(inputs: [Vec<u8>]) -> Vec<u8> fails { Error } {
+    let parts: Vec<Part> = []
+    let deletes: Vec<Deletion> = []
+    let total: u64 = 0
+    let sorted = true
+    let last: u64 = 0
+    for input in 0..inputs.len() {
+        let data = inputs[input].view_of()
+        if data.len() > 4_294_967_295 { fail .Limit }
+        total += data.len()
+        let r = Reader { data }
+        for _ in 0..r.num()? {
+            let count = r.num()?
+            let id = r.place()?
+            if count > (data.len() - r.pos) / 2 { fail .Invalid }
+            for _ in 0..count {
+                let from = r.pos
+                let b = r.block(id)?
+                if b.kind != 10 && b.size != 0 {
+                    let p = Part { client: id.client().to_u32(), clock: id.clock().to_u32(), size: b.size.to_u32(), input: input.to_u32(), from: from.to_u32(), to: r.pos.to_u32() }
+                    let order = p.order()
+                    sorted = sorted && last <= order
+                    last = order
+                    parts.push(p)
+                }
+                id = Id.of(id.client(), b.end())
+            }
+        }
+        read_deletes(mut r, mut deletes)?
+    }
+    if !sorted { sort_parts(mut parts) }
+    let w = Out.of(total + 16)
+    let clients: u64 = 0
+    for i in 0..parts.len() {
+        if i == 0 || parts[i].client != parts[i - 1].client { clients += 1 }
+    }
+    put(mut w, clients)
+    let start: u64 = 0
+    while start < parts.len() {
+        let first = parts[start]
+        let end = start
+        let count: u64 = 0
+        let clock = first.clock.to_u64()
+        while end < parts.len() && parts[end].client == first.client {
+            let p = parts[end]
+            if p.clock > clock { count += 1 }
+            if p.end() > clock { count += 1; clock = p.end() }
+            end += 1
+        }
+        put(mut w, count)
+        put(mut w, first.client.to_u64())
+        put(mut w, first.clock.to_u64())
+        clock = first.clock.to_u64()
+        // Copy blocks that follow each other in an update all at once.
+        let run = Part { client: 0, clock: 0, size: 0, input: 0, from: 0, to: 0 }
+        for i in start..end {
+            let p = parts[i]
+            if p.end() <= clock { continue }
+            if p.clock == clock && p.input == run.input && p.from == run.to { run.to = p.to; clock = p.end(); continue }
+            w.bytes(inputs[run.input][run.from..run.to])
+            run = p
+            if p.clock > clock {
+                w.byte(10)
+                put(mut w, p.clock.to_u64() - clock)
+            } else if p.clock < clock {
+                let r = Reader { data: inputs[p.input], pos: p.from.to_u64(), trusts: true }
+                r.block(Id.of(p.client.to_u64(), p.clock.to_u64()))?.write_from(mut w, clock - p.clock.to_u64())
+                run.from = run.to
+            }
+            clock = p.end()
+        }
+        w.bytes(inputs[run.input][run.from..run.to])
+        start = end
+    }
+    normalize(mut deletes)
+    write_deletes(deletes, mut w)
+    w.into_vec()
+}
+
+pub fn validate_yrs_v1_update(data: [u8]) fails { Error } {
+    let r = Reader { data }
+    for _ in 0..r.num()? {
+        let count = r.num()?
+        let id = r.place()?
+        if count > (data.len() - r.pos) / 2 { fail .Invalid }
+        for _ in 0..count { id = Id.of(id.client(), r.block(id)?.end()) }
+    }
+    let deletes: Vec<Deletion> = []
+    read_deletes(mut r, mut deletes)?
+}

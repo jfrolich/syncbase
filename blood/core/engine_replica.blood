@@ -1,0 +1,82 @@
+namespace syncbase.core
+
+/// Put a bootstrap in the place of every confirmed row and of the cursors, in one save of the manifest.
+/// Pending writes stay, also on rows it lacks (they may be of a slice hydrated next): the server
+/// answers them. `rows` holds the lists of `coverage` too; one of a list may be newer than `head`.
+pub fn SyncbaseEngine.replace_replica(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>, head: u64, move partitions: std.BTreeMap<str,u64>, move coverage: Coverage) -> Vec<AffectedRow>
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
+    coverage.slices.retain { s => s.1 != "id" }
+    e.finish_jobs()?
+    // An event that only the log has would replay over the new rows at the next open.
+    check_log(e)?
+    for (key,row) in rows { if !CrdtHost.accepts_row(e.schema,key.model,row) { fail Error.Corrupt } }
+    let clashes = Clashes {}
+    let single = clashes.one_per_id(move rows)?
+    let keys: Vec<RowKey> = []
+    for pair in move e.export_confirmed_rows(true)? { keys.push(move pair.0) }
+    let affected = publish_rows(mut e,move keys,move single,.Some((head,move partitions)),.Some(move coverage))?
+    e.clashes.report(move clashes)
+    affected
+}
+
+/// The lists the replica holds whole and, by `id`, its other rows of partial models: what a client
+/// asks the server to follow, and to send again with a new bootstrap.
+pub fn SyncbaseEngine.held_slices(e: SyncbaseEngine, mut caches: ReadCaches) -> Vec<(str,str,str)>
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError, QueryError } {
+    let slices = e.manifest.coverage.slices.clone()
+    // The app's schema may have changed since they were saved.
+    slices.retain { s =>
+        if e.schema.get_model(s.0) is .Some(m) {
+            m.load_strategy == .Partial && (m.fields.any({ f => f.name == s.1 }) || m.indexes.any({ i => i.name == s.1 }))
+        } else { false }
+    }
+    let partial: Vec<str> = []
+    e.schema.models.for_each { name, m => if m.load_strategy == .Partial { partial.push(name.clone()) } }
+    for key in move e.uncovered_rows(partial,slices,mut caches)? { slices.push((move key.model,"id",move key.id)) }
+    slices
+}
+
+/// The only cleanup of a native client's replica, as the app starts: the `lists` loaded last and, of
+/// the rows in none of them, the `rows` changed last stay.
+pub fn SyncbaseEngine.trim_replica(mut e: SyncbaseEngine, lists: u64, rows: u64)
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError, QueryError } {
+    // Saved with the next manifest: until then a restart just drops them again.
+    let held = e.manifest.coverage.slices.len()
+    e.manifest.coverage.slices = e.manifest.coverage.slices.slice(held.saturating_sub(lists),held)
+    let caches = std.mem.replace(mut e.caches,ReadCaches.new(0))
+    let found = e.held_slices(mut caches) catch { err => { e.caches = move caches; fail err } }
+    e.caches = move caches
+    let gone: Vec<RowKey> = []
+    let left = rows
+    for s in move found {
+        if s.1 != "id" { continue }
+        if left > 0 { left -= 1 } else { gone.push(RowKey { model: move s.0, id: move s.2 }) }
+    }
+    if !gone.is_empty() { let _ = e.evict_rows(move gone)? }
+}
+
+/// Merge the rows of the list `slice`, `(model, index, key)`, which the replica holds whole from here on.
+pub fn SyncbaseEngine.hydrate_slice(mut e: SyncbaseEngine, move slice: (str,str,str), move rows: Vec<(RowKey,RowState)>) -> Vec<AffectedRow>
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
+    let affected = e.hydrate_partial_rows(move rows)?
+    if slice.1 != "id" {
+        let next = e.manifest.clone()
+        next.coverage.slices.retain { s => s != slice }
+        next.coverage.slices.push(move slice)
+        WalStore.save_manifest(next)?
+        e.manifest = move next
+    }
+    affected
+}
+
+/// The server said which sync groups the user has: the rows of the others go. Also says whether the
+/// replica lacks the rows of one (or was never complete), so that the client must bootstrap.
+pub fn SyncbaseEngine.confirm_groups(mut e: SyncbaseEngine, move given: Vec<str>) -> (Vec<AffectedRow>,bool)
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
+    let .Some(held) = e.manifest.coverage.groups else { return ([],true) }
+    let lacks = given.any { g => !held.contains(g) }
+    let revoked = held.to_vec_cloned().any { g => !given.contains(g) }
+    let affected: Vec<AffectedRow> = []
+    if revoked { affected = e.purge_unauthorized_rows(move given)? }
+    (move affected,lacks)
+}

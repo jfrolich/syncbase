@@ -1,0 +1,134 @@
+namespace syncbase.yjs
+
+priv fn write_number(mut w: Out, f: f64) fails { Error } {
+    if !f.is_finite() { fail .Invalid }
+    if f >= -2_147_483_647.0 && f <= 2_147_483_647.0 && f.to_i64().to_f64() == f {
+        w.byte(125)
+        let sign: u8 = if f < 0.0 { 64 } else { 0 }
+        let n = if f < 0.0 { (-f).to_u64() } else { f.to_u64() }
+        let low = sign | (n & 63).to_u8()
+        if n < 64 { w.byte(low) } else { w.byte(low | 128); put(mut w, n >> 6) }
+    } else if f.to_f32().to_f64() == f {
+        w.byte(124)
+        for shift in [24u32, 16, 8, 0] { w.byte((f.to_f32().to_bits() >> shift).to_u8()) }
+    } else {
+        w.byte(123)
+        for n in 0..8 { w.byte((f.to_bits() >> (56 - 8 * n)).to_u8()) }
+    }
+}
+
+/// JSON as a value of lib0. The parser limits the depth.
+priv fn write_any(mut w: Out, v: std.json.DocNode) fails { Error } {
+    if v.is_null() { w.byte(126) }
+    else if v.as_bool() is .Some(flag) { w.byte(if flag { 120 } else { 121 }) }
+    else if v.as_str_bytes() is .Some(s) { w.byte(119); blob(mut w, s) }
+    else if v.as_f64() is .Some(f) { write_number(mut w, f)? }
+    else if v.is_array() {
+        w.byte(117)
+        put(mut w, v.len())
+        let it = v.elems()
+        while it.next(v) is .Some(el) { write_any(mut w, el)? }
+    } else {
+        let all = fields(v)
+        w.byte(118)
+        put(mut w, all.order.len())
+        for i in all.order { blob(mut w, all.keys[i]); write_any(mut w, all.values[i])? }
+    }
+}
+
+/// Set an attribute, or delete it if the value is null.
+priv fn assign(mut d: Doc, mut u: Draft, node: u32, key: str, value: std.json.DocNode) fails { Error } {
+    let seq = d.find(node, "", true, key)
+    let last = d.last_of(seq)
+    if last != 0 && d.item(last).kind > 1 { delete_item(d, mut u, last) }
+    if value.is_null() { return }
+    if u.clock >= 4_294_967_295 { fail .Limit }
+    let w = Out {}
+    write_any(mut w, value)?
+    if seq == 0 { seq = d.open(node, "", true, key)? }
+    let id = Id.of(d.client_id(), u.clock)
+    let origin = if last == 0 { Id {} } else { d.item(last).last() }
+    write_head(mut u.blocks, 8, Head { origin, right: Id {}, parent: d.item(node).id, keyed: true }, "", key)
+    write_content(mut u.blocks, 8, w.buf[0..w.at], Cut {}, 1)
+    u.count += 1
+    u.clock += 1
+    let _ = d.add(last, Item { id, origin, size: 1, seq, kind: 8 }, w.buf[0..w.at])?
+}
+
+priv fn set_attr(mut d: Doc, mut u: Draft, field: str, path: [u32], key: str, value_json: str) fails { Error } {
+    let node = target(mut d, field, path)?
+    if d.xml_kind(node) != 3 { fail .Invalid }
+    let parsed = parse_json(value_json)?
+    assign(mut d, mut u, node, key, parsed.root())?
+}
+
+pub fn Doc.xml_set_element_attr(mut d: Doc, field: str, path: [u32], key: str, value_json: str) -> Vec<u8> fails { Error } {
+    let u = draft(mut d)
+    let result = try set_attr(mut d, mut u, field, path, key, value_json)
+    finish(mut d, move u, result)?
+}
+
+priv fn write_deltas(mut d: Doc, mut u: Draft, node: u32, deltas: std.json.DocNode) fails { Error } {
+    if !deltas.is_array() { fail .Invalid }
+    let it = deltas.elems()
+    let c = Cursor { owner: node, seq: 0 }
+    while it.next(deltas) is .Some(delta) {
+        let .Some(insert) = delta.get("insert") else { fail .Invalid }
+        let .Some(chunk) = insert.as_str_bytes() else { fail .Invalid }
+        let marks: Vec<Attr> = []
+        if delta.get("attrs") is .Some(a) && !a.is_null() { marks = attributes(a)? }
+        if chunk.len() != 0 { styled(mut d, mut u, mut c, mut marks, chunk, 0)? }
+    }
+}
+
+/// Add a node and all in it. The parser limits the depth.
+priv fn add_node(mut d: Doc, mut u: Draft, field: str, mut c: Cursor, v: std.json.DocNode) fails { Error } {
+    let .Some(k) = v.get("kind") else { fail .Invalid }
+    let .Some(kind) = k.as_str_bytes() else { fail .Invalid }
+    if std.bytes.eq(kind, "element") {
+        let .Some(t) = v.get("tag") else { fail .Invalid }
+        let .Some(tag) = t.as_str_bytes() else { fail .Invalid }
+        let w = Out.of(tag.len() + 6)
+        w.byte(3)
+        blob(mut w, tag)
+        emit(mut d, field, mut u, mut c, 7, w.buf[0..w.at], false)?
+        if v.get("attrs") is .Some(obj) {
+            if !obj.is_object() { fail .Invalid }
+            let all = fields(obj)
+            for i in all.order { assign(mut d, mut u, c.left, all.keys[i], all.values[i])? }
+        }
+        if v.get("children") is .Some(kids) {
+            if !kids.is_array() { fail .Invalid }
+            add_nodes(mut d, mut u, field, Cursor { owner: c.left, seq: 0 }, kids)?
+        }
+    } else if std.bytes.eq(kind, "text") {
+        emit(mut d, field, mut u, mut c, 7, [6], false)?
+        if v.get("deltas") is .Some(ds) { write_deltas(mut d, mut u, c.left, ds)? }
+    } else { fail .Invalid }
+}
+
+priv fn add_nodes(mut d: Doc, mut u: Draft, field: str, move c: Cursor, v: std.json.DocNode) fails { Error } {
+    if !v.is_array() { return add_node(mut d, mut u, field, mut c, v)? }
+    let it = v.elems()
+    while it.next(v) is .Some(el) { add_node(mut d, mut u, field, mut c, el)? }
+}
+
+pub fn Doc.xml_insert_nodes_json(mut d: Doc, field: str, path: [u32], index: u32, json: str) -> Vec<u8> fails { Error } {
+    let node = target(mut d, field, path)?
+    if node != 0 && d.xml_kind(node) != 3 { fail .Invalid }
+    let parsed = parse_json(json)?
+    let u = draft(mut d)
+    let c = seek(mut d, node, children(d, field, node), index.to_u64())
+    let result = try add_nodes(mut d, mut u, field, move c, parsed.root())
+    finish(mut d, move u, result)?
+}
+
+pub fn Doc.xml_replace_fragment_json(mut d: Doc, field: str, json: str) -> Vec<u8> fails { Error } {
+    let parsed = parse_json(json)?
+    let u = draft(mut d)
+    let seq = d.find(0, field, false, "")
+    let c = Cursor { seq, right: d.first_of(seq) }
+    let result = try remove_range(d, mut u, mut c, 4_294_967_295)
+    if result.is_ok() { result = try add_nodes(mut d, mut u, field, Cursor { seq, right: d.first_of(seq) }, parsed.root()) }
+    finish(mut d, move u, result)?
+}

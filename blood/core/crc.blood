@@ -1,0 +1,46 @@
+namespace syncbase.core
+
+/// The CRC-32 of zip. The one of the library, but for Wasm: built for size, that calls a
+/// function for every 8 bytes, which is slow until the JavaScript engine has optimized it.
+pub fn crc32(d: [u8]) -> u32 { if std.os.target_os() == 3 { crc32_by_16(d) } else { std.hash.crc32(d) } }
+
+/// `CRC[k][n]` is the remainder of byte `n` with `k` bytes after it.
+priv const CRC: [[u32; 256]; 16] = crc_tables()
+
+priv fn crc_tables() -> [[u32; 256]; 16] {
+    let t: [[u32; 256]; 16] = [[0u32; 256]; 16]
+    for n in 0..256 {
+        let c = n.to_u32()
+        for _ in 0..8 { c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 } }
+        t[0][n] = c
+    }
+    for k in 1..16 { for n in 0..256 { t[k][n] = t[0][(t[k - 1][n] & 255).to_u64()] ^ (t[k - 1][n] >> 8) } }
+    t
+}
+
+fn crc32_by_16(d: [u8]) -> u32 {
+    let c: u32 = 0xffff_ffff
+    let i: u64 = 0
+    while i + 16 <= d.len() {
+        let w = std.bytes.load_u32_le(d, i) ^ c
+        c = CRC[15][(w & 255).to_u64()] ^ CRC[14][((w >> 8) & 255).to_u64()] ^ CRC[13][((w >> 16) & 255).to_u64()] ^ CRC[12][(w >> 24).to_u64()]
+            ^ CRC[11][d[i + 4].to_u64()] ^ CRC[10][d[i + 5].to_u64()] ^ CRC[9][d[i + 6].to_u64()] ^ CRC[8][d[i + 7].to_u64()]
+            ^ CRC[7][d[i + 8].to_u64()] ^ CRC[6][d[i + 9].to_u64()] ^ CRC[5][d[i + 10].to_u64()] ^ CRC[4][d[i + 11].to_u64()]
+            ^ CRC[3][d[i + 12].to_u64()] ^ CRC[2][d[i + 13].to_u64()] ^ CRC[1][d[i + 14].to_u64()] ^ CRC[0][d[i + 15].to_u64()]
+        i += 16
+    }
+    while i < d.len() {
+        c = CRC[0][((c ^ d[i].to_u32()) & 255).to_u64()] ^ (c >> 8)
+        i += 1
+    }
+    c ^ 0xffff_ffff
+}
+
+test "both CRC-32 functions agree" {
+    assert crc32_by_16(b"123456789") == 0xcbf4_3926
+    let data = std.bytes.Bytes.new()
+    for i in 0..100 {
+        assert crc32_by_16(data) == std.hash.crc32(data)
+        data.push_byte((i * 37 % 256).to_u8())
+    }
+}

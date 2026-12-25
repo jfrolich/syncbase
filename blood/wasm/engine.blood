@@ -1,0 +1,550 @@
+/// `WasmEngine`: one engine with the live queries of its tabs.
+namespace syncbase.wasm
+
+/// What `ingestStep` applies, a slice at a time. Each slice is a state the server had: a prefix
+/// of the batch's events (with the head at its last event; rejects and the batch's head come
+/// with the last slice), or some of the snapshot's rows (the head with the last slice).
+priv enum Ingest {
+    Batch(syncbase.core.ServerBatch, u64),
+    /// A rows frame, where its next row is and how many are left.
+    Rows { frame: Vec<u8>, at: u64, left: u64, head: Option<u64> },
+}
+
+priv struct Engine {
+    e: syncbase.core.SyncbaseEngine
+    live: syncbase.core.LiveTable = syncbase.core.LiveTable.new()
+    /// The caches of `e`, which has them itself only while it changes: a read borrows both.
+    /// Every call that changes `e` needs them (`lend`), or blocks of deleted files stay here.
+    caches: syncbase.core.ReadCaches
+    /// The JS `Map` with its objects.
+    store: u32
+    /// Rows the last finished job changed, for `takeJobAffected`.
+    job_affected: Vec<syncbase.core.AffectedRow> = []
+    ingest: Option<Box<Ingest>> = .None
+    ingest_affected: u64 = 0
+    /// Why writes of tabs were rejected, by client event id, until their update takes it.
+    rejects: syncbase.core.SortedMap<str, str> = syncbase.core.SortedMap.new<str, str>()
+}
+
+priv fn new_engine(move schema: syncbase.core.SchemaDescriptor, store: u32, saved: u64) -> Engine
+    needs { Js } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    provide { JsObjects(store), JsCommands, NoLog(saved), syncbase.core.BlockHost.None } {
+        let e = syncbase.core.SyncbaseEngine.open(move schema)?
+        let caches = std.mem.replace(mut e.caches, syncbase.core.ReadCaches.new(0))
+        Engine { e, caches, store }
+    }
+}
+
+priv fn batch_arg(data: [u8]) -> syncbase.core.ServerBatch fails { Refused } { syncbase.core.ServerBatch.parse(json_arg(data)?) catch { _ => fail bad_json("") } }
+/// A `MutationOp`, with `route`, or `partition` and `localSeq`, beside its fields.
+priv fn write_arg(data: [u8]) -> syncbase.core.LocalWrite fails { Refused } { syncbase.core.LocalWrite.parse(json_arg(data)?) catch { _ => fail bad_json("") } }
+
+priv fn affected_json(rows: Vec<syncbase.core.AffectedRow>) -> std.bytes.Bytes {
+    let w = syncbase.core.JsonWriter.new()
+    w.begin_array()
+    for r in rows {
+        w.begin_object()
+        syncbase.core.put_field(mut w, "key", r.key)
+        w.field_bool("deleted", r.deleted)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish_bytes()
+}
+
+priv fn pending_json(p: syncbase.core.PendingMutation) -> str {
+    let out = "{\"localSeq\":${p.local_seq},\"clientEventId\":${std.json.encode(p.client_event_id)},\"op\":${p.op.to_json()}"
+    if p.partition is .Some(name) { out.push(",\"partition\":${std.json.encode(name)}") }
+    if !p.rows.is_empty() {
+        let w = syncbase.core.JsonWriter.new()
+        syncbase.core.ToJson.write_json(p.rows, mut w)
+        out.push(",\"rows\":")
+        if (try syncbase.core.utf8(w.finish_bytes())) is .Ok(rows) { out.push(rows) }
+    }
+    out.push("}")
+    out
+}
+priv fn pending_list(pending: Vec<syncbase.core.PendingMutation>) -> str {
+    let out: str = "["
+    for p in pending {
+        if out.len() > 1 { out.push(",") }
+        out.push(pending_json(p))
+    }
+    out.push("]")
+    out
+}
+
+/// Rust answers these through `serde_json::Value`, whose keys ascend at every depth.
+priv fn sorted_json(text: [u8]) -> str fails { syncbase.core.Error } { syncbase.core.Json.parse(text)?.encode() }
+
+/// With ascending keys at every depth, like `sorted_json`, but numbers keep their last bit.
+priv fn write_op(mut w: syncbase.core.JsonWriter, op: syncbase.core.MutationOp) {
+    w.begin_object()
+    if op.action is .CrdtCheckpoint(_, b, n) { syncbase.core.put_field(mut w, "checkpoint", b); w.field_u64("covered_seq", n) }
+    match op.action {
+        .CrdtUpdate(f, _) | .CrdtCheckpoint(f, _, _) => w.field_str("field", f)
+        .Put(fields) | .Patch(fields) => {
+            let at: Vec<u64> = [i for i in 0..fields.len()]
+            at.sort_by { a, b => fields[a].0.cmp(fields[b].0) }
+            w.key("fields")
+            w.begin_object()
+            for i in at { w.key(fields[i].0); write_tagged(mut w, fields[i].1) }
+            w.end_object()
+        }
+        _ => {}
+    }
+    w.field_str("id", op.key.id)
+    w.field_str("model", op.key.model)
+    if op.action is .Command(name, _) { w.field_str("name", name) }
+    w.field_str("op", match op.action {
+        .Put(_) => "put", .Patch(_) => "patch", .Delete => "delete", .CrdtUpdate(_, _) => "crdtUpdate",
+        .CrdtCheckpoint(_, _, _) => "crdtCheckpoint", .Batch(_) => "batch", .Command(_, _) => "command"
+    })
+    if op.action is .Batch(ops) {
+        w.key("ops")
+        w.begin_array()
+        for x in ops { write_op(mut w, x) }
+        w.end_array()
+    }
+    if op.action is .Command(_, v) { w.key("payload"); write_tagged(mut w, v) }
+    w.key("sync_groups")
+    if op.sync_groups() is .Some(groups) {
+        w.begin_array()
+        for g in groups { w.str(g) }
+        w.end_array()
+    } else { w.null() }
+    if op.action is .CrdtUpdate(_, b) { syncbase.core.put_field(mut w, "update", b) }
+    w.end_object()
+}
+
+/// A value as `serde` tags it.
+priv fn write_tagged(mut w: syncbase.core.JsonWriter, v: syncbase.core.Value) {
+    w.begin_object()
+    match v {
+        .Null => w.field_str("t", "Null")
+        .Bool(b) => { w.field_str("t", "Bool"); w.field_bool("v", b) }
+        .I64(i) => { w.field_str("t", "I64"); w.field_i64("v", i) }
+        .F64(f) => { w.field_str("t", "F64"); w.field_raw("v", syncbase.core.float_text(f, true)) }
+        .String(s) => { w.field_str("t", "String"); w.field_str("v", s) }
+        .Bytes(b) => { w.field_str("t", "Bytes"); syncbase.core.put_field(mut w, "v", b) }
+        .Json(s) => { w.field_str("t", "Json"); w.field_str("v", s) }
+    }
+    w.end_object()
+}
+
+priv fn write_pending(mut w: syncbase.core.JsonWriter, p: syncbase.core.PendingMutation) {
+    w.begin_object()
+    w.field_str("clientEventId", p.client_event_id)
+    w.field_u64("localSeq", p.local_seq)
+    w.key("op")
+    write_op(mut w, p.op)
+    if p.partition is .Some(name) { w.field_str("partition", name) }
+    if !p.rows.is_empty() {
+        w.key("rows")
+        w.begin_array()
+        for k in p.rows { write_key(mut w, k) }
+        w.end_array()
+    }
+    w.end_object()
+}
+/// `IdClash[]`.
+priv fn put_clashes(clashes: Vec<syncbase.core.IdClash>) needs { Js } {
+    let w = syncbase.core.JsonWriter.new()
+    w.begin_array()
+    for x in clashes {
+        w.begin_object()
+        syncbase.core.put_field(mut w, "key", x.key)
+        w.field_str("shown", x.shown)
+        w.field_str("hidden", x.hidden)
+        w.end_object()
+    }
+    w.end_array()
+    put_text_bytes(w.finish_bytes())
+}
+priv fn write_key(mut w: syncbase.core.JsonWriter, k: syncbase.core.RowKey) {
+    w.begin_object()
+    w.field_str("id", k.id)
+    w.field_str("model", k.model)
+    w.end_object()
+}
+
+/// `pending`: the one mutation of a write, or the list of a promoted overlay.
+priv fn put_applied(pending: Vec<syncbase.core.PendingMutation>, listed: bool, rows: Vec<syncbase.core.AffectedRow>) needs { Js } {
+    let w = syncbase.core.JsonWriter.new()
+    w.begin_object()
+    w.key("affected")
+    w.begin_array()
+    for r in rows {
+        w.begin_object()
+        w.field_bool("deleted", r.deleted)
+        w.key("key")
+        write_key(mut w, r.key)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("pending")
+    if listed { w.begin_array() }
+    for p in pending { write_pending(mut w, p) }
+    if listed { w.end_array() }
+    w.end_object()
+    put_text_bytes(w.finish_bytes())
+}
+
+/// The first command in `op` that is not registered.
+priv fn unknown_command(e: syncbase.core.SyncbaseEngine, op: syncbase.core.MutationOp) -> Option<str> {
+    if op.action is .Command(name, _) && !e.commands.handlers.contains(name) { return .Some(name.clone()) }
+    if op.action is .Batch(ops) { for x in ops { if unknown_command(e, x) is .Some(name) { return .Some(name) } } }
+    .None
+}
+
+priv fn check_command(e: syncbase.core.SyncbaseEngine, op: syncbase.core.MutationOp) fails { Refused } {
+    if unknown_command(e, op) is .Some(name) { fail Refused { text: "unknown command: $name" } }
+}
+
+/// Why a call failed that was looked at again: `found` then, unless one of its commands failed before
+/// it came to a command that nobody registered. `last` is the failure of a command in the call itself.
+priv fn refused(found: Option<str>, move last: Option<str>) -> Refused needs { Js } {
+    let command = why(0)
+    if found is .Some(text) && (command.is_none() || !text.starts_with("unknown command")) { return Refused { text: text.clone() } }
+    if move command is .Some(text) { return Refused { text } }
+    if move last is .Some(text) { return Refused { text } }
+    Refused { text: core_text(.Corrupt) }
+}
+
+/// Apply a page. Rust says why it refuses one; the engine here knows it when asked.
+priv fn apply_page(mut s: Engine, batch: syncbase.core.ServerBatch, completions: Option<[u8]>) -> Vec<syncbase.core.AffectedRow>
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.StepClock }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let rows: Vec<(syncbase.core.RowKey, syncbase.core.RowState)> = if completions is .Some(frame) { syncbase.core.decode_rows(frame)? } else { [] }
+    s.live.apply_server_page(mut s.e, batch, rows, mut s.caches) catch {
+        syncbase.core.Error.Corrupt => {
+            let last = why(0)
+            let _ = Js.why(2)
+            let again: Vec<(syncbase.core.RowKey, syncbase.core.RowState)> = if completions is .Some(frame) { syncbase.core.decode_rows(frame)? } else { [] }
+            fail refused(s.e.page_error(batch, again, mut s.caches), move last)
+        }
+        e => fail e
+    }
+}
+
+/// Apply a local write (109), or one to an overlay (140), and say why it is refused.
+priv fn apply_write(mut s: Engine, id: str, data: [u8], overlay: Option<str>)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.CrdtHost }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let (pending, rows) = s.live.apply_local(mut s.e, id.clone(), write_arg(data)?, mut s.caches, overlay) catch {
+        syncbase.core.Error.Corrupt => {
+            let last = why(0)
+            let _ = Js.why(2)
+            let write = write_arg(data)?
+            let which: syncbase.core.LiveView = if overlay is .Some(name) { .Overlay(name.clone()) } else { .Optimistic }
+            let found: Option<str> = .None
+            if s.e.write_refusal(write, which, mut s.caches) is .Some(text) { found = .Some("validation error: $text") }
+            else if unknown_command(s.e, write.op) is .Some(name) { found = .Some("unknown command: $name") }
+            fail refused(found, move last)
+        }
+        e => fail e
+    }
+    put_applied([pending], false, rows)
+}
+
+priv fn check_overlay(e: syncbase.core.SyncbaseEngine, name: str) fails { Refused } {
+    if !e.named.contains(name) { fail Refused { text: "overlay not found: $name" } }
+}
+
+priv fn job_name(r: syncbase.core.JobRequest) -> str {
+    match r { .Flush => "flush", .Checkpoint => "checkpoint", .Compact(_) => "compact", .IndexMerge(_) => "indexMerge", .Evict(_, _) => "evict" }
+}
+
+priv fn start_job(mut s: Engine, mut r: syncbase.core.Input) -> bool
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let kind = arg_text(mut r)?
+    let n = arg_opt_f64(mut r)? ?? 0.0
+    let keys = arg_opt(mut r)?
+    let req: syncbase.core.JobRequest = match kind {
+        "flush" => .Flush
+        "checkpoint" => .Checkpoint
+        "compact" => .Compact(whole(n))
+        "indexMerge" => .IndexMerge(n != 0.0)
+        "evict" => {
+            let list: Vec<syncbase.core.RowKey> = if keys is .Some(data) { keys_arg(data)? } else { [] }
+            list.sort()
+            list.dedup()
+            .Evict(list, .None)
+        }
+        "due" => {
+            let .Some(due) = s.e.due_job() else { return false }
+            due
+        }
+        _ => fail Refused { text: "unknown job kind '$kind'" }
+    }
+    s.job_affected.clear()
+    if s.e.job_kind() is .Some(k) { fail Refused { text: "validation error: a ${k.name()} job is running: one job at a time" } }
+    if s.e.has_frozen_memtable() && req != .Flush { fail Refused { text: "validation error: a frozen memtable waits for its flush: run the flush job first" } }
+    s.e.start_job(req)?
+}
+
+priv fn step_job(mut s: Engine, budget_ms: f64) -> str
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.StepClock }
+    fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let phase = s.e.job_phase() ?? ""
+    let budget = syncbase.core.StepBudget.timed(deadline(budget_ms))
+    let step = s.live.step_job(mut s.e, mut budget, mut s.caches)?
+    match move step {
+        .Idle => "{\"state\":\"idle\"}"
+        .Running(k) => "{\"kind\":\"${k.name()}\",\"phase\":\"$phase\",\"state\":\"running\"}"
+        .Done(d) => {
+            let n = d.affected.len()
+            s.job_affected = move d.affected
+            let segment = if d.segment is .Some(m) { sorted_json(syncbase.core.to_json(m))? } else { "null" }
+            "{\"affectedCount\":$n,\"kind\":\"${d.kind.name()}\",\"phase\":\"$phase\",\"segment\":$segment,\"state\":\"done\"}"
+        }
+    }
+}
+
+priv fn ingest_slice(mut s: Engine, most: u64) -> bool
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.StepClock }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let .Some(taken) = s.ingest.take() else { fail Refused { text: "no ingest in progress" } }
+    let job = taken.take()
+    match move job {
+        .Batch(batch, next) => {
+            let end = std.num.min(next.saturating_add(most), batch.events.len())
+            let last = end == batch.events.len()
+            let slice = syncbase.core.ServerBatch { events: batch.events.slice(next, end), head_seq: batch.head_seq, source_filtered: batch.source_filtered }
+            if last { slice.rejected = std.mem.take(mut batch.rejected) } else { slice.head_seq = batch.events[end - 1].seq }
+            s.ingest_affected += apply_page(mut s, slice, .None)?.len()
+            if !last { s.ingest = .Some(Box.new(.Batch(batch, end))) }
+            last
+        }
+        .Rows { frame, at, left, head } => {
+            let n = std.num.min(most, left)
+            let r = syncbase.core.Input.new(frame.view_of()[at..])
+            let total = r.remaining()
+            let rows: Vec<(syncbase.core.RowKey, syncbase.core.RowState)> = []
+            for _ in 0..n { rows.push((r.key()?, r.row()?)) }
+            let next = at + total - r.remaining()
+            let last = left == n
+            s.ingest_affected += s.live.hydrate_rows(mut s.e, rows, if last { head } else { .None }, mut s.caches)?.len()
+            if !last { s.ingest = .Some(Box.new(.Rows { frame, at: next, left: left - n, head })) }
+            last
+        }
+    }
+}
+
+priv fn ingest_step(mut s: Engine, budget_ms: f64, most: u64)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.StepClock }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let end = Js.now() + budget_ms
+    loop {
+        if ingest_slice(mut s, std.num.max(most, 1))? {
+            put_count(s.ingest_affected)
+            return
+        }
+        if Js.now() >= end { break }
+    }
+    put_none()
+}
+
+/// Give the engine its caches, or take them back.
+priv fn lend(mut s: Engine) { std.mem.swap(mut s.caches, mut s.e.caches) }
+
+priv fn hydrate_frame(mut s: Engine, frame: [u8], head: Option<u64>) -> Vec<syncbase.core.AffectedRow>
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost }
+    fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    lend(mut s)
+    defer lend(mut s)
+    s.e.hydrate_rows_frame(frame, head)?
+}
+
+/// Calls that change the engine without its live queries.
+priv fn changing_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    lend(mut s)
+    defer lend(mut s)
+    match op {
+        117 => {
+            let fields: Vec<(str, str)> = []
+            for pair in json_arg(arg(mut r)?)?.array() catch { _ => fail bad_json("") } {
+                let x = pair.strings() catch { _ => fail bad_json("") }
+                if x.len() != 2 { fail bad_json("") }
+                fields.push((x[0].clone(), x[1].clone()))
+            }
+            let scope = arg_text(mut r)?
+            let rows = s.e.replace_scope_confirmed(fields, scope, arg(mut r)?)?
+            put_text_bytes(affected_json(rows))
+        }
+        118 => {
+            let id = arg_opt_text(mut r)?
+            let change = op_arg(arg(mut r)?)?
+            check_command(s.e, change)?
+            put_text(s.e.commit_authoritative(id, change)?.to_json())
+        }
+        119 => if s.e.flush_l0()? is .Some(m) { put_json(m) } else { put_none() }
+        120 => s.e.checkpoint_memtable()?
+        128 => put_flag(s.e.reclaim_step(r.word()?.to_u64())?)
+        130 => {
+            let id = arg_text(mut r)?
+            let level = r.byte()?
+            let data = arg(mut r)?
+            if data.len() < 32 || std.bytes.cmp(data[data.len() - 8..], "SBSEG001") != .Equal { fail Refused { text: "corrupt segment: invalid trailer magic" } }
+            let meta = s.e.import_segment(data, id, level)?
+            put_json(meta)
+        }
+        _ => if s.e.compact_all(r.long()?)? is .Some(m) { put_json(m) } else { put_none() }
+    }
+}
+
+/// Calls that write, and those that read the engine's own state. The numbers are those of
+/// `binding.js`. JavaScript engines compile a function as a whole, and only once it runs often, so the
+/// calls that make up most of an app's work are apart from the others.
+priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.StepClock }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    match op {
+        109 => {
+            let id = arg_text(mut r)?
+            apply_write(mut s, id, arg(mut r)?, .None)?
+        }
+        110 => {
+            let batch = batch_arg(arg(mut r)?)?
+            let completions = arg_opt(mut r)?
+            put_text_bytes(affected_json(apply_page(mut s, batch, completions)?))
+        }
+        116 => {
+            let head = arg_opt_u64(mut r)?
+            let frame = arg(mut r)?
+            let rows = if s.live.is_empty() { hydrate_frame(mut s, frame, head)? } else { s.live.hydrate_rows(mut s.e, syncbase.core.decode_rows(frame)?, head, mut s.caches)? }
+            put_text_bytes(affected_json(rows))
+        }
+        182 => {
+            let tab = r.word()?
+            take_update(mut s, tab, arg_opt_f64(mut r)?)?
+        }
+        _ => if op >= 170 { live_op(mut s, op, mut r)? } else if op >= 150 { read_op(mut s, op, mut r)? } else { rare_op(mut s, op, mut r)? }
+    }
+}
+@inline(never)
+priv fn rare_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.StepClock }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    match op {
+        100 => put_json(s.e.stored_manifest())
+        101 => put_json(s.e.stored_object_keys())
+        102 => Js.put_u64(s.e.head_seq())
+        103 => s.e.set_rows_only(r.flag()?)?
+        104 => s.e.set_unlogged(r.flag()?)
+        105 => s.e.set_replica(r.flag()?)?
+        106 => put_count(s.e.schema_version().to_u64())
+        107 => s.e.set_schema_version(r.word()?)?
+        108 => put_json(s.e.manifest)
+        111 => s.e.register_command(arg_text(mut r)?, r.word()?)
+        112 => {
+            if s.ingest.is_some() { fail Refused { text: "an ingest is in progress" } }
+            s.ingest = .Some(Box.new(.Batch(batch_arg(arg(mut r)?)?, 0)))
+            s.ingest_affected = 0
+        }
+        113 => {
+            if s.ingest.is_some() { fail Refused { text: "an ingest is in progress" } }
+            let head = arg_opt_u64(mut r)?
+            let frame = arg(mut r)?
+            let left = syncbase.core.RowsFrameCursor.new(frame)?.remaining()
+            s.ingest = .Some(Box.new(.Rows { frame: frame.to_vec(), at: 4, left, head }))
+            s.ingest_affected = 0
+        }
+        114 => ingest_step(mut s, arg_f64(mut r)?, r.word()?.to_u64())?
+        115 => s.caches.blocks.data.set_budget(r.word()?.to_u64())
+        117 | 130 => {
+            changing_op(mut s, op, mut r)?
+            s.live.observe_unpredicted(s.e, mut s.caches)
+        }
+        119 | 120 | 131 => {
+            s.live.finish_job(mut s.e, mut s.caches)?
+            changing_op(mut s, op, mut r)?
+        }
+        118 | 128 => changing_op(mut s, op, mut r)?
+        121 => put_flag(start_job(mut s, mut r)?)
+        122 => put_text(step_job(mut s, arg_f64(mut r)?)?)
+        123 => put_text_bytes(affected_json(std.mem.take(mut s.job_affected)))
+        124 => s.e.abandon_job()
+        125 => if s.e.job_kind() is .Some(k) { put_text(k.name()) } else { put_none() }
+        126 => if s.e.due_job() is .Some(k) { put_text(job_name(k)) } else { put_none() }
+        127 => s.e.set_defer_jobs(r.flag()?)
+        129 => put_count(s.e.memtable_len())
+        132 => {
+            let groups = strings_arg(arg(mut r)?)?
+            groups.sort()
+            groups.dedup()
+            put_text_bytes(affected_json(s.live.purge_unauthorized_rows(mut s.e, groups, mut s.caches)?))
+        }
+        133 => {
+            let keys = keys_arg(arg(mut r)?)?
+            put_text_bytes(affected_json(s.live.evict_rows(mut s.e, keys, mut s.caches)?))
+        }
+        134 => {
+            let rows = s.e.reset_confirmed_state()?
+            s.caches.clear()
+            s.live.observe_unpredicted(s.e, mut s.caches)
+            put_text_bytes(affected_json(rows))
+        }
+        135 => put_text(pending_list(s.e.overlay.pending))
+        136 => {
+            let ids: Vec<str> = []
+            for p in s.e.overlay.pending { ids.push(p.client_event_id.clone()) }
+            put_json(ids)
+        }
+        137 => {
+            let name = arg_text(mut r)?
+            let copy = r.flag()?
+            if name.is_empty() { fail Refused { text: "validation error: overlay name cannot be empty" } }
+            if s.e.named.contains(name) { fail Refused { text: "overlay already exists: $name" } }
+            s.e.create_overlay(name, copy)?
+            s.live.overlay_created(name)
+        }
+        138 => put_json(s.e.list_overlays())
+        139 => {
+            let name = arg_text(mut r)?
+            let gone = s.e.discard_overlay(name)
+            if gone { s.live.overlay_discarded(name) }
+            put_flag(gone)
+        }
+        140 => {
+            let name = arg_text(mut r)?
+            let id = arg_text(mut r)?
+            let data = arg(mut r)?
+            let _ = write_arg(data)?
+            check_overlay(s.e, name)?
+            apply_write(mut s, id, data, .Some(name))?
+        }
+        141 => {
+            let name = arg_text(mut r)?
+            check_overlay(s.e, name)?
+            let (pending, rows) = s.live.promote_overlay(mut s.e, name, mut s.caches)?
+            put_applied(pending, true, rows)
+        }
+        142 => put_count(s.e.mark_partial_loaded(arg_text(mut r)?, arg_text(mut r)?, arg_text(mut r)?).to_u64())
+        143 => put_flag(s.e.is_partial_loaded(arg_text(mut r)?, arg_text(mut r)?, arg_text(mut r)?))
+        147 => {
+            let found = s.e.take_id_clashes()
+            if found.is_empty() { put_none() } else { put_clashes(found) }
+        }
+        148 => {
+            let dropped = s.e.take_dropped_writes()
+            if dropped.is_empty() { put_none() } else { put_text(pending_list(dropped)) }
+        }
+        149 => {
+            let models = strings_arg(arg(mut r)?)?
+            let slices: Vec<(str, str, str)> = []
+            for x in json_arg(arg(mut r)?)?.array() catch { _ => fail bad_json("") } {
+                let part = x.strings() catch { _ => fail bad_json("") }
+                if part.len() != 3 { fail bad_json("") }
+                slices.push((part[0].clone(), part[1].clone(), part[2].clone()))
+            }
+            put_json(s.e.uncovered_rows(models, slices, mut s.caches) catch {
+                syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail syncbase.core.Error.Corrupt
+                e => fail e
+            })
+        }
+        _ => read_op(mut s, op, mut r)?
+    }
+}

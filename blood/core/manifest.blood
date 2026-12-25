@@ -1,0 +1,136 @@
+namespace syncbase.core
+
+/// Where stored bytes lie in an object, and their CRC32: of a footer, what the
+/// file's trailer says, so a reader can fetch it without a trailer round.
+@derive(Copy, Eq)
+pub struct FooterLoc { offset: u64, len: u32, crc32: u32 }
+
+/// What a manifest records of one segment file.
+@derive(Eq)
+pub struct SegmentMeta {
+    id: str
+    level: u8
+    min_seq: u64
+    max_seq: u64
+    min_key: Option<RowKey>
+    max_key: Option<RowKey>
+    byte_size: u64
+    row_count: u64
+    sync_groups: Vec<str>
+    schema_version: u32
+    footer: FooterLoc
+}
+
+/// Of one full-text field over the live documents of a model: how many have a token in
+/// it, and how many tokens they have.
+@derive(Copy, Eq)
+pub struct FieldStats { docs: u64 = 0, tokens: u64 = 0 }
+
+/// The search index over the flushed rows. Deleted documents are named by the files.
+@derive(Eq)
+pub struct IndexManifest {
+    /// Oldest first.
+    runs: Vec<IndexRun> = []
+    /// The next free document id of each model. Only a rebuild uses an id again.
+    next_doc_id: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    /// By model, then by field; fields without tokens are left out.
+    stats: std.BTreeMap<str, std.BTreeMap<str, FieldStats>> = std.BTreeMap.new<str, std.BTreeMap<str, FieldStats>>()
+}
+
+@derive(Copy, Eq)
+pub enum ReplayKind {
+    /// Merge the rows of the object into the memtable.
+    Rows,
+    /// Remove the keys of the object from the memtable.
+    Evict,
+    /// The whole memtable as of `seq`; only ever the first record.
+    Checkpoint,
+}
+
+/// A change of the memtable that is not in the log. A reopened engine applies it after
+/// the events up to `seq`. `object` holds `count` encoded rows, or keys.
+@derive(Eq)
+pub struct ReplayRecord { seq: u64, kind: ReplayKind, object: str, count: u64 }
+
+/// The rows of the server that a replica holds.
+@derive(Eq)
+pub struct Coverage {
+    /// The sync groups whose rows it holds, as the server confirmed them. `None`: no bootstrap of this
+    /// schema version was saved, so the client must fetch one, whatever `head_seq` says.
+    groups: Option<std.BTreeSet<str>> = .None
+    /// The lists of partial models it holds whole, `(model, index, key)`, the one loaded longest ago
+    /// first. Rows held by their id are not named: `held_slices` finds them.
+    slices: Vec<(str,str,str)> = []
+}
+
+/// What an engine's storage holds.
+pub struct Manifest {
+    generation: u64 = 0
+    head_seq: u64 = 0
+    /// Up to where the rows hold the events of each partition, on a replica of a partitioned workspace.
+    partition_seqs: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    flushed_seq: u64 = 0
+    tombstone_watermark: u64 = 0
+    schema_version: u32 = 1
+    segments: Vec<SegmentMeta> = []
+    index: IndexManifest
+    /// Oldest first; every flush empties it.
+    replay: Vec<ReplayRecord> = []
+    /// Whether this is a client's partial copy of the server's rows.
+    replica: bool = false
+    /// What a native client's replica is complete for.
+    coverage: Coverage = Coverage {}
+}
+
+pub fn Manifest.new() -> Manifest { Manifest { index: IndexManifest {} } }
+
+/// The sequence number whose later events a reopened engine applies.
+pub fn Manifest.replay_from(m: Manifest) -> u64 {
+    if !m.replay.is_empty() && m.replay[0].kind == .Checkpoint { std.num.max(m.replay[0].seq, m.flushed_seq) } else { m.flushed_seq }
+}
+
+/// Record a flush that wrote `meta` and covers the events up to `flushed_seq`.
+pub fn Manifest.add_flushed_segment(mut m: Manifest, move meta: SegmentMeta, flushed_seq: u64) {
+    m.generation += 1
+    m.flushed_seq = std.num.max(m.flushed_seq, flushed_seq)
+    m.head_seq = std.num.max(m.head_seq, flushed_seq)
+    m.segments.push(meta)
+    m.replay.clear()
+}
+
+/// Put `add` in the place of the segments `remove_ids`. Fails with `Conflict` when the
+/// manifest is not of the generation the compaction read.
+pub fn Manifest.apply_compaction(mut m: Manifest, expected_generation: u64, remove_ids: Vec<str>, move add: Vec<SegmentMeta>, tombstone_watermark: Option<u64>) fails { ObjectError } {
+    if m.generation != expected_generation { fail .Conflict }
+    m.segments.retain { s => !remove_ids.contains(s.id) }
+    for s in move add { m.segments.push(s) }
+    m.tombstone_watermark = std.num.max(m.tombstone_watermark, tombstone_watermark ?? 0)
+    m.generation += 1
+}
+
+/// Positions in `segments`: ascending levels, of one level the newest first.
+pub fn Manifest.segments_newest_first(m: Manifest) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..m.segments.len()]
+    out.sort_by { a, b => m.segments[a].level.cmp(m.segments[b].level).then(m.segments[b].max_seq.cmp(m.segments[a].max_seq)) }
+    out
+}
+
+/// Where `ManifestV2` lists the segments of the levels above 0.
+pub enum ManifestLevels {
+    /// One object for all.
+    Single(str),
+    /// One object for each level, by its number in decimal.
+    PerLevel(std.BTreeMap<str, str>),
+}
+
+/// The root `manifest.json` of a store with one owner at a time, in format 2.
+pub struct ManifestV2 {
+    epoch: u64 = 0
+    /// Segments and packs cover every event up to this.
+    flushed_seq: u64 = 0
+    /// Segments newer than `levels`.
+    l0: Vec<SegmentMeta> = []
+    levels: Option<ManifestLevels> = .None
+    tombstone_watermark: u64 = 0
+    schema_version: u32 = 1
+}

@@ -1,0 +1,163 @@
+/// The functions that need no object.
+namespace syncbase.ffi
+
+fn stateless(op: u32, x: Given) -> Answer fails { Failure } {
+    match op {
+        OP_SUBSCRIPTION_HASH => .Number(syncbase.core.subscription_hash(text(x.a)?, text(x.b)?, text(x.c)?).to_u64())
+        OP_MERGE_BUILTIN_CRDT => {
+            let (codec, updates) = (syncbase.core.normalize_crdt_codec(text(x.a)?), blobs_in(x.b))
+            .Blob(syncbase.core.merge_builtin_crdt(codec, updates) catch { _ => fail crdt_refusal(codec, updates) })
+        }
+        OP_MERGE_YRS_UPDATES => .Blob(syncbase.yjs.merge_updates_v1(blobs_in(x.a)) catch { e => fail yjs_refusal(e) })
+        OP_ENCODE_WIRE_JSON => .Blob(encode_json_wire(x.a)?)
+        OP_DECODE_WIRE_JSON => {
+            let data = blob_in(x.a)
+            let v = syncbase.core.decode_wire(data) catch { _ => fail wire_refusal(data) }
+            let w = std.json.Writer.new()
+            put_wire(mut w, v)
+            .Json(w.finish_bytes())
+        }
+        OP_EVAL_SYNC_GROUPS => {
+            let done: Option<std.bytes.Bytes> = try sync_groups(x.a, x.b)
+            if move done is .Some(b) { return .Json(b) }
+            // Again, for the reason why it cannot be done.
+            let list = parse(x.a)?
+            let _ = list.strings() catch { _ => fail misshapen() }
+            let _ = parse(x.b)?
+            fail misshapen()
+        }
+        OP_EVAL_DECLARATIVE_COMMAND => {
+            let raw = parse(x.a)?
+            let inner = raw.get("op")
+            let cmd = syncbase.core.CommandOpIR.parse(if inner is .Missing { raw } else { inner }) catch { _ => fail misshapen() }
+            let row: syncbase.core.Json = .Missing
+            if maybe_text(x.b) is .Some(b) { row = parse(b)? }
+            .Text(eval_command(cmd, row, parse(x.c)?)?)
+        }
+        OP_SCHEMA_JSON_FROM_LOCKFILE => .Text(schema_from_lockfile(parse(x.a)?)?)
+        OP_ENGINE_ROWS_FROM_SERVER => .Text(rows_from_server(parse(x.a)?)?)
+        OP_ENGINE_BATCH_FROM_SERVER => .MaybeText(batch_from_server(parse(x.a)?, x.n[0])?)
+        OP_ENGINE_OP_FROM_CLIENT => .Text(op_from_client(parse(x.a)?)?)
+        OP_CLIENT_MUTATIONS_FROM_ENGINE => .Text(mutations_from_engine(parse(x.a)?)?)
+        OP_CLIENT_ROWS_FROM_ENGINE => .Text(rows_from_engine(parse(x.a)?)?)
+        OP_ENGINE_QUERY_SPEC_FROM_CLIENT => .Text(query_spec_from_client(parse(x.a)?)?)
+        OP_CLIENT_QUERY_RESULT_FROM_ENGINE => .Text(query_result_from_engine(parse(x.a)?, text(x.b)?)?)
+        _ => fail .Panic("no such function: $op")
+    }
+}
+
+/// The groups of the templates in `list` for `row`, each written as soon as its template is read.
+priv fn sync_groups(list: [u8], row: [u8]) -> std.bytes.Bytes fails { syncbase.core.Error, std.json.Bad } {
+    let quick: Option<std.bytes.Bytes> = try plain_groups(list, row)
+    if move quick is .Some(b) { return b }
+    let values = syncbase.core.Json.parse(row)?
+    let p = syncbase.core.JsonReader.new(list)
+    let w = std.json.Writer.new()
+    p.enter_array()?
+    w.begin_array()
+    while p.next_item()? { w.str(syncbase.core.eval_sync_group(p.read_str()?, values)) }
+    w.end_array()
+    if !p.at_end() { fail syncbase.core.Error.Corrupt }
+    w.finish_bytes()
+}
+
+/// The members of a row. A name ends where the next begins, in `names`; its value is
+/// `row[from..to]`. `odd` if the text of the value in a group is another.
+priv struct Members { row: [u8], names: std.bytes.Bytes, list: Vec<Member> }
+@derive(Copy)
+priv struct Member { name: u64, from: u64, to: u64, odd: bool }
+
+priv fn escaped(s: [u8]) -> bool { s.any({ b => b == '\\' }) }
+
+priv fn members_of(row: [u8]) -> Members fails { Rare, syncbase.core.Error, std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(row, .Reject)
+    let names = std.bytes.Bytes.with_capacity(row.len())
+    let list: Vec<Member> = []
+    p.enter_object()?
+    loop {
+        let name = names.len()
+        let .Some(raw) = p.next_field_key()? else { break }
+        if escaped(raw) { fail Rare {} }
+        names.push_bytes(raw)
+        let kind = p.peek_kind()?
+        let from = p.offset()
+        let odd = match kind {
+            .Str => { let s = p.read_str_raw()?; from += 1; escaped(s) }
+            .Null | .Bool => { p.skip_value()?; false }
+            .Number => {
+                let n = p.read_raw()?
+                let long = n.len() > 9 || n.any({ b => b < '0' || b > '9' })
+                // For its range.
+                if long { let _ = syncbase.core.Json.parse(n)? }
+                long
+            }
+            _ => {
+                p.skip_value()?
+                let q = syncbase.core.JsonReader.new(row[from..p.offset()])
+                let _ = syncbase.core.json_tree(mut q, 1)?
+                true
+            }
+        }
+        let to = if kind is .Str { p.offset() - 1 } else { p.offset() }
+        list.push(Member { name, from, to, odd })
+    }
+    if !p.at_end() { fail Rare {} }
+    Members { row, names, list }
+}
+
+/// `sync_groups` where every text is copied as it is: names, templates and the values they name
+/// have no escapes and no long number, list or object. Fails for others, and for bad JSON.
+priv fn plain_groups(list: [u8], row: [u8]) -> std.bytes.Bytes fails { Rare, syncbase.core.Error, std.json.Bad } {
+    let members = members_of(row)?
+    let t = std.json.Pull.with_surrogates(list, .Reject)
+    let out = std.bytes.Bytes.with_capacity(list.len() + row.len())
+    out.push_byte('[')
+    t.enter_array()?
+    while t.next_elem_kind()?.is_some() {
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_byte('"')
+        put_group(mut out, t.read_str_raw()?, members)?
+        out.push_byte('"')
+    }
+    out.push_byte(']')
+    if !t.at_end() { fail Rare {} }
+    out
+}
+
+/// `syncbase.core.eval_sync_group` of texts as they are in JSON.
+priv fn put_group(mut out: std.bytes.Bytes, tpl: [u8], members: Members) fails { Rare } {
+    let (i, start): (u64, u64) = (0, 0)
+    while i < tpl.len() {
+        if tpl[i] == '\\' { fail Rare {} }
+        if tpl[i] != '{' { i += 1; continue }
+        let at = i
+        i += 1
+        while i < tpl.len() && (tpl[i] == '_' || std.text.is_ascii_alnum(tpl[i])) { i += 1 }
+        if i == at + 1 || i == tpl.len() || tpl[i] != '}' { continue }
+        out.push_bytes(tpl[start..at])
+        put_member(mut out, tpl[at + 1..i], members)?
+        i += 1
+        start = i
+    }
+    out.push_bytes(tpl[start..])
+}
+
+/// The text of the last member of that name.
+priv fn put_member(mut out: std.bytes.Bytes, name: [u8], members: Members) fails { Rare } {
+    let (i, end) = (members.list.len(), members.names.len())
+    while i > 0 {
+        i -= 1
+        let m = members.list[i]
+        if !std.bytes.eq(members.names.view_range(m.name, end), name) { end = m.name; continue }
+        if m.odd { fail Rare {} }
+        out.push_bytes(members.row[m.from..m.to])
+        return
+    }
+    out.push_bytes(b"undefined")
+}
+
+/// The patch of a declarative command as JSON, or `null` if it has none.
+fn eval_command(cmd: syncbase.core.CommandOpIR, row: syncbase.core.Json, payload: syncbase.core.Json) -> str fails { Failure } {
+    let patch = syncbase.core.eval_declarative_command(cmd, row, payload) catch { _ => fail increment_refusal() }
+    if patch is .Some(p) { json_text(p) } else { "null" }
+}

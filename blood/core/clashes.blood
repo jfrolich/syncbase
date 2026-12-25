@@ -1,0 +1,82 @@
+namespace syncbase.core
+
+/// Two live rows of different partitions with one key. Ids are the app's to keep unique; when they are
+/// not, a replica shows the row of the partition whose name sorts first and reports the other here.
+pub struct IdClash { key: RowKey, shown: str, hidden: str }
+
+/// Clashes kept for a host that never takes them.
+priv const MAX_CLASHES: u64 = 100
+
+/// How rows of different partitions with one id were settled. Their fields are never merged: of
+/// two live rows the one whose partition sorts first is kept, and a deleted one gives way.
+/// Sorted maps, as an empty one is a third of `std`'s and most engines never have a clash.
+pub struct Clashes {
+    /// By row: the partition shown and the one hidden.
+    found: SortedMap<RowKey,(str,str)> = SortedMap.new<RowKey,(str,str)>()
+    /// Rows that an event was skipped for.
+    skipped: SortedMap<RowKey,bool> = SortedMap.new<RowKey,bool>()
+    /// An event replaced a held row of another partition.
+    replaced: bool = false
+}
+
+fn RowState.clashes_with(a: RowState, b: RowState) -> bool { a.partitioned && b.partitioned && a.partition != b.partition }
+
+fn Clashes.note(mut c: Clashes, key: RowKey, a: str, b: str) {
+    let _ = c.found.insert(key.clone(),if a < b { (a.clone(),b.clone()) } else { (b.clone(),a.clone()) })
+}
+fn Clashes.report(mut c: Clashes, move other: Clashes) {
+    if other.found.is_empty() { return }
+    let room = MAX_CLASHES.saturating_sub(c.found.len())
+    other.found.for_each { key, pair =>
+        if room > 0 {
+            let _ = c.found.insert(key.clone(),pair.clone())
+            room -= 1
+        }
+    }
+}
+/// Whether `row` takes the place of `held`, a row of another partition.
+fn Clashes.prefers(mut c: Clashes, key: RowKey, held: RowState, row: RowState) -> bool {
+    if !held.visible() || !row.visible() { return row.visible() }
+    c.note(key,held.partition,row.partition)
+    row.partition < held.partition
+}
+fn Clashes.one_per_id(mut c: Clashes, move rows: Vec<(RowKey,RowState)>) -> Vec<(RowKey,RowState)> fails { Error } {
+    let at = std.BTreeMap.new<RowKey,u64>()
+    let out: Vec<(RowKey,RowState)> = []
+    for pair in move rows {
+        if at.get_cloned(pair.0) is .Some(i) {
+            if !out[i].1.clashes_with(pair.1) { out[i].1.merge_from(pair.1)? }
+            else if c.prefers(pair.0,out[i].1,pair.1) { out[i].1 = move pair.1 }
+        } else {
+            at.insert(pair.0.clone(),out.len())
+            out.push(move pair)
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Claim { Own, Replaced, Skipped }
+/// Give `row` to the partition of the event that writes it. If it is one of another partition, that
+/// one stays, or an empty one takes its place.
+priv fn claim_row(mut row: RowState, ev: CommittedEvent, prim: MutationOp, replica: bool, mut clashes: Clashes) -> Claim {
+    let .Some(pid) = ev.partition_id else { return .Own }
+    if row.partitioned && row.partition == pid { return .Own }
+    let claim: Claim = .Own
+    if row.partitioned {
+        let delete = prim.action is .Delete
+        let live = row.visible()
+        if live && !delete { clashes.note(prim.key,row.partition,pid) }
+        // Only a put carries the whole row to show instead of a live one.
+        if delete || (live && (pid > row.partition || !(prim.action is .Put(_)))) {
+            let _ = clashes.skipped.insert(prim.key.clone(),true)
+            return .Skipped
+        }
+        row = if replica { RowState.absent() } else { RowState {} }
+        clashes.replaced = true
+        claim = .Replaced
+    }
+    row.partitioned = true
+    row.partition = pid.clone()
+    claim
+}

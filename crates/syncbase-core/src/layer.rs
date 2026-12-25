@@ -684,14 +684,20 @@ impl MemLayer {
         self.scan_range(model, None, None)
     }
 
-    /// O(log N + K) bounded range scan for rows of `model` within `[start_id, end_id)`.
+    /// O(log N + K) bounded range scan for rows of `model` within
+    /// `[start_id, end_id)` (empty when the start is not before the end).
     pub fn scan_range(
         &self,
         model: &str,
         start_id: Option<&str>,
         end_id: Option<&str>,
     ) -> Vec<(&RowKey, &RowBytes)> {
-        let lower = Bound::Included(RowKey::new(model, start_id.unwrap_or("")));
+        let start = start_id.unwrap_or("");
+        // `BTreeMap::range` panics on bounds in the wrong order.
+        if end_id.is_some_and(|end| end <= start) {
+            return Vec::new();
+        }
+        let lower = Bound::Included(RowKey::new(model, start));
         let upper = match end_id {
             Some(e) => Bound::Excluded(RowKey::new(model, e)),
             None => Bound::Unbounded,
@@ -1453,5 +1459,19 @@ mod tests {
         check(&l, "a mutation removing a field");
         assert_eq!(ids(&l, "__ft:title", "eviction"), Vec::<String>::new());
         assert_eq!(l.model("M").unwrap().field_stats()["title"], FieldStats { docs: 1, tokens: 2 });
+    }
+
+    /// Bounds in the wrong order stopped the process.
+    #[test]
+    fn a_range_scan_that_ends_before_it_starts_is_empty() {
+        let mut l = MemLayer::new();
+        for id in ["a", "b", "c"] {
+            l.upsert(key(id), row(&[]), &schema());
+        }
+        let scan = |start, end| l.scan_range("M", start, end).into_iter().map(|(k, _)| k.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(scan(Some("a"), Some("c")), ["a", "b"]);
+        for (start, end) in [(Some("c"), Some("a")), (Some("b"), Some("b")), (None, Some(""))] {
+            assert!(scan(start, end).is_empty(), "{start:?} {end:?}");
+        }
     }
 }

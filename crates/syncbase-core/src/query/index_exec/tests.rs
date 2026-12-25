@@ -3570,3 +3570,137 @@ fn scalar_patches_keep_text_postings_and_text_patches_replace_them() {
     assert_eq!(search(&engine, "delta").iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["p0"]);
     assert_eq!(search(&engine, "alpha").len(), 5);
 }
+
+/// What the index files say about authorization is cached per set of groups:
+/// a group that contains the old separator shared the entry of two groups,
+/// and its caller read their rows.
+#[test]
+fn cached_authorization_is_kept_apart_per_set_of_groups() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    for (id, group) in [("1", "a"), ("2", "b"), ("3", "a\x1fb")] {
+        commit(&mut engine, &mut seq, put(id, &[("rank", Value::I64(1))], &[group]));
+    }
+    engine.flush_l0().unwrap();
+    let query = |groups: &[&str]| {
+        let sf = SyncFilter { sync_groups: groups.iter().map(|g| g.to_string()).collect(), subscriptions: Default::default() };
+        let spec = QuerySpec::new(MODEL).with_filter(FilterExpr::eq("rank", Value::I64(1)));
+        ids_of(&engine.confirmed_view().query(&spec, Some(&sf)).unwrap())
+    };
+    assert_eq!(query(&["a", "b"]), ["1", "2"]);
+    assert_eq!(query(&["a\x1fb"]), ["3"]);
+}
+
+/// The window size of a plan was added up without a check.
+#[test]
+fn a_plan_of_the_largest_limit_and_offset_is_described() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    commit(&mut engine, &mut 0, put("a", &[("rank", Value::I64(1))], &[]));
+    let limits = QueryLimits { max_limit: usize::MAX, ..QueryLimits::default() };
+    for (limit, offset) in [(u64::MAX, 0), (1, u64::MAX), (u64::MAX, u64::MAX)] {
+        let spec: QuerySpec =
+            serde_json::from_value(serde_json::json!({ "model": MODEL, "limit": limit, "offset": offset })).unwrap();
+        let plan = view_exec::explain(&engine.view(), &spec, None, &limits, true).unwrap();
+        assert!(plan.selection.contains(&format!("k={}", usize::MAX)), "{}", plan.selection);
+    }
+}
+
+/// A key given twice counted its flushed version twice in the statistics, and
+/// kept the version of its first copy hidden.
+#[test]
+fn a_host_tail_counts_a_key_given_twice_once() {
+    let schema = schema_variant(false);
+    let row = |id: &str, doc: Option<u64>| TailRow {
+        key: RowKey::new(MODEL, id),
+        row: seed_row(1, &Fields::new(), &[]),
+        flushed_doc_id: doc,
+        flushed_lens: doc.map(|d| [("title".to_string(), d as u32)].into()).unwrap_or_default(),
+    };
+    for (rows, last) in [
+        (vec![row("a", Some(5)), row("b", Some(7)), row("a", Some(5))], vec![row("a", Some(5)), row("b", Some(7))]),
+        (vec![row("a", Some(5)), row("a", Some(6))], vec![row("a", Some(6))]),
+        (vec![row("a", Some(5)), row("a", None)], vec![row("a", None)]),
+    ] {
+        let mut twice = HostTail::new(&schema, MODEL, rows);
+        let once = HostTail::new(&schema, MODEL, last);
+        assert_eq!(twice.masked, once.masked);
+        assert_eq!(twice.masked_stats, once.masked_stats);
+        twice.apply(&schema, Vec::new(), &[RowKey::new(MODEL, "a"), RowKey::new(MODEL, "b")]);
+        assert!(twice.masked.is_empty() && twice.masked_stats.is_empty());
+    }
+}
+
+/// Point scans of an `indexed` field: `scan`, the count and the frame agree
+/// on keys no filter can name, and on the order.
+#[test]
+fn scans_of_a_field_agree_on_odd_keys_and_on_the_order() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    let values = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0];
+    for (i, v) in values.iter().chain(&values).enumerate() {
+        commit(&mut engine, &mut seq, put(&format!("n{i}"), &[("rank", Value::F64(*v)), ("kind", Value::String("k".into()))], &[]));
+        if i == 3 {
+            engine.flush_l0().unwrap();
+        }
+    }
+    for (i, team) in ["NaN", "nan", "inf", "infinity"].iter().enumerate() {
+        commit(&mut engine, &mut seq, put(&format!("s{i}"), &[("team", Value::String(team.to_string())), ("kind", Value::String("k".into()))], &[]));
+    }
+    let view = engine.view();
+    let cases: [(&str, &str, &[&str]); 9] = [
+        ("rank", "NaN", &["n0", "n4"]),
+        ("rank", "inf", &["n1", "n5"]),
+        ("rank", "-inf", &["n2", "n6"]),
+        ("rank", "infinity", &[]),
+        ("rank", "1", &["n3", "n7"]),
+        ("team", "NaN", &["s0"]),
+        ("team", "nan", &["s1"]),
+        ("team", "infinity", &["s3"]),
+        ("by_team_kind", "inf\x1fk", &["s2"]),
+    ];
+    for (index, key, want) in cases {
+        for descending in [false, true] {
+            let spec = ScanSpec { descending, ..ScanSpec::key(MODEL, index, key) };
+            let mut want = want.to_vec();
+            if descending {
+                want.reverse();
+            }
+            let ids = |rows: Vec<(RowKey, RowState)>| rows.into_iter().map(|(k, _)| k.id).collect::<Vec<_>>();
+            assert_eq!(ids(view_exec::scan(&view, &spec, None).unwrap()), want, "{index} {key} {descending}");
+            let frame = view_exec::scan_frame(&view, &spec, None).unwrap();
+            assert_eq!(ids(crate::value::decode_rows(&frame).unwrap()), want, "frame: {index} {key} {descending}");
+            assert_eq!(view_exec::scan_count(&view, &spec, None).unwrap(), want.len(), "count: {index} {key}");
+        }
+    }
+}
+
+/// An execution finds the footers it read itself in its cache on its next
+/// step: those are no cache hits.
+#[test]
+fn explain_counts_only_footers_that_were_cached_before() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    for i in 0..3 {
+        commit(&mut engine, &mut seq, put(&format!("r{i}"), &[("rank", Value::I64(i))], &[]));
+        engine.flush_l0().unwrap();
+    }
+    let files = engine.manifest().index.files().count() as u64;
+    let segments = engine.manifest().segments.len() as u64;
+    let spec = QuerySpec::new(MODEL).with_filter(FilterExpr::eq("rank", Value::I64(1)));
+    let (_, _, exec) = run_new(&engine, TailView::Confirmed, &spec, None);
+    let io = exec.io();
+    assert_eq!((io.index_footers, io.footer_cache_hits), (files, 0));
+    assert!(io.segment_footers > 0);
+    let mut used: Vec<&str> = exec.footers_used().collect();
+    used.sort();
+    used.dedup();
+    assert_eq!(used.len() as u64, files + io.segment_footers);
+    let v = engine.confirmed_view();
+    let tail = view_exec::tail(&v, MODEL).unwrap();
+    let limits = QueryLimits::default();
+    let warm = IndexExecution::query(engine.schema(), engine.manifest(), spec, None, tail, &limits, exec.footer_cache()).unwrap();
+    let (_, _, warm) = drive(warm, engine.objects());
+    assert_eq!((warm.io().index_footers, warm.io().segment_footers), (0, 0));
+    assert_eq!(warm.io().footer_cache_hits, files + io.segment_footers);
+    assert!(segments >= io.segment_footers);
+}

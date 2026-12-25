@@ -1,0 +1,55 @@
+/// Decodes lists of a new index file into the caches, a block at a time, so that the first
+/// query after a flush does not have to do it all.
+namespace syncbase.core
+
+pub struct ListWarm { priv req: ListReq, priv first: u64, priv end: u64, priv list: FileList = FileList {}, priv frame: Frame = Frame {} }
+
+/// The lists that these queries would read from the file `meta`, which `manifest` names.
+/// Leaves out lists that are there, aggregates and queries that are refused.
+pub fn ListWarm.plan(schema: SchemaDescriptor, manifest: Manifest, meta: IndexFileMeta, footer: IndexFooter, specs: Vec<(QuerySpec, Option<SyncFilter>)>, c: ReadCaches) -> Vec<ListWarm> {
+    let object = index_object_key(meta.id)
+    let reqs: Vec<ListReq> = []
+    for s in specs {
+        if s.0.aggregate.is_some() { continue }
+        let e: Option<IndexExecution> = try IndexExecution.new(.Query, schema, manifest, s.0.clone(), s.1, Tail {}, QueryLimits {}, CacheUse {})
+        if move e is .Some(x) { reqs.append_cloned(x.warm_requests()) }
+    }
+    reqs.sort()
+    reqs.dedup()
+    let out: Vec<ListWarm> = []
+    for q in reqs {
+        if c.lists.contains(q.name_in(object)) { continue }
+        let (first, end) = if q.may_be_in(meta.min_key, meta.max_key) { q.blocks_in(footer) } else { (0u64, 0u64) }
+        if first < end { out.push(ListWarm { req: q.clone(), first, end }) }
+    }
+    out
+}
+
+/// The lists that a run would read, with that of a walk it may choose.
+fn IndexExecution.warm_requests(mut e: IndexExecution) -> Vec<ListReq> {
+    let out = e.list_requests()
+    if e.score_prefix() > 0 || !(e.compound_eligible() || e.ordered_eligible()) { return out }
+    let w = e.walk_list()
+    out.push(ListReq { range: true, model: e.spec.model.clone(), index: w.index.clone(), lo: bound_key(w.lo), hi: bound_key(w.hi) })
+    out
+}
+
+/// Decode the next block. Once it was the last, the list is in the caches and the answer is
+/// false.
+pub fn ListWarm.step(mut w: ListWarm, meta: IndexFileMeta, footer: IndexFooter, t: Transformer, mut c: ReadCaches) -> bool needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    if w.first >= w.end { return false }
+    let object = index_object_key(meta.id)
+    if c.index_blocks.get_view("${w.first}:$object") is .Some(b) { w.list.add_block(w.req, b, mut w.frame)? } else {
+        let e = footer.blocks.at(w.first)
+        w.list.add_block(w.req, footer.read_block(w.first, ObjectStore.get_range(object, e.offset, e.size.to_u64())?, object, t)?, mut w.frame)?
+    }
+    w.first += 1
+    if w.first < w.end { return true }
+    let l = std.mem.replace(mut w.list, FileList {})
+    let weight = l.weight()
+    if weight <= c.lists.budget / 4 {
+        c.lists.insert(w.req.name_in(object), l, weight)
+        c.rebalance()
+    }
+    false
+}

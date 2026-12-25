@@ -1,5 +1,6 @@
 import type { RowState } from "@syncbase/client";
 
+/** Merges updates into one. It throws for bytes it cannot read. */
 export type CrdtMergeFn = (updates: Uint8Array[]) => Uint8Array;
 
 /**
@@ -24,7 +25,14 @@ export function compactRowCrdtFields(
       parts.push(u.bytes);
       if (u.seq > maxFoldedSeq) maxFoldedSeq = u.seq;
     }
-    const merged = merge(parts);
+    let merged: Uint8Array;
+    try {
+      merged = merge(parts);
+    } catch {
+      // The server does not check updates, so one may be damaged. The field keeps all of them then:
+      // a checkpoint without it would say that it has it, and a flush that fails would fail each time.
+      continue;
+    }
     nextFields[fieldName] = {
       seq: entry.seq,
       kind: "crdt",

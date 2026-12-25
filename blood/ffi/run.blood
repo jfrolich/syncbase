@@ -1,0 +1,67 @@
+/// What `boundary.c` calls. `run` does the work of every call but the shortest. Its outcome is in `out`: the status
+/// code, a number, and a buffer as capacity, length and address. A trap leaves `out` as it was.
+namespace syncbase.ffi
+
+/// Stands in until an engine's own commands and stores take over, as `provide` wants.
+layer NoCommands: syncbase.core.CommandHost {
+    fn lookup(source: u64, key: syncbase.core.RowKey) -> Result<Option<syncbase.core.RowState>, syncbase.core.Error> { .Err(.Corrupt) }
+    fn execute(handler: u32, key: syncbase.core.RowKey, current: Option<syncbase.core.RowState>, payload: syncbase.core.Value) -> Result<Vec<syncbase.core.MutationOp>, syncbase.core.Error> { .Err(.Corrupt) }
+}
+
+@export("sbffi_run")
+pub fn run(op: u32, this: u64, n: [u64], a: [u8], b: [u8], c: [u8], d: [u8], e: [u8], mut out: [u64]) {
+    provide { std.Unsafe } { provide { C, State, Host, std.sys.SystemFs, syncbase.native_store.Disk, App.Foreign, NoCommands, syncbase.core.BlockHost.None, syncbase.core.CrdtHost.Yjs, syncbase.core.ObjectStore.Memory(0), syncbase.core.WalStore.Memory(0) } {
+        let result = provide { syncbase.native_store.EagerFs(true) } { try serve(op, this, Given { n, a, b, c, d, e }) }
+        match move result {
+            .Ok(x) => {
+                x.send(mut out)
+                out[0] = 0
+            }
+            .Err(why) => {
+                let (code, bytes) = why.encode()
+                send_buffer(mut out, [], bytes)
+                out[0] = code
+            }
+        }
+    } }
+}
+
+priv fn serve(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
+    if op == OP_DROP_DOC { drop_document(this); return .Nothing }
+    if op == OP_DROP_ENGINE { drop_engine(this); return .Nothing }
+    if op < FIRST_DOC_OP { return stateless(op, x)? }
+    if op < FIRST_ENGINE_OP { on_document(op, this, x)? } else { on_engine(op, this, x)? }
+}
+
+/// `get`, the shortest call and the one that apps make most, without the steps that only others
+/// need. `boundary.c` holds the lock and `this` is the box. No row leaves the buffer's address 0.
+@export("sbffi_get")
+pub fn get(this: u64, model: [u8], id: [u8], mut out: [u64]) {
+    provide { std.Unsafe } { provide { C, State, Host, std.sys.SystemFs, App.Foreign, syncbase.core.BlockHost.None } {
+        out[0] = try { get_row(this, model, id, mut out)?; 0u64 } catch { why => {
+            let (code, bytes) = why.encode()
+            send_buffer(mut out, [], bytes)
+            code
+        } }
+    } }
+}
+
+/// Whether the replica covers just these groups, which clients ask each time they connect.
+@export("sbffi_covers_groups")
+pub fn covers(this: u64, groups: [u8], mut out: [u64]) { out[0] = if covers_groups(this, groups) { 1 } else { 0 } }
+
+/// The state vector of a document, which apps ask for with each message to a peer, in the same way.
+@export("sbffi_state_vector")
+pub fn state_vector(this: u64, mut out: [u64]) {
+    provide { std.Unsafe } { provide { C } {
+        let .Claimed(ticket) = std.hot.try_box_ticket<syncbase.yjs.YrsDocument>(this, DOC_KEY) else {
+            send_buffer(mut out, [], "an object is not in its place")
+            out[0] = 2
+            return
+        }
+        let (lease, d) = std.hot.box_open<syncbase.yjs.YrsDocument>(move ticket)
+        Answer.Blob(d.encode_state_vector()).send(mut out)
+        std.hot.box_restore(move lease, move d)
+        out[0] = 0
+    } }
+}

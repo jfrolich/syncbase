@@ -8,6 +8,7 @@
  * optimistic patch and `evictRows` on the Rust engine (WASM), then again after
  * `flushL0` ("flushed": rows read from row segments). Prints one JSON object.
  *
+ * `SYNCBASE_ENGINE=blood` loads the Blood engine instead of the Rust one.
  * `SB_WASM_FILE=<path>` loads another build of the bundle (profiling builds,
  * other opt levels) with the committed JS glue.
  */
@@ -17,6 +18,7 @@ import path from "node:path";
 import type { QuerySpec, RustWasmModule } from "../../../packages/client/src/index.ts";
 import { RustEngine } from "../../../packages/runtime/src/rust-engine.ts";
 import * as glue from "../../../packages/wasm/pkg/syncbase_wasm.js";
+import { ENGINE_WASM } from "../../../scripts/blood-engine.ts";
 import { MODEL, STATUSES, WORDS, generateValues, idOf, putBatch, schema, snapshotRows } from "./data.ts";
 
 function arg(name: string, fallback: string): string {
@@ -28,8 +30,7 @@ const loadKind = arg("load", "hydrate") as "hydrate" | "batch";
 const ROWS = Number(arg("rows", "50000"));
 const BATCH = 5000;
 
-const pkgDir = path.resolve(import.meta.dir, "../../../packages/wasm/pkg");
-const wasmFile = process.env.SB_WASM_FILE ?? path.join(pkgDir, "syncbase_wasm_bg.wasm");
+const wasmFile = process.env.SB_WASM_FILE ?? ENGINE_WASM;
 
 type Stats = { p50Us: number; p95Us: number; n: number };
 

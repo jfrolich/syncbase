@@ -1,0 +1,57 @@
+namespace syncbase.server
+
+/// Ends a slice at its end, or from its middle on once the writer wants the engine.
+layer Deadline(urgent: std.sync.Atomic<bool>, middle: u64): syncbase.core.StepClock needs { std.sys.Clock } {
+    fn expired(id: u64) -> bool {
+        let now = std.sys.Clock.now()
+        now >= id || (now >= middle && urgent.load(.Acquire))
+    }
+}
+
+fn next_job(e: syncbase.core.SyncbaseEngine, opts: Options, force: bool) -> Option<syncbase.core.JobRequest> {
+    if e.due_job() is .Some(req) { return .Some(req) }
+    if e.memtable_len() > 0 && (force || e.memtable_len() >= opts.flush_rows) { return .Some(.Flush) }
+    let l0: u64 = 0
+    for seg in e.manifest.segments { if seg.level == 0 { l0 += 1 } }
+    if l0 >= std.num.max(1u64,opts.compact_l0) { return .Some(.Compact(0)) }
+    .None
+}
+
+/// Whether work may be left. `force` asks for a flush of any size, and is unset once one starts
+/// or there is nothing to flush.
+priv fn slice(s: Space, mut e: syncbase.core.SyncbaseEngine, opts: Options, mut force: bool, whole: bool) -> bool
+    needs { std.sys.Clock, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost }
+    fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
+    if e.job_kind() is .None {
+        // With no job left, the files and memory that the last ones freed go.
+        let .Some(req) = next_job(e,opts,force) else { force = false; return !e.reclaim_step(4096)? }
+        if req == .Flush { force = false }
+        provide { NoCommands } { if !e.start_job(move req)? { return false } }
+    }
+    let now = std.sys.Clock.now()
+    let end = now+std.num.min((std.u64.MAX-now)/1000,std.num.max(opts.job_step_us,1u64))*1000
+    let budget = syncbase.core.StepBudget.timed(end)
+    provide { EngineWal(s.log), NoCommands, syncbase.core.CrdtHost.Yjs, Deadline(s.urgent,if whole { end } else { now+(end-now)/2 }) } {
+        let _ = e.step_job(mut budget)?
+    }
+    let _ = e.reclaim_step(256)?
+    true
+}
+
+/// Run a slice of a job, once the writer has had the engine if it wants it. `None` if it failed:
+/// the engine is as before and the next commit tries again.
+fn Space.step(s: Space, opts: Options, mut force: bool) -> Option<bool> needs { std.sys.Clock, std.sys.Fs } {
+    let until = std.sys.Clock.now()+4000*std.num.min(opts.job_step_us,1000000u64)
+    let late = false
+    while !late && (s.urgent.load(.Acquire) || s.engine.wanted()) {
+        std.sys.Clock.sleep(std.time.Duration { ns: 20000 })
+        late = std.sys.Clock.now() >= until
+    }
+    let more = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
+        s.engine.write { mut e =>
+            let result: Option<bool> = try slice(s,mut e,opts,mut force,late)
+            result
+        }
+    }
+    more
+}

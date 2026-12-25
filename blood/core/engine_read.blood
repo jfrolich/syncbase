@@ -1,0 +1,146 @@
+namespace syncbase.core
+
+priv fn frozen_masks(frozen: view Option<Box<Frozen>>) -> Option<view TailMasks> {
+    if frozen is .Some(f) { return .Some(f.slot[0u64].bases.masks) }
+    .None
+}
+
+// Read-only calls take a separate cache. A host can give each reader its
+// own cache and share the engine under a read lock for the view's lifetime.
+pub fn SyncbaseEngine.confirmed_view(e: view SyncbaseEngine) -> ReadView {
+    ReadView { schema: e.schema, manifest: e.manifest, transformer: e.transformer,
+        memtable: mem_stack(e.frozen,e.memtable), masked_active: .Some(e.bases.masks), masked_frozen: frozen_masks(e.frozen) }
+}
+pub fn SyncbaseEngine.view(e: view SyncbaseEngine) -> ReadView {
+    // An empty layer changes no answer.
+    if e.overlay.materialized.is_empty() { return e.confirmed_view() }
+    e.confirmed_view().with_overlay(e.overlay.materialized)
+}
+pub fn SyncbaseEngine.overlay_view(e: view SyncbaseEngine, name: str) -> ReadView fails { Error } {
+    let .Some(ov) = e.named.get_view(name) else { fail .Corrupt }
+    e.confirmed_view().with_overlay(ov.materialized)
+}
+pub fn SyncbaseEngine.tail_view(e: view SyncbaseEngine, which: LiveView) -> ReadView fails { Error } {
+    match which { .Confirmed => e.confirmed_view(), .Optimistic => e.view(), .Overlay(name) => e.overlay_view(name)? }
+}
+/// The row of `key` without overlays, deleted or not, for which these make no view.
+pub fn SyncbaseEngine.get_confirmed(e: view SyncbaseEngine, key: RowKey, mut caches: ReadCaches) -> Option<Packed> needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    get_confirmed_row(mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut caches,key)?
+}
+/// Whether there is no row of `key`, deleted or not, as far as that shows without a file: false
+/// says nothing.
+pub fn SyncbaseEngine.lacks(e: SyncbaseEngine, key: KeyRef, caches: ReadCaches) -> bool {
+    if !e.overlay.materialized.is_empty() || e.frozen is .Some(_) || e.memtable.holds(key) { return false }
+    for s in e.manifest.segments {
+        if s.min_key is .Some(k) && key.compare(KeyRef.of(k)) == .Less { continue }
+        if s.max_key is .Some(k) && key.compare(KeyRef.of(k)) == .Greater { continue }
+        let .Some(f) = caches.footers.segments.get_view(s.id) else { return false }
+        let .Some(b) = f.bloom else { return false }
+        if b.may_contain_ref(key) { return false }
+    }
+    true
+}
+/// Whether nothing but overlays and the active layer can hold `key`, and that layer's row of it.
+pub fn SyncbaseEngine.only_active(e: SyncbaseEngine, key: RowKey) -> bool { e.frozen is .None && !e.manifest.segments.any({ s => s.may_hold(key) }) }
+pub fn SyncbaseEngine.get_active(e: SyncbaseEngine, key: RowKey) -> Option<view Packed> { e.memtable.get(key) }
+pub fn SyncbaseEngine.get_raw_confirmed(e: SyncbaseEngine, model: str, id: str, mut caches: ReadCaches) -> Option<RowState>
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    let key = RowKey { model: model.clone(), id: id.clone() }
+    let .Some(row) = e.confirmed_view().get_raw(key,mut caches)? else { return .None }
+    .Some(row.decode()?)
+}
+pub fn SyncbaseEngine.set_block_cache_bytes(mut e: SyncbaseEngine, n: u64) { e.caches.blocks.data.set_budget(n) }
+pub fn SyncbaseEngine.block_cache_stats(e: SyncbaseEngine) -> CacheStats { e.caches.blocks.data.stats() }
+
+// Rust's model scan joins *both* memtable layers, whereas a point read
+// chooses the active version. Usually identical, except for e.g. a stale
+// tombstone whose sequence predates the recreation in an imported row.
+pub fn SyncbaseEngine.scan_range(e: SyncbaseEngine, model: str, start: Option<str>, end: Option<str>, limit: Option<u64>,
+    filter: Option<SyncFilter>, mut caches: ReadCaches, which: LiveView = .Optimistic) -> Vec<(RowKey,Packed)>
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    let v = e.tail_view(which)?
+    let rows = v.scan_range(model,start,end,limit,filter,mut caches)?
+    let .Some(f) = e.frozen else { return move rows }
+    if f.view().rewritten.is_empty() { return move rows }
+    let lower = MemStack { active: f.view().mem, frozen: .None }
+    for pair in mut rows {
+        if !f.view().rewritten.contains(pair.0) || v.overlays.any({ ov => ov.contains_key(pair.0) }) { continue }
+        if get_confirmed_row(lower,e.manifest,e.transformer,mut caches,pair.0)? is .Some(prior) && e.memtable.get(pair.0) is .Some(current) {
+            let row = prior.decode()?
+            row.merge_from(current.decode()?)?
+            pair.1 = Packed.encode(row)
+        }
+    }
+    rows
+}
+pub fn SyncbaseEngine.scan_model(e: SyncbaseEngine, model: str, filter: Option<SyncFilter>, mut caches: ReadCaches,
+    which: LiveView = .Optimistic) -> Vec<(RowKey,Packed)> needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    e.scan_range(model,.None,.None,.None,filter,mut caches,which)?
+}
+/// Pass the id of every visible row of a model without overlays to `visit`, ascending, and the row.
+pub fn SyncbaseEngine.visit_confirmed(e: SyncbaseEngine, model: str, filter: Option<SyncFilter>, mut caches: ReadCaches, visit: |str, RowView| -> ())
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    let plain = if e.frozen is .Some(f) { f.view().rewritten.is_empty() } else { true }
+    if plain { e.confirmed_view().visit_range(model,.None,.None,.None,filter,mut caches,visit)?; return }
+    for pair in e.scan_model(model,filter,mut caches,.Confirmed)? { visit(pair.0.id,pair.1.view()) }
+}
+
+priv fn raw_lookup(v: ReadView, mut caches: ReadCaches, key: RowKey) -> Result<Option<RowState>,Error>
+    needs { ObjectStore, BlockHost } {
+    let i = v.overlays.len()
+    while i > 0 {
+        i -= 1
+        let .Ok(row) = try v.overlays[i].row(key) else { return .Err(.Corrupt) }
+        if row.is_some() { return .Ok(move row) }
+    }
+    let broken: Option<ObjectError> = .None
+    confirmed_base(v.memtable,v.manifest,v.transformer,mut caches,key,mut broken)
+}
+pub fn SyncbaseEngine.op_row_keys(e: SyncbaseEngine, op: MutationOp, which: LiveView, mut caches: ReadCaches) -> Option<std.BTreeSet<RowKey>>
+    needs { ObjectStore, BlockHost, CommandHost } {
+    let keys = std.BTreeSet.new<RowKey>()
+    let _ = keys.insert(op.key.clone())
+    if op.action is .Batch(_) | .Command(_,_) {
+        let .Ok(v) = try e.tail_view(which) else { return .None }
+        if e.head_seq() == std.u64.MAX { return .None }
+        let .Ok(ops) = try e.commands.expand_with(op,e.head_seq()+1,{ key => raw_lookup(v,mut caches,key) }) else { return .None }
+        for item in move ops { let _ = keys.insert(move item.key) }
+    }
+    .Some(move keys)
+}
+priv fn add_layer_keys(mut keys: std.BTreeSet<RowKey>, l: MemLayer) {
+    let at = l.first()
+    while !l.at_end(at) { let _ = keys.insert(l.key_at(at)); at = l.next(at) }
+}
+pub fn SyncbaseEngine.tail_rows(e: SyncbaseEngine, which: LiveView, mut caches: ReadCaches) -> Vec<(RowKey,RowState)>
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    let v = e.tail_view(which)?
+    let keys = std.BTreeSet.new<RowKey>()
+    if e.frozen is .Some(f) { add_layer_keys(mut keys,f.view().mem) }
+    add_layer_keys(mut keys,e.memtable)
+    for ov in v.overlays { add_layer_keys(mut keys,ov) }
+    let out: Vec<(RowKey,RowState)> = []
+    while keys.pop_first() is .Some(key) {
+        if v.get_raw(key,mut caches)? is .Some(row) { out.push((move key,row.decode()?)) }
+    }
+    out
+}
+pub fn SyncbaseEngine.row_over_base(e: SyncbaseEngine, key: RowKey, base: RowState, which: LiveView, mut caches: ReadCaches) -> Option<RowState>
+    needs { ObjectStore, BlockHost, CommandHost } fails { Error, ObjectError, StoreError } {
+    if which is .Overlay(name) {
+        if e.overlay_view(name)?.get_raw(key,mut caches)? is .Some(row) && row.visible { return .Some(row.decode()?) }
+        return .None
+    }
+    let v = e.confirmed_view()
+    let merged = base.clone()
+    if v.get_raw(key,mut caches)? is .Some(row) { merged.merge_from(row.decode()?)? }
+    if which == .Optimistic && e.overlay.materialized.contains_key(key) {
+        let broken: Option<ObjectError> = .None
+        let row = e.overlay.replay_key(key,e.head_seq(),e.schema,e.commands,{ k =>
+            if k == key { .Ok(.Some(merged.clone())) } else { pending_base(v.memtable,v.manifest,v.transformer,mut caches,k,mut broken) }
+        })?
+        if move row is .Some(r) && r.visible() { return .Some(move r) }
+        return .None
+    }
+    if merged.visible() { .Some(move merged) } else { .None }
+}

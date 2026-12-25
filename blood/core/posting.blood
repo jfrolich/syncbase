@@ -1,0 +1,117 @@
+namespace syncbase.core
+
+/// Names one posting list: an index of a model, and a value in it.
+@derive(Eq)
+pub struct PostingKey { model: str, index: str, key: str }
+
+impl Ord for PostingKey { fn cmp(a: PostingKey, b: PostingKey) -> Ordering { PosRef.of(a).compare_key(PosRef.of(b)) } fn unordered(_k: PostingKey) -> bool { false } }
+
+pub fn Input.posting_key(mut r: Input) -> PostingKey fails { Error } {
+    let start = r.pos
+    let mid = r.text_end(start)?
+    let model = utf8(r.data[start + 4..mid])?
+    let next = r.text_end(mid)?
+    let index = utf8(r.data[mid + 4..next])?
+    r.pos = r.text_end(next)?
+    PostingKey { model, index, key: utf8(r.data[next + 4..r.pos])? }
+}
+
+pub fn PostingKey.encode(k: PostingKey, mut w: std.bytes.Bytes) {
+    write_blob(mut w, k.model)
+    write_blob(mut w, k.index)
+    write_blob(mut w, k.key)
+}
+
+/// One posting's place in an index file, whose blocks ascend by it.
+@derive(Eq, Ord)
+pub struct PostingPos { key: PostingKey, doc: u64 }
+
+/// The lists of one index whose values lie between two bounds.
+pub struct PostingRange {
+    model: str
+    index: str
+    min: std.Bound<str> = .Unbounded
+    max: std.Bound<str> = .Unbounded
+}
+
+priv fn PostingRange.cmp_index(r: PostingRange, k: PosRef) -> Ordering {
+    let order = std.bytes.cmp(k.model, r.model)
+    if order != .Equal { order } else { std.bytes.cmp(k.index, r.index) }
+}
+
+/// Whether `k` sorts before every key in the range.
+pub fn PostingRange.is_below(r: PostingRange, k: PosRef) -> bool {
+    match r.cmp_index(k) {
+        .Less => true
+        .Greater => false
+        .Equal => match r.min { .Unbounded => false, .Included(m) => std.bytes.cmp(k.key, m) == .Less, .Excluded(m) => std.bytes.cmp(k.key, m) != .Greater }
+    }
+}
+
+/// Whether `k` sorts after every key in the range.
+pub fn PostingRange.is_above(r: PostingRange, k: PosRef) -> bool {
+    match r.cmp_index(k) {
+        .Less => false
+        .Greater => true
+        .Equal => match r.max { .Unbounded => false, .Included(m) => std.bytes.cmp(k.key, m) == .Greater, .Excluded(m) => std.bytes.cmp(k.key, m) != .Less }
+    }
+}
+
+pub fn PostingRange.contains(r: PostingRange, k: PostingKey) -> bool { !r.is_below(PosRef.of(k)) && !r.is_above(PosRef.of(k)) }
+
+/// Index of a model's deleted document ids; its key is empty.
+pub const DELETE_INDEX: str = "__del"
+/// Index of a model's row id for each document id; its key is empty.
+pub const DOC_INDEX: str = "__doc"
+/// Index of a model's documents in each sync group; the key of public rows is empty.
+pub const SYNC_GROUP_INDEX: str = "__sg"
+/// Before the field name in the name of a full-text index.
+pub const FULL_TEXT_PREFIX: str = "__ft:"
+
+/// What the postings of a list carry besides a document id. The index name decides.
+@derive(Copy, Eq)
+pub enum ListKind { Plain, FullText, DocTable }
+
+pub fn ListKind.of(index: str) -> ListKind {
+    if index.starts_with(FULL_TEXT_PREFIX) { .FullText } else if index == DOC_INDEX { .DocTable } else { .Plain }
+}
+
+@derive(Eq)
+pub enum Payload {
+    None,
+    /// Occurrences of the term, at least 1, and `encode_field_len` of the field's tokens.
+    FullText { tf: u32, len_code: u8 },
+    Row { id: str },
+}
+
+@derive(Eq)
+pub struct Posting { doc: u64, payload: Payload = .None }
+
+/// Bounds the score of a run of postings: the most occurrences and the shortest field.
+@derive(Copy, Eq)
+pub struct ScoreBound { max_tf: u32, min_len_code: u8 }
+
+pub fn ScoreBound.widen(a: ScoreBound, b: ScoreBound) -> ScoreBound {
+    ScoreBound { max_tf: std.num.max(a.max_tf, b.max_tf), min_len_code: std.num.min(a.min_len_code, b.min_len_code) }
+}
+
+const EXACT_LENGTHS: u32 = 24
+
+/// A field length as one byte: exact below 24, then rounded down to four significant
+/// bits (Lucene's `SmallFloat.intToByte4`). Longer fields never get a smaller code.
+pub fn encode_field_len(len: u32) -> u8 {
+    let n = std.num.min(len, std.i32.MAX.to_u32())
+    if n < EXACT_LENGTHS { return n.to_u8() }
+    let rest = n - EXACT_LENGTHS
+    if rest < 8 { return n.to_u8() }
+    let shift = 28 - rest.leading_zeros()
+    (EXACT_LENGTHS + (((rest >> shift) & 7) | ((shift + 1) << 3))).to_u8()
+}
+
+/// The smallest length with this code.
+pub fn decode_field_len(code: u8) -> u32 {
+    let n = code.to_u32()
+    if n < EXACT_LENGTHS + 8 { return n }
+    let rest = n - EXACT_LENGTHS
+    EXACT_LENGTHS + (((rest & 7) | 8) << ((rest >> 3) - 1))
+}

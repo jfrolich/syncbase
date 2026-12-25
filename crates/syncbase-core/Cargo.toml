@@ -14,12 +14,11 @@ crc32fast.workspace = true
 thiserror.workspace = true
 lz4_flex.workspace = true
 ryu-js = "1"
-yrs = { version = "0.21", optional = true }
 
 [features]
 default = []
 # Fold `yrs` CRDT field update logs into checkpoints during compaction.
-yrs = ["dep:yrs"]
+yrs = []
 
 [dev-dependencies]
 chacha20poly1305 = "0.10"

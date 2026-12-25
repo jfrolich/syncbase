@@ -1,0 +1,70 @@
+namespace syncbase.core
+
+priv struct MergeJob {
+    run: RunJob, merge: IndexMergeJob, obsolete: Vec<str>
+    supplied: Vec<Vec<u8>> = []
+    outputs: Vec<IndexFileMeta> = []
+    merged: bool = false
+    deleted: Option<SortedMap<str,DocSet64>> = .None
+    written: Vec<str> = []
+}
+
+priv fn start_merge(mut e: SyncbaseEngine, force: bool) -> Option<MergeJob> fails { StoreError, Error } {
+    let .Some(run) = pick_run_job(e.manifest.index.runs,INDEX_FAN_IN,force) else { return .None }
+    let prefix = engine_object_id("idx",mut e.next_segment_num,e.manifest.generation+1)?
+    let spec = run.merge_spec(e.manifest.index.runs,e.schema,prefix,std.u64.MAX)
+    spec.read_ahead_bytes = 32*1024
+    spec.step_limit = 16*1024
+    spec.transformer = e.transformer
+    let obsolete: Vec<str> = []
+    for i in run.first..run.end { for f in e.manifest.index.runs[i].files { obsolete.push(f.id.clone()) } }
+    obsolete.sort(); obsolete.dedup()
+    for id in mut obsolete { id = index_object_key(id) }
+    .Some(MergeJob { run, merge: IndexMergeJob.new(move spec)?, obsolete })
+}
+
+priv fn merge_round(mut merge: IndexMergeJob, chunks: Vec<Vec<u8>>) -> MergeStep needs { BlockHost } fails { Error, StoreError } {
+    let supplied: Vec<[u8]> = []
+    for b in chunks { supplied.push(b.view_of()) }
+    merge.step(supplied)?
+}
+
+priv fn step_merge(mut e: SyncbaseEngine, mut j: MergeJob, mut budget: StepBudget) -> Option<JobDone>
+    needs { ObjectStore, WalStore, BlockHost, StepClock } fails { Error, StoreError, ObjectError } {
+    while !j.merged {
+        let step = merge_round(mut j.merge,j.supplied)?
+        j.supplied.clear()
+        match move step {
+            .Need { requests } => {
+                for r in requests { j.supplied.push(ObjectStore.get_range(r.object,r.offset,r.len)?) }
+            }
+            .Output { file } => {
+                let key = index_object_key(file.meta.id)
+                j.written.push(key.clone())
+                ObjectStore.put(key,file.bytes)?
+                j.outputs.push(move file.meta)
+            }
+            .Done { .. } => j.merged = true
+        }
+        if !budget.check() { return .None }
+    }
+    let runs = finish_run_job(e.manifest.index.runs.clone(),j.run,j.outputs.clone())
+    if j.deleted.is_none() {
+        let models = e.deleted.keys_cloned()
+        for run in e.manifest.index.runs { for range in run.doc_ranges { models.push(range.model.clone()) } }
+        models.sort()
+        models.dedup()
+        j.deleted = .Some(load_delete_sets(runs,models,e.transformer)?)
+        if !budget.check() { return .None }
+    }
+    let next = e.manifest.clone()
+    next.generation += 1
+    next.index.runs = move runs
+    let .Some(deleted) = j.deleted.take() else { fail Error.Corrupt }
+    save_files(next,mut j.written)?
+    e.manifest = move next
+    e.deleted = move deleted
+    e.caches.footers.prune(e.manifest)
+    delete_objects(j.obsolete)
+    .Some(JobDone { kind: .IndexMerge })
+}

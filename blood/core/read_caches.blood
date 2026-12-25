@@ -1,0 +1,206 @@
+/// What an engine keeps between its reads: footers and decoded blocks of files that never
+/// change. A read takes the caches as `mut`, apart from the state it reads, so an engine keeps
+/// them in a field beside that state.
+namespace syncbase.core
+
+/// Decoded footers by object: index files by their key, segments by their id. They never go
+/// stale, since files never change.
+pub struct FooterCache {
+    index: PinCache<IndexFooter> = PinCache {}
+    segments: PinCache<SegmentFooter> = PinCache {}
+}
+
+/// `segment_bytes` bounds the segment footers, which list every block of their files and are
+/// megabytes each in a large store of small blocks. Those of index files stay: every query
+/// of a model reads all of them.
+pub fn FooterCache.new(segment_bytes: u64 = std.u64.MAX) -> FooterCache { FooterCache { segments: PinCache.new<SegmentFooter>(segment_bytes) } }
+pub fn FooterCache.len(c: FooterCache) -> u64 { c.index.len() + c.segments.len() }
+
+/// About the decoded size: a block has two keys, of two strings each.
+fn SegmentFooter.weight(f: SegmentFooter) -> u64 { 4096 + 280 * f.blocks.len() }
+
+pub fn FooterCache.keep_segment(mut c: FooterCache, key: str, move f: SegmentFooter) {
+    let w = f.weight()
+    c.segments.insert(key.clone(), move f, w)
+}
+
+/// Take in the footers `c` does not have.
+pub fn FooterCache.absorb(mut c: FooterCache, move other: FooterCache) {
+    while other.index.pop_first() is .Some(e) { if !c.index.contains(e.0) { c.index.insert(move e.0, move e.1) } }
+    while other.segments.pop_first() is .Some(e) { if !c.segments.contains(e.0) { c.keep_segment(e.0, move e.1) } }
+}
+
+/// Keep only the footers of the objects that `live` names.
+pub fn FooterCache.retain(mut c: FooterCache, live: SortedMap<str, bool>) {
+    c.index.retain { k => live.contains(k) }
+    c.segments.retain { k => live.contains(k) }
+}
+
+/// Once most of the footers are of files that `m` does not name, drop those.
+pub fn FooterCache.prune(mut c: FooterCache, m: Manifest) {
+    let live = m.segments.len()
+    for r in m.index.runs { live += r.files.len() }
+    if c.len() <= 2 * live + 16 { return }
+    let names = SortedMap.new<str, bool>()
+    for s in m.segments { let _ = names.insert(s.id.clone(), true) }
+    for r in m.index.runs { for f in r.files { let _ = names.insert(index_object_key(f.id), true) } }
+    c.retain(names)
+}
+
+/// Decoded blocks of files, for any number of stores: entries are found by object key, so a
+/// host with several stores puts a name of the store before each.
+pub struct BlockCaches {
+    /// Blocks of segments.
+    data: BlockCache
+    /// What `data` calls each segment.
+    priv numbers: SortedMap<str, u64> = SortedMap.new<str, u64>()
+    /// Forget the numbers of segments without a block here when there are this many.
+    priv most_numbers: u64 = 1024
+}
+
+pub fn BlockCaches.new(data_bytes: u64 = BLOCK_CACHE_BYTES) -> BlockCaches { BlockCaches { data: BlockCache.new(data_bytes) } }
+
+/// What `data` calls the segment `key`, which has `blocks` blocks.
+pub fn BlockCaches.number(mut c: BlockCaches, key: str, blocks: u64) -> u64 {
+    if c.numbers.get_cloned(key) is .Some(n) { return n }
+    if c.numbers.len() >= c.most_numbers {
+        for k in c.numbers.keys_cloned() {
+            let n = c.numbers.get_cloned(k) ?? 0
+            if c.data.holds_any(n) { continue }
+            let _ = c.data.forget_segment(n)
+            let _ = c.numbers.remove(k)
+        }
+        c.most_numbers = std.num.max(1024, 2 * c.numbers.len())
+    }
+    let n = c.data.add_segment(blocks)
+    let _ = c.numbers.insert(key.clone(), n)
+    n
+}
+
+/// Drop at most `max` blocks of a segment that left the store; true once none is left.
+pub fn BlockCaches.forget_segment(mut c: BlockCaches, key: str, max: u64 = std.u64.MAX) -> bool {
+    let .Some(n) = c.numbers.get_cloned(key) else { return true }
+    if !c.data.forget_segment(n, max) { return false }
+    let _ = c.numbers.remove(key)
+    true
+}
+
+/// Budget of decoded index blocks, in stored bytes.
+pub const INDEX_BLOCK_CACHE_BYTES: u64 = 16_777_216
+/// Budget of decoded lists, in about their bytes. What a caller may see has as much again.
+pub const LIST_CACHE_BYTES: u64 = 8_388_608
+/// Most row ids kept by document: about 14 MB of 16 bytes each.
+pub const DOC_ROW_CACHE_ENTRIES: u64 = 524_288
+
+/// The caches of one engine, or of a host for all its stores.
+pub struct ReadCaches {
+    footers: FooterCache = FooterCache {}
+    blocks: BlockCaches
+    priv index_blocks: PinCache<IndexBlock>
+    priv lists: PinCache<FileList>
+    priv auth: PinCache<FlushedAuth>
+    priv tables: PinCache<DocTable> = PinCache { budget: DOC_ROW_CACHE_ENTRIES }
+    /// One, once a view has an overlay.
+    priv versions: Vec<FlushedVersions> = []
+    /// The budget of index blocks, lists and data blocks together, if they share one.
+    priv pool: Option<u64> = .None
+}
+
+pub fn ReadCaches.new(data_bytes: u64 = BLOCK_CACHE_BYTES) -> ReadCaches { ReadCaches.with_budgets(data_bytes, INDEX_BLOCK_CACHE_BYTES, LIST_CACHE_BYTES) }
+
+pub fn ReadCaches.with_budgets(data_bytes: u64, index_block_bytes: u64, list_bytes: u64) -> ReadCaches {
+    ReadCaches {
+        blocks: BlockCaches.new(data_bytes), index_blocks: PinCache.new<IndexBlock>(index_block_bytes), lists: PinCache.new<FileList>(list_bytes),
+        auth: PinCache.new<FlushedAuth>(list_bytes)
+    }
+}
+
+/// One budget: up to a quarter each for index blocks and lists, and the rest for data blocks.
+pub fn ReadCaches.pooled(bytes: u64) -> ReadCaches {
+    let c = ReadCaches.with_budgets(bytes, bytes / 4, bytes / 4)
+    c.pool = .Some(bytes)
+    c
+}
+
+/// Give data blocks what the other caches leave of the pool.
+fn ReadCaches.rebalance(mut c: ReadCaches) {
+    if c.pool is .Some(all) { c.blocks.data.set_budget(all.saturating_sub(c.index_blocks.weight() + c.lists.weight() + c.auth.weight())) }
+}
+
+/// Take in a decoded value and answer its pinned slot. Without a name, or if it is too heavy
+/// for the cache, it goes once it is unpinned.
+priv fn keep<V>(mut c: PinCache<V>, name: Option<str>, move v: V, weight: u64, most: u64) -> u64 {
+    if name is .Some(k) && weight <= most { c.insert_pinned(k.clone(), move v, weight) } else { c.add(move v) }
+}
+
+pub fn ReadCaches.clear(mut c: ReadCaches) {
+    c.footers.index.clear()
+    c.footers.segments.clear()
+    c.blocks.data.clear()
+    c.index_blocks.clear()
+    c.lists.clear()
+    c.auth.clear()
+    c.tables.clear()
+    c.versions.clear()
+}
+
+/// Keep the footer of a segment just written, so that no read has to fetch it.
+/// How much executions have not let go of; for tests.
+pub fn ReadCaches.pinned(c: ReadCaches) -> u64 {
+    c.footers.index.pinned() + c.footers.segments.pinned() + c.index_blocks.pinned() + c.lists.pinned() + c.tables.pinned() + c.auth.pinned() + c.blocks.data.pinned()
+}
+
+pub fn ReadCaches.keep_segment(mut c: ReadCaches, id: str, move footer: SegmentFooter) { c.footers.keep_segment(id, move footer) }
+
+/// The same for an index file.
+pub fn ReadCaches.keep_index_footer(mut c: ReadCaches, object: str, move footer: IndexFooter) { c.footers.index.insert(object.clone(), move footer) }
+
+/// Drop the footer of a segment that left the store and at most `max` of its blocks; true
+/// once none is left.
+pub fn ReadCaches.forget_segment(mut c: ReadCaches, id: str, max: u64 = std.u64.MAX) -> bool {
+    let _ = c.footers.segments.remove(id)
+    c.blocks.forget_segment(id, max)
+}
+
+/// Read the footer of the segment `id` if it is not here.
+pub fn ReadCaches.load_segment(mut c: ReadCaches, id: str, manifest: Manifest, t: Transformer) needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    if c.footers.segments.contains(id) { return }
+    c.footers.keep_segment(id, read_segment_footer(id, t)?)
+    c.footers.prune(manifest)
+}
+
+/// What the index files say about deletes and authorization for one caller. Every query needs
+/// both, and to merge them costs more than most queries do.
+pub struct FlushedAuth {
+    deleted: DocSet64 = DocSet64 {}
+    /// There is none for a trusted caller.
+    authorized: Option<DocSet64> = .None
+}
+
+fn FlushedAuth.weight(a: FlushedAuth) -> u64 { 64 + 2 * (a.deleted.len() + (if a.authorized is .Some(s) { s.len() } else { 0 })) }
+
+/// The flushed documents, with their statistics, that the overlays of a view supersede beyond
+/// those of the memtable.
+pub struct OverlayMasks { ids: DocSet64 = DocSet64 {}, stats: SortedMap<str, FieldStats> = SortedMap.new<str, FieldStats>() }
+
+/// The live flushed version of a row: its document and the lengths of its full-text fields.
+pub struct FlushedVersion { doc: u64, lens: Vec<(str, u32)> }
+
+/// The flushed versions of rows that overlays hold, so that no query reads them again. Good for
+/// the files in `state`; other files empty it.
+pub struct FlushedVersions {
+    state: Vec<str> = []
+    /// `None`: no live version.
+    rows: SortedMap<RowKey, Option<FlushedVersion>> = SortedMap.new<RowKey, Option<FlushedVersion>>()
+    /// Of the last few views, by model and the versions of their layers.
+    views: Vec<(str, Vec<u64>, OverlayMasks)> = []
+}
+
+/// Most overlay rows whose flushed versions are kept.
+const MOST_VERSIONS: u64 = 65_536
+
+fn FlushedVersions.settle(mut c: FlushedVersions, m: Manifest) {
+    let names: Vec<str> = [s.id.clone() for s in m.segments]
+    for r in m.index.runs { for f in r.files { names.push(f.id.clone()) } }
+    if names != c.state || c.rows.len() > MOST_VERSIONS { c = FlushedVersions { state: names } }
+}

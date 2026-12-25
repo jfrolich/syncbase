@@ -1,0 +1,219 @@
+namespace syncbase.core
+
+pub enum Action {
+    Put(Vec<(str, Value)>), Patch(Vec<(str, Value)>), Delete,
+    CrdtUpdate(str, Vec<u8>), CrdtCheckpoint(str, Vec<u8>, u64),
+    Command(str, Value), Batch(Vec<MutationOp>)
+}
+pub struct MutationOp { key: RowKey, action: Action, groups: Option<Vec<str>> = .None }
+pub fn MutationOp.row_key(op: MutationOp) -> RowKey { op.key.clone() }
+pub fn MutationOp.sync_groups(op: MutationOp) -> Option<Vec<str>> {
+    if op.action is .Put(_) && op.groups.is_none() { return .Some([]) }
+    op.groups.clone()
+}
+pub struct CommittedEvent {
+    seq: u64
+    client_event_id: Option<str> = .None
+    op: MutationOp
+    sync_groups: Option<Vec<str>> = .None
+    partition_id: Option<str> = .None
+}
+pub fn CommittedEvent.new(seq: u64, move client_event_id: Option<str>, move op: MutationOp) -> CommittedEvent {
+    CommittedEvent { seq, client_event_id, op }
+}
+
+priv fn valid_row_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0u64..36 {
+        let b = id.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (b == '-') || (!dash && !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+/// Why no row may take `op`, a new write, if it may not. Events of the log are not new.
+pub fn write_error(schema: SchemaDescriptor, op: MutationOp) -> Option<str> {
+    if !valid_row_id(op.key.id) {
+        // One spelling only, or one UUID could name two rows.
+        let end: u64 = 0
+        for _ in 0..64 { if end < op.key.id.len() { end += std.text.scalar_len(op.key.id.byte(end)) } }
+        return .Some("invalid row ID '${op.key.id[..end]}': it must be a UUID, lowercase and with dashes")
+    }
+    let name = op.key.model
+    match op.action {
+        .Batch(ops) => {
+            for inner in ops { if write_error(schema,inner) is .Some(why) { return .Some(why) } }
+            .None
+        }
+        // The engine replaces the value of a field that holds no CRDT state, whatever it is for.
+        .CrdtUpdate(field, _) | .CrdtCheckpoint(field, _, _) => {
+            if schema.get_model(name) is .Some(m) && m.fields.any({ f => f.field_type == .Crdt && f.name == field }) { return .None }
+            .Some("invalid CRDT field: '$name.$field' is not one")
+        }
+        // A plain value would replace the document, with every edit in it.
+        .Put(fields) | .Patch(fields) => {
+            let .Some(m) = schema.get_model(name) else { return .None }
+            for f in m.fields {
+                if f.field_type == .Crdt && fields.any({ x => x.0 == f.name }) {
+                    return .Some("invalid write: '$name.${f.name}' is a CRDT field, which takes only CRDT updates")
+                }
+            }
+            .None
+        }
+        .Delete | .Command(_, _) => .None
+    }
+}
+/// A local write that waits for the server.
+pub struct PendingMutation {
+    local_seq: u64, client_event_id: str, op: MutationOp
+    /// The partition it goes to, in a partitioned workspace. Rows of another one never show it.
+    partition: Option<str> = .None
+    /// Rows a command in `op` changed here that `op` does not name.
+    rows: Vec<RowKey> = []
+}
+/// How to find the partition of a write to a model whose writes must name one: the partition the
+/// app named, else that of the row that the write's view shows, else what the row's data gives (a new
+/// row, or one stored without a partition). A write that has none is refused.
+pub struct Route { partition: Option<str> = .None, data_partition: Option<str> = .None }
+/// A local write: `partition` is known already, or `route` finds it.
+pub struct LocalWrite {
+    op: MutationOp
+    partition: Option<str> = .None
+    route: Option<Route> = .None
+    /// The number the write had when it was first applied (a saved write put back): it takes its old
+    /// place among the pending writes. Without one it is new, after all others.
+    local_seq: Option<u64> = .None
+}
+/// The partition of a write that finds a row of partition `shown`, or why it is refused.
+fn LocalWrite.find_partition(w: LocalWrite, shown: Option<str>) -> Result<Option<str>,str> {
+    let .Some(route) = w.route else { return .Ok(w.partition.clone()) }
+    let key = w.op.key
+    if route.partition is .Some(named) {
+        if shown is .Some(held) && w.op.action is .Put(_) && named != held {
+            return .Err("duplicate_id: ${key.model} '${key.id}' already exists in partition '$held'")
+        }
+        return .Ok(.Some(named.clone()))
+    }
+    if shown.is_some() { return .Ok(shown.clone()) }
+    if route.data_partition is .Some(p) { return .Ok(.Some(p.clone())) }
+    .Err("partition_required: a write to '${key.model}' must name its partition: no row '${key.id}' is loaded to take it from")
+}
+/// Whether the row belongs to another partition than `partition`.
+fn RowState.is_foreign(row: RowState, partition: Option<str>) -> bool {
+    if partition is .Some(p) { row.partitioned && row.partition != p } else { false }
+}
+
+pub fn assign_sync_groups(mut row: RowState, seq: u64, groups: Vec<str>) {
+    if seq >= row.groups_seq {
+        row.groups = groups.clone()
+        row.groups.sort()
+        row.groups.dedup()
+        row.groups_seq = seq
+    }
+}
+pub fn RowState.field_slot(row: RowState, name: str) -> u64 {
+    let lo: u64 = 0
+    let hi = row.fields.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if row.fields[mid].name < name { lo = mid+1 } else { hi = mid }
+    }
+    lo
+}
+pub fn RowState.set_entry(mut row: RowState, i: u64, move entry: FieldEntry) fails { Error } {
+    if i < row.fields.len() && row.fields[i].name == entry.name { row.fields[i] = move entry }
+    else { row.fields.insert(i, move entry) catch { NotFound { .. } => fail .Corrupt } }
+}
+priv fn apply_fields(mut row: RowState, seq: u64, fields: Vec<(str, Value)>, track: bool, mut changed: Vec<str>) fails { Error } {
+    let start = changed.len()
+    if row.fields.is_empty() { row.fields.reserve(fields.len()) }
+    for pair in fields {
+        let i = row.field_slot(pair.0)
+        if i < row.fields.len() && row.fields[i].name == pair.0 {
+            if row.fields[i].seq > seq { continue }
+            if row.fields[i].scalar.is_empty() { row.fields[i].crdt = CrdtFieldState {} }
+            row.fields[i].seq = seq
+            row.fields[i].scalar = pair.1.encoded()
+        } else {
+            row.set_entry(i, FieldEntry { name: pair.0.clone(), seq, scalar: pair.1.encoded() })?
+        }
+        if !track { continue }
+        // Match BTreeMap order even for unsorted host input.
+        let j = changed.len()
+        while j > start && changed[j-1] > pair.0 { j -= 1 }
+        if j == start || changed[j-1] != pair.0 {
+            changed.insert(j, pair.0.clone()) catch { NotFound { .. } => fail .Corrupt }
+        }
+    }
+}
+/// Joins what a write at `seq` brings to a CRDT field, unless a newer scalar replaced it already.
+priv fn RowState.join_crdt(mut row: RowState, field: str, seq: u64, move state: CrdtFieldState) -> bool fails { Error } {
+    let i = row.field_slot(field)
+    if i == row.fields.len() || row.fields[i].name != field {
+        row.set_entry(i, FieldEntry { name: field.clone(), seq, crdt: move state })?
+    } else if row.fields[i].scalar.is_empty() {
+        row.fields[i].seq = std.num.max(seq, row.fields[i].seq)
+        // An update alone needs no pass over the held ones.
+        if state.covered == 0 && state.checkpoint.is_empty() {
+            for u in state.updates { row.fields[i].crdt.push_update(u)? }
+        } else { row.fields[i].crdt.merge_from(state)? }
+    } else {
+        let scalar = row.fields[i].seq
+        if scalar > seq { return false }
+        // A checkpoint written after the scalar replaces it, whatever it says it covers.
+        state.covered = std.num.max(state.covered, std.num.min(scalar, if seq == 0 { 0 } else { seq-1 }))
+        row.fields[i] = FieldEntry { name: field.clone(), seq, crdt: move state }
+    }
+    true
+}
+priv fn apply_into(mut row: RowState, seq: u64, op: MutationOp, track: bool, mut changed: Vec<str>) fails { Error } {
+    row.updated = std.num.max(row.updated, seq)
+    match op.action {
+        .Put(fields) => {
+            row.recreated = std.num.max(row.recreated, seq)
+            row.incomplete = false
+            if row.deleted && seq > row.deleted_at { row.deleted = false; row.deleted_at = 0; changed.push("__deleted") }
+            if op.groups is .Some(g) { if !g.is_empty() { assign_sync_groups(mut row, seq, g) } }
+            apply_fields(mut row, seq, fields, track, mut changed)?
+        }
+        .Patch(fields) => {
+            if op.groups is .Some(g) { assign_sync_groups(mut row, seq, g) }
+            apply_fields(mut row, seq, fields, track, mut changed)?
+        }
+        .Delete => {
+            if op.groups is .Some(g) { assign_sync_groups(mut row, seq, g) }
+            if seq >= row.recreated && (!row.deleted || seq >= row.deleted_at) {
+                row.deleted = true
+                row.deleted_at = seq
+                changed.push("__deleted")
+            }
+        }
+        .CrdtUpdate(name, bytes) => {
+            if op.groups is .Some(g) { assign_sync_groups(mut row, seq, g) }
+            let state = CrdtFieldState {}
+            state.push_update(Update { seq, bytes: bytes.clone() })?
+            if row.join_crdt(name, seq, move state)? { changed.push(name.clone()) }
+        }
+        .CrdtCheckpoint(name, bytes, covered) => {
+            if row.join_crdt(name, seq, CrdtFieldState { covered, checkpoint: bytes.clone() })? { changed.push(name.clone()) }
+        }
+        .Batch(ops) => {
+            for inner in ops {
+                if inner.key != op.key { fail .Corrupt }
+                apply_into(mut row, seq, inner, track, mut changed)?
+            }
+            if op.groups is .Some(g) { assign_sync_groups(mut row, seq, g) }
+        }
+        .Command(_, _) => fail .Corrupt
+    }
+}
+pub fn apply_primitive_op(mut row: RowState, seq: u64, op: MutationOp) -> Vec<str> fails { Error } {
+    let changed: Vec<str> = []
+    apply_into(mut row, seq, op, true, mut changed)?
+    changed
+}
+/// `apply_primitive_op` for a caller that does not ask which fields changed.
+pub fn write_primitive_op(mut row: RowState, seq: u64, op: MutationOp) fails { Error } {
+    let none: Vec<str> = []
+    apply_into(mut row, seq, op, false, mut none)?
+}

@@ -510,7 +510,7 @@ class SyncbaseClient(
 
     private fun openSocket(): Link {
         val url = url("sync/ws").newBuilder()
-            .addQueryParameter("syncGroups", config.syncGroups.joinToString(","))
+            .apply { groupsParam.forEach { (k, v) -> addQueryParameter(k, v) } }
             .addQueryParameter("clientId", clientId)
             .addQueryParameter("lastSeq", engine.headSeq().toString())
             .addQueryParameter("schemaVersion", config.schemaVersion.toString())
@@ -535,7 +535,7 @@ class SyncbaseClient(
         body: JSONObject? = null,
         wholeMs: Long = 0,
     ): JSONObject {
-        val url = url(path).newBuilder().apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
+        val url = url(path).newBuilder().apply { (groupsParam + query).forEach { (k, v) -> addQueryParameter(k, v) } }.build()
         val request = Request.Builder().url(url)
             .header("Accept", SBW1_MIME)
             .header("x-syncbase-schema-version", config.schemaVersion.toString())
@@ -581,7 +581,10 @@ class SyncbaseClient(
         throw ShortAnswerException(path)
     }
 
-    private val groupsParam get() = mapOf("syncGroups" to config.syncGroups.joinToString(","))
+    /** `groups` is for `syncbase-server --dev-auth`, which takes the user's groups from the client. */
+    private val groupsParam get() = config.syncGroups.joinToString(",").let {
+        if (it.isEmpty()) emptyMap() else mapOf("syncGroups" to it, "groups" to it)
+    }
 
     // --- Sync (every function below runs with `replica` held) ---
 
@@ -590,7 +593,7 @@ class SyncbaseClient(
      * held here. In one step once all are read, so a failed read or a killed app leaves the old ones.
      */
     private suspend fun bootstrap() = engine.beginLoad().use { load ->
-        val instant = fetch("sync/bootstrap", groupsParam)
+        val instant = fetch("sync/bootstrap")
         load.loadSnapshot(
             engineRowsFromServer(instant.getJSONArray("rows").toString()),
             instant.getLong("headSeq").toULong(),
@@ -641,7 +644,7 @@ class SyncbaseClient(
         while (!covered()) {
             val before = heldPartitions(target)
             val from = target.headSeq().toLong()
-            val query = groupsParam.toMutableMap()
+            val query = mutableMapOf<String, String>()
             query["lastSeq"] = from.toString()
             query["limit"] = DELTA_PAGE.toString()
             if (vector != null || before.isNotEmpty()) query["partitionSeqs"] = JSONObject(before).toString()
@@ -1008,7 +1011,7 @@ class SyncbaseClient(
     }
 
     private companion object {
-        const val SBW1_MIME = "application/vnd.syncbase.wire+bin"
+        const val SBW1_MIME = "application/x-syncbase-bin"
 
         /** How long the server may take to answer a hello, or a page of `/sync/delta`. */
         const val ANSWER_MS = 10_000L

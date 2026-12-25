@@ -1,0 +1,307 @@
+/// Results and rows as serde_json writes them, and rows as it reads them.
+namespace syncbase.core
+
+impl ToJson for RowState {
+    fn write_json(x: RowState, mut w: JsonWriter) {
+        w.begin_object()
+        w.key("fields")
+        w.begin_object()
+        for f in x.fields {
+            w.key(f.name)
+            w.begin_object()
+            put_field(mut w, "seq", f.seq)
+            w.key("value")
+            w.begin_object()
+            if f.scalar.is_empty() {
+                w.field_str("kind", "Crdt")
+                put_field(mut w, "data", f.crdt)
+            } else {
+                w.field_str("kind", "Scalar")
+                let r = Input { data: f.scalar }
+                let v: Option<Value> = try r.value()
+                put_field(mut w, "data", v ?? .Null)
+            }
+            w.end_object()
+            w.end_object()
+        }
+        w.end_object()
+        let deleted: Option<u64> = if x.deleted { .Some(x.deleted_at) } else { .None }
+        put_field(mut w, "deleted_at", deleted)
+        put_field(mut w, "sync_groups", x.groups)
+        put_field(mut w, "updated_seq", x.updated)
+        put_field(mut w, "recreated_seq", x.recreated)
+        put_field(mut w, "sync_groups_seq", x.groups_seq)
+        if x.incomplete { w.field_bool("incomplete", true) }
+        if x.partitioned { w.field_str("partition", x.partition) }
+        w.end_object()
+    }
+}
+
+impl ToJson for CrdtFieldState {
+    fn write_json(x: CrdtFieldState, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "checkpoint", x.checkpoint)
+        put_field(mut w, "checkpoint_covered_seq", x.covered)
+        w.key("updates")
+        w.begin_array()
+        for u in x.updates {
+            w.begin_array()
+            w.u64(u.seq)
+            w.begin_array()
+            for b in u.bytes { w.u64(b.to_u64()) }
+            w.end_array()
+            w.end_array()
+        }
+        w.end_array()
+        w.end_object()
+    }
+}
+
+/// Rows that are stored were checked when they were read, so they decode.
+impl ToJson for Packed {
+    fn write_json(x: Packed, mut w: JsonWriter) { assert (try put_packed(x, mut w)).is_ok() }
+}
+
+// As `RowState.write_json` writes the decoded row.
+priv fn put_packed(x: Packed, mut w: JsonWriter) fails { Error } {
+    let r = Input.new(x.as_bytes())
+    let updated = r.long()?
+    let flags = r.byte()?
+    let deleted: Option<u64> = if (flags & 1) != 0 { .Some(r.long()?) } else { .None }
+    let partition: Option<str> = if (flags & 4) != 0 { .Some(r.text()?) } else { .None }
+    let recreated = r.long()?
+    let groups_seq = r.long()?
+    let groups = r
+    let ng = r.count(4)?
+    for _ in 0..ng { let _ = r.blob()? }
+    w.begin_object()
+    w.key("fields")
+    w.begin_object()
+    let nf = r.count(14)?
+    for _ in 0..nf {
+        w.key(r.text()?)
+        w.begin_object()
+        w.field_u64("seq", r.long()?)
+        w.key("value")
+        w.begin_object()
+        if r.flag()? {
+            w.field_str("kind", "Crdt")
+            put_field(mut w, "data", r.crdt_state()?)
+        } else {
+            w.field_str("kind", "Scalar")
+            w.key("data")
+            r.put_value(mut w)?
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+    put_field(mut w, "deleted_at", deleted)
+    w.key("sync_groups")
+    w.begin_array()
+    let _ = groups.count(4)?
+    for _ in 0..ng { w.str(groups.text()?) }
+    w.end_array()
+    w.field_u64("updated_seq", updated)
+    w.field_u64("recreated_seq", recreated)
+    w.field_u64("sync_groups_seq", groups_seq)
+    if (flags & 2) != 0 { w.field_bool("incomplete", true) }
+    if partition is .Some(p) { w.field_str("partition", p) }
+    w.end_object()
+}
+
+/// Write the scalar at the reader as `Value.write_json` does.
+priv fn Input.put_value(mut r: Input, mut w: JsonWriter) fails { Error } {
+    let tag = r.byte()?
+    if tag == 4 || tag == 6 {
+        w.begin_object()
+        w.field_str("t", if tag == 4 { "String" } else { "Json" })
+        w.field_str("v", r.text()?)
+        w.end_object()
+        return
+    }
+    r.pos -= 1
+    Value.write_json(r.value()?, mut w)
+}
+
+priv fn Json.byte_list(j: Json) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    for x in j.array()? {
+        let n = x.unsigned()?
+        if n > 255 { fail .Corrupt }
+        out.push(n.to_u8())
+    }
+    out
+}
+
+priv fn Json.count_or_zero(j: Json, name: str) -> u64 fails { Error } {
+    let v = j.member(name)?
+    if v is .Missing { 0 } else { v.unsigned()? }
+}
+
+priv fn CrdtFieldState.of(j: Json) -> CrdtFieldState fails { Error } {
+    let out = CrdtFieldState { covered: j.count_or_zero("checkpoint_covered_seq")?, checkpoint: j.member("checkpoint")?.byte_list()? }
+    for u in j.member("updates")?.array()? {
+        let pair = u.array()?
+        if pair.len() != 2 { fail .Corrupt }
+        out.updates.push(Update { seq: pair[0].unsigned()?, bytes: pair[1].byte_list()? })
+    }
+    out
+}
+
+pub fn RowState.of(j: Json) -> RowState fails { Error } {
+    let out = RowState { updated: j.member("updated_seq")?.unsigned()?, recreated: j.count_or_zero("recreated_seq")?, groups_seq: j.count_or_zero("sync_groups_seq")?, groups: j.member("sync_groups")?.strings()? }
+    out.groups.sort()
+    out.groups.dedup()
+    let deleted = j.member("deleted_at")?
+    if !deleted.is_absent() {
+        out.deleted = true
+        out.deleted_at = deleted.unsigned()?
+    }
+    match j.member("incomplete")? { .Missing => {}, .Bool(b) => { out.incomplete = b }, _ => fail .Corrupt }
+    let partition = j.member("partition")?
+    if !partition.is_absent() {
+        out.partitioned = true
+        out.partition = partition.text()?
+    }
+    let .Object(fields) = j.member("fields")? else { fail .Corrupt }
+    let by_name = SortedMap.new<str, FieldEntry>()
+    for f in fields {
+        let v = f.1.member("value")?
+        let kind = v.string_field("kind")?
+        let entry = FieldEntry { name: f.0.clone(), seq: f.1.member("seq")?.unsigned()? }
+        if kind == "Crdt" { entry.crdt = CrdtFieldState.of(v.member("data")?)? } else if kind == "Scalar" {
+            let w = std.bytes.Bytes.new()
+            v.member("data")?.tagged_value()?.encode(mut w)
+            entry.scalar = w.into_vec()
+        } else { fail .Corrupt }
+        // The last of equal names counts.
+        let _ = by_name.remove(f.0)
+        let _ = by_name.insert_new(f.0.clone(), entry)
+    }
+    while by_name.pop_last() is .Some(e) { out.fields.push(move e.1) }
+    out.fields.reverse()
+    out
+}
+
+fn SortedMap.insert_new<V>(mut m: SortedMap<str, V>, move k: str, move v: V) {
+    let p = m.seek(k)
+    m.insert_at(p, move k, move v)
+}
+
+impl ToJson for QueryHit {
+    fn write_json(x: QueryHit, mut w: JsonWriter) {
+        w.begin_object()
+        x.put_head(mut w)
+        if x.row is .Some(row) { put_field(mut w, "row", row) }
+        w.end_object()
+    }
+}
+
+/// All but the row. The fields of a whole row are not kept beside it.
+fn QueryHit.put_head(x: QueryHit, mut w: JsonWriter) {
+    w.field_str("id", x.id)
+    if x.score is .Some(s) { w.field_raw("score", float_text(s, true)) }
+    let .Some(row) = x.row else {
+        put_field(mut w, "fields", x.fields)
+        return
+    }
+    w.key("fields")
+    w.begin_object()
+    let _ = (try row.each_scalar({ name, v => put_field(mut w, name, v) })).is_ok()
+    w.end_object()
+}
+
+fn QueryResult.put_tail(x: QueryResult, mut w: JsonWriter) {
+    if x.total is .Some(n) { put_field(mut w, "total", n) }
+    w.field_bool("hasNext", x.has_next)
+    if x.next_cursor is .Some(c) { put_field(mut w, "nextCursor", c) }
+}
+
+impl ToJson for QueryResult {
+    fn write_json(x: QueryResult, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "hits", x.hits)
+        x.put_tail(mut w)
+        w.end_object()
+    }
+}
+
+/// The scalars of a row as `Value.write_json` writes them, from their bytes.
+priv fn RowView.put_scalars(p: RowView, mut w: std.bytes.Bytes) fails { Error } {
+    let (r, n) = p.fields_reader()?
+    let first = true
+    for _ in 0..n {
+        let from = r.pos + 4
+        let _ = r.blob()?
+        let end = r.pos
+        let _ = r.take(8)?
+        if r.flag()? { r.pass_crdt()?; continue }
+        if !first { w.push_byte(',') }
+        first = false
+        std.json.push_str_bytes(mut w, p.bytes[from..end])
+        w.push_byte(':')
+        if p.bytes[r.pos] == 4 {
+            let _ = r.byte()?
+            w.push_str("{\"t\":\"String\",\"v\":")
+            std.json.push_str_bytes(mut w, r.blob()?)
+            w.push_byte('}')
+        } else { w.push_bytes(to_json(r.value()?)) }
+    }
+}
+
+/// The result as the Wasm engine hands it over: `u32` length and the JSON without the rows,
+/// then `u32` hits, each a byte that tells whether its row follows.
+pub fn QueryResult.to_frame(x: QueryResult) -> std.bytes.Bytes {
+    let size: u64 = 256
+    for h in x.hits { size += 64 + (if h.row is .Some(row) { row.bytes.len() * 5 / 2 } else { 0 }) }
+    let w = std.bytes.Bytes.with_capacity(size)
+    w.push_u32_le(0)
+    w.push_str("{\"hits\":[")
+    for i in 0..x.hits.len() {
+        let h = x.hits[i]
+        w.push_str(if i == 0 { "{\"id\":" } else { ",{\"id\":" })
+        std.json.push_str(mut w, h.id)
+        if h.score is .Some(s) { w.push_str(",\"score\":"); w.push_str(float_text(s, true)) }
+        w.push_str(",\"fields\":")
+        if h.row is .Some(row) {
+            w.push_byte('{')
+            let _ = (try row.view().put_scalars(mut w)).is_ok()
+            w.push_byte('}')
+        } else { w.push_bytes(to_json(h.fields)) }
+        w.push_byte('}')
+    }
+    w.push_str("],")
+    // Never empty: `hasNext` is always there.
+    let tail = JsonWriter.new()
+    tail.begin_object()
+    x.put_tail(mut tail)
+    tail.end_object()
+    let rest = tail.finish_bytes()
+    w.push_bytes(rest.view_of()[1..])
+    w.put_u32_le(0, (w.len() - 4).to_u32())
+    w.push_u32_le(x.hits.len().to_u32())
+    for h in x.hits {
+        w.push_byte(if h.row.is_some() { 1 } else { 0 })
+        if h.row is .Some(row) { w.push_bytes(row.bytes) }
+    }
+    w
+}
+
+impl ToJson for AggregateRow {
+    fn write_json(x: AggregateRow, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "columns", x.columns)
+        w.end_object()
+    }
+}
+
+impl ToJson for AggregateResult {
+    fn write_json(x: AggregateResult, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "groups", x.groups)
+        put_field(mut w, "totalGroups", x.total_groups)
+        w.field_bool("hasNext", x.has_next)
+        w.end_object()
+    }
+}

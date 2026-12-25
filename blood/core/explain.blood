@@ -1,0 +1,186 @@
+/// The plan of a query and what running it took, as hosts show it.
+namespace syncbase.core
+
+pub struct IndexExplain {
+    model: str
+    /// The filter as operations on lists.
+    filter: str = ""
+    /// What the index cannot answer.
+    residuals: Vec<str> = []
+    needs_universe: bool = false
+    /// `field:token`, in the order of the sums.
+    score_terms: Vec<str> = []
+    selection: str = ""
+    /// Whether it ran to its end.
+    done: bool = false
+    io: IoStats = IoStats {}
+    counts: ExecCounts = ExecCounts {}
+}
+
+/// The plan, and the cost so far.
+pub fn IndexExecution.explain(e: IndexExecution) -> IndexExplain {
+    IndexExplain {
+        model: e.spec.model.clone(), filter: e.lowered.describe(), residuals: e.lowered.residuals(), needs_universe: e.lowered.root.needs_universe(),
+        score_terms: ["${t.0}:${t.1}" for t in e.lowered.score_terms], selection: e.describe_selection(), done: e.finished, io: e.io.stats.clone(), counts: e.counts
+    }
+}
+
+fn IndexExecution.describe_selection(e: IndexExecution) -> str {
+    if e.direct_ids() is .Some(ids) { return "IdLookup(ids=${ids.len()}) -> rows, no index" }
+    match e.mode {
+        .Aggregate => return if e.counts_from_lists() { "Aggregate(counts from lists; rows of every match if a list or a match needs them)" } else { "Aggregate(rows of every match)" }
+        .Count => return "Count(sure documents; rows only for row checks)"
+        .ScanCount => return "Count(list)"
+        .Scan => {
+            let limit = if e.scan.limit is .Some(n) { "Some($n)" } else { "None" }
+            return "Scan(${e.scan.index} ${if e.scan.descending { "desc" } else { "asc" }}, limit=$limit) -> ids, rows for the page"
+        }
+        .Query => {}
+    }
+    let window = if e.spec.limit.is_some() { "k=${e.window_size()}" } else { "all" }
+    let rest = if e.rest_needs_rows() { "rows for window" } else { "ids for window, rows for page" }
+    let prefix = e.score_prefix()
+    if e.strategy == .Some(.Ordered) { return "OrderedWalk(${e.walk_list().index}, $window) -> rows for window" }
+    if e.strategy == .Some(.ScoreWindow) || (e.strategy.is_none() && prefix > 0) { return "ScoreWindow(prefix=$prefix, $window) -> $rest" }
+    if e.strategy.is_none() && e.ordered_eligible() { return "OrderedWalk or Candidates by cost ($window)" }
+    "Candidates($window) -> $rest"
+}
+
+fn IoStats.add(mut a: IoStats, b: IoStats) {
+    a.requests += b.requests
+    a.bytes += b.bytes
+    a.objects += b.objects
+    a.index_footers += b.index_footers
+    a.index_footer_bytes += b.index_footer_bytes
+    a.index_blocks += b.index_blocks
+    a.index_block_bytes += b.index_block_bytes
+    a.segment_footers += b.segment_footers
+    a.segment_footer_bytes += b.segment_footer_bytes
+    a.data_blocks += b.data_blocks
+    a.data_block_bytes += b.data_block_bytes
+    a.footer_cache_hits += b.footer_cache_hits
+    a.block_cache_hits += b.block_cache_hits
+}
+
+fn ExecCounts.add(mut a: ExecCounts, b: ExecCounts) {
+    a.sure_docs += b.sure_docs
+    a.maybe_docs += b.maybe_docs
+    a.docs_resolved += b.docs_resolved
+    a.rows_fetched += b.rows_fetched
+    a.tail_rows += b.tail_rows
+    a.rows_matched += b.rows_matched
+    a.rows_returned += b.rows_returned
+}
+
+priv fn or_none(list: Vec<str>, between: str) -> str { if list.is_empty() { "none" } else { std.text.join(list, between) } }
+
+pub fn IndexExplain.format_text(x: IndexExplain) -> str {
+    let (io, c) = (x.io.clone(), x.counts)
+    let out: str = "explain ${x.model} (${if x.done { "analyzed" } else { "dry" }})"
+    out.push("\n  filter:     ${x.filter}")
+    out.push("\n  residuals:  ${or_none(x.residuals, "; ")}")
+    out.push("\n  universe:   ${x.needs_universe}")
+    out.push("\n  scoring:    ${or_none(x.score_terms, " ")}")
+    out.push("\n  selection:  ${x.selection}")
+    out.push("\n  io:         rounds=${io.rounds} requests=${io.requests} objects=${io.objects} bytes=${io.bytes}")
+    out.push(" index[footers=${io.index_footers}/${io.index_footer_bytes}B blocks=${io.index_blocks}/${io.index_block_bytes}B]")
+    out.push(" segments[footers=${io.segment_footers}/${io.segment_footer_bytes}B data=${io.data_blocks}/${io.data_block_bytes}B]")
+    out.push(" cache_hits=${io.footer_cache_hits} block_cache_hits=${io.block_cache_hits}")
+    out.push("\n  docs:       sure=${c.sure_docs} maybe=${c.maybe_docs} resolved=${c.docs_resolved} rows_fetched=${c.rows_fetched}")
+    out.push(" tail=${c.tail_rows} matched=${c.rows_matched} returned=${c.rows_returned}")
+    out
+}
+
+impl ToJson for IoStats {
+    fn write_json(x: IoStats, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "rounds", x.rounds)
+        put_field(mut w, "requests", x.requests)
+        put_field(mut w, "bytes", x.bytes)
+        put_field(mut w, "objects", x.objects)
+        put_field(mut w, "indexFooters", x.index_footers)
+        put_field(mut w, "indexFooterBytes", x.index_footer_bytes)
+        put_field(mut w, "indexBlocks", x.index_blocks)
+        put_field(mut w, "indexBlockBytes", x.index_block_bytes)
+        put_field(mut w, "segmentFooters", x.segment_footers)
+        put_field(mut w, "segmentFooterBytes", x.segment_footer_bytes)
+        put_field(mut w, "dataBlocks", x.data_blocks)
+        put_field(mut w, "dataBlockBytes", x.data_block_bytes)
+        put_field(mut w, "footerCacheHits", x.footer_cache_hits)
+        put_field(mut w, "blockCacheHits", x.block_cache_hits)
+        w.end_object()
+    }
+}
+
+impl ToJson for ExecCounts {
+    fn write_json(x: ExecCounts, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "sureDocs", x.sure_docs)
+        put_field(mut w, "maybeDocs", x.maybe_docs)
+        put_field(mut w, "docsResolved", x.docs_resolved)
+        put_field(mut w, "rowsFetched", x.rows_fetched)
+        put_field(mut w, "tailRows", x.tail_rows)
+        put_field(mut w, "rowsMatched", x.rows_matched)
+        put_field(mut w, "rowsReturned", x.rows_returned)
+        w.end_object()
+    }
+}
+
+impl ToJson for IndexExplain {
+    fn write_json(x: IndexExplain, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "model", x.model)
+        put_field(mut w, "filter", x.filter)
+        put_field(mut w, "residuals", x.residuals)
+        put_field(mut w, "needsUniverse", x.needs_universe)
+        put_field(mut w, "scoreTerms", x.score_terms)
+        put_field(mut w, "selection", x.selection)
+        put_field(mut w, "done", x.done)
+        put_field(mut w, "io", x.io)
+        put_field(mut w, "counts", x.counts)
+        w.end_object()
+    }
+}
+
+/// The report with its `text`, as `explainJson` of the hosts answers it: its keys ascend.
+pub fn IndexExplain.to_host_json(x: IndexExplain) -> std.bytes.Bytes {
+    let w = JsonWriter.new()
+    w.begin_object()
+    w.key("counts")
+    w.begin_object()
+    put_field(mut w, "docsResolved", x.counts.docs_resolved)
+    put_field(mut w, "maybeDocs", x.counts.maybe_docs)
+    put_field(mut w, "rowsFetched", x.counts.rows_fetched)
+    put_field(mut w, "rowsMatched", x.counts.rows_matched)
+    put_field(mut w, "rowsReturned", x.counts.rows_returned)
+    put_field(mut w, "sureDocs", x.counts.sure_docs)
+    put_field(mut w, "tailRows", x.counts.tail_rows)
+    w.end_object()
+    put_field(mut w, "done", x.done)
+    put_field(mut w, "filter", x.filter)
+    w.key("io")
+    w.begin_object()
+    put_field(mut w, "blockCacheHits", x.io.block_cache_hits)
+    put_field(mut w, "bytes", x.io.bytes)
+    put_field(mut w, "dataBlockBytes", x.io.data_block_bytes)
+    put_field(mut w, "dataBlocks", x.io.data_blocks)
+    put_field(mut w, "footerCacheHits", x.io.footer_cache_hits)
+    put_field(mut w, "indexBlockBytes", x.io.index_block_bytes)
+    put_field(mut w, "indexBlocks", x.io.index_blocks)
+    put_field(mut w, "indexFooterBytes", x.io.index_footer_bytes)
+    put_field(mut w, "indexFooters", x.io.index_footers)
+    put_field(mut w, "objects", x.io.objects)
+    put_field(mut w, "requests", x.io.requests)
+    put_field(mut w, "rounds", x.io.rounds)
+    put_field(mut w, "segmentFooterBytes", x.io.segment_footer_bytes)
+    put_field(mut w, "segmentFooters", x.io.segment_footers)
+    w.end_object()
+    put_field(mut w, "model", x.model)
+    put_field(mut w, "needsUniverse", x.needs_universe)
+    put_field(mut w, "residuals", x.residuals)
+    put_field(mut w, "scoreTerms", x.score_terms)
+    put_field(mut w, "selection", x.selection)
+    put_field(mut w, "text", x.format_text())
+    w.end_object()
+    w.finish_bytes()
+}

@@ -253,7 +253,8 @@ impl From<PendingMutation> for LocalWrite {
 
 /// Pluggable CRDT compaction hook. The default keeps updates appended cleanly;
 /// apps using Yjs/Loro/Automerge can supply a merger to collapse update logs
-/// into a single checkpoint during compaction.
+/// into a single checkpoint during compaction. An error fails the compaction, now
+/// and each time it is tried: for updates that cannot be merged, leave `state` as it is.
 pub trait CrdtMerger: Send + Sync {
     fn compact(&self, model: &str, field: &str, state: &mut CrdtFieldState) -> Result<()>;
 }
@@ -304,151 +305,100 @@ impl<'a> BuiltInCrdtMerger<'a> {
     }
 }
 
-/// Non-empty checkpoint followed by every update in seq order.
-fn fold_inputs(state: &mut CrdtFieldState) -> Vec<Vec<u8>> {
-    state.updates.sort();
-    state.updates.dedup();
-    let mut inputs = Vec::with_capacity(state.updates.len() + 1);
-    if !state.checkpoint.is_empty() {
-        inputs.push(state.checkpoint.clone());
-    }
-    inputs.extend(state.updates.iter().map(|(_, u)| u.clone()));
-    inputs
-}
-
-/// Pre-validate unchecked `try_reserve` length prefixes in a `yrs` v1 update
-/// before calling into `yrs::merge_updates_v1`. `yrs 0.21` calls
-/// `HashMap::try_reserve(clients_len)` and `VecDeque::try_reserve(blocks_len)`
-/// without checking those counts against the remaining input length, so a
-/// 10-byte hostile update can request multi-gigabyte allocations and OOM-kill
-/// a 128 MB isolate.
-#[cfg(feature = "yrs")]
-fn validate_yrs_v1_update(bytes: &[u8]) -> Result<()> {
-    fn read_var_u32(slice: &[u8], pos: &mut usize) -> Result<u32> {
-        let mut out: u32 = 0;
-        let mut shift: u32 = 0;
-        loop {
-            let &b = slice
-                .get(*pos)
-                .ok_or_else(|| Error::Validation("truncated yrs update".into()))?;
-            *pos += 1;
-            if shift >= 35 {
-                return Err(Error::Validation("yrs varint overflow".into()));
-            }
-            out |= u32::from(b & 0x7f).wrapping_shl(shift);
-            if b & 0x80 == 0 {
-                return Ok(out);
-            }
-            shift += 7;
-        }
-    }
-
-    fn validate_delete_set(bytes: &[u8], pos: &mut usize) -> Result<()> {
-        if *pos >= bytes.len() {
-            return Ok(());
-        }
-        let ds_clients = read_var_u32(bytes, pos)? as usize;
-        if ds_clients > bytes.len().saturating_sub(*pos) / 2 {
-            return Err(Error::Validation(format!(
-                "yrs delete set claims {ds_clients} clients in {} bytes",
-                bytes.len()
-            )));
-        }
-        for _ in 0..ds_clients {
-            // client id (varint u64)
-            while *pos < bytes.len() {
-                let b = bytes[*pos];
-                *pos += 1;
-                if b & 0x80 == 0 {
-                    break;
-                }
-            }
-            let ranges_len = read_var_u32(bytes, pos)? as usize;
-            // Each deleted range takes at least 2 bytes (clock + len).
-            if ranges_len > bytes.len().saturating_sub(*pos) / 2 {
-                return Err(Error::Validation(format!(
-                    "yrs delete set claims {ranges_len} ranges in {} bytes",
-                    bytes.len()
-                )));
-            }
-            for _ in 0..ranges_len {
-                let _ = read_var_u32(bytes, pos)?;
-                let _ = read_var_u32(bytes, pos)?;
-            }
-        }
-        Ok(())
-    }
-
-    if bytes.is_empty() {
+/// Whether a new write may store the CRDT bytes that `op` holds: bytes that the
+/// field's codec cannot read would stay in the row for good, and no reader could
+/// use them. Any bytes may go in for a codec that is not built in. `yjs`: also
+/// look at Yjs updates. What a command writes is not known yet.
+pub fn check_crdt_op(schema: &SchemaDescriptor, op: &MutationOp, yjs: bool) -> Result<()> {
+    let (model, field, bytes, what) = match op {
+        MutationOp::CrdtUpdate { model, field, update, .. } => (model, field, update, "update"),
+        MutationOp::CrdtCheckpoint { model, field, checkpoint, .. } => (model, field, checkpoint, "checkpoint"),
+        MutationOp::Batch { ops, .. } => return ops.iter().try_for_each(|op| check_crdt_op(schema, op, yjs)),
+        _ => return Ok(()),
+    };
+    let Some(codec) = BuiltInCrdtMerger::new(schema).codec_for(model, field) else { return Ok(()) };
+    let fine = match codec.as_str() {
+        "pn_counter" | "lww_set" | "fractional_order" => crate::crdt::is_builtin_update(&codec, bytes),
+        "yrs" if yjs && !bytes.is_empty() => match crate::yjs::check_update(bytes) {
+            Err(e @ crate::yjs::YjsError::ClientId) => return Err(e.into()),
+            read => read.is_ok(),
+        },
+        _ => true,
+    };
+    if fine {
         return Ok(());
     }
-    let mut pos = 0usize;
-    let clients_len = read_var_u32(bytes, &mut pos)? as usize;
-    // Each client entry requires at least 3 bytes (blocks_len, client, clock).
-    if clients_len > bytes.len().saturating_sub(pos) / 3 {
-        return Err(Error::Validation(format!(
-            "yrs update claims {clients_len} clients in {} bytes",
-            bytes.len()
-        )));
-    }
-    let mut all_empty_blocks = true;
-    for _ in 0..clients_len {
-        let blocks_len = read_var_u32(bytes, &mut pos)? as usize;
-        if blocks_len > bytes.len().saturating_sub(pos) {
-            return Err(Error::Validation(format!(
-                "yrs update claims {blocks_len} blocks in {} bytes",
-                bytes.len()
-            )));
-        }
-        if blocks_len > 0 {
-            all_empty_blocks = false;
-            break;
-        }
-        // client id (varint u64) + clock (varint u32)
-        while pos < bytes.len() {
-            let b = bytes[pos];
-            pos += 1;
-            if b & 0x80 == 0 {
-                break;
-            }
-        }
-        let _ = read_var_u32(bytes, &mut pos)?;
-    }
-    if all_empty_blocks {
-        validate_delete_set(bytes, &mut pos)?;
+    Err(Error::Validation(format!("invalid CRDT {what}: the bytes for '{model}.{field}' are not of codec '{codec}'")))
+}
+
+/// Refuse an update with a client id over 32 bits, also from a server: `yrs`
+/// before 0.25 cut such an id off, and so could change the text of another
+/// client. Damaged updates go in, as not every server looks at them.
+fn check_yjs<'u>(schema: &SchemaDescriptor, model: &str, field: &str, mut updates: impl Iterator<Item = &'u [u8]>) -> Result<()> {
+    if BuiltInCrdtMerger::new(schema).codec_for(model, field).as_deref() == Some("yrs")
+        && updates.any(crate::yjs::has_large_client_id)
+    {
+        return Err(crate::yjs::YjsError::ClientId.into());
     }
     Ok(())
 }
 
+/// Whether the Yjs updates of a primitive op from a server may be stored.
+pub(crate) fn check_yjs_op(schema: &SchemaDescriptor, op: &MutationOp) -> Result<()> {
+    match op {
+        MutationOp::CrdtUpdate { model, field, update, .. } => check_yjs(schema, model, field, std::iter::once(&update[..])),
+        MutationOp::CrdtCheckpoint { model, field, checkpoint, .. } => check_yjs(schema, model, field, std::iter::once(&checkpoint[..])),
+        _ => Ok(()),
+    }
+}
+
+/// [`check_yjs_op`] for a row from elsewhere.
+#[cfg(feature = "yrs")]
+pub(crate) fn check_yjs_row(schema: &SchemaDescriptor, model: &str, row: &RowState) -> Result<()> {
+    row.fields.iter().try_for_each(|(field, entry)| match &entry.value {
+        FieldValue::Crdt(state) => {
+            let updates = state.updates.iter().map(|(_, u)| &u[..]);
+            check_yjs(schema, model, field, updates.chain([&state.checkpoint[..]]))
+        }
+        _ => Ok(()),
+    })
+}
+
+/// The checkpoint and every update in seq order, without empty ones, which say nothing.
+fn fold_inputs(state: &mut CrdtFieldState) -> Vec<Vec<u8>> {
+    state.updates.sort();
+    state.updates.dedup();
+    let mut inputs = Vec::with_capacity(state.updates.len() + 1);
+    inputs.push(state.checkpoint.clone());
+    inputs.extend(state.updates.iter().map(|(_, u)| u.clone()));
+    inputs.retain(|u| !u.is_empty());
+    inputs
+}
+
 impl CrdtMerger for BuiltInCrdtMerger<'_> {
     fn compact(&self, model: &str, field: &str, state: &mut CrdtFieldState) -> Result<()> {
-        let codec = self.codec_for(model, field);
-        match codec.as_deref() {
-            Some(c @ ("pn_counter" | "lww_set" | "fractional_order")) => {
-                if state.updates.is_empty() {
-                    return Ok(());
-                }
-                let inputs = fold_inputs(state);
-                state.checkpoint = crate::crdt::merge_builtin_crdt(c, &inputs)?;
-                state.updates.clear();
-                Ok(())
-            }
-            #[cfg(feature = "yrs")]
-            Some("yrs") => {
-                if state.updates.is_empty() {
-                    return Ok(());
-                }
-                let inputs = fold_inputs(state);
-                for u in &inputs {
-                    validate_yrs_v1_update(u)?;
-                }
-                state.checkpoint = yrs::merge_updates_v1(&inputs)
-                    .map_err(|e| Error::Validation(format!("yrs merge failed: {e}")))?;
-                state.updates.clear();
-                Ok(())
-            }
-            _ => AppendOnlyCrdtMerger.compact(model, field, state),
+        let codec = self.codec_for(model, field).unwrap_or_default();
+        let yjs = cfg!(feature = "yrs") && codec == "yrs";
+        if !yjs && !matches!(codec.as_str(), "pn_counter" | "lww_set" | "fractional_order") {
+            return AppendOnlyCrdtMerger.compact(model, field, state);
         }
+        if state.updates.is_empty() {
+            return Ok(());
+        }
+        let inputs = fold_inputs(state);
+        let merged = if yjs {
+            crate::yjs::merge_updates(&inputs).ok()
+        } else {
+            crate::crdt::merge_builtin_crdt(&codec, &inputs).ok()
+        };
+        // A store can hold bytes that nothing can merge, from before they were
+        // refused or from a server that takes them. The field keeps all of it
+        // then: a checkpoint without them would say that it has them.
+        if let Some(checkpoint) = merged {
+            state.checkpoint = checkpoint;
+            state.updates.clear();
+        }
+        Ok(())
     }
 }
 
@@ -479,6 +429,10 @@ impl CommandRegistry {
 
     pub fn register(&mut self, name: impl Into<String>, handler: impl CommandHandler + 'static) {
         self.handlers.insert(name.into(), Arc::new(handler));
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.handlers.contains_key(name)
     }
 
     pub fn execute(
@@ -730,8 +684,13 @@ fn apply_primitive_into(
                     state.push_update(seq, update.clone());
                     *fseq = (*fseq).max(seq);
                 }
-                _ => {
+                // A newer scalar replaced this update already.
+                Some(scalar) if scalar.seq > seq => return Ok(()),
+                scalar => {
                     let mut state = CrdtFieldState::default();
+                    if let Some(scalar) = scalar {
+                        state.cover_scalar(scalar.seq, seq);
+                    }
                     state.push_update(seq, update.clone());
                     row.fields.insert(
                         field.clone(),
@@ -750,7 +709,7 @@ fn apply_primitive_into(
             covered_seq,
             ..
         } => {
-            let incoming = CrdtFieldState {
+            let mut incoming = CrdtFieldState {
                 checkpoint: checkpoint.clone(),
                 checkpoint_covered_seq: *covered_seq,
                 updates: Vec::new(),
@@ -763,7 +722,14 @@ fn apply_primitive_into(
                     state.merge_from(&incoming);
                     *fseq = (*fseq).max(seq);
                 }
-                _ => {
+                Some(scalar) if scalar.seq > seq => return Ok(()),
+                scalar => {
+                    // Written after the scalar, so it replaces it, whatever it
+                    // says it covers (a client's first checkpoint says 0).
+                    if let Some(scalar) = scalar {
+                        let covered = scalar.seq.min(seq.saturating_sub(1));
+                        incoming.checkpoint_covered_seq = covered.max(*covered_seq);
+                    }
                     row.fields.insert(
                         field.clone(),
                         FieldEntry {

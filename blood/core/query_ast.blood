@@ -1,0 +1,216 @@
+/// A query of one model, as a host sends it, and the limits it must keep.
+namespace syncbase.core
+
+@derive(Copy)
+pub enum QueryError {
+    /// The query makes no sense.
+    Invalid,
+    /// It asks for more than a limit allows.
+    Limit,
+    /// The schema has no such model.
+    UnknownModel,
+}
+
+pub struct QueryLimits {
+    max_depth: u64 = 32
+    max_clauses: u64 = 1024
+    max_membership_values: u64 = 1024
+    max_sort_fields: u64 = 16
+    max_limit: u64 = 100_000
+    max_distinct_groups: u64 = 100_000
+    max_aggregate_keys: u64 = 8
+    max_aggregate_measures: u64 = 16
+    max_aggregate_groups: u64 = 100_000
+    default_aggregate_page_groups: u64 = 1000
+    max_rewrite_iterations: u64 = 8
+    max_rewrite_work: u64 = 65_536
+}
+
+pub enum FilterExpr {
+    /// Every live row of the model.
+    All,
+    Eq { field: str, value: Value },
+    Ne { field: str, value: Value },
+    In { field: str, values: Vec<Value> },
+    NotIn { field: str, values: Vec<Value> },
+    Range { field: str, gt: Option<Value>, gte: Option<Value>, lt: Option<Value>, lte: Option<Value> },
+    /// The field is there and not null.
+    Exists { field: str },
+    Prefix { field: str, prefix: str },
+    /// Every word of `query` is in `field`, or in some string field. With `prefix` the word
+    /// that `query` ends in also stands for every word it starts.
+    Text { field: Option<str>, query: str, prefix: bool },
+    And { clauses: Vec<FilterExpr> },
+    Or { clauses: Vec<FilterExpr> },
+    Not { clause: FilterExpr },
+}
+
+@derive(Copy, Eq)
+pub enum SortDirection { Asc, Desc }
+
+@derive(Copy, Eq)
+pub enum NullsOrder { First, Last }
+
+/// `_id` is the row's id, `_score` its BM25 score.
+@derive(Eq)
+pub struct SortField { field: str, direction: SortDirection = .Asc, nulls: NullsOrder = .Last }
+
+/// The statistics that a page sorted by `_score` was scored with; the later pages use them too.
+pub struct ScoreStats {
+    fields: std.BTreeMap<str, FieldStats> = std.BTreeMap.new<str, FieldStats>()
+    /// By field and token: the documents that have it.
+    df: std.BTreeMap<str, std.BTreeMap<str, u64>> = std.BTreeMap.new<str, std.BTreeMap<str, u64>>()
+}
+
+/// Where a page ended: the sort values and the id of its last row.
+pub struct QueryCursor {
+    version: u32
+    model: str
+    /// Names the query the cursor belongs to.
+    binding_hash: str
+    sort_values: Vec<Value>
+    last_id: str
+    score_stats: Option<ScoreStats> = .None
+    /// Of a page merged across partitions, by partition.
+    partition_score_stats: std.BTreeMap<str, ScoreStats> = std.BTreeMap.new<str, ScoreStats>()
+}
+
+@derive(Copy, Eq)
+pub enum GroupForm {
+    Value,
+    /// Each element of a JSON array is a group.
+    Expand,
+    /// The time bucket a timestamp is in.
+    Bucket(TimeBucket),
+}
+
+@derive(Eq)
+pub struct GroupKey { name: str, field: str, form: GroupForm }
+
+@derive(Copy, Eq)
+pub enum MeasureKind { CountAll, Count, Sum, Avg, Min, Max }
+
+@derive(Eq)
+pub struct MeasureSpec {
+    name: str
+    kind: MeasureKind
+    /// Only `CountAll` needs none.
+    field: Option<str> = .None
+    /// Count, sum or average the elements of JSON arrays.
+    elements: bool = false
+}
+
+pub struct AggregateSpec {
+    groups: Vec<GroupKey> = []
+    measures: Vec<MeasureSpec>
+    having: Option<FilterExpr> = .None
+    order_by: Vec<SortField> = []
+    limit: Option<u64> = .None
+}
+
+pub struct QuerySpec {
+    model: str
+    distinct_by: Option<str> = .None
+    filter: Option<FilterExpr> = .None
+    sort: Vec<SortField> = []
+    limit: Option<u64> = .None
+    offset: Option<u64> = .None
+    after: Option<QueryCursor> = .None
+    include_total: bool = false
+    /// The fields of each hit; all of them if there is no list.
+    select: Option<Vec<str>> = .None
+    /// Answer groups, not hits.
+    aggregate: Option<AggregateSpec> = .None
+}
+
+/// Check the query's structure.
+pub fn QuerySpec.validate(q: QuerySpec, limits: QueryLimits) fails { QueryError } {
+    if q.distinct_by is .Some(f) {
+        if f.is_empty() || f == "_score" || q.aggregate.is_some() { fail .Invalid }
+    }
+    if q.model.is_empty() { fail .Invalid }
+    if q.filter is .Some(f) { f.validate(limits)? }
+    // The row's id is always the last sort field.
+    if q.sort.len() + 1 > limits.max_sort_fields { fail .Limit }
+    check_limit(q.limit, limits.max_limit)?
+    if q.aggregate is .Some(a) {
+        if !q.sort.is_empty() || q.after.is_some() { fail .Invalid }
+        a.validate(limits)?
+    }
+}
+
+priv fn check_limit(limit: Option<u64>, most: u64) fails { QueryError } {
+    let n = limit ?? 1
+    if n == 0 || n > most { fail .Limit }
+}
+
+pub fn FilterExpr.validate(f: FilterExpr, limits: QueryLimits) fails { QueryError } {
+    let clauses: u64 = 0
+    f.check(0, mut clauses, limits)?
+}
+
+priv fn FilterExpr.check(f: FilterExpr, depth: u64, mut clauses: u64, limits: QueryLimits) fails { QueryError } {
+    if depth > limits.max_depth { fail .Limit }
+    clauses += 1
+    if clauses > limits.max_clauses { fail .Limit }
+    match f {
+        .All => {}
+        .Eq { field, value } | .Ne { field, value } => {
+            check_field(field)?
+            check_finite(value)?
+        }
+        .In { field, values } | .NotIn { field, values } => {
+            check_field(field)?
+            if values.len() > limits.max_membership_values { fail .Limit }
+            for v in values { check_finite(v)? }
+        }
+        .Range { field, gt, gte, lt, lte } => {
+            check_field(field)?
+            if (gt.is_some() && gte.is_some()) || (lt.is_some() && lte.is_some()) { fail .Invalid }
+            if gt.is_none() && gte.is_none() && lt.is_none() && lte.is_none() { fail .Invalid }
+            check_bound(gt)?
+            check_bound(gte)?
+            check_bound(lt)?
+            check_bound(lte)?
+        }
+        .Exists { field } => check_field(field)?
+        .Prefix { field, .. } => check_field(field)?
+        .Text { field, .. } => { if field is .Some(name) { check_field(name)? } }
+        .And { clauses: list } | .Or { clauses: list } => { for c in list { c.check(depth + 1, mut clauses, limits)? } }
+        .Not { clause } => clause.check(depth + 1, mut clauses, limits)?
+    }
+}
+
+priv fn check_bound(bound: Option<Value>) fails { QueryError } {
+    if bound is .Some(v) {
+        if v is .Null { fail .Invalid }
+        check_finite(v)?
+    }
+}
+
+priv fn check_field(name: str) fails { QueryError } { if name.is_empty() || name.contains("\x00") { fail .Invalid } }
+
+priv fn check_finite(v: Value) fails { QueryError } {
+    if v is .F64(x) { if !x.is_finite() { fail .Invalid } }
+}
+
+pub fn AggregateSpec.validate(a: AggregateSpec, limits: QueryLimits) fails { QueryError } {
+    if a.groups.len() > limits.max_aggregate_keys { fail .Limit }
+    if a.measures.is_empty() { fail .Invalid }
+    if a.measures.len() > limits.max_aggregate_measures { fail .Limit }
+    for g in a.groups {
+        check_field(g.name)?
+        check_field(g.field)?
+    }
+    for m in a.measures {
+        check_field(m.name)?
+        if m.kind != .CountAll {
+            let .Some(f) = m.field else { fail .Invalid }
+            check_field(f)?
+        }
+        if m.elements && m.kind != .Count && m.kind != .Sum && m.kind != .Avg { fail .Invalid }
+    }
+    if a.having is .Some(f) { f.validate(limits)? }
+    if a.order_by.len() > limits.max_sort_fields { fail .Limit }
+    check_limit(a.limit, limits.max_aggregate_groups)?
+}

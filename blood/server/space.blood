@@ -1,0 +1,218 @@
+namespace syncbase.server
+
+/// The events since `covered`, which are durable, for clients that catch up. Oldest first.
+struct Recent { head: u64, covered: u64, events: std.VecDeque<History> = std.VecDeque.new<History>() }
+fn Recent.remember(mut r: Recent, move h: History, retain: u64) {
+    r.head = std.num.max(r.head,h.event.seq)
+    r.events.push_back(move h)
+    if r.events.len() > retain && r.events.pop_front() is .Some(old) { r.covered = old.event.seq }
+}
+priv fn Recent.seq_at(r: Recent, i: u64) -> u64 { if r.events.get(i) is .Some(h) { h.event.seq } else { std.u64.MAX } }
+/// How many of the events are not after `seq`.
+priv fn Recent.up_to(r: Recent, seq: u64) -> u64 {
+    let (lo,hi): (u64,u64) = (0,r.events.len())
+    while lo < hi { let mid = (lo+hi)/2; if r.seq_at(mid) <= seq { lo = mid+1 } else { hi = mid } }
+    lo
+}
+/// Whether the events after `after` and up to `head` are all here: a damaged log could lack some.
+priv fn Recent.whole(r: Recent, after: u64, head: u64) -> bool { r.up_to(head)-r.up_to(after) == head-after }
+/// Pass up to `most` events after `after` and up to `head` to `f`, and answer the last one's seq,
+/// or `head` if these were all.
+fn Recent.each_after(r: Recent, after: u64, head: u64, most: u64, f: |History| -> ()) -> u64 {
+    let lo = r.up_to(after)
+    let last = after
+    for i in lo..std.num.min(lo+most,r.events.len()) {
+        let .Some(h) = r.events.get(i) else { return head }
+        if h.event.seq > head { return head }
+        f(h)
+        last = h.event.seq
+    }
+    if lo+most >= r.events.len() { head } else { last }
+}
+
+/// One workspace, shared by every thread. Each part has a lock of its own. Who needs several
+/// takes them in the order of the fields, and nobody waits for the network or a sync of the log
+/// under any of them.
+struct Space {
+    id: str
+    objects: str
+    /// Decoded blocks: one set per reader, since a read changes them.
+    caches: Caches
+    /// Only the writer uses these two.
+    known: std.sync.Mutex<Known>
+    warm: std.sync.Mutex<Cached>
+    engine: Gate<syncbase.core.SyncbaseEngine>
+    log: std.sync.Mutex<ServerWal>
+    /// To sync the log without its lock.
+    syncer: std.sync.Mutex<Held> = std.sync.Mutex.new(Held {})
+    recent: Gate<Recent>
+    /// The head of `recent`, to read without waiting.
+    settled: std.sync.Atomic<u64>
+    /// The log may lack an event that the engine has: answer nothing until a restart.
+    failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    /// Groups that the writer handed to the syncer.
+    syncing: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    /// The writer wants the engine: jobs make way.
+    urgent: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    /// The job thread has yet to look at this workspace.
+    due: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+priv fn recover(log: std.sync.Mutex<ServerWal>, objects: str, opts: Options) -> syncbase.core.SyncbaseEngine from {} needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let opened = provide { syncbase.native_store.FsObjectStore(objects), EngineWal(log), syncbase.core.BlockHost.None, NoCommands } {
+        let result: Option<syncbase.core.SyncbaseEngine> = try syncbase.core.SyncbaseEngine.open(opts.schema.clone())
+        result
+    }
+    let .Some(engine) = move opened else { fail .Storage }
+    engine
+}
+fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let path = "$root/${dir_name(id)}"
+    let objects = syncbase.native_store.open("$path/objects")?
+    let log = std.sync.Mutex.new(ServerWal.open(path,opts.wal_fsync)?)
+    errdefer { log.into_inner().close() }
+    // Whoever made these may have died before it synced them.
+    syncbase.native_store.sync_dir(root)?
+    syncbase.native_store.sync_dir(path)?
+    let engine = recover(log,objects,opts)?
+    engine.set_defer_jobs(true)
+    engine.set_block_cache_bytes(opts.cache_bytes/4)
+    let replayed = log.with { mut w => try w.read_history(0) }
+    let .Ok(events) = move replayed else { fail .Storage }
+    let head = engine.head_seq()
+    let recent = Recent { head, covered: if events.is_empty() { head } else { events[0].event.seq-1 } }
+    let known = Known.new(opts.id_key)
+    // Unless the store was put back to a state before that commit.
+    let old = log.with { mut w => std.mem.replace(mut w.old_ids,OldIds {}) }
+    known.reserve(old.count)
+    old.each(head) { id => known.add_id(id) }
+    log.with { mut w => for h in events { w.ids.keep(h.event) } }
+    for h in move events { known.add(h.event); recent.remember(move h,opts.delta_retain) }
+    Space { id: id.clone(), objects, caches: Caches.new(opts.readers,opts.cache_bytes/8*5),
+        known: std.sync.Mutex.new(move known), warm: std.sync.Mutex.new(Cached.new(opts.cache_bytes/8)),
+        engine: Gate.new(move engine), log, recent: Gate.new(move recent), settled: std.sync.Atomic.new(head) }
+}
+fn Space.close(move s: Space) needs { std.sys.Fs } {
+    match s { Space { caches, known, warm, engine, log, syncer, recent, .. } => {
+        caches.close()
+        let _ = known.into_inner()
+        let _ = warm.into_inner()
+        let _ = engine.into_inner()
+        let _ = recent.into_inner()
+        match syncer.into_inner() { Held { fd, .. } => close_file(move fd) }
+        log.into_inner().close()
+    } }
+}
+fn let_go(move s: std.sync.Shared<Space>) needs { std.sys.Fs } { s.release_with({ move x => x.close() }) }
+
+/// Read the engine with a set of caches, along with any number of other readers.
+fn Space.look<R>(s: Space, f: |syncbase.core.SyncbaseEngine, mut syncbase.core.ReadCaches| -> R from {}) -> R {
+    s.caches.lend { mut c => s.look_with(mut c,f) }
+}
+
+/// The same with caches at hand.
+fn Space.look_with<R>(s: Space, mut c: Cached, f: |syncbase.core.SyncbaseEngine, mut syncbase.core.ReadCaches| -> R from {}) -> R {
+    s.engine.read { e => c.settle(e.manifest); f(e,mut c.reads) }
+}
+/// The durable head.
+fn Space.head(s: Space) -> u64 { s.settled.load(.Acquire) }
+/// The same for a WebSocket that is counted in `Post.open`: events up to here may not be sent to
+/// it, and those that follow will be.
+fn Space.head_for_live(s: Space) -> u64 { s.recent.read { r => r.head } }
+/// Wait until the log has on disk what a reader of the engine saw: a client that keeps rows and a
+/// head that a power loss takes back would take other commits with those numbers for known. `false`
+/// if that will not be.
+fn Space.durable(s: Space, head: u64) -> bool needs { std.sys.Clock } {
+    while s.head() < head {
+        if s.failed.load(.Acquire) { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50000 })
+    }
+    true
+}
+
+/// A catch-up as it is put together, from events in ascending order.
+priv struct Catchup {
+    batch: Batch
+    groups: Vec<str>
+    slices: Slices
+    limit: u64
+    /// The seq of the next event.
+    next: u64
+    seen: Seen = Seen {}
+    /// The page is full.
+    full: bool = false
+}
+priv fn Catchup.take(mut c: Catchup, h: History) {
+    // Events are missing: a trim got ahead, or the log is damaged.
+    if h.event.seq != c.next { c.seen.blind = true }
+    c.next = h.event.seq+1
+    if c.full || c.seen.blind || !c.seen.take(0,h,c.groups,c.slices) { return }
+    c.batch.events.part(h,c.seen.picks,0,c.seen.picks.len())
+    c.seen.picks.clear()
+    if c.limit > 0 && c.batch.events.n >= c.limit { c.full = true; c.batch.head_seq = h.event.seq }
+}
+
+/// Take the events between a cursor and the head, a few at a time so that commits go on. `false`
+/// if the log no longer has them all.
+priv fn Space.events_after(s: Space, after: u64, head: u64, mut out: Catchup) -> bool needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let pos = after
+    while pos < head && !out.full && !out.seen.blind {
+        let held = s.recent.read { r =>
+            if pos < r.covered { return false }
+            if pos == after && !r.whole(pos,head) { out.seen.blind = true; return true }
+            pos = r.each_after(pos,head,64) { h => out.take(h) }
+            true
+        }
+        if held { continue }
+        let files = s.log.with { mut w => w.files_after(pos) }
+        for h in read_files(files,pos)? { if h.event.seq <= head { out.take(h) } }
+        if out.next <= head { return false }
+        pos = head
+    }
+    !out.seen.blind
+}
+/// The events after `after` and up to `through` for a reader, at most `limit` unless that is 0.
+fn Space.delta(s: Space, after: u64, through: u64, groups: Vec<str>, slices: Slices, limit: u64, binary: bool) -> Batch needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let head = std.num.min(s.head(),through)
+    let out = Catchup { batch: Batch.new(binary,head), groups: groups.clone(), slices: slices.clone(), limit, next: after.saturating_add(1) }
+    if after < head && !s.events_after(after,head,mut out)? {
+        let again = Batch.new(binary,head)
+        again.delta = .Some((true,false))
+        return again
+    }
+    let Catchup { batch, seen, .. } = move out
+    batch.evicted = seen.evicted()
+    batch.delta = .Some((false,batch.head_seq < head))
+    batch
+}
+
+fn bootstrap(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, models: Vec<str>, groups: Vec<str>, version: u32, binary: bool) -> Out
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
+    let rows = Items.new(binary)
+    let bad = false
+    for model in models {
+        let filter = syncbase.core.SyncFilter { sync_groups: groups.clone() }
+        e.visit_confirmed(model,.Some(filter),mut c) { id,row => if (try rows.row(model,id,row)).is_err() { bad = true } }?
+    }
+    if bad { fail syncbase.core.Error.Corrupt }
+    bootstrap_result(rows,e.head_seq(),version,groups)
+}
+
+fn point_result(packed: Option<syncbase.core.Packed>, model: str, id: str, groups: Vec<str>, head: u64, version: u32, binary: bool) -> Out fails { syncbase.core.Error } {
+    let rows = Items.new(binary)
+    if packed is .Some(row) && row.allows_sync_groups(groups)? { rows.row(model,id,row.view())? }
+    let end: Option<syncbase.core.QueryCursor> = .None
+    rows_result(rows,head,version,end)?
+}
+
+fn describe(e: syncbase.core.SyncbaseEngine) -> str {
+    let levels = std.BTreeMap.new<u8,u64>()
+    for seg in e.manifest.segments {
+        let n = levels.get_cloned(seg.level) ?? 0
+        levels.insert(seg.level,n+1)
+    }
+    let parts: Vec<str> = []
+    levels.for_each { l,n => parts.push("L$l: $n") }
+    let text = if parts.is_empty() { "none" } else { std.text.join(parts,", ") }
+    "${e.memtable_len()} unflushed rows (head ${e.head_seq()}, flushed ${e.manifest.flushed_seq}) and row segments $text when the reads began"
+}

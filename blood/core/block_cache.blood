@@ -1,0 +1,240 @@
+/// Decoded segment blocks, least recently used out first, within a budget of decompressed
+/// bytes. The cache owns its blocks and names them by slot: read `slots[slot].block`. (A
+/// function that lends the block made scans a quarter slower.) A slot stays good until the
+/// next `insert`, `forget_segment`, `set_budget` or `clear`, after which `find` tells
+/// where the block is now. A pinned slot keeps its block until it is unpinned.
+namespace syncbase.core
+
+/// About 30,000 rows of 1 KB.
+pub const BLOCK_CACHE_BYTES: u64 = 33_554_432
+
+const NO_SLOT: u32 = 0xffff_ffff
+
+/// Who reads. Foreground reads mark blocks as used and add those they miss. Background
+/// reads go once over whole segments: they are served cached blocks, but change nothing,
+/// so the foreground finds its working set as it left it.
+@derive(Copy, Eq)
+pub enum CacheRole { Main, Reader, Compactor, Gc }
+
+pub fn CacheRole.is_foreground(r: CacheRole) -> bool { r is .Main | .Reader }
+
+/// The role for a scan of whole segments on behalf of `r`.
+pub fn CacheRole.for_scan(r: CacheRole) -> CacheRole { if r.is_foreground() { .Compactor } else { r } }
+
+@derive(Copy, Eq)
+pub struct CacheRoleStats { hits: u64 = 0, misses: u64 = 0, inserts: u64 = 0 }
+
+/// Counts since the cache was made. `evictions` are blocks dropped to stay in the budget.
+@derive(Eq)
+pub struct CacheStats {
+    main: CacheRoleStats = CacheRoleStats {}
+    reader: CacheRoleStats = CacheRoleStats {}
+    compactor: CacheRoleStats = CacheRoleStats {}
+    gc: CacheRoleStats = CacheRoleStats {}
+    evictions: u64 = 0
+}
+
+pub struct CacheSlot {
+    block: Block
+    /// `std.u64.MAX` once the block is not in the cache.
+    priv segment: u64
+    priv index: u64
+    priv newer: u32 = NO_SLOT
+    priv older: u32 = NO_SLOT
+    priv pins: u32 = 0
+}
+
+pub struct BlockCache {
+    budget: u64 = BLOCK_CACHE_BYTES
+    /// Of the blocks cached: their decompressed bytes and their number.
+    bytes: u64 = 0
+    len: u64 = 0
+    /// One, once there is something to count.
+    priv counts: Vec<CacheStats> = []
+    /// Slot 0 holds the last block that was read but not admitted. None until a block comes.
+    slots: Vec<CacheSlot> = []
+    priv free: Vec<u32> = []
+    /// The slot of every block of every segment.
+    priv table: Vec<Vec<u32>> = []
+    priv newest: u32 = NO_SLOT
+    priv oldest: u32 = NO_SLOT
+}
+
+/// A cache of `budget` bytes; 0 caches nothing.
+pub fn BlockCache.new(budget: u64 = BLOCK_CACHE_BYTES) -> BlockCache { BlockCache { budget } }
+
+pub fn BlockCache.stats(c: BlockCache) -> CacheStats { if c.counts.is_empty() { CacheStats {} } else { c.counts[0].clone() } }
+
+/// Register a segment of `blocks` blocks. Answers the number that names it here: 0, 1
+/// and so on, never one used before.
+pub fn BlockCache.add_segment(mut c: BlockCache, blocks: u64) -> u64 {
+    c.table.push(Vec.filled(blocks, NO_SLOT))
+    c.table.len() - 1
+}
+
+@inline(always)
+priv fn BlockCache.slot(c: BlockCache, segment: u64, index: u64) -> u32 {
+    if index < c.table[segment].len() { c.table[segment][index] } else { NO_SLOT }
+}
+
+/// The slot of a block, if it is here. Not a read: counts and marks nothing.
+@inline(always)
+pub fn BlockCache.find(c: BlockCache, segment: u64, index: u64) -> Option<u64> {
+    let slot = c.slot(segment, index)
+    if slot != NO_SLOT { return .Some(slot.to_u64()) }
+    if c.slots.len() > 0 && c.slots[0].segment == segment && c.slots[0].index == index { .Some(0) } else { .None }
+}
+
+/// Whether any block of a segment is here.
+pub fn BlockCache.holds_any(c: BlockCache, segment: u64) -> bool { c.table[segment].any { slot => slot != NO_SLOT } }
+
+/// Look a block up to read it.
+pub fn BlockCache.get(mut c: BlockCache, role: CacheRole, segment: u64, index: u64) -> Option<u64> {
+    let slot = c.slot(segment, index)
+    if slot == NO_SLOT {
+        c.count(role, CacheRoleStats { misses: 1 })
+        return .None
+    }
+    c.count(role, CacheRoleStats { hits: 1 })
+    if role.is_foreground() && c.newest != slot {
+        c.unlink(slot)
+        c.link_newest(slot)
+    }
+    .Some(slot.to_u64())
+}
+
+/// Take a block that `get` missed, and answer its slot. A background role, a block above
+/// the whole budget, or one of a forgotten segment leaves the cache as it is: that block lasts until the next one
+/// not admitted, or `drop_spare`.
+pub fn BlockCache.insert(mut c: BlockCache, role: CacheRole, segment: u64, index: u64, move block: Block) -> u64 {
+    c.make_spare()
+    if !role.is_foreground() || block.weight > c.budget || index >= c.table[segment].len() {
+        c.slots[0] = CacheSlot { block, segment, index }
+        return 0
+    }
+    c.count(role, CacheRoleStats { inserts: 1 })
+    let old = c.table[segment][index]
+    if old != NO_SLOT { c.remove(old) }
+    c.bytes += block.weight
+    c.len += 1
+    let slot = c.put(CacheSlot { block, segment, index })
+    c.table[segment][index] = slot
+    c.link_newest(slot)
+    c.evict()
+    slot.to_u64()
+}
+
+/// Slot 0 is there before any other.
+priv fn BlockCache.make_spare(mut c: BlockCache) { if c.slots.is_empty() { c.slots.push(CacheSlot { block: Block {}, segment: std.u64.MAX, index: 0 }) } }
+
+priv fn BlockCache.put(mut c: BlockCache, move s: CacheSlot) -> u32 {
+    c.make_spare()
+    let slot = c.free.try_pop() ?? c.slots.len().to_u32()
+    if slot.to_u64() == c.slots.len() { c.slots.push(s) } else { c.slots[slot.to_u64()] = s }
+    slot
+}
+
+/// A row of a cached block.
+fn BlockCache.row(c: BlockCache, slot: u64, pos: u64) -> RowView from { c } { c.slots[slot].block.row(pos) }
+
+/// Keep the block in a slot in place until as many calls of `unpin`.
+pub fn BlockCache.pinned(c: BlockCache) -> u64 { c.slots.count { s => s.pins > 0 } }
+pub fn BlockCache.pin(mut c: BlockCache, slot: u64) { c.slots[slot].pins += 1 }
+
+pub fn BlockCache.unpin(mut c: BlockCache, slot: u64) {
+    c.slots[slot].pins -= 1
+    if c.slots[slot].pins == 0 && c.slots[slot].segment == std.u64.MAX { c.empty(slot.to_u32()) }
+}
+
+/// Take a block that belongs to no segment here, and pin its slot. Unpinning drops it.
+pub fn BlockCache.add_pinned(mut c: BlockCache, move block: Block) -> u64 {
+    let s = CacheSlot { block, segment: std.u64.MAX, index: 0, pins: 1 }
+    c.put(s).to_u64()
+}
+
+/// `insert`, and pin the slot. A block that is not admitted gets a slot too.
+pub fn BlockCache.insert_pinned(mut c: BlockCache, segment: u64, index: u64, move block: Block) -> u64 {
+    if block.weight > c.budget || index >= c.table[segment].len() { return c.add_pinned(block) }
+    let slot = c.insert(.Main, segment, index, block)
+    c.pin(slot)
+    slot
+}
+
+/// Free a slot that is out of the cache.
+priv fn BlockCache.empty(mut c: BlockCache, slot: u32) {
+    c.slots[slot.to_u64()] = CacheSlot { block: Block {}, segment: std.u64.MAX, index: 0 }
+    c.free.push(slot)
+}
+
+/// Free the block that was not admitted.
+pub fn BlockCache.drop_spare(mut c: BlockCache) {
+    if c.slots.len() > 0 && c.slots[0].segment != std.u64.MAX { c.slots[0] = CacheSlot { block: Block {}, segment: std.u64.MAX, index: 0 } }
+}
+
+/// Drop at most `max` blocks of a segment that left the store, since each holds many rows
+/// to free. True once none is left: from then on its blocks can be read, but not cached.
+pub fn BlockCache.forget_segment(mut c: BlockCache, segment: u64, max: u64 = std.u64.MAX) -> bool {
+    let left = max
+    if c.slots.len() > 0 && c.slots[0].segment == segment { c.drop_spare() }
+    for i in 0..c.table[segment].len() {
+        if c.table[segment][i] == NO_SLOT { continue }
+        if left == 0 { return false }
+        c.remove(c.table[segment][i])
+        left -= 1
+    }
+    c.table[segment] = []
+    true
+}
+
+pub fn BlockCache.clear(mut c: BlockCache) {
+    while c.oldest != NO_SLOT { c.remove(c.oldest) }
+    c.drop_spare()
+}
+
+/// Change the budget and evict down to it.
+pub fn BlockCache.set_budget(mut c: BlockCache, budget: u64) {
+    c.budget = budget
+    c.evict()
+}
+
+priv fn BlockCache.evict(mut c: BlockCache) {
+    while c.bytes > c.budget && c.oldest != NO_SLOT {
+        c.remove(c.oldest)
+        c.counts[0].evictions += 1
+    }
+}
+
+priv fn BlockCache.count(mut c: BlockCache, role: CacheRole, n: CacheRoleStats) {
+    if c.counts.is_empty() { c.counts.reserve(1); c.counts.push(CacheStats {}) }
+    match role { .Main => c.counts[0].main.add(n), .Reader => c.counts[0].reader.add(n), .Compactor => c.counts[0].compactor.add(n), .Gc => c.counts[0].gc.add(n) }
+}
+
+priv fn CacheRoleStats.add(mut s: CacheRoleStats, n: CacheRoleStats) {
+    s.hits += n.hits
+    s.misses += n.misses
+    s.inserts += n.inserts
+}
+
+/// Take a block out of the cache; if it is pinned, its slot stays.
+priv fn BlockCache.remove(mut c: BlockCache, slot: u32) {
+    c.unlink(slot)
+    let s = slot.to_u64()
+    c.table[c.slots[s].segment][c.slots[s].index] = NO_SLOT
+    c.bytes -= c.slots[s].block.weight
+    c.len -= 1
+    c.slots[s].segment = std.u64.MAX
+    if c.slots[s].pins == 0 { c.empty(slot) }
+}
+
+priv fn BlockCache.unlink(mut c: BlockCache, slot: u32) {
+    let (newer, older) = (c.slots[slot.to_u64()].newer, c.slots[slot.to_u64()].older)
+    if newer == NO_SLOT { c.newest = older } else { c.slots[newer.to_u64()].older = older }
+    if older == NO_SLOT { c.oldest = newer } else { c.slots[older.to_u64()].newer = newer }
+}
+
+priv fn BlockCache.link_newest(mut c: BlockCache, slot: u32) {
+    c.slots[slot.to_u64()].newer = NO_SLOT
+    c.slots[slot.to_u64()].older = c.newest
+    if c.newest == NO_SLOT { c.oldest = slot } else { c.slots[c.newest.to_u64()].newer = slot }
+    c.newest = slot
+}

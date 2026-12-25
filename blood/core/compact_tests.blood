@@ -1,0 +1,18 @@
+namespace syncbase.core
+
+test "only a registered Yjs codec folds yrs logs; what cannot be merged stays" {
+    let schema = SchemaDescriptor.new()
+    schema.add_model(ModelSchema { name: "m", fields: [FieldSchema { name: "f", field_type: .Crdt, crdt_codec: .Some("yrs") }] })
+    let registry = CrdtRegistry.new()
+    let state = CrdtFieldState { updates: [Update { seq: 1, bytes: [0, 0] }] }
+    provide { CrdtHost.None } { registry.compact(schema, "m", "f", mut state)? }
+    assert state.updates.len() == 1
+    registry.register("yrs", 1)
+    provide { CrdtHost.Yjs } {
+        registry.compact(schema, "m", "f", mut state)?
+        assert state.updates.is_empty() && state.checkpoint == [0, 0]
+        state.push_update(Update { seq: 2, bytes: [128] })?
+        registry.compact(schema, "m", "f", mut state)?
+        assert state.updates.len() == 1 && state.checkpoint == [0, 0]
+    }
+}

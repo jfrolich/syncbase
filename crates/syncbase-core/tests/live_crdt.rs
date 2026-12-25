@@ -268,3 +268,54 @@ fn held_crdt_fields_go_as_deltas_and_rebuild_the_engine_row() {
     w.take();
     w.check();
 }
+
+/// A result that holds `NaN` (as a cursor's sort value, as a group) differs
+/// from itself by `==`: it was sent on every re-run.
+#[test]
+fn a_result_with_nan_is_sent_once() {
+    let schema: SchemaDescriptor = serde_json::from_str(
+        r#"{"models":{"M":{"name":"M","fields":[{"name":"n","fieldType":"number","indexed":true}]}}}"#,
+    )
+    .unwrap();
+    let mut e = SyncbaseEngine::open(schema.clone(), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut live = LiveTable::new();
+    live.connect(0);
+    let put = |id: &str, n: f64| MutationOp::Put {
+        model: "M".into(),
+        id: id.into(),
+        fields: [("n".to_string(), Value::F64(n))].into(),
+        sync_groups: vec![],
+    };
+    let ops = [put("a", f64::NAN), put("b", f64::NAN)];
+    let events = ops.into_iter().enumerate().map(|(i, op)| CommittedEvent::new(i as u64 + 1, None, op)).collect();
+    live.apply_server_batch(&mut e, &ServerBatch { events, rejected: vec![], head_seq: 2, ..Default::default() }).unwrap();
+    let specs = [
+        (SubMode::Ids, serde_json::json!({ "model": "M", "sort": [{ "field": "n" }], "limit": 1 })),
+        (SubMode::Aggregate, serde_json::json!({ "model": "M", "aggregate": {
+            "groups": [{ "field": "n", "name": "n", "form": "value" }], "measures": [{ "name": "all", "kind": "countAll" }],
+        } })),
+    ];
+    for (i, (mode, spec)) in specs.into_iter().enumerate() {
+        let req = SubscribeRequest {
+            sub_id: i as u32 + 1,
+            spec: serde_json::from_value(spec).unwrap(),
+            mode,
+            overlay: None,
+            confirmed: false,
+            ids: vec![],
+            sync_filter: None,
+            shown: None,
+        };
+        live.subscribe(0, req, &schema).unwrap();
+    }
+    // JSON writes a NaN as null, which only a tab reads.
+    let results = |live: &mut LiveTable, e: &Engine| {
+        live.take_update(e, 0).unwrap().map_or(0, |frame| String::from_utf8_lossy(&frame).matches("\"subId\"").count())
+    };
+    assert_eq!(results(&mut live, &e), 2);
+    live.invalidate_all();
+    assert_eq!(results(&mut live, &e), 0);
+    let batch = ServerBatch { events: vec![CommittedEvent::new(3, None, put("a", 1.0))], rejected: vec![], head_seq: 3, ..Default::default() };
+    live.apply_server_batch(&mut e, &batch).unwrap();
+    assert_eq!(results(&mut live, &e), 2);
+}

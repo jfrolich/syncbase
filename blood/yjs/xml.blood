@@ -1,0 +1,264 @@
+namespace syncbase.yjs
+
+@derive(Copy)
+priv struct Container { remaining: u64, object: bool, first: bool = true }
+
+// Render the last value of a binary or lib0 Any block (the active map assignment).
+priv fn push_value(mut out: std.bytes.Bytes, kind: u8, data: [u8], size: u64) fails { Error } {
+    let r = Reader { data, trusts: true }
+    if kind == 3 {
+        let n = r.num()?
+        push_bytes_json(mut out, r.take(n)?)
+        return
+    }
+    let objects = false
+    let start = out.len()
+    for _ in 1..size { r.any_value()? }
+    let stack: Vec<Container> = []
+    let now = Container { remaining: 1, object: false }
+    loop {
+        if now.remaining == 0 {
+            if stack.len() == 0 { break }
+            out.push_byte(if now.object { '}' } else { ']' })
+            now = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            continue
+        }
+        now.remaining -= 1
+        if !now.first { out.push_byte(',') }
+        now.first = false
+        if now.object { std.json.push_str_bytes(mut out, r.string()?); out.push_byte(':') }
+        match r.byte()? {
+            127 | 126 => { out.push_str("null") }
+            125 => {
+                let byte = r.byte()?
+                let n = (byte & 63).to_u64()
+                let negative = (byte & 64) != 0
+                let shift: u64 = 6
+                while byte >= 128 {
+                    byte = r.byte()?
+                    if shift > 62 || (shift == 62 && byte > 3) { fail .Invalid }
+                    n |= (byte & 127).to_u64() << shift
+                    shift += 7
+                }
+                if negative && n != 0 { out.push_byte('-') }
+                out.push_u64(n)
+            }
+            124 => { push_number(mut out, std.f32.from_bits(std.bytes.load_u32_be(r.take(4)?, 0)).to_f64()) }
+            123 => { push_number(mut out, std.f64.from_bits(std.bytes.load_u64_be(r.take(8)?, 0))) }
+            122 => { out.push_i64(std.bytes.load_u64_be(r.take(8)?, 0).cast_signed()) }
+            121 => { out.push_str("false") }
+            120 => { out.push_str("true") }
+            119 => { std.json.push_str_bytes(mut out, r.string()?) }
+            tag if tag == 117 || tag == 118 => {
+                objects = objects || tag == 118
+                out.push_byte(if tag == 118 { '{' } else { '[' })
+                stack.push(now)
+                now = Container { remaining: r.num()?, object: tag == 118 }
+            }
+            116 => {
+                let n = r.num()?
+                push_bytes_json(mut out, r.take(n)?)
+            }
+            _ => fail .Invalid
+        }
+    }
+    // Objects too deep for the parser keep the order of their writer.
+    if !objects { return }
+    let sorted = canonical(out.view_range(start, out.len()), true) ?? ""
+    if sorted.len() != 0 { out.truncate(start); out.push_str(sorted) }
+}
+
+priv fn push_attrs(mut out: std.bytes.Bytes, mut attrs: Vec<Attr>) {
+    if attrs.len() > 1 { attrs.sort() }
+    out.push_byte('{')
+    let first = true
+    for a in attrs {
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, a.key)
+        out.push_byte(':')
+        out.push_str(a.value)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_element_attrs(d: Doc, element: u32, mut out: std.bytes.Bytes) fails { Error } {
+    let found: Vec<u32> = []
+    let s = d.item(element).child
+    while s != 0 {
+        let kind = d.item(d.last_of(s)).kind
+        if d.keyed(s) && (kind == 8 || kind == 3) { found.push(s) }
+        s = d.sibling_of(s)
+    }
+    if found.len() > 1 { found.sort_by { a, b => std.bytes.cmp(d.key_of(a), d.key_of(b)) } }
+    out.push_byte('{')
+    for n in 0..found.len() {
+        if n != 0 { out.push_byte(',') }
+        std.json.push_str(mut out, d.key_of(found[n]))
+        out.push_byte(':')
+        let it = d.item(d.last_of(found[n]))
+        push_value(mut out, it.kind, d.content(it), it.size.to_u64())?
+    }
+    out.push_byte('}')
+}
+
+// Rust trims all Unicode spaces, `str.trim` only those of ASCII.
+priv fn trimmed(s: str) -> view str {
+    let start = s.len()
+    let end = s.len()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(c.c) {
+            if start == s.len() { start = i }
+            end = i + c.len
+        }
+        i += c.len
+    }
+    s[start..end]
+}
+
+priv fn push_deltas(d: Doc, node: u32, mut out: std.bytes.Bytes) fails { Error } {
+    let attrs: Vec<Attr> = []
+    let i = d.first_of(d.inside(node))
+    let run = std.bytes.Bytes.new()
+    let first = true
+    loop {
+        let it = d.item(i)
+        if it.kind == 4 && i != 0 {
+            // A run of one block needs no copy.
+            let next = it.next
+            while next != 0 && d.item(next).kind <= 1 { next = d.item(next).next }
+            if run.len() == 0 && (next == 0 || d.item(next).kind >= 5) {
+                push_delta(mut out, mut first, d.content(it), mut attrs)
+                i = next
+                if i == 0 { return }
+                continue
+            }
+            run.push_bytes(d.content(it))
+        } else if i == 0 || it.kind >= 5 {
+            if run.len() > 0 { push_delta(mut out, mut first, run, mut attrs); run.clear() }
+            if i == 0 { return }
+            if it.kind == 6 { mark(mut attrs, d.content(it))? }
+            if it.kind == 5 {
+                let r = Reader { data: d.content(it), trusts: true }
+                let json = r.string()?
+                let parsed = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => fail .Invalid }
+                if parsed.root().as_str_bytes() is .Some(s) { push_delta(mut out, mut first, s, mut attrs) }
+            }
+        }
+        i = it.next
+    }
+}
+
+priv fn push_delta(mut out: std.bytes.Bytes, mut first: bool, run: [u8], mut attrs: Vec<Attr>) {
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_str("{\"insert\":")
+    std.json.push_str_bytes(mut out, run)
+    if attrs.len() > 0 { out.push_str(",\"attrs\":"); push_attrs(mut out, mut attrs) }
+    out.push_byte('}')
+}
+
+@derive(Copy)
+priv struct Level { next: u32, first: bool = true }
+
+pub fn Doc.get_xml_fragment_json(d: Doc, field: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    d.write_xml_json(field, mut out)?
+    out.into_str() catch { std.Malformed { .. } => fail .Invalid }
+}
+
+pub fn Doc.write_xml_json(d: Doc, field: str, mut out: std.bytes.Bytes) fails { Error } {
+    let stack: Vec<Level> = [Level { next: d.first_of(d.find(0, field, false, "")) }]
+    out.push_byte('[')
+    while stack.len() != 0 {
+        let depth = stack.len() - 1
+        let i = stack[depth].next
+        if i == 0 {
+            stack.truncate(depth)
+            out.push_str(if depth == 0 { "]" } else { "]}" })
+            continue
+        }
+        stack[depth].next = d.item(i).next
+        let kind = d.xml_kind(i)
+        if kind != 3 && kind != 6 { continue }
+        if !stack[depth].first { out.push_byte(',') }
+        stack[depth].first = false
+        if kind == 3 {
+            let r = Reader { data: d.content(d.item(i)), pos: 1, trusts: true }
+            out.push_str("{\"kind\":\"element\",\"tag\":")
+            std.json.push_str_bytes(mut out, r.string()?)
+            out.push_str(",\"attrs\":")
+            push_element_attrs(d, i, mut out)?
+            out.push_str(",\"children\":[")
+            stack.push(Level { next: d.first_of(d.inside(i)) })
+        } else {
+            out.push_str("{\"kind\":\"text\",\"deltas\":[")
+            push_deltas(d, i, mut out)?
+            out.push_str("]}")
+        }
+    }
+}
+
+/// `leaf`: no element in it so far. Its text is after `start` in the output.
+@derive(Copy)
+priv struct Line { next: u32, start: u64, leaf: bool = true }
+
+/// The text of each element without elements in it, one a line.
+pub fn Doc.get_xml_fragment_plain_text(d: Doc, field: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<Line> = [Line { next: d.first_of(d.find(0, field, false, "")), start: 0, leaf: false }]
+    while stack.len() != 0 {
+        let depth = stack.len() - 1
+        let now = stack[depth]
+        if now.next == 0 {
+            if now.leaf { end_line(mut out, now.start)? }
+            stack.truncate(depth)
+            continue
+        }
+        stack[depth].next = d.item(now.next).next
+        let kind = d.xml_kind(now.next)
+        if kind == 3 {
+            if now.leaf { out.truncate(now.start); stack[depth].leaf = false }
+            stack.push(Line { next: d.first_of(d.inside(now.next)), start: out.len() })
+        } else if kind == 6 && now.leaf { push_plain(d, now.next, mut out)? }
+    }
+    out.into_str() catch { std.Malformed { .. } => fail .Invalid }
+}
+
+priv fn push_plain(d: Doc, node: u32, mut out: std.bytes.Bytes) fails { Error } {
+    let i = d.first_of(d.inside(node))
+    while i != 0 {
+        let it = d.item(i)
+        if it.kind == 4 { out.push_bytes(d.content(it)) }
+        if it.kind == 5 {
+            let r = Reader { data: d.content(it), trusts: true }
+            let json = r.string()?
+            let parsed = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => fail .Invalid }
+            if parsed.root().as_str_bytes() is .Some(s) { out.push_bytes(s) }
+        }
+        i = it.next
+    }
+}
+
+/// Trim the line from `start` on, and drop it if nothing is left.
+priv fn end_line(mut out: std.bytes.Bytes, start: u64) fails { Error } {
+    let n = out.len()
+    if n == start { return }
+    let (first, last) = (out.byte(start), out.byte(n - 1))
+    if first > 32 && first < 127 && last > 32 && last < 127 {
+        if start == 0 { return }
+        out.push_byte(10)
+        out.copy_within(start + 1, start, n - start)
+        out.set(start, 10)
+        return
+    }
+    let line = text(out.view_range(start, n))?
+    out.truncate(start)
+    let rest = trimmed(line)
+    if rest.len() == 0 { return }
+    if start != 0 { out.push_byte(10) }
+    out.push_str(rest)
+}

@@ -22,13 +22,16 @@
 //! together for each commit group that changes the connection's view,
 //! `awareness { frame }` (`kind: "gone"` when a peer's last connection
 //! closes), `upgrade_required` (then close 4426). A connection that falls
-//! behind the live stream gets an empty batch whose `prevSeq` is the head:
+//! behind the live stream gets an empty batch whose `prevSeq` is the head, and
+//! `prevSeq` of a batch is never below the head at which the connection joined:
 //! the client catches up through `/sync/delta`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::Full;
@@ -54,6 +57,13 @@ use crate::workspace::{filter_prefix, has, Published, Workspace};
 /// Events in one live frame. A client applies a frame in one go, which blocks its queries: a
 /// commit group of 5,000 writes took it about 100 ms as one frame, and 500 take about 10.
 const MAX_FRAME_EVENTS: usize = 500;
+
+/// The version of the protocol that RFC 6455 defines, the only one there is.
+const VERSION: &str = "13";
+
+/// Mutations of one connection that may be without an answer: with that many it
+/// is not read, so that a client cannot queue work without end.
+const MOST_ASKED: usize = 64;
 
 /// The live connections of one workspace, for awareness.
 pub struct Hub {
@@ -132,6 +142,12 @@ fn now_ms() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
+/// Whether `key` is 16 bytes in base64, as RFC 6455 (section 4.2.1) demands of
+/// a handshake that a server accepts.
+fn is_key(key: &[u8]) -> bool {
+    STANDARD.decode(key).is_ok_and(|k| k.len() == 16)
+}
+
 /// Answer the upgrade of `req` and serve the connection once it is upgraded.
 pub fn upgrade(
     ws: Arc<Workspace>,
@@ -143,6 +159,7 @@ pub fn upgrade(
     let key = req
         .headers()
         .get("sec-websocket-key")
+        .filter(|k| is_key(k.as_bytes()))
         .map(|k| derive_accept_key(k.as_bytes()));
     let is_upgrade = req
         .headers()
@@ -156,6 +173,26 @@ pub fn upgrade(
             "text/plain",
         );
     };
+    let version = req.headers().get("sec-websocket-version");
+    if version.is_none_or(|v| v != VERSION) {
+        let mut res = respond(
+            StatusCode::UPGRADE_REQUIRED,
+            b"Unsupported WebSocket version".to_vec(),
+            "text/plain",
+        );
+        let h = res.headers_mut();
+        h.insert("sec-websocket-version", HeaderValue::from_static(VERSION));
+        // RFC 9110, section 15.5.22: a 426 names the protocol to upgrade to.
+        h.insert(
+            hyper::header::UPGRADE,
+            HeaderValue::from_static("websocket"),
+        );
+        h.insert(
+            hyper::header::CONNECTION,
+            HeaderValue::from_static("Upgrade"),
+        );
+        return res;
+    }
     let param = |k: &str| query.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let client_id = param("clientId").unwrap_or_else(|| format!("conn-{}", now_ms()));
     let last_seq = param("lastSeq")
@@ -174,6 +211,8 @@ pub fn upgrade(
             binary: false,
             subscriptions: HashSet::new(),
             last_sent: last_seq.max(0.0) as u64,
+            joined: 0,
+            asked: 0,
             lagged: false,
         };
         run(stream, ws, hub, conn).await;
@@ -205,6 +244,10 @@ struct Conn {
     subscriptions: HashSet<u32>,
     /// The head of the last batch sent (`prevSeq` of the next).
     last_sent: u64,
+    /// Commits up to here are not sent live: the client catches up with them.
+    joined: u64,
+    /// Mutations without their answer.
+    asked: usize,
     /// Commit groups were missed: the next one is replaced by a catch-up nudge.
     lagged: bool,
 }
@@ -275,12 +318,14 @@ async fn run(
 ) {
     let (mut sink, mut source) = stream.split();
     let mut live = ws.subscribe();
+    // Read after subscribing: a commit is in this head, in the stream, or in both.
+    c.joined = ws.durable_head();
     let mut aware = hub.awareness.subscribe();
     // Answers of work done off the loop (commits).
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<Message>>();
     loop {
         let outgoing: Vec<Message> = tokio::select! {
-            msg = source.next() => {
+            msg = source.next(), if c.asked < MOST_ASKED => {
                 let parsed = match msg {
                     Some(Ok(Message::Text(t))) => value::parse_json(t.as_bytes()).ok(),
                     Some(Ok(Message::Binary(b))) => {
@@ -295,7 +340,7 @@ async fn run(
                     Some(Ok(_)) => None,
                 };
                 match parsed {
-                    Some(msg) => match on_message(&ws, &hub, &mut c, msg, &out_tx) {
+                    Some(msg) => match on_message(&ws, &hub, &mut c, msg, &out_tx).await {
                         Step::Send(out) => out,
                         Step::Close(out, code, reason) => {
                             for m in out {
@@ -329,7 +374,10 @@ async fn run(
                 }
                 _ => Vec::new(),
             },
-            Some(m) = out_rx.recv() => vec![m],
+            Some(frames) = out_rx.recv() => {
+                c.asked -= 1;
+                frames
+            }
         };
         for m in outgoing {
             if sink.send(m).await.is_err() {
@@ -361,12 +409,12 @@ fn hashes(v: Option<&WireValue>) -> Option<Vec<u32>> {
     }
 }
 
-fn on_message(
+async fn on_message(
     ws: &Arc<Workspace>,
     hub: &Hub,
     c: &mut Conn,
     msg: WireValue,
-    out: &mpsc::UnboundedSender<Message>,
+    out: &mpsc::UnboundedSender<Vec<Message>>,
 ) -> Step {
     let kind = msg.get("type").and_then(WireValue::as_str).unwrap_or("");
     let id = msg.get("id").cloned();
@@ -488,6 +536,7 @@ fn on_message(
                     )
                 }
             };
+            c.asked += 1;
             let ws = ws.clone();
             let out = out.clone();
             let (sender_groups, subscriptions) = (c.user.sync_groups.clone(), c.subscriptions.clone());
@@ -502,7 +551,7 @@ fn on_message(
                             binary,
                             &id,
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            &e,
+                            &http::internal(e),
                         )]
                     }
                     // `routeBatchResults`: refusals and acknowledgements go to the
@@ -538,11 +587,12 @@ fn on_message(
                         }
                         f
                     }
-                    (Err(_), None) => Vec::new(),
+                    (Err(e), None) => {
+                        http::internal(e);
+                        Vec::new()
+                    }
                 };
-                for f in frames {
-                    let _ = out.send(f);
-                }
+                let _ = out.send(frames);
             });
             Step::Send(Vec::new())
         }
@@ -573,7 +623,7 @@ fn on_message(
         }
         "query" | "aggregate" | "explain" => {
             let id = id.unwrap_or(WireValue::Null);
-            sent(match http::read(ws, kind, &msg, groups) {
+            sent(match http::read(ws, kind, &msg, groups).await {
                 Ok(r) => result_frame(binary, &id, |e| r.emit(e)),
                 Err((status, e)) => error_frame(binary, &id, status, &e),
             })
@@ -585,6 +635,9 @@ fn on_message(
 impl Conn {
     /// The frames a commit group makes for this connection (`broadcastDelta`).
     fn publish(&mut self, p: &Published) -> Vec<Message> {
+        if p.head_seq <= self.joined {
+            return Vec::new();
+        }
         if std::mem::take(&mut self.lagged) {
             // Some groups never reached this connection: send it to `/sync/delta`.
             self.last_sent = self.last_sent.max(p.head_seq);
@@ -603,7 +656,7 @@ impl Conn {
             if delta.events.is_empty() && delta.evicted.is_empty() {
                 continue;
             }
-            let prev = self.last_sent;
+            let prev = self.last_sent.max(self.joined);
             self.last_sent = prev.max(head);
             frames.push(batch_frame(
                 self.binary,

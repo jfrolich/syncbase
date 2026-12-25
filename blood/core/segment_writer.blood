@@ -1,0 +1,196 @@
+namespace syncbase.core
+
+@derive(Copy)
+pub struct SegmentOptions {
+    level: u8 = 0
+    /// Target size of an uncompressed data block, at least 512.
+    block_size: u64 = 16_384
+    schema_version: u32 = 1
+    transformer: Transformer = Transformer {}
+}
+
+/// Writes a segment row by row, in ascending key order. A data block is encoded,
+/// compressed and transformed as soon as it is full.
+pub struct SegmentWriter {
+    priv options: SegmentOptions
+    priv id: str
+    priv out: std.bytes.Bytes
+    priv packer: Packer = Packer.new()
+    priv blocks: BlockTable = BlockTable {}
+    priv groups: Vec<str> = []
+    priv min_seq: u64 = std.u64.MAX
+    priv max_seq: u64 = 0
+    priv first: Option<RowKey> = .None
+    priv last: RowKey = RowKey { model: "", id: "" }
+    // The open block: a u32 row count, filled in when it closes, then its rows.
+    priv cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv spare: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv cur_rows: u32 = 0
+    priv cur_first: RowKey = RowKey { model: "", id: "" }
+    // Bloom hash of every key; their number is the row count.
+    priv hashes: Vec<u64> = []
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Encoded footer bytes of `groups`.
+    priv group_bytes: u64 = 0
+}
+
+/// A finished segment. `footer` is what `SegmentFooter.read` would decode.
+pub struct SegmentFile { bytes: Vec<u8>, meta: SegmentMeta, footer: SegmentFooter }
+
+pub fn SegmentWriter.new(id: str, options: SegmentOptions = SegmentOptions {}) -> SegmentWriter {
+    let out = std.bytes.Bytes.new()
+    out.push_str(SEGMENT_MAGIC)
+    let cur = std.bytes.Bytes.with_capacity(options.block_size)
+    cur.push_u32_le(0)
+    SegmentWriter { options: SegmentOptions {
+        block_size: std.num.max(options.block_size, 512),
+        schema_version: std.num.max(options.schema_version, 1), ..options
+    }, id: id.clone(), out, cur }
+}
+
+pub fn SegmentWriter.row_count(w: SegmentWriter) -> u64 { w.hashes.len() }
+
+/// Model of the first row, `None` while empty.
+pub fn SegmentWriter.first_model(w: SegmentWriter) -> Option<str> {
+    if w.first is .Some(k) { .Some(k.model.clone()) } else { .None }
+}
+
+priv fn key_bytes(k: RowKey) -> u64 { 8 + k.model.len() + k.id.len() }
+
+/// Where the sync group list of an encoded row starts.
+priv fn groups_at(row: [u8]) -> Input fails { Error } {
+    let r = Input { data: row }
+    let _ = r.take(8)?
+    let flags = r.byte()?
+    if (flags & 1) != 0 { let _ = r.take(8)? }
+    if (flags & 4) != 0 { let _ = r.blob()? }
+    let _ = r.take(16)?
+    r
+}
+
+/// Position of `g` in the ascending `groups`, and whether it is there.
+priv fn find_group(groups: Vec<str>, g: [u8]) -> (u64, bool) {
+    let at = groups.view_of().partition_point { x => std.bytes.cmp(x, g) == .Less }
+    (at, at < groups.len() && std.bytes.cmp(groups[at], g) == .Equal)
+}
+
+/// Upper bound on the finished size if this row were pushed next, for a writer
+/// without a transformer. Compaction cuts its outputs by it.
+pub fn SegmentWriter.size_bound(w: SegmentWriter, key: RowKey, row: Packed) -> u64 fails { Error } {
+    // At most three varints (15 bytes) and a document id (11) join the key and row.
+    let entry = 26 + key.model.len() + key.id.len() + row.bytes.len()
+    // The row may close the open block and start another with its own count.
+    let data = w.cur.len() + entry + 4
+    let open = if w.cur_rows > 0 { key_bytes(w.cur_first) + key_bytes(w.last) + 21 } else { 0 }
+    let next = 2 * key_bytes(key) + 21
+    let groups = w.group_bytes
+    let r = groups_at(row.bytes)?
+    let n = r.count(4)?
+    for _ in 0..n {
+        let g = r.blob()?
+        if !find_group(w.groups, g).1 { groups += 4 + g.len() }
+    }
+    w.out.len() + data + 41 + w.blocks.raw.len() + open + next + groups + Bloom.encoded_len(w.hashes.len() + 1) + TRAILER_BYTES
+}
+
+priv fn write_block_key(mut w: std.bytes.Bytes, prev: Option<view RowKey>, key: RowKey) {
+    let shared: u64 = 0
+    if prev is .Some(p) && p.model == key.model {
+        shared = std.bytes.common_prefix_len(p.id, key.id)
+        write_varint(mut w, shared + 1)
+    } else {
+        write_varint(mut w, 0)
+        write_varint(mut w, key.model.len())
+        w.push_str(key.model)
+    }
+    let id: [u8] = key.id
+    write_varint(mut w, id.len() - shared)
+    w.push_bytes(id[shared..])
+}
+
+/// Append one row. Fails `Invalid` unless its key is above every key before it.
+pub fn SegmentWriter.push(mut w: SegmentWriter, key: RowKey, row: Packed, doc: Option<u64>) needs { BlockHost } fails { Error, StoreError } {
+    if w.first.is_none() { w.first = .Some(key.clone()) } else if w.last >= key { fail StoreError.Invalid }
+    let seq = std.bytes.load_u64_le(row.bytes, 0)
+    w.min_seq = std.num.min(w.min_seq, seq)
+    w.max_seq = std.num.max(w.max_seq, seq)
+    // Manifests prune by the sync groups of live rows.
+    if row.visible {
+        let r = groups_at(row.bytes)?
+        let n = r.count(4)?
+        for _ in 0..n {
+            let g = r.blob()?
+            let (at, found) = find_group(w.groups, g)
+            if !found {
+                w.group_bytes += 4 + g.len()
+                let group = utf8(g)?
+                w.groups.insert(at, move group) catch { NotFound { .. } => fail .Corrupt }
+            }
+        }
+    }
+    w.hashes.push(Bloom {}.hash(key, mut w.scratch))
+    let before = w.cur.len()
+    write_block_key(mut w.cur, if w.cur_rows > 0 { .Some(w.last) } else { .None }, key)
+    let body = w.cur.len()
+    w.cur.push_bytes(row.bytes)
+    if doc is .Some(id) {
+        w.cur.push_byte(1)
+        write_varint(mut w.cur, id)
+    } else { w.cur.push_byte(0) }
+    if w.cur_rows > 0 && w.cur.len() - 4 > w.options.block_size {
+        // The block is full without this row, which opens the next block. Its key
+        // has no previous key there.
+        w.spare.clear()
+        w.spare.push_u32_le(0)
+        write_block_key(mut w.spare, .None, key)
+        w.spare.push_bytes(w.cur.view_range(body, w.cur.len()))
+        w.cur.truncate(before)
+        w.close_block()?
+        std.mem.swap(mut w.cur, mut w.spare)
+    }
+    if w.cur_rows == 0 { w.cur_first = key.clone() }
+    w.cur_rows += 1
+    w.last = key.clone()
+}
+
+priv fn SegmentWriter.close_block(mut w: SegmentWriter) needs { BlockHost } fails { StoreError } {
+    w.cur.put_u32_le(0, w.cur_rows)
+    let size = w.packer.pack(w.cur) ?? std.u64.MAX
+    let compressed = size < w.cur.len()
+    let t = w.options.transformer
+    let loc = if compressed { t.store(.SegmentData, w.id, w.packer.packed(), mut w.out)? } else { t.store(.SegmentData, w.id, w.cur, mut w.out)? }
+    w.blocks.push(w.cur_first, w.last, loc, w.cur_rows, compressed)
+    w.cur_rows = 0
+}
+
+/// Close the last block and write the footer and trailer.
+pub fn SegmentWriter.finish(move w: SegmentWriter) -> SegmentFile needs { BlockHost } fails { StoreError } {
+    let empty = w.hashes.is_empty()
+    if w.cur_rows > 0 { w.close_block()? }
+    let footer = SegmentFooter {
+        min_seq: if empty { 0 } else { w.min_seq }, max_seq: w.max_seq, row_count: w.hashes.len(),
+        blocks: std.mem.take(mut w.blocks), sync_groups: std.mem.take(mut w.groups),
+        schema_version: w.options.schema_version, bloom: .Some(Bloom.from_hashes(w.hashes))
+    }
+    w.cur.clear()
+    footer.encode(mut w.cur)
+    let loc = w.options.transformer.store(.SegmentFooter, w.id, w.cur, mut w.out)?
+    write_trailer(mut w.out, loc, SEGMENT_VERSION, footer.schema_version, SEGMENT_MAGIC)
+    let meta = SegmentMeta {
+        id: w.id.clone(), level: w.options.level, min_seq: footer.min_seq, max_seq: footer.max_seq,
+        min_key: w.first.clone(), max_key: if empty { .None } else { .Some(w.last.clone()) },
+        byte_size: w.out.len(), row_count: footer.row_count, sync_groups: footer.sync_groups.clone(),
+        schema_version: footer.schema_version, footer: loc
+    }
+    SegmentFile { bytes: std.mem.take(mut w.out).into_vec(), meta, footer }
+}
+
+/// The fixed 32 bytes at the end of a segment or index file.
+priv fn write_trailer(mut w: std.bytes.Bytes, loc: FooterLoc, version: u32, extra: u32, magic: str) {
+    w.push_u64_le(loc.offset)
+    w.push_u32_le(loc.len)
+    w.push_u32_le(loc.crc32)
+    w.push_u32_le(version)
+    w.push_u32_le(extra)
+    w.push_str(magic)
+}

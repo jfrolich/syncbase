@@ -1,0 +1,100 @@
+namespace syncbase.core
+
+priv fn before_mem_write(mut e: SyncbaseEngine, key: RowKey) {
+    if e.frozen.is_some() || e.checkpoint.is_some() { note_mem_write(mut e,key) }
+}
+/// What a flush or a checkpoint under way must know of a write to `key`.
+@inline(never)
+priv fn note_mem_write(mut e: SyncbaseEngine, key: RowKey) {
+    if e.frozen.take() is .Some(f) {
+        if !e.memtable.contains_key(key) && f.view().mem.contains_key(key) { let _ = f.slot[0u64].rewritten.insert(key.clone()) }
+        e.frozen = .Some(move f)
+    }
+    if e.checkpoint.take() is .Some(j) {
+        checkpoint_capture(mut j.slot[0u64],key,e.memtable)
+        e.checkpoint = .Some(move j)
+    }
+}
+
+priv fn mem_upsert(mut e: SyncbaseEngine, key: RowKey, row: RowState) fails { Error } {
+    before_mem_write(mut e,key)
+    e.memtable.upsert(key,row,e.schema)?
+}
+
+priv fn remove_from_memtable(mut e: SyncbaseEngine, keys: Vec<RowKey>) fails { Error } {
+    for key in keys {
+        before_mem_write(mut e,key)
+        let _ = e.memtable.remove_deferred(key)
+        remove_base(mut e.bases,key)
+    }
+    if !e.defer_jobs { let _ = e.memtable.reclaim_removed(e.schema,std.u64.MAX)? }
+}
+
+priv fn commit_staged(mut e: SyncbaseEngine, move staged: StagedRows) -> Vec<RowKey> fails { Error } {
+    let touched: Vec<RowKey> = []
+    while staged.rows.pop_first() is .Some(pair) {
+        mem_upsert(mut e,pair.0,pair.1)?
+        touched.push(move pair.0)
+    }
+    commit_bases(mut e.bases,e.schema,move staged.bases)?
+    touched
+}
+
+priv fn refresh_memtable(mut e: SyncbaseEngine, move refresh: Vec<(RowKey,RowState,Option<u64>)>) fails { Error } {
+    for item in move refresh {
+        let base: Option<(RowState,u64)> = .None
+        if item.2 is .Some(id) { base = .Some((item.1.clone(),id)) }
+        if e.memtable.row(item.0)? is .Some(mem) {
+            item.1.merge_from(mem)?
+            mem_upsert(mut e,item.0,item.1)?
+        }
+        insert_base(mut e.bases,e.schema,move item.0,move base)?
+    }
+}
+
+// Resolve bases before writing the log. Duplicates in a hydration join
+// in frame order; a later copy sees the row installed by its predecessor.
+priv fn merge_hydrated(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>, move bases: Vec<ResolvedRow>) fails { Error } {
+    let i: u64 = 0
+    for pair in move rows {
+        let prior = mem_stack(e.frozen,e.memtable).row(pair.0)?
+        if prior.is_none() && bases[i].flushed {
+            if bases[i].row is .Some(old) && old.visible() && bases[i].doc is .Some(id) && !e.bases.entries.contains(pair.0) {
+                insert_base(mut e.bases,e.schema,pair.0.clone(),.Some((old.clone(),id)))?
+            }
+            if !e.bases.entries.contains(pair.0) { insert_base(mut e.bases,e.schema,pair.0.clone(),.None)? }
+            prior = bases[i].row.take()
+        }
+        if move prior is .Some(row) {
+            row.merge_from(pair.1)?
+            mem_upsert(mut e,pair.0,row)?
+        } else { mem_upsert(mut e,pair.0,pair.1)? }
+        i += 1
+    }
+}
+
+priv fn log_hydration(mut e: SyncbaseEngine, rows: Vec<(RowKey,RowState)>, frame: Option<[u8]>, head: Option<u64>, advance: bool) -> Vec<RowKey>
+    needs { ObjectStore, WalStore } fails { Error, ObjectError } {
+    let touched: Vec<RowKey> = []
+    let target = std.num.max(e.manifest.head_seq,head ?? 0)
+    for pair in rows {
+        touched.push(pair.0.clone())
+        if advance { target = std.num.max(target,pair.1.updated) }
+    }
+    if !rows.is_empty() || target > e.manifest.head_seq {
+        let next = e.manifest.clone()
+        next.head_seq = target
+        if !rows.is_empty() && !e.unlogged {
+            if next.generation == std.u64.MAX { fail Error.Corrupt }
+            next.generation += 1
+            let object = engine_object_id("rep",mut e.next_segment_num,next.generation)?
+            if frame is .Some(bytes) { ObjectStore.put(object,bytes)? }
+            else { ObjectStore.put(object,encode_rows(rows))? }
+            next.replay.push(ReplayRecord { seq: e.manifest.head_seq, kind: .Rows, object, count: rows.len() })
+        }
+        WalStore.save_manifest(next)?
+        e.manifest = move next
+    }
+    if !e.unlogged { e.replay_logged += rows.len() }
+    touched
+}

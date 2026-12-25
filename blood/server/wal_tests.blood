@@ -1,0 +1,86 @@
+namespace syncbase.server
+
+test "group recovery, zero fill, torn tail and fresh file on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let path = "$root/wal/00000000000000000001.wal"
+        let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "k" }, action: .Delete }
+        let e = syncbase.core.CommittedEvent { seq: 1, op }
+        {
+            let log = ServerWal.open(root,true)?
+            defer log.close()
+            log.stage_groups(1, EventGroups { after: ["a"], routes: [Route { key: e.op.key.clone(), before: .Some(Audience { groups: ["b"], hashes: [7] }), after: Audience { groups: ["a"] }, full: .Some(e.op.clone()) }] })
+            log.append([e.clone()])?
+            log.sync()?
+            assert std.sys.Fs.stat(path)?.len == PREALLOC_BYTES
+        }
+        let bytes = std.sys.Fs.read(path)?
+        let n = std.bytes.load_u32_le(bytes,0).to_u64()+8
+        bytes.truncate(n+2)
+        bytes[n] = 5
+        std.sys.Fs.write(path,bytes)?
+        let log = ServerWal.open(root,false)?
+        defer log.close()
+        let events = log.read_history(0)?
+        assert events.len() == 1 && events[0].event.to_json() == e.to_json()
+        assert events[0].groups is .Some(g) && g.after == ["a"] && g.routes.len() == 1 && g.routes[0].key == e.op.key && g.routes[0].full.is_some() && g.routes[0].before is .Some(b) && b.groups == ["b"] && b.hashes == [7]
+        assert std.sys.Fs.stat(path)?.len == n
+        e.seq = 2
+        log.append([e])?
+        log.trim_up_to(1)?
+        assert log.files_after(0)[0].0 == 2
+        assert log.read_history(0)?.len() == 1
+    }
+}
+
+priv fn event_of(seq: u64) -> syncbase.core.CommittedEvent {
+    syncbase.core.CommittedEvent { seq, op: syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "a row with a name of some length" }, action: .Delete } }
+}
+test "what a failed write left is gone when the log goes on in another file" {
+    for at in 1..6 { provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        {
+            let log = ServerWal.open("/w",false)?
+            defer log.close()
+            log.rotate = 1
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: at })
+            let seq: u64 = 1
+            for _ in 0..6 {
+                // A long one fails, a short one takes its place.
+                let more = [event_of(n) for n in seq..seq+4]
+                if (try log.append(more)).is_ok() { seq += 4 } else { log.append([event_of(seq)])?; seq += 1 }
+            }
+            assert log.files.len() > 1
+        }
+        let log = ServerWal.open("/w",false)?
+        defer log.close()
+        let next: u64 = 1
+        for h in log.read_history(0)? { assert h.event.seq == next; next += 1 }
+        assert next == 22
+    } } }
+}
+test "a log that is kept from the first reading ends with a change" {
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        {
+            let log = ServerWal.open("/w",false)?
+            defer log.close()
+            log.append([event_of(1),event_of(2),event_of(3)])?
+        }
+        let log = ServerWal.open("/w",false)?
+        defer log.close()
+        assert log.read_first(2)?.len() == 1
+        assert log.last_seq() == 3
+        // All of it, also what the engine had, and once more from the disk.
+        assert log.read_history(0)?.len() == 3
+        assert log.read_history(0)?.len() == 3
+        assert log.read_first(0)?.len() == 3
+        assert log.read_history(2)?.len() == 1
+        let _ = log.read_first(0)?
+        log.append([event_of(4)])?
+        assert log.read_history(0)?.len() == 4
+        let _ = log.read_first(0)?
+        log.trim_up_to(4)?
+        assert log.read_history(0)?.is_empty()
+    } }
+}

@@ -1,0 +1,329 @@
+/// Checks a whole store: its files against its manifest, and its index against its rows. It
+/// reads everything, so it is for tests and repairs, never for a request.
+namespace syncbase.core
+
+/// The rule a store breaks.
+@derive(Copy, Eq)
+pub enum CheckRule {
+    /// Every object the manifest names is there, whole, and as its entry describes it.
+    SegmentMissing, SegmentSize, SegmentDamaged, FileMissing, FileSize, FileDamaged, FileEntry,
+    /// Runs have files in key order that sum up to their entry; their documents ascend from
+    /// older to newer runs, and their tiers never do.
+    RunShape,
+    /// The documents of a list ascend along the runs, in at most one file of each.
+    ListOrder,
+    /// The delete lists of a run name only documents of older runs.
+    DeleteInRange,
+    /// The postings of a document are in one run.
+    DocumentInTwoRuns,
+    /// `dead` counts the deleted documents of a run.
+    DeadCount,
+    /// Every live row has a document of its own, which is not deleted.
+    RowWithoutDocument, LiveDocumentDeleted, SharedDocument,
+    /// Counters are above every document in use.
+    NextDocument,
+    /// Every document with postings is that of a live row, or deleted.
+    LostDocument,
+    /// The index says what its rows say, and so do the statistics. Only checked for an
+    /// index built for the schema of the rows.
+    Postings, Stats,
+}
+
+/// `at` names the segment, file, run, model or list.
+pub struct CheckFailure { rule: CheckRule, at: str }
+
+@derive(Copy)
+pub struct CheckReport {
+    segments: u64 = 0
+    index_runs: u64 = 0
+    index_files: u64 = 0
+    rows: u64 = 0
+    live_docs: u64 = 0
+    deleted_ids: u64 = 0
+    postings: u64 = 0
+    exact: bool = false
+}
+
+impl ToJson for CheckReport {
+    fn write_json(x: CheckReport, mut w: JsonWriter) {
+        w.begin_object()
+        put_field(mut w, "segments", x.segments)
+        put_field(mut w, "indexRuns", x.index_runs)
+        put_field(mut w, "indexFiles", x.index_files)
+        put_field(mut w, "rows", x.rows)
+        put_field(mut w, "liveDocs", x.live_docs)
+        put_field(mut w, "deletedIds", x.deleted_ids)
+        put_field(mut w, "postings", x.postings)
+        put_field(mut w, "exact", x.exact)
+        w.end_object()
+    }
+}
+
+/// A row merged over its segment versions, with the largest document id stored with one.
+priv struct FlushedRow { key: RowKey, row: RowState, doc: Option<u64> }
+
+/// A posting of the whole index.
+priv struct FlatPosting { key: PostingKey, posting: Posting }
+
+priv struct CheckedFile { run: u64, lists: Vec<IndexList> }
+
+@derive(Eq, Ord)
+priv struct PostedDoc { model: str, doc: u64, run: u64 }
+
+/// The words of a text, in order and lowercase. Written apart from `tokenize_full_text`, so
+/// that a fault there shows.
+priv fn check_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char_bounded(text, i, text.len())
+        i += d.len
+        if rust_alphanumeric(d.c) { word.push_scalar(d.c) } else if !word.is_empty() {
+            out.push(rust_lowercase(word))
+            word = ""
+        }
+    }
+    if !word.is_empty() { out.push(rust_lowercase(word)) }
+    out
+}
+
+/// The postings a live row should have.
+priv fn expected_postings(schema: SchemaDescriptor, r: FlushedRow, doc: u64) -> Vec<FlatPosting> fails { Error } {
+    let model = r.key.model
+    let out: Vec<FlatPosting> = [FlatPosting { key: PostingKey { model: model.clone(), index: DOC_INDEX, key: "" }, posting: Posting { doc, payload: .Row(r.key.id.clone()) } }]
+    let plain: Vec<PostingKey> = []
+    for k in schema.extract_index_keys(model, r.row)? {
+        if !k.0.starts_with(FULL_TEXT_INDEX_PREFIX) { plain.push(PostingKey { model: model.clone(), index: k.0.clone(), key: k.1.clone() }) }
+    }
+    if r.row.groups.is_empty() { plain.push(PostingKey { model: model.clone(), index: SYNC_GROUP_INDEX, key: "" }) }
+    for g in r.row.groups { plain.push(PostingKey { model: model.clone(), index: SYNC_GROUP_INDEX, key: g.clone() }) }
+    plain.sort()
+    plain.dedup()
+    for key in move plain { out.push(FlatPosting { key, posting: Posting { doc } }) }
+    let .Some(m) = schema.get_model(model) else { return out }
+    for f in m.fields {
+        if !f.full_text { continue }
+        let .Some(.String(text)) = r.row.scalar_field(f.name)? else { continue }
+        let words = check_words(text)
+        let len_code = encode_field_len(words.len().to_u32())
+        words.sort()
+        let i: u64 = 0
+        while i < words.len() {
+            let end = i + 1
+            while end < words.len() && words[end] == words[i] { end += 1 }
+            let key = PostingKey { model: model.clone(), index: std.text.concat(FULL_TEXT_INDEX_PREFIX, f.name), key: words[i].clone() }
+            out.push(FlatPosting { key, posting: Posting { doc, payload: .FullText { tf: (end - i).to_u32(), len_code } } })
+            i = end
+        }
+    }
+    out
+}
+
+priv fn count_words(schema: SchemaDescriptor, rows: Vec<FlushedRow>) -> std.BTreeMap<str, std.BTreeMap<str, FieldStats>> fails { Error } {
+    let out = std.BTreeMap.new<str, std.BTreeMap<str, FieldStats>>()
+    for r in rows {
+        if r.row.is_deleted() || is_system_model(r.key.model) { continue }
+        let .Some(m) = schema.get_model(r.key.model) else { continue }
+        for f in m.fields {
+            if !f.full_text { continue }
+            let .Some(.String(text)) = r.row.scalar_field(f.name)? else { continue }
+            let n = check_words(text).len()
+            if n == 0 { continue }
+            let fields = out.remove(r.key.model) ?? std.BTreeMap.new<str, FieldStats>()
+            let s = fields.remove(f.name) ?? FieldStats {}
+            fields.insert(f.name.clone(), FieldStats { docs: s.docs + 1, tokens: s.tokens + n })
+            out.insert(r.key.model.clone(), fields)
+        }
+    }
+    out
+}
+
+priv fn read_segment_rows(id: str, t: Transformer, mut rows: Vec<(RowKey, Packed, Option<u64>)>) needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let cache = BlockCache.new(0)
+    let s = StoredSegment.open(id, t, mut cache)?
+    let c = StoredCursor {}
+    while c.fill(s, mut cache)? {
+        let key = c.key()?
+        let r = c.take()
+        rows.push((key, r.row.clone(), r.doc))
+    }
+}
+
+priv fn merge_versions(move rows: Vec<(RowKey, Packed, Option<u64>)>) -> Vec<FlushedRow> fails { Error } {
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<FlushedRow> = []
+    for r in rows {
+        let n = out.len()
+        if n > 0 && out[n - 1].key == r.0 {
+            out[n - 1].row.merge_from(r.1.decode()?)?
+            out[n - 1].doc = larger(out[n - 1].doc, r.2)
+        } else { out.push(FlushedRow { key: r.0.clone(), row: r.1.decode()?, doc: r.2 }) }
+    }
+    out
+}
+
+/// Check a store: the segments and runs of `m`, which must name all files of its runs.
+/// `exact` says that the index was built for `schema`.
+pub fn check_index(m: Manifest, schema: SchemaDescriptor, exact: bool, t: Transformer = Transformer {}) -> CheckReport needs { ObjectStore, BlockHost } fails { Error, CheckFailure } {
+    let report = CheckReport { segments: m.segments.len(), index_runs: m.index.runs.len(), exact }
+    let versions: Vec<(RowKey, Packed, Option<u64>)> = []
+    for s in m.segments {
+        let size = ObjectStore.size(s.id) catch { _ => fail CheckFailure { rule: .SegmentMissing, at: s.id.clone() } }
+        if size != s.byte_size { fail CheckFailure { rule: .SegmentSize, at: s.id.clone() } }
+        read_segment_rows(s.id, t, mut versions) catch { _ => fail CheckFailure { rule: .SegmentDamaged, at: s.id.clone() } }
+    }
+    let rows = merge_versions(versions)?
+    report.rows = rows.len()
+
+    let files: Vec<CheckedFile> = []
+    for run in 0..m.index.runs.len() {
+        for f in m.index.runs[run].files {
+            let object = index_object_key(f.id)
+            let bytes = ObjectStore.get(object) catch { _ => fail CheckFailure { rule: .FileMissing, at: f.id.clone() } }
+            if bytes.len() != f.byte_size { fail CheckFailure { rule: .FileSize, at: f.id.clone() } }
+            let lists = read_lists(bytes, object, t) catch { _ => fail CheckFailure { rule: .FileDamaged, at: f.id.clone() } }
+            if !f.describes(lists) { fail CheckFailure { rule: .FileEntry, at: f.id.clone() } }
+            report.index_files += 1
+            files.push(CheckedFile { run, lists })
+        }
+    }
+    check_runs(m.index.runs)?
+    check_list_order(files)?
+
+    let deleted = std.BTreeMap.new<str, DocSet64>()
+    let highest = std.BTreeMap.new<str, u64>() // document of each model
+    let posted: Vec<PostedDoc> = []
+    for f in files {
+        let run = m.index.runs[f.run]
+        for l in f.lists {
+            for doc in l.postings.docs {
+                highest.insert(l.key.model.clone(), std.num.max(highest.get_cloned(l.key.model) ?? 0, doc))
+                if l.key.index != DELETE_INDEX { posted.push(PostedDoc { model: l.key.model.clone(), doc, run: f.run }) }
+            }
+            if l.key.index != DELETE_INDEX { continue }
+            for r in run.doc_ranges {
+                if r.model == l.key.model && l.postings.docs.any({ doc => doc >= r.first }) { fail CheckFailure { rule: .DeleteInRange, at: run.id.clone() } }
+            }
+            let set = deleted.remove(l.key.model) ?? DocSet64 {}
+            for doc in l.postings.docs { let _ = set.insert(doc) }
+            deleted.insert(l.key.model.clone(), set)
+        }
+    }
+    deleted.for_each { _, set => report.deleted_ids += set.len() }
+    posted.sort()
+    posted.dedup()
+    let dead: Vec<u64> = Vec.filled(m.index.runs.len(), 0)
+    for i in 0..posted.len() {
+        if i > 0 && posted[i - 1].doc == posted[i].doc && posted[i - 1].model == posted[i].model { fail CheckFailure { rule: .DocumentInTwoRuns, at: posted[i].model.clone() } }
+        if is_in(deleted, posted[i].model, posted[i].doc) { dead[posted[i].run] += 1 }
+    }
+    for i in 0..dead.len() { if m.index.runs[i].dead != dead[i] { fail CheckFailure { rule: .DeadCount, at: m.index.runs[i].id.clone() } } }
+
+    let live = std.BTreeMap.new<str, DocSet64>()
+    let expected: Vec<FlatPosting> = []
+    for r in rows {
+        if r.doc is .Some(doc) { highest.insert(r.key.model.clone(), std.num.max(highest.get_cloned(r.key.model) ?? 0, doc)) }
+        if r.row.is_deleted() || is_system_model(r.key.model) { continue }
+        let at = "${r.key.model}/${r.key.id}"
+        let .Some(doc) = r.doc else { fail CheckFailure { rule: .RowWithoutDocument, at } }
+        if is_in(deleted, r.key.model, doc) { fail CheckFailure { rule: .LiveDocumentDeleted, at } }
+        let docs = live.remove(r.key.model) ?? DocSet64 {}
+        if !docs.insert(doc) { fail CheckFailure { rule: .SharedDocument, at } }
+        live.insert(r.key.model.clone(), docs)
+        report.live_docs += 1
+        if exact { expected.append_move(expected_postings(schema, r, doc)?) }
+    }
+    for model in highest.keys_cloned() {
+        if (m.index.next_doc_id.get_cloned(model) ?? 0) <= (highest.get_cloned(model) ?? 0) { fail CheckFailure { rule: .NextDocument, at: model.clone() } }
+    }
+    for p in posted {
+        if !is_in(deleted, p.model, p.doc) && !is_in(live, p.model, p.doc) { fail CheckFailure { rule: .LostDocument, at: "${p.model} ${p.doc}" } }
+    }
+
+    let found: Vec<FlatPosting> = []
+    for f in files {
+        for l in f.lists {
+            if l.key.index == DELETE_INDEX { continue }
+            for i in 0..l.postings.docs.len() {
+                if is_in(deleted, l.key.model, l.postings.docs[i]) { continue }
+                report.postings += 1
+                if exact { found.push(FlatPosting { key: l.key.clone(), posting: l.postings.posting(i)? }) }
+            }
+        }
+    }
+    if !exact { return report }
+    found.sort_by { a, b => a.key.cmp(b.key).then(a.posting.doc.cmp(b.posting.doc)) }
+    expected.sort_by { a, b => a.key.cmp(b.key).then(a.posting.doc.cmp(b.posting.doc)) }
+    for i in 0..std.num.max(found.len(), expected.len()) {
+        let same = i < found.len() && i < expected.len() && found[i].key == expected[i].key && found[i].posting == expected[i].posting
+        if same { continue }
+        let key = if i < found.len() { found[i].key } else { expected[i].key }
+        fail CheckFailure { rule: .Postings, at: "${key.model} ${key.index} ${key.key}" }
+    }
+    if m.index.stats != count_words(schema, rows)? { fail CheckFailure { rule: .Stats, at: "" } }
+    report
+}
+
+priv fn is_in(sets: std.BTreeMap<str, DocSet64>, model: str, doc: u64) -> bool {
+    if sets.get_view(model) is .Some(s) { s.contains(doc) } else { false }
+}
+
+priv fn read_lists(bytes: [u8], object: str, t: Transformer) -> Vec<IndexList> needs { BlockHost } fails { Error, StoreError } {
+    IndexFile.read(bytes, object, t)?.read_all()?
+}
+
+/// Whether the entry of a file says what its lists hold.
+pub fn IndexFileMeta.describes(f: IndexFileMeta, lists: Vec<IndexList>) -> bool {
+    let n = lists.len()
+    if n == 0 || lists[0].key != f.min_key || lists[n - 1].key != f.max_key { return false }
+    let ranges: Vec<DocRange> = []
+    let (docs, deletes) = (0u64, 0u64)
+    for l in lists {
+        let held = l.postings.docs.len()
+        if l.key.index == DELETE_INDEX {
+            deletes += held
+            continue
+        }
+        if l.key.index == DOC_INDEX { docs += held }
+        widen_ranges(mut ranges, l.key.model, l.postings.docs[0], l.postings.docs[held - 1])
+    }
+    ranges == f.doc_ranges && docs == f.docs && deletes == f.deletes
+}
+
+/// Check the shape of runs, oldest first, by what the manifest says of them.
+pub fn check_runs(runs: Vec<IndexRun>) fails { CheckFailure } {
+    for i in 0..runs.len() {
+        if !runs[i].is_whole() || (i > 0 && runs[i - 1].tier < runs[i].tier) { fail CheckFailure { rule: .RunShape, at: runs[i].id.clone() } }
+        for k in 0..i {
+            let above = runs[i].doc_ranges.all { r => !runs[k].doc_ranges.any({ old => old.model == r.model && old.last >= r.first }) }
+            if runs[k].id == runs[i].id || !above { fail CheckFailure { rule: .RunShape, at: runs[i].id.clone() } }
+        }
+    }
+}
+
+/// Whether the run's entry sums up its files, which are in key order.
+priv fn IndexRun.is_whole(r: IndexRun) -> bool {
+    for i in 1..r.files.len() { if r.files[i - 1].max_key >= r.files[i].min_key { return false } }
+    let .Some(sum) = IndexRun.new(r.tier, r.files.clone()) else { return false }
+    sum.files == r.files && sum.doc_ranges == r.doc_ranges && sum.docs == r.docs && sum.deletes == r.deletes && sum.byte_size == r.byte_size && r.dead <= r.docs
+}
+
+/// Where a file, by its place in the list of files, holds a list.
+@derive(Copy)
+priv struct ListPlace { file: u64, list: u64 }
+
+priv fn check_list_order(files: Vec<CheckedFile>) fails { CheckFailure } {
+    let places: Vec<ListPlace> = []
+    for file in 0..files.len() {
+        for list in 0..files[file].lists.len() { if files[file].lists[list].key.index != DELETE_INDEX { places.push(ListPlace { file, list }) } }
+    }
+    // Stable: the places of one key stay in the order of the runs.
+    places.sort_by { a, b => files[a.file].lists[a.list].key.cmp(files[b.file].lists[b.list].key) }
+    for i in 1..places.len() {
+        let old = files[places[i - 1].file].lists[places[i - 1].list]
+        let new = files[places[i].file].lists[places[i].list]
+        if old.key != new.key { continue }
+        if files[places[i - 1].file].run >= files[places[i].file].run || old.postings.docs[old.postings.docs.len() - 1] >= new.postings.docs[0] { fail CheckFailure { rule: .ListOrder, at: "${new.key.model} ${new.key.index} ${new.key.key}" } }
+    }
+}

@@ -1,0 +1,108 @@
+namespace syncbase.core
+
+pub const MAX_PROBED_KEYS: u64 = 4096
+pub const DEFAULT_MAX_HELD_ROWS: u64 = 20_000
+
+@derive(Copy, Eq)
+pub struct LiveStats {
+    changes: u64 = 0, subs_at_changes: u64 = 0, marked: u64 = 0,
+    reruns: u64 = 0, changed_results: u64 = 0, fallbacks: u64 = 0
+}
+
+pub enum Keys { Known(std.BTreeSet<RowKey>), Models(std.BTreeSet<str>), All }
+pub fn Keys.known(move keys: std.BTreeSet<RowKey>) -> Keys {
+    if keys.len() <= MAX_PROBED_KEYS { return .Known(move keys) }
+    let models = std.BTreeSet.new<str>()
+    while keys.pop_first() is .Some(key) { let _ = models.insert(move key.model) }
+    .Models(move models)
+}
+
+// This is an in-memory equality bucket, not a stored index key. Integral
+// floating-point operands and their integer equivalents share one bucket.
+priv fn live_canon(v: Value) -> Option<str> {
+    match v {
+        .Null => .Some("z")
+        .Bool(b) => .Some("b$b")
+        .I64(i) => .Some("n$i")
+        .F64(f) => {
+            if f.is_nan() { return .None }
+            if f == f.trunc() && f >= -9.2e18 && f <= 9.2e18 { return .Some("n${f.to_i64()}") }
+            .Some("f${f.to_bits()}")
+        }
+        .String(s) => .Some("s$s")
+        .Bytes(bytes) => {
+            let s: str = "x["
+            for i in 0..bytes.len() {
+                if i != 0 { s.push(", ") }
+                s.push("${bytes[i]}")
+            }
+            s.push("]")
+            .Some(move s)
+        }
+        .Json(j) => .Some("j$j")
+    }
+}
+
+priv fn live_eq(e: FilterExpr) -> Option<(str,str)> {
+    if e is .Eq { field, value } && live_canon(value) is .Some(key) { return .Some((field.clone(),move key)) }
+    .None
+}
+priv fn equality_key(filter: Option<FilterExpr>) -> Option<(str,str)> {
+    let .Some(e) = filter else { return .None }
+    if e is .And { clauses } {
+        for clause in clauses { if live_eq(clause) is .Some(pair) { return .Some(move pair) } }
+        return .None
+    }
+    live_eq(e)
+}
+
+/// Add the fields that decide whether a row matches; false if any field may.
+priv fn filter_fields(e: FilterExpr, mut out: Vec<str>) -> bool {
+    match e {
+        .All => {}
+        .Eq { field, .. } | .Ne { field, .. } | .In { field, .. } | .NotIn { field, .. } | .Range { field, .. } | .Exists { field } | .Prefix { field, .. } => out.push(field.clone())
+        .Text { field, .. } => {
+            let .Some(name) = field else { return false }
+            out.push(name.clone())
+        }
+        .And { clauses } | .Or { clauses } => { for c in clauses { if !filter_fields(c,mut out) { return false } } }
+        .Not { clause } => return filter_fields(clause,mut out)
+    }
+    true
+}
+/// The fields a subscription depends on: a change of others, of a row that stays visible to it,
+/// neither changes its result nor its number of matches. None if any change may.
+priv fn fields_read(req: SubscribeRequest, scored: bool) -> Option<Vec<str>> {
+    let q = req.spec
+    let paged = q.limit.is_some() || q.after.is_some()
+    // Its rows are named; the tab gets their new versions without a rerun.
+    if req.mode == .Get { return .Some(if q.distinct_by is .Some(f) { [f.clone()] } else { [] }) }
+    if scored || req.mode == .Aggregate || (req.mode != .Count && !paged) { return .None }
+    let out: Vec<str> = []
+    if q.filter is .Some(f) && !filter_fields(f,mut out) { return .None }
+    for s in q.sort { out.push(s.field.clone()) }
+    if q.distinct_by is .Some(f) { out.push(f.clone()) }
+    out.sort()
+    out.dedup()
+    .Some(move out)
+}
+
+priv fn live_scoring(e: FilterExpr, model: ModelSchema) -> bool {
+    match e {
+        .Text { field, .. } => {
+            if field is .Some(name) {
+                for f in model.fields { if f.name == name && f.full_text { return true } }
+            }
+        }
+        .And { clauses } | .Or { clauses } => {
+            for c in clauses { if live_scoring(c,model) { return true } }
+        }
+        .Not { clause } => return live_scoring(clause,model)
+        _ => {}
+    }
+    false
+}
+priv fn scores_full_text(filter: Option<FilterExpr>, schema: SchemaDescriptor, model: str) -> bool {
+    if filter is .Some(e) && schema.get_model(model) is .Some(m) { return live_scoring(e,m) }
+    false
+}

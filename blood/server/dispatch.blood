@@ -1,0 +1,156 @@
+namespace syncbase.server
+
+pub struct Mutation { client_event_id: str, op: Result<syncbase.core.MutationOp,InvalidMutation> }
+pub enum Call {
+    /// After which event, how many at most, of which slices and up to which event.
+    Delta(u64,u64,Slices,u64)
+    Bootstrap(Vec<str>), Point(str,str), Partial(syncbase.core.QuerySpec), Read(str,ReadBody)
+}
+priv fn bad(message: str) -> Answer { Answer.refuse(400,message) }
+priv fn field(v: syncbase.core.WireValue, k: str) -> Option<str> {
+    if v.get(k) is .Some(t) && t is .String(s) { return .Some(s.clone()) }
+    .None
+}
+priv fn strings_of(v: syncbase.core.WireValue, k: str) -> Option<Vec<str>> {
+    if v.get(k) is .Some(t) { texts_in(t) } else { .None }
+}
+priv fn texts_in(v: syncbase.core.WireValue) -> Option<Vec<str>> {
+    let .Array(items) = v else { return .None }
+    let list: Vec<str> = []
+    for item in items { if item is .String(s) { list.push(s.clone()) } }
+    .Some(list)
+}
+priv fn num(query: Vec<(str,str)>, body: syncbase.core.WireValue, k: str) -> Option<f64> {
+    if first(query,k) is .Some(s) && (try std.num.parse_f64(s)) is .Ok(n) { return .Some(n) }
+    if body.get(k) is .Some(v) { return v.as_f64() }
+    .None
+}
+fn count_of(n: f64) -> u64 {
+    if !(n > 0.0) { return 0 }
+    if n >= 18446744073709551616.0 { return std.u64.MAX }
+    n.to_u64()
+}
+priv fn partial(rt: Runtime, user: User, model: str, index: str, key: str, limit: Option<f64>, cursor: Option<syncbase.core.WireValue>, binary: bool) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+    if rt.opts.schema.get_model(model) is .None { return bad("unknown model: $model") }
+    if (index == "id" || index == "_id") && limit.is_none() && cursor.is_none() { return rt.request(user,.Point(model.clone(),key.clone()),binary) }
+    let .Ok(spec) = try partial_spec(rt.opts.schema,model,index,key,limit,cursor) else { return bad("invalid query") }
+    rt.request(user,.Partial(spec),binary)
+}
+/// The answer to a request, or the commit that will answer it.
+enum Step { Answer(Answer), Commit(Vec<Mutation>) }
+/// `slices` are those of a WebSocket; a request over HTTP names its own.
+fn dispatch(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, move body: syncbase.core.WireValue, slices: Option<Slices>, binary: bool) -> Step needs { std.sys.Fs, std.sys.Clock } {
+    if kind == "mutate" {
+        return try { .Commit(mutations_of(move body)?) } catch { InvalidMutation { reason } => .Answer(bad(reason)) }
+    }
+    .Answer(read_for(rt,user,kind,query,body,slices,binary))
+}
+priv fn mutations_of(move body: syncbase.core.WireValue) -> Vec<Mutation> fails { InvalidMutation } {
+    let mutations: Vec<Mutation> = []
+    let top = members(move body)
+    let .Some(.Array(items)) = take_member(mut top,"mutations") else { fail InvalidMutation { reason: "request body must be { mutations: PendingMutation[] }" } }
+    for item in move items {
+        let m = members(move item)
+        let .Some(.String(id)) = take_member(mut m,"clientEventId") else { fail InvalidMutation { reason: "every mutation needs a clientEventId" } }
+        let .Some(raw) = take_member(mut m,"op") else { fail InvalidMutation { reason: "every mutation needs an op" } }
+        let op: Result<syncbase.core.MutationOp,InvalidMutation> = try mutation_op(move raw)
+        mutations.push(Mutation { client_event_id: id, op })
+    }
+    mutations
+}
+/// The slices that a catch-up is for: a set too large for a URL comes in the body.
+priv fn slices_of(query: Vec<(str,str)>, body: syncbase.core.WireValue) -> Option<Slices> {
+    let list: Vec<u32> = []
+    if body.get("subscriptions") is .Some(v) {
+        let .Array(items) = v else { return .None }
+        for item in items {
+            let n = item.as_f64()?
+            if !(n >= 0.0 && n <= std.u32.MAX.to_f64()) || n != n.trunc() { return .None }
+            list.push(n.to_u64().to_u32())
+        }
+    } else {
+        let raw = first(query,"subscriptions") ?? ""
+        // `[1,2]` too.
+        while raw.starts_with("[") || raw.starts_with("]") { raw = raw[1..].clone() }
+        while raw.ends_with("[") || raw.ends_with("]") { raw = raw[..raw.len()-1].clone() }
+        for part in std.text.split(raw,",") {
+            if part == "" { continue }
+            let n = (try std.num.parse_u64(std.text.trim(part))).ok()?
+            if n > std.u32.MAX.to_u64() { return .None }
+            list.push(n.to_u32())
+        }
+    }
+    .Some(Slices.of(move list))
+}
+/// The event up to which a client catches up: `{"headSeq":n}`.
+priv fn through_of(query: Vec<(str,str)>) -> Option<u64> {
+    let .Some(raw) = first(query,"through") else { return .Some(std.u64.MAX) }
+    let json: Option<syncbase.core.Json> = try syncbase.core.Json.parse(raw)
+    try json?.get("headSeq").unsigned()
+}
+priv fn read_for(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, body: syncbase.core.WireValue, slices: Option<Slices>, binary: bool) -> Answer from {} needs { std.sys.Fs, std.sys.Clock } {
+    if kind == "delta" {
+        let own = slices.is_some()
+        let .Some(only) = if own { slices.clone() } else { slices_of(query,body) } else { return bad("invalid subscriptions") }
+        let .Some(through) = through_of(query) else { return bad("invalid through") }
+        let after = num(query,body,"lastSeq") ?? (num(query,body,"afterSeq") ?? 0.0)
+        if !after.is_finite() || after < 0.0 { return bad("lastSeq must be a non-negative number") }
+        return rt.request(user,.Delta(count_of(after),count_of(num(query,body,"limit") ?? 0.0),only,through),binary)
+    }
+    if kind == "bootstrap" {
+        let models: Vec<str> = []
+        if first(query,"models") is .Some(raw) {
+            for s in std.text.split(raw,",") { if s != "" { models.push(s.clone()) } }
+        } else if strings_of(body,"models") is .Some(list) { models = list }
+        else { rt.opts.schema.models.for_each { k,m => if m.load_strategy is .Instant { models.push(k.clone()) } } }
+        for m in models { if rt.opts.schema.get_model(m) is .None { return bad("unknown model: $m") } }
+        return rt.request(user,.Bootstrap(models),binary)
+    }
+    if kind == "partial" {
+        let missing = Answer { status: 400, error: "Missing model, index, or value query param", plain: true }
+        let model = first(query,"model") ?? (field(body,"model") ?? return missing)
+        let index = first(query,"index") ?? (field(body,"indexName") ?? return missing)
+        let key = first(query,"value") ?? (field(body,"keyValue") ?? return missing)
+        let cursor: Option<syncbase.core.WireValue> = .None
+        if first(query,"cursor") is .Some(raw) {
+            let .Ok(c) = try parse_json(raw) else { return Answer { status: 400, error: "Invalid cursor", plain: true } }
+            cursor = .Some(c)
+        } else if body.get("cursor") is .Some(c) { cursor = .Some(c.to_owned()) }
+        return partial(rt,user,model,index,key,num(query,body,"limit"),cursor,binary)
+    }
+    if kind == "partial-batch" {
+        let results = Items.new(binary)
+        if body.get("requests") is .Some(v) && v is .Array(items) {
+            for r in items {
+                let mine = user.clone()
+                match (try sync_groups(r.get("syncGroups"))) { .Ok(asked) => mine.sync_groups = narrow(user.sync_groups,asked), .Err(e) => return bad(e.reason) }
+                let result = partial(rt,mine,field(r,"model") ?? "",field(r,"indexName") ?? "",field(r,"keyValue") ?? "",.None,.None,binary)
+                if result.status != 200 { return result }
+                results.out.raw(body_of(result.body,binary))
+                results.n += 1
+            }
+        }
+        let o = Out.message(binary)
+        o.object(1); o.key("results"); o.items(results); o.end()
+        return Answer.of(o)
+    }
+    match query_of(rt.opts,user,kind,body) {
+        .Ok(pair) => rt.request(pair.0,.Read(kind.clone(),pair.1),binary)
+        .Err(answer) => answer
+    }
+}
+/// The query in a body, and whom it is for.
+fn query_of(opts: Options, user: User, kind: str, body: syncbase.core.WireValue) -> Result<(User,ReadBody),Answer> {
+    if !(body is .Object(_)) { return .Err(bad("request body must be a JSON object")) }
+    if field(body,"model") is .None {
+        if !(body.get("spec") is .Some(.Object(_))) { return .Err(bad("request body must be a QuerySpec or { spec: QuerySpec }")) }
+        if body.get("spec") is .Some(s) && (field(s,"model") ?? "") == "" { return .Err(bad("spec.model must be a non-empty string")) }
+    } else if field(body,"model") is .Some(s) && s == "" { return .Err(bad("spec.model must be a non-empty string")) }
+    if body.get("analyze") is .Some(a) && !(a is .Undefined) && !(a is .Bool(_)) { return .Err(bad("analyze must be a boolean")) }
+    let .Ok(read) = try read_body(body) else { return .Err(bad("invalid query")) }
+    if opts.schema.get_model(read.spec.model) is .None { return .Err(bad("unknown model: ${read.spec.model}")) }
+    if kind == "aggregate" && read.spec.aggregate is .None { return .Err(bad("invalid query: POST /sync/aggregate requires spec.aggregate")) }
+    let caller = user.clone()
+    caller.sync_groups = narrow(user.sync_groups,read.sync_groups)
+    .Ok((move caller,move read))
+}

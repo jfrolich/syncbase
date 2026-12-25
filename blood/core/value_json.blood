@@ -1,0 +1,216 @@
+namespace syncbase.core
+
+// Rust Display is shortest, never exponential. serde_json preserves .0
+// and uses a signed exponent outside its fixed decimal range.
+pub fn float_text(x: f64, json: bool) -> str {
+    let s: str = ""
+    if json {
+        if !x.is_finite() { return "null" }
+        s.push_f64_shortest(x)
+        if !s.contains("e") { return s }
+    } else { s.push_f64_shortest_compact(x) }
+    if !x.is_finite() || x == 0.0 { return s }
+    let e = s.find("e") ?? s.len()
+    let exp: i64 = if e < s.len() { std.num.parse_i64(s[e+1..]) ?? 0 } else { 0 }
+    if json && exp != -5 {
+        if exp >= 0 { return "${s[..e]}e+$exp" }
+        return s
+    }
+    let sign: u64 = if s.byte(0) == '-' { 1 } else { 0 }
+    let dot = s.find(".") ?? e
+    let point = (dot - sign).to_i64() + exp
+    let digits = std.bytes.Bytes.new()
+    for i in sign..e { if s.byte(i) != '.' { digits.push_byte(s.byte(i)) } }
+    // Ryu takes the even decimal at an exact halfway point; Rust Display
+    // takes the larger magnitude. For x*10^n = odd/2 the odd numerator
+    // modulo four is unchanged by multiplying by 5^n.
+    let bits = x.to_bits()
+    let mantissa = (bits & 0xfffffffffffff) | 0x10000000000000
+    let zeros = mantissa.trailing_zeros()
+    let shift = ((bits >> 52) & 2047).to_i64() - 1075 + zeros.to_i64()
+    let places = digits.len().to_i64() - point
+    if places >= 0 && shift + places == -1 && ((mantissa >> zeros) & 3) == 1 {
+        let last = digits.len() - 1
+        let v = digits.slice_mut(last, last + 1)
+        v[0] += 1
+    }
+    let out = std.bytes.Bytes.new()
+    if sign == 1 { out.push_byte('-') }
+    if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-point).to_u64() { out.push_byte('0') }
+        out.push_bytes(digits)
+    } else if point.to_u64() >= digits.len() {
+        out.push_bytes(digits)
+        for _ in digits.len()..point.to_u64() { out.push_byte('0') }
+    } else {
+        out.push_bytes(digits.view_of()[..point.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(digits.view_of()[point.to_u64()..])
+    }
+    out.to_str() ?? s
+}
+
+/// `JSON.stringify` of a number: `Number.prototype.toString` of a finite one, or `null`. The hosts
+/// compare such texts with those of JavaScript, so neither spelling of `float_text` will do.
+pub fn number_text(x: f64) -> str {
+    if !x.is_finite() { return "null" }
+    if x == x.trunc() && x.abs() < 1e15 { return "${x.to_i64()}" }
+    let s: str = ""
+    s.push_f64_shortest(x.abs())
+    // The digits without zeros at either end, and the place of the point from their start.
+    let digits: str = ""
+    let (point, whole): (i64, bool) = (0, true)
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) != 'e' {
+        if s.byte(i) == '.' { whole = false } else {
+            if !digits.is_empty() || s.byte(i) != '0' { digits.push(s[i..i+1]); if whole { point += 1 } }
+            else if !whole { point -= 1 }
+        }
+        i += 1
+    }
+    if i < s.len() { point += std.num.parse_i64(s[i+1..]) ?? 0 }
+    let n = digits.len()
+    while n > 1 && digits.byte(n-1) == '0' { n -= 1 }
+    let out: str = if x < 0.0 { "-" } else { "" }
+    if point > 21 || point <= -6 {
+        out.push(digits[..1])
+        if n > 1 { out.push("."); out.push(digits[1..n]) }
+        out.push(if point > 0 { "e+" } else { "e-" })
+        out.push("${(point-1).abs()}")
+    } else if point <= 0 {
+        out.push("0.")
+        for _ in 0..(-point).to_u64() { out.push("0") }
+        out.push(digits[..n])
+    } else if point.to_u64() >= n {
+        out.push(digits[..n])
+        for _ in n..point.to_u64() { out.push("0") }
+    } else {
+        out.push(digits[..point.to_u64()])
+        out.push(".")
+        out.push(digits[point.to_u64()..n])
+    }
+    out
+}
+
+// serde_json without float_roundtrip accumulates a u64 significand,
+// dropping excess digits, then scales the rounded binary64 once.
+priv fn number(data: [u8], nested: bool) -> Value fails { Error } {
+    let neg = data[0] == '-'
+    let i: u64 = if neg { 1 } else { 0 }
+    let n: u64 = 0
+    let scale: i64 = 0
+    let decimal = false
+    let full = false
+    while i < data.len() && data[i] != 'e' && data[i] != 'E' {
+        let b = data[i]
+        i += 1
+        if b == '.' { decimal = true; continue }
+        let d = (b - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10 { full = true }
+        if full {
+            if !decimal { scale += 1 }
+        } else {
+            n = n * 10 + d
+            if decimal { scale -= 1 }
+        }
+    }
+    if !decimal && !full && i == data.len() {
+        if !neg && n <= 0x7fffffffffffffff { return .I64(n.to_i64()) }
+        if neg && n == 0x8000000000000000 { return .I64(std.i64.MIN) }
+        if neg && n > 0 && n < 0x8000000000000000 { return .I64(-n.to_i64()) }
+        if !neg && nested { return .Json("$n") }
+    }
+    if i < data.len() {
+        i += 1
+        let minus = data[i] == '-'
+        if minus || data[i] == '+' { i += 1 }
+        let exp: i64 = 0
+        while i < data.len() && exp < 2147483648 {
+            exp = exp * 10 + (data[i] - '0').to_i64()
+            i += 1
+        }
+        scale += if minus { -exp } else { exp }
+    }
+    let x = n.to_f64()
+    if x != 0.0 {
+        if scale > 308 { fail .Corrupt }
+        while scale < -308 && x != 0.0 { x /= 1e308; scale += 308 }
+        if x != 0.0 {
+            let mag = if scale < 0 { -scale } else { scale }
+            let factor = std.num.parse_f64("1e$mag") catch { std.Malformed { .. } => fail .Corrupt }
+            if scale < 0 { x /= factor } else { x *= factor }
+        }
+    }
+    if !x.is_finite() { fail .Corrupt }
+    .F64(if neg { -x } else { x })
+}
+
+priv fn render(v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .I64(i) => "$i"
+        .F64(x) => float_text(x, true)
+        .String(s) => std.json.encode(s)
+        .Bytes(b) => std.json.encode(std.enc.hex_str(b))
+        .Json(s) => s.clone()
+    }
+}
+
+priv fn read_json(mut p: JsonReader, depth: u64, preserve_unsigned: bool) -> Value fails { Error, std.json.Bad } {
+    match p.kind() {
+        .Null => { p.read_null()?; .Null }
+        .Bool => .Bool(p.read_bool()?)
+        .Number => number(p.read_number()?, preserve_unsigned)?
+        .Str => .String(p.read_str()?)
+        .Array => {
+            if depth >= 127 { fail .Corrupt }
+            p.enter_array()?
+            let s: str = "["
+            while p.next_item()? {
+                if s.len() != 1 { s.push(",") }
+                s.push(render(read_json(mut p, depth + 1, true)?))
+            }
+            s.push("]")
+            .Json(move s)
+        }
+        .Object => {
+            if depth >= 127 { fail .Corrupt }
+            p.enter_object()?
+            let map = std.BTreeMap.new<str, str>()
+            loop {
+                let .Some(raw) = p.next_key()? else { break }
+                let name = json_unquote(raw)?
+                map.insert(move name, render(read_json(mut p, depth + 1, true)?))
+            }
+            let s: str = "{"
+            map.for_each { key, text =>
+                if s.len() != 1 { s.push(",") }
+                s.push(std.json.encode(key))
+                s.push(":")
+                s.push(text)
+            }
+            s.push("}")
+            .Json(move s)
+        }
+    }
+}
+
+pub fn Value.from_json(data: [u8]) -> Value fails { Error } {
+    let p = JsonReader.new(data)
+    let v = read_json(mut p, 0, false) catch { _ => fail .Corrupt }
+    if !p.at_end() { fail .Corrupt }
+    v
+}
+
+pub fn Value.to_json(v: Value) -> str {
+    if v is .Json(s) {
+        let p = JsonReader.new(s)
+        let result: Option<Value> = try read_json(mut p, 0, true)
+        let .Some(parsed) = result else { return std.json.encode(s) }
+        if !p.at_end() { return std.json.encode(s) }
+        return render(parsed)
+    }
+    render(v)
+}

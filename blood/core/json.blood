@@ -1,0 +1,169 @@
+namespace syncbase.core
+
+// Keep object entries until projection. serde rejects duplicate known struct
+// fields but takes the last value in an untyped JSON object.
+pub enum Json {
+    Missing, Null, Bool(bool), Number(Value), String(str), Array(Vec<Json>), Object(Vec<(str, Json)>)
+}
+/// The next value of `p`, `depth` lists and objects deep. A caller that wants an answer for bad JSON asks `Json.parse`.
+pub fn json_tree(mut p: JsonReader, depth: u64) -> Json fails { Error, std.json.Bad } {
+    match p.kind() {
+        .Null => { p.read_null()?; .Null }
+        .Bool => .Bool(p.read_bool()?)
+        .Number => .Number(number(p.read_number()?, true)?)
+        .Str => .String(p.read_str()?)
+        .Array => {
+            if depth >= 127 { fail .Corrupt }
+            p.enter_array()?
+            let items: Vec<Json> = []
+            while p.next_item()? { items.push(json_tree(mut p, depth+1)?) }
+            .Array(move items)
+        }
+        .Object => {
+            if depth >= 127 { fail .Corrupt }
+            p.enter_object()?
+            let items: Vec<(str, Json)> = []
+            loop {
+                let .Some(raw) = p.next_key()? else { break }
+                items.push((json_unquote(raw)?, json_tree(mut p, depth+1)?))
+            }
+            .Object(move items)
+        }
+    }
+}
+pub fn Json.parse(data: [u8]) -> Json fails { Error } {
+    let p = JsonReader.new(data)
+    let result = json_tree(mut p, 0) catch { _ => fail .Corrupt }
+    if !p.at_end() { fail .Corrupt }
+    result
+}
+pub fn Json.get(j: Json, key: str) -> Json {
+    if j is .Object(entries) {
+        let i = entries.len()
+        while i > 0 { i -= 1; if entries[i].0 == key { return entries[i].1.clone() } }
+    }
+    .Missing
+}
+pub fn Json.member(j: Json, key: str) -> Json fails { Error } {
+    let .Object(entries) = j else { fail .Corrupt }
+    let result: Json = .Missing
+    for pair in entries {
+        if pair.0 != key { continue }
+        if !(result is .Missing) { fail .Corrupt }
+        result = pair.1.clone()
+    }
+    result
+}
+/// `Json.member` where it is: a copy of a whole batch of events is slow.
+pub fn Json.lend(j: Json, name: str) -> Option<view Json> fails { Error } {
+    let .Object(entries) = j else { fail .Corrupt }
+    let at: Option<u64> = .None
+    for i in 0..entries.len() {
+        if entries[i].0 != name { continue }
+        if at.is_some() { fail .Corrupt }
+        at = .Some(i)
+    }
+    let i = at?
+    .Some(entries[i].1)
+}
+
+/// What `f` makes of each item of the array `key`. Only an `optional` one may be missing.
+pub fn Json.each<T>(j: Json, key: str, optional: bool, f: |Json| -> T fails E) -> Vec<T> fails { Error, E } {
+    let .Some(x) = j.lend(key)? else {
+        if !optional { fail .Corrupt }
+        return []
+    }
+    x.each_item(f)?
+}
+/// Apart from `each`, which would copy the array: only an array that is an argument is lent.
+priv fn Json.each_item<T>(j: Json, f: |Json| -> T fails E) -> Vec<T> fails { Error, E } {
+    let .Array(items) = j else { fail .Corrupt }
+    let out = Vec.with_capacity<T>(items.len())
+    for item in items { out.push(f(item)?) }
+    out
+}
+pub fn Json.is_text(j: Json, s: str) -> bool { if j is .String(x) { x == s } else { false } }
+pub fn Json.text(j: Json) -> str fails { Error } {
+    let .String(s) = j else { fail .Corrupt }
+    s.clone()
+}
+pub fn Json.string_field(j: Json, key: str) -> str fails { Error } {
+    let .Some(x) = j.lend(key)? else { fail .Corrupt }
+    x.text()?
+}
+pub fn Json.boolean(j: Json, key: str) -> bool fails { Error } {
+    let .Bool(b) = j.member(key)? else { fail .Corrupt }
+    b
+}
+pub fn Json.unsigned(j: Json) -> u64 fails { Error } {
+    let .Number(n) = j else { fail .Corrupt }
+    match n {
+        .I64(i) => { if i < 0 { fail .Corrupt }; i.to_u64() }
+        .Json(s) => std.num.parse_u64(s) catch { _ => fail .Corrupt }
+        _ => fail .Corrupt
+    }
+}
+pub fn Json.word(j: Json) -> u32 fails { Error } {
+    let n = j.unsigned()?
+    if n > 0xffffffff { fail .Corrupt }
+    n.to_u32()
+}
+pub fn Json.array(j: Json, optional: bool = false) -> Vec<Json> fails { Error } {
+    if optional && j is .Missing { return [] }
+    let .Array(items) = j else { fail .Corrupt }
+    items.clone()
+}
+pub fn Json.strings(j: Json) -> Vec<str> fails { Error } {
+    let .Array(items) = j else { fail .Corrupt }
+    let result: Vec<str> = []
+    for item in items { result.push(item.text()?) }
+    result
+}
+pub fn Json.encode(j: Json) -> str {
+    match j {
+        .Missing | .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Number(n) => render(n)
+        .String(s) => std.json.encode(s)
+        .Array(items) => {
+            let out: str = "["
+            for item in items { if out.len() > 1 { out.push(",") }; out.push(item.encode()) }
+            out.push("]")
+            out
+        }
+        .Object(items) => {
+            let map = std.BTreeMap.new<str, str>()
+            for pair in items { map.insert(pair.0.clone(), pair.1.encode()) }
+            let out: str = "{"
+            map.for_each { key, val =>
+                if out.len() > 1 { out.push(",") }
+                out.push(std.json.encode(key)); out.push(":"); out.push(val)
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+pub fn Json.value(j: Json) -> Value {
+    match j {
+        .Missing | .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Number(n) => {
+            if n is .Json(s) { return .F64((std.num.parse_u64(s) ?? 0).to_f64()) }
+            n.clone()
+        }
+        .String(s) => .String(s.clone())
+        _ => .Json(j.encode())
+    }
+}
+pub fn Json.from_value(v: Value) -> Json {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .I64(_) => .Number(v.clone())
+        .F64(x) => if x.is_finite() { .Number(v.clone()) } else { .Null }
+        .String(s) => .String(s.clone())
+        .Bytes(b) => .String(std.enc.hex_str(b))
+        .Json(s) => Json.parse(s) ?? Json.String(s.clone())
+    }
+}

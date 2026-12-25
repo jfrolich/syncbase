@@ -3,7 +3,9 @@
 //!
 //! - **Reads** take the engine's read lock and run on the calling thread:
 //!   any number run at once, on every core, through the engine's one
-//!   `ReadCaches` (footers, decoded index and data blocks).
+//!   `ReadCaches` (footers, decoded index and data blocks). They may see a
+//!   commit that the disk does not have yet, so whoever sends their result to
+//!   a client first waits in [`Workspace::durable`].
 //! - **Writes** go to one writer thread over a channel. It takes every
 //!   request waiting, checks them (idempotency, sync groups) under the read
 //!   lock, applies them to the engine as one batch under a short write lock
@@ -32,27 +34,28 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
+use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use syncbase_core::{
-    subscription_hash, AggregateResult, CommittedEvent, FieldValue, FsObjectStore,
-    IndexExplain, JobRequest, JobStep, ModelSchema, MutationOp, QueryResult, QuerySpec,
-    RejectedEvent, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, StepBudget, SyncFilter,
-    SyncbaseEngine, Value,
+    subscription_hash, AggregateResult, CommittedEvent, Error, FieldValue, FsObjectStore,
+    IndexExplain, JobRequest, JobStep, ModelSchema, MutationOp, QueryResult,
+    QuerySpec, RejectedEvent, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, StepBudget,
+    SyncFilter, SyncbaseEngine, Value,
 };
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::auth::Auth;
-use crate::wal::{Audience, EventGroups, Route, ServerWal};
+use crate::ids::MOST_IDS;
+use crate::wal::{sync_dir, Audience, EventGroups, Route, ServerWal};
 
 pub type Engine = SyncbaseEngine<FsObjectStore, ServerWal>;
 
-/// Client event ids remembered for idempotent retries.
-const DEDUP_CAPACITY: usize = 1 << 20;
 /// Commit groups a live connection may fall behind before it is told to catch up.
 const LIVE_BACKLOG: usize = 1024;
 /// Requests of at most this many mutations read their rows before they queue
 /// for the writer (a bulk load's are new rows: the writer's look-up is cheap).
 const WARM_MUTATIONS: usize = 64;
+/// Why a commit fails that comes while the server stops: no fault of the storage.
+pub(crate) const CLOSED: &str = "workspace is closed";
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -93,6 +96,16 @@ impl Default for Options {
             schema_version: 1,
             min_client_version: 1,
         }
+    }
+}
+
+/// Run what may take long on this thread without holding up the requests that
+/// the runtime gave it to serve next.
+pub(crate) fn apart<R>(f: impl FnOnce() -> R) -> R {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
     }
 }
 
@@ -325,11 +338,16 @@ pub struct Workspace {
     schema: SchemaDescriptor,
     opts: Options,
     commits: Mutex<Option<mpsc::Sender<(CommitRequest, Reply)>>>,
+    /// The log may lack an event that the engine has, or have one that nobody
+    /// was told of: the workspace answers nothing until it is opened again.
+    failed: AtomicBool,
     /// The writer is about to take, or holds, an engine lock.
     writer_wants_engine: AtomicBool,
     /// Groups handed to the syncer and not yet answered.
     syncing: AtomicUsize,
     history: RwLock<History>,
+    /// The head up to which the log is on the disk.
+    durable: watch::Sender<u64>,
     live: broadcast::Sender<Arc<Published>>,
     jobs: Mutex<JobState>,
     jobs_cv: Condvar,
@@ -340,24 +358,34 @@ impl Workspace {
     /// Open (or create) the workspace stored in `dir` and start its writer
     /// and job threads.
     pub fn open(dir: &Path, schema: SchemaDescriptor, opts: Options) -> Result<Arc<Self>> {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| syncbase_core::Error::Storage(format!("{}: {e}", dir.display())))?;
         let wal = ServerWal::open(dir, opts.wal_fsync)?;
         let objects = FsObjectStore::open(dir.join("objects"))?;
+        // Whoever made these may have died before it synced them.
+        sync_dir(dir)?;
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_dir(parent)?;
+        }
         let mut engine = SyncbaseEngine::open(schema.clone(), objects, wal.clone())?;
         engine.set_defer_jobs(true);
         engine.set_block_cache_bytes(opts.cache_bytes);
-        // Client retries of events still in the WAL stay idempotent across a
-        // restart, and `/sync/delta` serves them from memory.
+        // Client retries stay idempotent across a restart, and `/sync/delta`
+        // serves the events still in the WAL from memory.
         let mut dedup = Dedup::default();
         let replayed = wal.read_history(0)?;
         let head = engine.head_seq();
+        for (seq, id) in wal.saved_ids() {
+            // Unless the store was put back to a state before that commit.
+            if seq <= head {
+                dedup.insert(id);
+            }
+        }
         let mut history = History {
             records: VecDeque::new(),
             covered_from: replayed.first().map_or(head, |(e, _)| e.seq - 1),
             head,
         };
         for (ev, groups) in replayed {
+            wal.keep_ids(&ev);
             if let Some(id) = &ev.client_event_id {
                 dedup.insert(id.clone());
             }
@@ -373,9 +401,11 @@ impl Workspace {
             schema,
             opts,
             commits: Mutex::new(Some(tx)),
+            failed: AtomicBool::new(false),
             writer_wants_engine: AtomicBool::new(false),
             syncing: AtomicUsize::new(0),
             history: RwLock::new(history),
+            durable: watch::channel(head).0,
             live: broadcast::channel(LIVE_BACKLOG).0,
             jobs: Mutex::new(JobState {
                 wake: true,
@@ -418,13 +448,55 @@ impl Workspace {
         &self.opts
     }
 
+    /// The engine to read. A writer that waits for a long scan holds up every
+    /// later read of this workspace, but not the thread that others need.
+    fn reader(&self) -> RwLockReadGuard<'_, Engine> {
+        self.engine
+            .try_read_for(Duration::from_millis(1))
+            .unwrap_or_else(|| apart(|| self.engine.read()))
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+        // Wake those who wait for a sync that will not be.
+        self.durable.send_modify(|_| ());
+    }
+
+    /// Wait until the log has on the disk everything up to `head`, which a read
+    /// saw: a client that keeps rows and a head that a power loss takes back
+    /// would take other commits with those numbers for known.
+    pub async fn durable(&self, head: u64) -> Result<()> {
+        self.check()?;
+        if self.durable_head() < head {
+            let failed = || self.failed.load(Ordering::Acquire);
+            let mut rx = self.durable.subscribe();
+            let _ = rx.wait_for(|h| *h >= head || failed()).await;
+        }
+        self.check()
+    }
+
+    pub fn durable_head(&self) -> u64 {
+        *self.durable.borrow()
+    }
+
+    /// An error once the workspace has failed.
+    fn check(&self) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(Error::Storage(
+                "the workspace stopped after a failed write; restart the server".into(),
+            ));
+        }
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Reads
     // -----------------------------------------------------------------------
 
     /// A declarative query over segments and the memtable, as `groups` may see it.
     pub fn query(&self, spec: &QuerySpec, groups: &SyncFilter) -> Result<(QueryResult, u64)> {
-        let engine = self.engine.read();
+        self.check()?;
+        let engine = self.reader();
         let result = engine.confirmed_view().query(spec, Some(groups))?;
         Ok((result, engine.head_seq()))
     }
@@ -435,7 +507,8 @@ impl Workspace {
         spec: &QuerySpec,
         groups: &SyncFilter,
     ) -> Result<(AggregateResult, u64)> {
-        let engine = self.engine.read();
+        self.check()?;
+        let engine = self.reader();
         let result = engine.confirmed_view().aggregate(spec, Some(groups))?;
         Ok((result, engine.head_seq()))
     }
@@ -447,7 +520,8 @@ impl Workspace {
         groups: &SyncFilter,
         analyze: bool,
     ) -> Result<(IndexExplain, u64)> {
-        let engine = self.engine.read();
+        self.check()?;
+        let engine = self.reader();
         let result = engine
             .confirmed_view()
             .explain(spec, Some(groups), analyze)?;
@@ -460,7 +534,8 @@ impl Workspace {
         models: &[String],
         groups: &SyncFilter,
     ) -> Result<(Vec<(RowKey, RowState)>, u64)> {
-        let engine = self.engine.read();
+        self.check()?;
+        let engine = self.reader();
         let view = engine.confirmed_view();
         let mut rows = Vec::new();
         for m in models {
@@ -479,10 +554,6 @@ impl Workspace {
         self.delta_for(after_seq, groups, limit, &HashSet::new(), u64::MAX)
     }
 
-    pub fn durable_head(&self) -> u64 {
-        self.history.read().head
-    }
-
     pub fn delta_for(
         &self,
         after_seq: u64,
@@ -491,6 +562,7 @@ impl Workspace {
         subscriptions: &HashSet<u32>,
         through: u64,
     ) -> Result<Delta> {
+        self.check()?;
         let (records, head) = {
             let h = self.history.read();
             let head = h.head.min(through);
@@ -516,22 +588,20 @@ impl Workspace {
                 (None, head)
             }
         };
-        let records = match records {
-            Some(r) => r,
-            // Older than memory: the WAL, when it reaches back to the cursor.
-            None if self
-                .wal
-                .first_seq()
-                .is_some_and(|first| first <= after_seq + 1) =>
-            {
-                self.wal
-                    .read_history(after_seq)?
-                    .into_iter()
-                    .filter(|(e, _)| e.seq <= head)
+        // Older than memory: the WAL, when it reaches back to the cursor.
+        let logged = match records {
+            Some(_) => None,
+            None => apart(|| self.wal.read_since(after_seq))?,
+        };
+        let records: Vec<Arc<Record>> = match (records, logged) {
+            (Some(r), _) => r,
+            (None, Some(events)) => {
+                let events = events.into_iter().filter(|(e, _)| e.seq <= head);
+                events
                     .map(|(event, groups)| Arc::new(Record::new(event, groups.unwrap_or_default())))
                     .collect()
             }
-            None => {
+            (None, None) => {
                 return Ok(Delta {
                     head_seq: head,
                     rebootstrap_required: true,
@@ -558,7 +628,7 @@ impl Workspace {
         let (tx, rx) = oneshot::channel();
         {
             let commits = self.commits.lock();
-            let sender = commits.as_ref().ok_or("workspace is closed")?;
+            let sender = commits.as_ref().ok_or(CLOSED)?;
             sender.send((req, tx)).map_err(|_| "writer stopped")?;
         }
         rx.await.map_err(|_| "writer stopped".to_string())?
@@ -607,7 +677,13 @@ impl Workspace {
             }
             let (requests, replies): (Vec<_>, Vec<_>) = group.into_iter().unzip();
             self.writer_wants_engine.store(true, Ordering::Release);
+            let before = self.wal.last_seq();
             let result = self.commit_group(requests, &mut dedup);
+            if result.is_err() && (self.wal.last_seq() != before || self.wal.is_broken()) {
+                // The log has events of a commit that its client takes for failed,
+                // and whose numbers no other may get.
+                self.fail();
+            }
             self.writer_wants_engine.store(false, Ordering::Release);
             let group = Applied {
                 replies,
@@ -658,7 +734,13 @@ impl Workspace {
     /// Answer a group made durable (or not: `synced`), after keeping its
     /// events in the history and publishing them to live connections.
     fn finish(&self, g: Applied, synced: &std::result::Result<(), String>) {
-        let committed = match (g.result, synced.clone()) {
+        if synced.is_err() {
+            self.fail();
+        }
+        let synced = synced
+            .clone()
+            .and_then(|()| self.check().map_err(|e| e.to_string()));
+        let committed = match (g.result, synced) {
             (Ok(committed), Ok(())) => committed,
             (Err(e), _) | (Ok(_), Err(e)) => {
                 for reply in g.replies {
@@ -675,6 +757,8 @@ impl Workspace {
                 }
                 h.head = h.head.max(committed.head);
             }
+            // After the history: a client that catches up from the head of a read finds it there.
+            self.durable.send_replace(committed.head);
             // Nobody listening is not an error.
             let _ = self.live.send(Arc::new(Published {
                 records,
@@ -689,6 +773,7 @@ impl Workspace {
     /// Plan and apply one commit group. The WAL holds the group but is not
     /// yet durable.
     fn commit_group(&self, requests: Vec<CommitRequest>, dedup: &mut Dedup) -> Result<Committed> {
+        self.check()?;
         let mut outcomes: Vec<CommitOutcome> = vec![CommitOutcome::default(); requests.len()];
         let (mut planned, mut events) = self.plan(requests, dedup, &mut outcomes)?;
         if planned.is_empty() {
@@ -716,12 +801,11 @@ impl Workspace {
             rejected: Vec::new(),
             ..Default::default()
         };
-        if engine.apply_server_batch(&batch).is_ok() {
-            events = batch.events;
-        } else {
+        if let Err(err) = engine.apply_server_batch(&batch) {
+            self.wal.clear_staged();
+            refused(err)?;
             // Nothing of the batch applied: apply its events one at a time, renumbered,
             // and reject the ones the engine refuses.
-            self.wal.clear_staged();
             let mut kept = Vec::with_capacity(planned.len());
             for (p, mut ev) in planned.drain(..).zip(batch.events.drain(..)) {
                 ev.seq = engine.head_seq() + 1;
@@ -739,6 +823,7 @@ impl Workspace {
                     }
                     Err(err) => {
                         self.wal.clear_staged();
+                        let err = refused(err)?;
                         outcomes[p.request]
                             .rejected
                             .push(RejectedEvent {
@@ -749,6 +834,8 @@ impl Workspace {
                 }
             }
             planned = kept;
+        } else {
+            events = batch.events;
         }
         let head = engine.head_seq();
         let memtable = engine.memtable_len();
@@ -840,6 +927,17 @@ impl Workspace {
                     reject(out, reason);
                     continue;
                 }
+                match syncbase_core::check_crdt_op(&self.schema, &op, true) {
+                    Ok(()) => {}
+                    Err(syncbase_core::Error::Validation(reason)) => {
+                        reject(out, reason);
+                        continue;
+                    }
+                    Err(_) => {
+                        reject(out, "invalid mutation: a client id in the Yjs update has more than 32 bits".into());
+                        continue;
+                    }
+                }
                 let lookup = |key: &RowKey| match staged.get(key) {
                     Some(row) => Ok(Some(row.clone())),
                     None => view.get_raw(key),
@@ -847,6 +945,7 @@ impl Workspace {
                 let primitives = match registry.expand(&op, head + 1, &lookup) {
                     Ok(ops) => ops,
                     Err(e) => {
+                        let e = refused(e)?;
                         reject(out, format!("invalid mutation: {e}"));
                         continue;
                     }
@@ -1026,6 +1125,12 @@ impl Workspace {
             };
             let mut force = force_flush;
             loop {
+                // A flush would make commits durable that their clients take for
+                // failed, and empty the log that knows them.
+                if let Err(e) = self.check() {
+                    self.jobs.lock().error = Some(e.to_string());
+                    break;
+                }
                 let waited_out = self.yield_to_writer();
                 let mut engine = self.engine.write();
                 if engine.job_kind().is_none() {
@@ -1143,6 +1248,20 @@ impl History {
                 self.covered_from = old.event.seq;
             }
         }
+    }
+}
+
+/// The error of an engine that refuses an event. One of the store says nothing
+/// about the event: the commit fails, and its client tries again.
+fn refused(e: Error) -> Result<Error> {
+    match e {
+        Error::Storage(_)
+        | Error::NotFound(_)
+        | Error::BlockTransform(_)
+        | Error::ManifestConflict { .. }
+        | Error::Conflict(_)
+        | Error::Fenced { .. } => Err(e),
+        e => Ok(e),
     }
 }
 
@@ -1301,11 +1420,404 @@ impl Dedup {
     fn insert(&mut self, id: String) {
         if self.ids.insert(id.clone()) {
             self.order.push_back(id);
-            if self.order.len() > DEDUP_CAPACITY {
+            if self.order.len() > MOST_IDS {
                 if let Some(old) = self.order.pop_front() {
                     self.ids.remove(&old);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+// A test that stalls the disk holds a lock that only the thread of the log takes.
+#[allow(clippy::await_holding_lock)]
+mod tests {
+    use super::*;
+    use crate::wal::tests::{temp, SYNCED};
+
+    fn schema() -> SchemaDescriptor {
+        serde_json::from_str(r#"{"models":{"M":{"name":"M","fields":[{"name":"x","fieldType":"number"},{"name":"y","fieldType":"number"}]}}}"#).unwrap()
+    }
+
+    #[test]
+    fn opening_a_workspace_syncs_its_directory_even_if_another_process_made_it() {
+        let root = temp("dirs");
+        let dir = root.join("ws-w");
+        std::fs::create_dir_all(dir.join("wal")).unwrap();
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        let ws = Workspace::open(&dir, schema(), Options::default()).unwrap();
+        ws.close();
+        let synced = SYNCED.with(|s| s.take());
+        assert!(
+            synced.contains(&dir) && synced.contains(&root),
+            "{synced:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn rid(id: &str) -> String {
+        format!("{id:0>8}-0000-0000-0000-000000000000")
+    }
+
+    fn put(id: &str) -> CommitRequest {
+        let op = MutationOp::Put {
+            model: "M".into(),
+            id: rid(id),
+            fields: [("x".to_string(), Value::F64(1.0))].into(),
+            sync_groups: Vec::new(),
+        };
+        CommitRequest {
+            user_id: "u".into(),
+            sync_groups: Vec::new(),
+            mutations: vec![Mutation {
+                client_event_id: format!("c{id}"),
+                op: Ok(op),
+            }],
+        }
+    }
+
+    fn rows(ws: &Workspace) -> Result<usize> {
+        ws.bootstrap(&["M".into()], &SyncFilter::default())
+            .map(|r| r.0.len())
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_fails_a_commit_and_does_not_reject_it() {
+        let root = temp("full");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        ws.commit(put("1")).await.unwrap();
+        *ws.wal.faults().room.lock() = Some(20);
+        // A rejected mutation is one that its client drops.
+        ws.commit(put("2")).await.unwrap_err();
+        *ws.wal.faults().room.lock() = None;
+        let again = ws.commit(put("2")).await.unwrap();
+        assert_eq!((again.events.len(), again.head_seq), (1, 2));
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_batch_over_a_row_that_cannot_be_read_fails_and_is_not_rejected() {
+        let root = temp("unread");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        ws.commit(put("1")).await.unwrap();
+        ws.flush().unwrap();
+        ws.close();
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        let (objects, away) = (root.join("objects"), root.join("away"));
+        std::fs::rename(&objects, &away).unwrap();
+        std::fs::create_dir(&objects).unwrap();
+        let batch = || {
+            let mut req = put("1");
+            let one = req.mutations[0].op.clone().unwrap();
+            req.mutations[0].client_event_id = "batch".into();
+            req.mutations[0].op = Ok(MutationOp::Batch {
+                model: "M".into(),
+                id: rid("1"),
+                ops: vec![one],
+                sync_groups: None,
+            });
+            req
+        };
+        // A rejected mutation is one that its client drops.
+        ws.commit(batch()).await.unwrap_err();
+        std::fs::remove_dir(&objects).unwrap();
+        std::fs::rename(&away, &objects).unwrap();
+        assert_eq!(ws.commit(batch()).await.unwrap().events.len(), 1);
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn after_a_failed_sync_a_workspace_answers_nothing_until_it_is_opened_again() {
+        let root = temp("sync");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        ws.commit(put("1")).await.unwrap();
+        ws.wal.faults().sync.store(true, Ordering::SeqCst);
+        ws.commit(put("2")).await.unwrap_err();
+        rows(&ws).unwrap_err();
+        // The next sync would succeed, and prove nothing about the second commit.
+        ws.commit(put("3")).await.unwrap_err();
+        rows(&ws).unwrap_err();
+        ws.delta(0, &[], 0).unwrap_err();
+        ws.flush().unwrap_err();
+        ws.close();
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        assert!(rows(&ws).unwrap() >= 1);
+        ws.commit(put("3")).await.unwrap();
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reads_wait_for_the_sync_of_what_they_saw() {
+        use crate::http;
+        let root = temp("reads");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        ws.commit(put("1")).await.unwrap();
+        let held = ws.wal.faults().hold.lock();
+        let commit = {
+            let ws = ws.clone();
+            tokio::spawn(async move { ws.commit(put("2")).await })
+        };
+        while ws.head_seq() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let spec = |text: &str| crate::value::parse_json(text.as_bytes()).unwrap();
+        let query = spec(r#"{"model":"M"}"#);
+        let count = spec(
+            r#"{"spec":{"model":"M","aggregate":{"measures":[{"name":"n","kind":"countAll"}]}}}"#,
+        );
+        let read = |kind: &'static str| {
+            let body = if kind == "aggregate" { &count } else { &query };
+            let ws = &ws;
+            async move { http::read(ws, kind, body, &[]).await.map(|_| ()) }
+        };
+        let point = |id: &'static str| {
+            let ws = &ws;
+            async move { http::partial(ws, "M", "id", &rid(id), None, None, &[]).await }
+        };
+        let soon = Duration::from_millis(20);
+        // A row that has not changed since is the same at the durable head.
+        let (_, head) = tokio::time::timeout(soon, point("1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head, 1);
+        let all = http::bootstrap(&ws, Some(vec!["M".into()]), &[], false, 1);
+        tokio::time::timeout(soon, all).await.unwrap_err();
+        for id in ["2", "3"] {
+            assert!(tokio::time::timeout(soon, point(id)).await.is_err(), "{id}");
+        }
+        for kind in ["query", "aggregate", "explain"] {
+            assert!(
+                tokio::time::timeout(soon, read(kind)).await.is_err(),
+                "{kind}"
+            );
+        }
+        assert_eq!(ws.delta(0, &[], 0).unwrap().head_seq, 1);
+        drop(held);
+        for kind in ["query", "aggregate", "explain"] {
+            read(kind).await.unwrap();
+        }
+        assert_eq!(point("2").await.unwrap().1, 2);
+        commit.await.unwrap().unwrap();
+
+        // One that will not be synced is told so.
+        let held = ws.wal.faults().hold.lock();
+        ws.wal.faults().sync.store(true, Ordering::SeqCst);
+        let commit = {
+            let ws = ws.clone();
+            tokio::spawn(async move { ws.commit(put("4")).await })
+        };
+        while ws.head_seq() < 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let waiting = read("query");
+        tokio::pin!(waiting);
+        tokio::time::timeout(soon, &mut waiting).await.unwrap_err();
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap_err();
+        commit.await.unwrap().unwrap_err();
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With one thread for requests, a read of another workspace is served
+    /// while one waits, or scans.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_workspace_that_waits_does_not_hold_up_another() {
+        use crate::http;
+        let root = temp("apart");
+        let open =
+            |id: &str| Workspace::open(&root.join(id), schema(), Options::default()).unwrap();
+        let (a, b) = (open("a"), open("b"));
+        for scan in [false, true] {
+            let held = a.engine.write();
+            let waiting = {
+                let a = a.clone();
+                tokio::spawn(async move {
+                    if scan {
+                        let all = http::bootstrap(&a, Some(vec!["M".into()]), &[], false, 1);
+                        all.await.unwrap();
+                    } else {
+                        http::partial(&a, "M", "id", "1", None, None, &[])
+                            .await
+                            .unwrap();
+                    }
+                })
+            };
+            std::thread::sleep(Duration::from_millis(20));
+            // Waited for outside the runtime, whose timer may be stuck as well.
+            let (tx, rx) = mpsc::channel();
+            let b = b.clone();
+            tokio::spawn(async move {
+                let read = http::partial(&b, "M", "id", "1", None, None, &[]).await;
+                tx.send(read.is_ok()).unwrap();
+            });
+            let served = rx.recv_timeout(Duration::from_secs(2));
+            let waits = !waiting.is_finished();
+            drop(held);
+            assert_eq!((served, waits), (Ok(true), true), "{scan}");
+            waiting.await.unwrap();
+        }
+        a.close();
+        b.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A client that does not wait for answers is read no further while many
+    /// of its mutations are without one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_socket_with_many_unanswered_mutations_is_not_read() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let root = temp("asked");
+        let server = crate::Server::new(root.clone(), schema(), Options::default());
+        let (addr, _task) = crate::start(server.clone(), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let ws = server.workspace("default").unwrap();
+        let held = ws.wal.faults().hold.lock();
+        let url = format!("ws://{addr}/sync/ws?user=u&groups=a");
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        for i in 0..200 {
+            let text = format!(
+                r#"{{"type":"mutate","id":{i},"mutations":[{{"clientEventId":"c{i}","op":{{"op":"put","model":"M","id":"{}","fields":{{}}}}}}]}}"#,
+                rid(&i.to_string())
+            );
+            socket.send(Message::Text(text.into())).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Each mutation under way holds the workspace.
+        let under_way = Arc::strong_count(&ws);
+        assert!((60..100).contains(&under_way), "{under_way}");
+        drop(held);
+        let mut answers = 0;
+        while answers < 200 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
+            let text = frame.unwrap().unwrap().unwrap().into_text().unwrap();
+            answers += usize::from(text.contains(r#""type":"result""#));
+        }
+        assert_eq!(ws.head_seq(), 200);
+        server.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A commit that comes while the server stops is refused, and is no storage error to report.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_commit_during_shutdown_is_refused_without_a_report() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = temp("closed");
+        let server = crate::Server::new(root.clone(), schema(), Options::default());
+        let (addr, _task) = crate::start(server.clone(), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        server.workspace("default").unwrap().close();
+        let body = format!(
+            r#"{{"mutations":[{{"clientEventId":"c","op":{{"op":"put","model":"M","id":"{}","fields":{{}}}}}}]}}"#,
+            rid("1")
+        );
+        let head = "POST /sync/mutate?user=u HTTP/1.1\r\nhost: x\r\nconnection: close";
+        let request = format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        conn.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 500"), "{answer}");
+        let last = crate::http::REPORTED.lock();
+        assert!(last.as_ref().is_none_or(|(text, _)| text != CLOSED));
+        drop(last);
+        server.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A workspace that takes long to open, here because its manifest is a pipe
+    /// that nobody writes to, does not hold up those that are open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn opening_a_workspace_does_not_hold_up_others() {
+        let root = temp("opening");
+        let server = crate::Server::new(root.clone(), schema(), Options::default());
+        server.workspace("open").unwrap();
+        std::fs::create_dir_all(root.join("ws-slow")).unwrap();
+        let pipe = root.join("ws-slow/manifest.json");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let opening = {
+            let server = server.clone();
+            tokio::spawn(async move { server.workspace("slow").is_ok() })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let (tx, rx) = mpsc::channel();
+        {
+            let server = server.clone();
+            tokio::spawn(async move { tx.send(server.workspace("open").is_ok()).unwrap() });
+        }
+        let served = rx.recv_timeout(Duration::from_secs(2));
+        let manifest = serde_json::to_vec(&syncbase_core::Manifest::default()).unwrap();
+        std::fs::write(&pipe, manifest).unwrap();
+        assert_eq!(served, Ok(true));
+        assert!(opening.await.unwrap());
+        server.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The ids of commits outlive the WAL, also if a crash comes between the
+    /// flush and the ids, or between those and the end of the WAL files.
+    #[tokio::test]
+    async fn a_commit_repeated_after_a_flush_and_a_restart_is_acknowledged() {
+        let root = temp("repeat");
+        let open = || Workspace::open(&root, schema(), Options::default()).unwrap();
+        let logs = || std::fs::read_dir(root.join("wal")).unwrap().count();
+        async fn known(ws: &Workspace, ids: &[&str]) {
+            for id in ids {
+                let out = ws.commit(put(id)).await.unwrap();
+                assert_eq!(out.acked_client_event_ids, [format!("c{id}")]);
+                assert!(out.events.is_empty());
+            }
+        }
+        let ws = open();
+        ws.commit(put("1")).await.unwrap();
+        ws.commit(put("2")).await.unwrap();
+        // The ids cannot be saved: the flush is there, and the WAL stays.
+        std::fs::write(root.join("ids"), "").unwrap();
+        ws.flush().unwrap_err();
+        assert_eq!((ws.engine.read().manifest().flushed_seq, logs()), (2, 1));
+        ws.close();
+        std::fs::remove_file(root.join("ids")).unwrap();
+
+        let ws = open();
+        known(&ws, &["1", "2"]).await;
+        ws.commit(put("3")).await.unwrap();
+        let old_logs: Vec<_> = std::fs::read_dir(root.join("wal"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect();
+        ws.flush().unwrap();
+        assert_eq!(logs(), 0);
+        ws.close();
+        let ws = open();
+        known(&ws, &["1", "2", "3"]).await;
+        ws.close();
+
+        // As after a crash before the WAL files were deleted.
+        for (path, bytes) in old_logs {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let ws = open();
+        known(&ws, &["1", "2", "3"]).await;
+        ws.commit(put("4")).await.unwrap();
+        ws.flush().unwrap();
+        ws.close();
+        let ws = open();
+        known(&ws, &["1", "2", "3", "4"]).await;
+        assert_eq!(ws.head_seq(), 4);
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

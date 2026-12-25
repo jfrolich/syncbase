@@ -1,0 +1,100 @@
+/// Why a call fails, as `FfiError` of `crates/syncbase-ffi` tells it.
+namespace syncbase.ffi
+
+pub enum Failure {
+    /// Of the engine, the storage, a codec or a check.
+    Engine(str),
+    /// An argument is not the JSON it should be.
+    InvalidJson(str),
+    /// A Yjs update or state vector is malformed, or a path leads nowhere.
+    Yrs(str),
+    /// An earlier call broke off while it changed the object.
+    Poisoned,
+    /// What Rust reports as a panic: the host gets no `FfiError` but an internal error.
+    Panic(str),
+}
+
+fn invalid(msg: str) -> Failure { .InvalidJson(msg.clone()) }
+
+/// The status code of `f` and what goes with it.
+fn Failure.encode(f: Failure) -> (u64, Vec<u8>) {
+    let (variant, text): (u32, str) = match f {
+        .Engine(s) => (1, s.clone())
+        .InvalidJson(s) => (2, s.clone())
+        .Yrs(s) => (3, s.clone())
+        .Poisoned => (4, "")
+        .Panic(s) => {
+            let w = std.bytes.Bytes.new()
+            w.push_str(s)
+            return (2, w.into_vec())
+        }
+    }
+    let w = std.bytes.Bytes.new()
+    w.push_u32_be(variant)
+    if variant != 4 {
+        w.push_u32_be(text.len().to_u32())
+        w.push_str(text)
+    }
+    (1, w.into_vec())
+}
+
+fn Failure.message(f: Failure) -> str {
+    match f {
+        .Engine(s) => "engine error: $s"
+        .InvalidJson(s) => "invalid JSON: $s"
+        .Yrs(s) => "yrs error: $s"
+        .Poisoned => "engine lock poisoned"
+        .Panic(s) => s.clone()
+    }
+}
+
+/// `data` was refused where JSON of a certain shape was wanted.
+fn json_failure(data: [u8]) -> Failure { if json_refusal(data) is .Some(why) { .InvalidJson(why) } else { misshapen() } }
+
+fn parse(data: [u8]) -> syncbase.core.Json fails { Failure } {
+    syncbase.core.Json.parse(data) catch { _ => fail json_failure(data) }
+}
+
+fn json_problem(data: [u8]) -> Option<Failure> { if json_refusal(data) is .Some(why) { .Some(.InvalidJson(why)) } else { .None } }
+
+/// JSON, but not of what was asked for.
+fn misshapen() -> Failure { .InvalidJson("JSON of the wrong shape") }
+
+fn yjs_refusal(e: syncbase.yjs.Error) -> Failure {
+    match e {
+        .Invalid => .Yrs("while reading, an unexpected value was found")
+        .Limit => .Yrs("the document has no clock left")
+        .Client => .Yrs("a client id has more than 32 bits")
+    }
+}
+
+fn increment_refusal() -> Failure { .Engine("validation error: increment produced non-finite number NaN") }
+
+/// Why `merge_builtin_crdt` refuses these updates.
+fn crdt_refusal(codec: str, updates: [Vec<u8>]) -> Failure {
+    let names: [str; 2] = match codec {
+        "pn_counter" => ["p", "n"]
+        "lww_set" => ["adds", "removes"]
+        "fractional_order" => ["positions", "positions"]
+        _ => return .Engine("validation error: unknown built-in CRDT codec '$codec'")
+    }
+    for data in updates {
+        if data.is_empty() { continue }
+        let .Ok(v) = try syncbase.core.decode_wire(data) else { return wire_refusal(data) }
+        for name in names { if crdt_part_refusal(codec, v, name) is .Some(why) { return .Engine("serialization error: $why") } }
+    }
+    .Engine("serialization error: $codec states do not merge")
+}
+
+priv fn crdt_part_refusal(codec: str, v: syncbase.core.WireValue, name: str) -> Option<str> {
+    let .Some(.Object(entries)) = v.get(name) else { return .Some("$codec state is missing object '$name'") }
+    for e in entries {
+        let number = e.1.as_f64()
+        if name == "positions" {
+            if !(e.1.get("key") is .Some(.String(_))) { return .Some("fractional_order entry missing key") }
+            number = if e.1.get("ts") is .Some(t) { t.as_f64() } else { .None }
+        }
+        if number.is_none() { return .Some("$codec state contains a non-number") }
+    }
+    .None
+}

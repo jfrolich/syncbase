@@ -833,7 +833,7 @@ Supply `outbox.authorizeAdmin(principal, { workspaceId, scopeKey })` to allow se
 
 ## CRDT fields
 
-LWW is right for most fields and wrong for text that several writers edit at once. A `@crdtField` stores an opaque CRDT document; updates are binary deltas that merge commutatively and are never overwritten.
+LWW is right for most fields and wrong for text that several writers edit at once. A `@crdtField` stores an opaque CRDT document; updates are binary deltas that merge commutatively and are never overwritten. If a schema change turns a plain field into a `@crdtField`, the first CRDT write replaces the plain value, and updates older than that value stay replaced.
 
 ```ts
 import * as Y from "yjs";
@@ -853,6 +853,10 @@ for await (const token of llm.stream(prompt)) text.insert(text.length, token);
 ```
 
 Local edits on `controller.doc` are captured automatically (via the codec's `onLocalUpdate`), sent as `crdtUpdate` ops, committed like any other write, and compacted into checkpoints. The server rejects a CRDT update or checkpoint for a field the schema does not declare with `@crdtField` (`invalid CRDT field`).
+
+The codec's update is opaque bytes to the server. The Rust server and the Rust engine in clients check them for the codecs they merge: they reject an update or checkpoint of a counter, a set, an order or a Yjs document that its codec cannot read (`invalid CRDT update`, `invalid CRDT checkpoint`), and the other writes of its request go in. The web client's engine leaves Yjs updates to Yjs. The TypeScript server accepts any bytes, and so does every server for your own codecs.
+
+Bytes that cannot be merged never block a flush or a compaction, whatever server or version stored them. The field then keeps its checkpoint and all of its updates as they are, so nothing is lost, but it is no longer compacted. Readers get the damaged update too, and a codec that throws for it throws in the client's `controller`.
 
 A plain write never replaces a document. The server rejects a `put` or `patch` that names a CRDT field, also with `null` (`invalid write`). A `put` that leaves the field out keeps the document. Both checks also cover what batches, commands, `beforeWrite` and trusted writes produce. The client throws before it shows such a write, so create the row first and then edit `controller.doc`.
 
@@ -1592,7 +1596,7 @@ syncbase migrate ./data --schema schema.ts --apply
 syncbase inspect ./data                         # dump WAL and segments
 ```
 
-Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `StateFlow` models and Rust schema metadata from one canonical `schema.ir.json`. Migrations (`mig.step(from, to, [...])`) run forward on persisted client replicas, on pending writes, and on read for server segments not yet compacted. A hand-written `up` that returns a new key must give it a [UUID row ID](#row-ids); any other ID fails the migration, and the stored data stays as it was. The key `up` receives is a copy, so changing it in place has no effect.
+Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `StateFlow` models and Rust schema metadata from one canonical `schema.ir.json`. Migrations (`mig.step(from, to, [...])`, where `to` is higher than `from`) run forward on persisted client replicas, on pending writes, and on read for server segments not yet compacted. A hand-written `up` that returns a new key must give it a [UUID row ID](#row-ids); any other ID fails the migration, and the stored data stays as it was. The key `up` receives is a copy, so changing it in place has no effect.
 
 ## Storage engine
 

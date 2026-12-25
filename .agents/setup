@@ -17,9 +17,20 @@ step() {
 
 persist_profile() {
   local marker="# syncbase orb toolchain"
+  local blood_marker="# syncbase Blood toolchain"
   local file
   for file in "$HOME/.bash_profile" "$HOME/.profile"; do
     touch "$file"
+    if ! grep -Fqx "$blood_marker" "$file" 2>/dev/null; then
+      cat >> "$file" <<'EOF'
+
+# syncbase Blood toolchain
+case ":$PATH:" in
+  *":$HOME/.blood/bin:"*) ;;
+  *) export PATH="$HOME/.blood/bin:$PATH" ;;
+esac
+EOF
+    fi
     if ! grep -Fqx "$marker" "$file" 2>/dev/null; then
       cat >> "$file" <<'EOF'
 
@@ -89,6 +100,16 @@ install_wasm_tools() {
   fi
 }
 
+# The compiler of blood/, the packages it uses, and the Clang and wasm-ld that it calls.
+install_blood_toolchain() {
+  if ! command -v clang >/dev/null || ! command -v wasm-ld >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang lld
+  fi
+  "$REPO_ROOT/scripts/install-blood.sh"
+  (cd "$REPO_ROOT/blood" && "$HOME/.blood/bin/blood" pkg fetch)
+}
+
 install_js_deps() {
   bun install --frozen-lockfile
   if [[ -f "$REPO_ROOT/website/package.json" ]]; then
@@ -103,5 +124,6 @@ fetch_rust_deps() {
 
 step "Rust toolchain (rust-toolchain.toml)" install_rust_toolchain
 step "WASM build tools (wasm-bindgen + binaryen)" install_wasm_tools
+step "Blood toolchain (scripts/install-blood.sh)" install_blood_toolchain
 step "Bun workspace dependencies" install_js_deps
 step "Cargo dependencies" fetch_rust_deps

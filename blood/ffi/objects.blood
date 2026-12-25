@@ -1,0 +1,30 @@
+/// The Blood value behind an object that the host holds: `boundary.c` keeps the lock and the
+/// count, a shared `std.hot` box the value. Whoever has the lock takes the value out of the box
+/// and puts it back.
+namespace syncbase.ffi
+
+const IN_HANDLER: str = "a command handler called the engine; handlers must only read their arguments"
+
+/// Lock the object `this` and answer its box. An engine is not to be called from a command handler.
+fn enter(this: u64, engine: bool) -> u64 needs { State } fails { Failure } {
+    let outcome = State.object_lock(this, if engine { 1 } else { 0 })
+    if outcome == 2 { fail .Engine(IN_HANDLER) }
+    if outcome != 0 { fail .Poisoned }
+    State.object_value(this)
+}
+
+fn take<T: std.Storable>(raw: u64, key: std.hot.BoxKey<T>) -> (std.hot.BoxLease<T>, T) fails { Failure } {
+    match move std.hot.try_box_lease<T>(raw, key) {
+        .Claimed(pair) => return move pair
+        .Busy => fail .Panic("an object is in use")
+        .Invalid => fail .Panic("an object is not in its place")
+    }
+}
+
+/// A new object for the host.
+fn give<T: std.Portable + std.Storable>(move value: T, key: std.hot.BoxKey<T>) -> Answer needs { State } fails { Failure } {
+    let .Ok(raw) = std.hot.try_box_new_shared_with_key<T>(move value, key) else { fail Failure.Panic("no room for another object") }
+    let p = State.object_new(raw)
+    if p == 0 { fail Failure.Panic("no memory for another object") }
+    .Number(p)
+}

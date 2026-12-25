@@ -1,0 +1,186 @@
+/// JSON to and from `SBW1` frames. Object keys keep their order, whole numbers in the `i32`
+/// range are integers, and `{"$bytes": [..]}` is a byte string.
+namespace syncbase.ffi
+
+/// Write `j` as the inside of a frame.
+fn write_json_wire(mut w: std.bytes.Bytes, j: syncbase.core.Json) fails { Failure } {
+    match j {
+        .Missing | .Null => syncbase.core.write_wire(mut w, .Null)
+        .Bool(b) => syncbase.core.write_wire(mut w, .Bool(b))
+        .String(s) => { w.push_byte(6); write_blob(mut w, s) }
+        .Number(n) => syncbase.core.write_wire(mut w, match n {
+            .I64(i) => if i >= -2147483648 && i <= 2147483647 { .Int(i.to_i32()) } else { .Float(i.to_f64()) }
+            .F64(f) => syncbase.core.WireValue.number(f)
+            _ => .Float((j.unsigned() ?? 0).to_f64())
+        })
+        .Array(items) => {
+            w.push_byte(8)
+            syncbase.core.write_varint(mut w, items.len())
+            for x in items { write_json_wire(mut w, x)? }
+        }
+        .Object(entries) => {
+            if entries.len() == 1 && entries[0].0 == "$$bytes" && entries[0].1 is .Array(_) {
+                let .Some(b) = bytes_in(.Some(j)) else { fail invalid("`$$bytes` must be an array of 0..=255") }
+                w.push_byte(7)
+                write_blob(mut w, b)
+                return
+            }
+            w.push_byte(9)
+            syncbase.core.write_varint(mut w, entries.len())
+            for e in entries { write_blob(mut w, e.0); write_json_wire(mut w, e.1)? }
+        }
+    }
+}
+
+priv fn write_blob(mut w: std.bytes.Bytes, b: [u8]) {
+    syncbase.core.write_varint(mut w, b.len())
+    w.push_bytes(b)
+}
+
+fn encode_json_wire(json: [u8]) -> Vec<u8> fails { Failure } {
+    let w = std.bytes.Bytes.with_capacity(json.len())
+    w.push_bytes(b"SBW\x01")
+    if frame_of(mut w, json) { return w.into_vec() }
+    w.clear()
+    w.push_bytes(b"SBW\x01")
+    write_json_wire(mut w, parse(json)?)?
+    w.into_vec()
+}
+
+/// Leave the text to `write_json_wire`: it is not valid, or has something rare.
+struct Rare {}
+
+/// Write a JSON text as the inside of a frame, or say that it is not for this.
+priv fn frame_of(mut w: std.bytes.Bytes, json: [u8]) -> bool {
+    let p = std.json.Pull.with_surrogates(json, .Reject)
+    let done: Option<()> = try write_next(mut w, mut p, 0)
+    done.is_some() && p.at_end()
+}
+priv fn write_next(mut w: std.bytes.Bytes, mut p: std.json.Pull, depth: u64) fails { Rare, std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => { p.read_null()?; w.push_byte(0) }
+        .Bool => w.push_byte(if p.read_bool()? { 3 } else { 2 })
+        .Number => {
+            let raw = p.read_raw()?
+            // A sign, a fraction, an exponent or many digits take the long way.
+            if raw.len() > 9 || raw.any({ b => b < '0' || b > '9' }) { write_number(mut w, raw)?; return }
+            let n: u32 = 0
+            for b in raw { n = n * 10 + (b - '0').to_u32() }
+            w.push_byte(4)
+            w.push_u32_le(n)
+        }
+        .Str => { w.push_byte(6); write_blob(mut w, p.read_str()?) }
+        .Array => {
+            if depth >= 127 { fail Rare {} }
+            p.enter_array()?
+            w.push_byte(8)
+            let at = w.len()
+            w.push_byte(0)
+            let n: u64 = 0
+            while p.next_elem_kind()?.is_some() { write_next(mut w, mut p, depth + 1)?; n += 1 }
+            put_count(mut w, at, n)?
+        }
+        .Object => {
+            if depth >= 127 { fail Rare {} }
+            p.enter_object()?
+            w.push_byte(9)
+            let at = w.len()
+            w.push_byte(0)
+            let n: u64 = 0
+            loop {
+                let .Some(raw) = p.next_field_key()? else { break }
+                let key = std.json.key_str(raw)?
+                if key == "$$bytes" { fail Rare {} }
+                write_blob(mut w, key)
+                write_next(mut w, mut p, depth + 1)?
+                n += 1
+            }
+            put_count(mut w, at, n)?
+        }
+    }
+}
+/// The length of a list, once it is known, in the byte that waits for it at `at`.
+priv fn put_count(mut w: std.bytes.Bytes, at: u64, n: u64) fails { Rare } {
+    if n > 127 { fail Rare {} }
+    w.set(at, n.to_u8())
+}
+priv fn write_number(mut w: std.bytes.Bytes, raw: [u8]) fails { Rare } {
+    let j = syncbase.core.Json.parse(raw) catch { _ => fail Rare {} }
+    write_json_wire(mut w, j) catch { _ => fail Rare {} }
+}
+
+fn put_wire(mut w: std.json.Writer, v: syncbase.core.WireValue) {
+    match v {
+        .Null | .Undefined => w.null()
+        .Bool(b) => w.bool(b)
+        .Int(i) => w.i64(i.to_i64())
+        .Float(f) => { assert (try w.raw(syncbase.core.float_text(f, true))).is_ok() }
+        .String(s) => w.str(s)
+        .Bytes(b) => put_bytes(mut w, b)
+        .Array(items) => {
+            w.begin_array()
+            for x in items { put_wire(mut w, x) }
+            w.end_array()
+        }
+        .Object(entries) => {
+            w.begin_object()
+            for e in entries {
+                w.key(e.0)
+                put_wire(mut w, e.1)
+            }
+            w.end_object()
+        }
+    }
+}
+
+priv struct WireScan { data: [u8], at: u64 = 4, why: str = "" }
+
+priv fn WireScan.take(mut s: WireScan, n: u64, what: str) -> bool {
+    if n > s.data.len() - s.at { s.why = "unexpected eof while decoding $what"; return false }
+    s.at += n
+    true
+}
+
+priv fn WireScan.size(mut s: WireScan) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..6 {
+        if !s.take(1, "SBW1") { return .None }
+        let b = s.data[s.at - 1]
+        n |= (b & 127).to_u64() << (7 * i)
+        if b < 128 { return .Some(n & 0xffff_ffff) }
+    }
+    s.why = "serialization error: varint overflow in SBW1"
+    .None
+}
+
+priv fn WireScan.sized(mut s: WireScan, what: str) -> bool { if s.size() is .Some(n) { s.take(n, what) } else { false } }
+
+priv fn WireScan.value(mut s: WireScan, depth: u64) -> bool {
+    if depth > 512 { s.why = "serialization error: SBW1 nesting too deep"; return false }
+    if !s.take(1, "SBW1") { return false }
+    let tag = s.data[s.at - 1]
+    match tag {
+        0 | 1 | 2 | 3 => true
+        4 => s.take(4, "SBW1 int32")
+        5 => s.take(8, "SBW1 float64")
+        6 => s.sized("SBW1 string")
+        7 => s.sized("SBW1 bytes")
+        8 | 9 => {
+            let .Some(n) = s.size() else { return false }
+            for _ in 0..n {
+                if tag == 9 && !s.sized("SBW1 string") { return false }
+                if !s.value(depth + 1) { return false }
+            }
+            true
+        }
+        _ => { s.why = "invalid wire tag $tag for SBW1"; false }
+    }
+}
+
+/// Why `syncbase.core.decode_wire` refuses a frame.
+fn wire_refusal(data: [u8]) -> Failure {
+    if !syncbase.core.is_syncbase_binary(data) { return .Engine("serialization error: invalid SBW1 binary frame magic") }
+    let s = WireScan { data }
+    let _ = s.value(0)
+    .Engine(s.why.clone())
+}

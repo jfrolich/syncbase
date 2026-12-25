@@ -1,0 +1,167 @@
+/// The compaction policy of the index: tiered sorted runs. A run is a chain of index files
+/// with disjoint, ascending keys, written by one merge. Runs are listed oldest first; their
+/// document ranges ascend per model and never overlap, so the lists of a key concatenate.
+/// A tier that holds `INDEX_FAN_IN` runs is merged into one run of the next tier, and tiers
+/// never increase from older to newer runs.
+///
+/// A merge drops the postings of every deleted document from its inputs. It keeps a delete
+/// entry only if a run that is not an input may hold that document: any other entry has
+/// done its work.
+namespace syncbase.core
+
+/// Runs of one tier that are merged into one run of the next.
+pub const INDEX_FAN_IN: u64 = 8
+/// Above this share of superseded documents a run is rewritten on its own.
+pub const RECLAIM_DEAD_PERCENT: u64 = 30
+
+@derive(Eq)
+pub struct IndexRun {
+    /// The id of its first file.
+    id: str
+    tier: u8
+    /// The union of its files' ranges, ascending by model.
+    doc_ranges: Vec<DocRange> = []
+    /// Documents it was written with, and how many of them were superseded since.
+    docs: u64 = 0
+    dead: u64 = 0
+    /// Entries of its delete lists.
+    deletes: u64 = 0
+    byte_size: u64 = 0
+    /// In key order.
+    files: Vec<IndexFileMeta> = []
+}
+
+/// A run of `files`, in any order; `None` when there are none.
+pub fn IndexRun.new(tier: u8, move files: Vec<IndexFileMeta>) -> Option<IndexRun> {
+    if files.is_empty() { return .None }
+    files.sort_by { a, b => a.min_key.cmp(b.min_key) }
+    let run = IndexRun { id: files[0].id.clone(), tier }
+    for f in files {
+        run.docs += f.docs
+        run.deletes += f.deletes
+        run.byte_size += f.byte_size
+        for r in f.doc_ranges { widen_ranges(mut run.doc_ranges, r.model, r.first, r.last) }
+    }
+    run.files = files
+    .Some(run)
+}
+
+/// Whether document `id` of `model` lies in the run's range.
+pub fn IndexRun.holds(r: IndexRun, model: str, id: u64) -> bool { in_ranges(r.doc_ranges, model, id) }
+
+/// Whether a range of `model` in `ranges` holds `id`.
+pub fn in_ranges(ranges: Vec<DocRange>, model: str, id: u64) -> bool {
+    ranges.any { r => r.first <= id && id <= r.last && r.model == model }
+}
+
+/// `a * b > c * d`, without overflow.
+priv fn product_above(a: u64, b: u64, c: u64, d: u64) -> bool {
+    let (x, y) = (std.u64.mul_wide(a, b), std.u64.mul_wide(c, d))
+    x.hi > y.hi || (x.hi == y.hi && x.lo > y.lo)
+}
+
+/// Whether enough of the run was superseded to rewrite it on its own.
+pub fn IndexRun.needs_reclaim(r: IndexRun) -> bool {
+    r.tier >= 1 && r.docs > 0 && product_above(r.dead, 100, r.docs, RECLAIM_DEAD_PERCENT)
+}
+
+/// Count a superseded document with the run that holds it, if any does.
+pub fn add_dead(mut runs: Vec<IndexRun>, model: str, id: u64) {
+    for r in mut runs {
+        if r.holds(model, id) {
+            r.dead = r.dead.saturating_add(1)
+            return
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RunJobKind {
+    /// `INDEX_FAN_IN` runs of a tier into one of the next.
+    Merge,
+    /// One run on its own, to drop superseded documents.
+    Reclaim,
+    /// Every run into one.
+    Force,
+}
+
+/// One compaction step: merge the runs `first..end` into one of tier `tier`.
+pub struct RunJob {
+    kind: RunJobKind
+    first: u64
+    end: u64
+    /// The input runs, which may move in the list while the job runs.
+    input_ids: Vec<str>
+    tier: u8
+    /// The ranges of every run that is not an input: delete entries in them stay.
+    keep_deletes: Vec<DocRange>
+    /// Whether the inputs are the whole index.
+    whole: bool
+}
+
+priv fn RunJob.new(runs: Vec<IndexRun>, kind: RunJobKind, first: u64, end: u64, tier: u8) -> RunJob {
+    let keep_deletes: Vec<DocRange> = []
+    let input_ids: Vec<str> = []
+    for i in 0..runs.len() {
+        if i >= first && i < end { input_ids.push(runs[i].id.clone()) } else { keep_deletes.append_cloned(runs[i].doc_ranges) }
+    }
+    RunJob { kind, first, end, input_ids, tier, keep_deletes, whole: end - first == runs.len() }
+}
+
+/// The analyzers of every input file; the newest file wins.
+pub fn RunJob.analyzers(j: RunJob, runs: Vec<IndexRun>) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for i in j.first..j.end {
+        for f in runs[i].files { std.BTreeMap.for_each<str, str>(f.analyzers, { k, v => out.insert(k.clone(), v.clone()) }) }
+    }
+    out
+}
+
+/// The next step over `runs`, if one is due: with `force` all of them, unless they are
+/// one run with nothing to drop; else the lowest tier with `fan_in` runs, of which the
+/// oldest; else the run with the largest superseded share that needs a rewrite.
+pub fn pick_run_job(runs: Vec<IndexRun>, fan_in: u64, force: bool) -> Option<RunJob> {
+    let enough = std.num.max(fan_in, 2)
+    let n = runs.len()
+    if force {
+        if n == 0 || (n == 1 && runs[0].dead == 0 && runs[0].deletes == 0) { return .None }
+        return .Some(RunJob.new(runs, .Force, 0, n, rebuild_tier(runs)))
+    }
+    let best: Option<u64> = .None // the first run of the lowest full tier
+    for i in 0..n {
+        let tier = runs[i].tier
+        if i > 0 && runs[i - 1].tier == tier { continue }
+        let end = i + 1
+        while end < n && runs[end].tier == tier { end += 1 }
+        let lowest = if best is .Some(b) { tier < runs[b].tier } else { true }
+        if lowest && end - i >= enough { best = .Some(i) }
+    }
+    if best is .Some(i) {
+        let tier = runs[i].tier
+        return .Some(RunJob.new(runs, .Merge, i, i + enough, if tier == std.u8.MAX { tier } else { tier + 1 }))
+    }
+    for i in 0..n {
+        let more = if best is .Some(b) { product_above(runs[i].dead, runs[b].docs, runs[b].dead, runs[i].docs) } else { true }
+        if more && runs[i].needs_reclaim() { best = .Some(i) }
+    }
+    let i = best?
+    .Some(RunJob.new(runs, .Reclaim, i, i + 1, runs[i].tier))
+}
+
+/// Replace the inputs of `job` with one run of `outputs`, or with none when the merge
+/// wrote no file. The new run counts no superseded documents: add those that landed since.
+pub fn finish_run_job(move runs: Vec<IndexRun>, job: RunJob, move outputs: Vec<IndexFileMeta>) -> Vec<IndexRun> {
+    let output = IndexRun.new(job.tier, outputs)
+    let out: Vec<IndexRun> = []
+    for r in move runs {
+        if !job.input_ids.contains(r.id) { out.push(r) } else if std.mem.take(mut output) is .Some(o) { out.push(o) }
+    }
+    out
+}
+
+/// Tier of a run that replaces all of `runs`: the deepest, and at least 1.
+pub fn rebuild_tier(runs: Vec<IndexRun>) -> u8 {
+    let tier: u8 = 1
+    for r in runs { tier = std.num.max(tier, r.tier) }
+    tier
+}

@@ -1,0 +1,185 @@
+/// Merging the row versions of several segments into one segment.
+namespace syncbase.core
+
+/// Fold the updates of every CRDT field into its checkpoint, as far as `crdts` and the
+/// field's codec in `schema` allow. The checkpoint then covers the newest update folded
+/// into it, so that a replica that holds these updates never applies them again.
+pub fn compact_crdt_fields(key: RowKey, mut row: RowState, schema: SchemaDescriptor, crdts: CrdtRegistry) needs { CrdtHost } fails { Error } {
+    for i in 0..row.fields.len() {
+        if !row.fields[i].scalar.is_empty() { continue }
+        let c = std.mem.replace(mut row.fields[i].crdt, CrdtFieldState {})
+        let before = [u.seq for u in c.updates]
+        crdts.compact(schema, key.model, row.fields[i].name, mut c)?
+        let folded: Option<u64> = .None
+        for seq in before {
+            if !c.updates.any({ u => u.seq == seq }) { folded = larger(folded, .Some(seq)) }
+        }
+        if !c.checkpoint.is_empty() && folded is .Some(seq) {
+            let covered = std.num.max(c.covered, seq)
+            c.covered = covered
+            c.updates.retain { u => u.seq > covered }
+        }
+        row.fields[i].crdt = c
+    }
+}
+
+/// `compact_crdt_fields` of an encoded row. A row without CRDT fields is not decoded.
+pub fn compact_packed(key: RowKey, move row: Packed, schema: SchemaDescriptor, crdts: CrdtRegistry) -> Packed needs { CrdtHost } fails { Error } {
+    if !row.crdts { return move row }
+    let full = row.decode()?
+    compact_crdt_fields(key, mut full, schema, crdts)?
+    Packed.encode(full)
+}
+
+/// A row merged over its versions. `doc` is the largest document id stored with one of
+/// them; a tombstone may keep an id, which then names no live document.
+pub struct MergedRow { key: RowKey, row: Packed, doc: Option<u64> }
+
+/// The larger of two numbers that may be missing.
+pub fn larger(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    .Some(std.num.max(x, b ?? 0))
+}
+
+@derive(Eq, Ord)
+priv struct MergeHead { key: RowKey, input: u64 }
+
+/// Merges segments row by row in key order, with one block of each in memory. It holds
+/// only its position, so a job can keep it between steps.
+pub struct SegmentMerge {
+    segments: Vec<StoredSegment>
+    priv cursors: Vec<StoredCursor>
+    /// The next key of every segment that has one, once `primed`.
+    priv heads: std.BinaryHeap<std.Reverse<MergeHead>> = std.BinaryHeap.new<std.Reverse<MergeHead>>()
+    priv primed: bool = false
+}
+
+pub fn SegmentMerge.new(move segments: Vec<StoredSegment>) -> SegmentMerge {
+    let cursors = [StoredCursor {} for _ in segments]
+    SegmentMerge { segments, cursors }
+}
+
+priv fn SegmentMerge.push_head(mut m: SegmentMerge, i: u64, mut cache: BlockCache) needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    if m.cursors[i].fill(m.segments[i], mut cache)? { m.heads.push(std.Reverse.new(MergeHead { key: m.cursors[i].key()?, input: i })) }
+}
+
+/// The next key with its versions merged, oldest segment first; `None` at the end.
+pub fn SegmentMerge.next(mut m: SegmentMerge, mut cache: BlockCache) -> Option<MergedRow> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    if !m.primed {
+        for i in 0..m.segments.len() { m.push_head(i, mut cache)? }
+        m.primed = true
+    }
+    let head = std.Reverse.into_inner(m.heads.pop()?)
+    let first = m.cursors[head.input].take()
+    m.push_head(head.input, mut cache)?
+    let (row, doc) = (first.row, first.doc)
+    let merged: Option<RowState> = .None
+    loop {
+        let input: u64 = 0
+        if m.heads.peek_view() is .Some(top) && top.value.key == head.key { input = top.value.input } else { break }
+        let _ = m.heads.pop()
+        let other = m.cursors[input].take()
+        m.push_head(input, mut cache)?
+        let full = std.mem.take(mut merged) ?? row.decode()?
+        full.merge_from(other.row.decode()?)?
+        doc = larger(doc, other.doc)
+        merged = .Some(full)
+    }
+    if merged is .Some(full) { row = Packed.encode(full) }
+    .Some(MergedRow { key: head.key, row, doc })
+}
+
+pub struct CompactOptions {
+    /// Drop tombstones up to this sequence number. Only right if no other segment holds
+    /// a version of a row they delete.
+    tombstone_watermark: u64 = 0
+    /// Bring all rows to this version. `None` takes the newest version of the inputs.
+    schema_version: Option<u32> = .None
+    migrations: Vec<MigrationIR> = []
+    transformer: Transformer = Transformer {}
+}
+
+/// The rows of a compaction in key order, before they are written.
+pub struct CompactedRows { schema_version: u32, rows: Vec<MergedRow> }
+
+priv fn CompactOptions.drops(o: CompactOptions, row: Packed) -> bool {
+    row.deleted_at() is .Some(at) && at <= o.tombstone_watermark
+}
+
+priv struct CompactInputs { segments: Vec<StoredSegment>, version: u32, migrates: bool }
+
+priv fn open_inputs(ids: Vec<str>, opts: CompactOptions, mut cache: BlockCache) -> CompactInputs needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let segments: Vec<StoredSegment> = []
+    for id in ids { segments.push(StoredSegment.open(id, opts.transformer, mut cache)?) }
+    let newest: u32 = 1
+    for s in segments { newest = std.num.max(newest, s.footer.schema_version) }
+    let version = std.num.max(opts.schema_version ?? newest, 1)
+    let migrates = segments.any { s => std.num.max(s.footer.schema_version, 1) < version }
+    CompactInputs { segments, version, migrates }
+}
+
+/// Every row migrated, then merged: a migration can rename models, and so reorder keys.
+priv fn migrate_inputs(inputs: CompactInputs, schema: SchemaDescriptor, crdts: CrdtRegistry, opts: CompactOptions, mut cache: BlockCache) -> Vec<MergedRow> needs { ObjectStore, BlockHost, CrdtHost } fails { Error, StoreError, ObjectError } {
+    let rows: Vec<(RowKey, RowState, Option<u64>)> = []
+    for s in inputs.segments {
+        let c = StoredCursor {}
+        while c.fill(s, mut cache)? {
+            let key = c.key()?
+            let r = c.take()
+            if migrate_row(key, r.row.decode()?, std.num.max(s.footer.schema_version, 1), inputs.version, opts.migrations)? is .Some(m) { rows.push((m.0.clone(), m.1.clone(), r.doc)) }
+        }
+    }
+    // Stable: versions of a row stay in the order of the segments.
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<MergedRow> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let doc = rows[i].2
+        let row = std.mem.replace(mut rows[i].1, RowState {})
+        let end = i + 1
+        while end < rows.len() && rows[end].0 == rows[i].0 {
+            row.merge_from(rows[end].1)?
+            doc = larger(doc, rows[end].2)
+            end += 1
+        }
+        compact_crdt_fields(rows[i].0, mut row, schema, crdts)?
+        let packed = Packed.encode(row)
+        if !opts.drops(packed) { out.push(MergedRow { key: rows[i].0.clone(), row: packed, doc }) }
+        i = end
+    }
+    out
+}
+
+/// Merge the segments `ids`, oldest first: migrate their rows, fold CRDT updates and drop
+/// old tombstones.
+pub fn compact_segment_rows(ids: Vec<str>, schema: SchemaDescriptor, crdts: CrdtRegistry, opts: CompactOptions) -> CompactedRows needs { ObjectStore, BlockHost, CrdtHost } fails { Error, StoreError, ObjectError } {
+    let cache = BlockCache.new(0)
+    let inputs = open_inputs(ids, opts, mut cache)?
+    let version = inputs.version
+    if inputs.migrates { return CompactedRows { schema_version: version, rows: migrate_inputs(inputs, schema, crdts, opts, mut cache)? } }
+    let rows: Vec<MergedRow> = []
+    let m = SegmentMerge.new(inputs.segments)
+    while m.next(mut cache)? is .Some(r) {
+        let row = compact_packed(r.key, r.row, schema, crdts)?
+        if !opts.drops(row) { rows.push(MergedRow { key: r.key, row, doc: r.doc }) }
+    }
+    CompactedRows { schema_version: version, rows }
+}
+
+/// `compact_segment_rows`, written as the segment `id`. Without a migration it holds one
+/// block of each input and the output in memory.
+pub fn compact_segments(ids: Vec<str>, schema: SchemaDescriptor, crdts: CrdtRegistry, opts: CompactOptions, id: str, level: u8) -> SegmentFile needs { ObjectStore, BlockHost, CrdtHost } fails { Error, StoreError, ObjectError } {
+    let cache = BlockCache.new(0)
+    let inputs = open_inputs(ids, opts, mut cache)?
+    let w = SegmentWriter.new(id, SegmentOptions { level, schema_version: inputs.version, transformer: opts.transformer })
+    if inputs.migrates {
+        for r in migrate_inputs(inputs, schema, crdts, opts, mut cache)? { w.push(r.key, r.row, r.doc)? }
+    } else {
+        let m = SegmentMerge.new(inputs.segments)
+        while m.next(mut cache)? is .Some(r) {
+            let row = compact_packed(r.key, r.row, schema, crdts)?
+            if !opts.drops(row) { w.push(r.key, row, r.doc)? }
+        }
+    }
+    w.finish()?
+}

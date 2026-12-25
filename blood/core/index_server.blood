@@ -1,0 +1,345 @@
+/// The index of a store with a server: what its manifest records of it, and the changes that
+/// consolidations, compactions and rebuilds make to that. The host moves bytes, and swaps the
+/// manifest for the `ServerIndex` computed here. A consolidation can land while a compaction
+/// or a rebuild runs; `rebase_index` then joins both.
+namespace syncbase.core
+
+/// The `index` of `manifest.json`.
+pub struct ServerIndex {
+    /// Oldest first. A run that a consolidation wrote names its file. The files of the other
+    /// runs are listed in the object `levels`, so that the manifest does not grow with them.
+    runs: Vec<IndexRun> = []
+    levels: Option<str> = .None
+    next_doc_id: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    stats: std.BTreeMap<str, std.BTreeMap<str, FieldStats>> = std.BTreeMap.new<str, std.BTreeMap<str, FieldStats>>()
+    /// `schema_fingerprint` of what the files were built for. A server with another
+    /// fingerprint rebuilds the index.
+    schema: str = ""
+}
+
+pub const INDEX_LEVELS_FORMAT: u32 = 2
+
+/// The object that `ServerIndex.levels` names. It never changes.
+pub struct IndexLevels {
+    format_version: u32 = INDEX_LEVELS_FORMAT
+    kind: str = "index"
+    /// Files in key order, by the id of their run.
+    runs: std.BTreeMap<str, Vec<IndexFileMeta>> = std.BTreeMap.new<str, Vec<IndexFileMeta>>()
+}
+
+/// Every run with its files. Fails `Invalid` when neither the index nor `levels` lists them.
+pub fn ServerIndex.resolve_runs(x: ServerIndex, levels: Option<IndexLevels>) -> Vec<IndexRun> fails { StoreError } {
+    let runs = x.runs.clone()
+    for r in mut runs {
+        if !r.files.is_empty() { continue }
+        let .Some(l) = levels else { fail .Invalid }
+        let .Some(files) = l.runs.get_cloned(r.id) else { fail .Invalid }
+        r.files = files
+    }
+    runs
+}
+
+/// Changes with everything that decides what the index says of a row: indexed and full-text
+/// fields, the analyzer, declared indexes, the version of index files, and the version of
+/// the schema, since its migrations may rewrite values.
+pub fn schema_fingerprint(schema: SchemaDescriptor, schema_version: u32) -> str {
+    let text = "v$schema_version;k$INDEX_VERSION;"
+    schema.models.for_each { _, m =>
+        text.push("m:${m.name};")
+        let fields: Vec<u64> = [i for i in 0..m.fields.len() if m.fields[i].indexed || m.fields[i].full_text]
+        fields.sort_by { a, b => m.fields[a].name.cmp(m.fields[b].name) }
+        for i in fields {
+            let analyzer = if m.fields[i].full_text { ANALYZER_ID } else { "" }
+            let indexed = if m.fields[i].indexed { "1" } else { "0" }
+            text.push("f:${m.fields[i].name}:$indexed:$analyzer;")
+        }
+        let indexes: Vec<u64> = [i for i in 0..m.indexes.len()]
+        indexes.sort_by { a, b => m.indexes[a].name.cmp(m.indexes[b].name) }
+        for i in indexes { text.push("i:${m.indexes[i].name}:${std.text.join(m.indexes[i].fields, ",")};") }
+    }
+    let out = "v$schema_version-"
+    out.push_hex_u64(std.hash.fnv1a(text), 16)
+    out
+}
+
+/// A change of `FieldStats`, by documents and tokens.
+priv fn count_change(from: u64, to: u64) -> i64 fails { StoreError } {
+    if from > std.i64.MAX.to_u64() || to > std.i64.MAX.to_u64() { fail .Invalid }
+    to.to_i64() - from.to_i64()
+}
+
+priv fn stats_delta(base: std.BTreeMap<str, std.BTreeMap<str, FieldStats>>, next: std.BTreeMap<str, std.BTreeMap<str, FieldStats>>) -> std.BTreeMap<str, std.BTreeMap<str, (i64, i64)>> fails { StoreError } {
+    let out = std.BTreeMap.new<str, std.BTreeMap<str, (i64, i64)>>()
+    let models = base.keys_cloned()
+    models.append_move(next.keys_cloned())
+    models.sort()
+    models.dedup()
+    for m in models {
+        let a = base.get_cloned(m) ?? std.BTreeMap.new<str, FieldStats>()
+        let b = next.get_cloned(m) ?? std.BTreeMap.new<str, FieldStats>()
+        let fields = a.keys_cloned()
+        fields.append_move(b.keys_cloned())
+        let changed = std.BTreeMap.new<str, (i64, i64)>()
+        for f in fields {
+            let (x, y) = (a.get_cloned(f) ?? FieldStats {}, b.get_cloned(f) ?? FieldStats {})
+            if x != y { changed.insert(f.clone(), (count_change(x.docs, y.docs)?, count_change(x.tokens, y.tokens)?)) }
+        }
+        if !changed.is_empty() { out.insert(m.clone(), changed) }
+    }
+    out
+}
+
+priv fn change_count(n: u64, by: i64) -> u64 fails { StoreError } {
+    if n > std.i64.MAX.to_u64() { fail .Invalid }
+    let sum = n.to_i64().checked_add(by) catch { std.Overflow { .. } => fail .Invalid }
+    if sum < 0 { fail .Invalid }
+    sum.to_u64()
+}
+
+/// `stats` after a change. Fails `Invalid` if a count would drop below zero: the change was
+/// then not made to these statistics.
+pub fn add_stats_delta(stats: std.BTreeMap<str, std.BTreeMap<str, FieldStats>>, delta: std.BTreeMap<str, std.BTreeMap<str, (i64, i64)>>) -> std.BTreeMap<str, std.BTreeMap<str, FieldStats>> fails { StoreError } {
+    let out = std.BTreeMap.new<str, std.BTreeMap<str, FieldStats>>()
+    let models = stats.keys_cloned()
+    models.append_move(delta.keys_cloned())
+    models.sort()
+    models.dedup()
+    for m in models {
+        let fields = stats.get_cloned(m) ?? std.BTreeMap.new<str, FieldStats>()
+        let changes = delta.get_cloned(m) ?? std.BTreeMap.new<str, (i64, i64)>()
+        for f in changes.keys_cloned() {
+            let (x, by) = (fields.get_cloned(f) ?? FieldStats {}, changes.get_cloned(f) ?? (0, 0))
+            fields.insert(f.clone(), FieldStats { docs: change_count(x.docs, by.0)?, tokens: change_count(x.tokens, by.1)? })
+        }
+        for f in fields.keys_cloned() { if (fields.get_cloned(f) == .Some(FieldStats {})) { let _ = fields.remove(f) } }
+        if !fields.is_empty() { out.insert(m.clone(), fields) }
+    }
+    out
+}
+
+/// A row that a consolidation writes: all of its new state, and its flushed version with the
+/// largest document id stored with one of its segment versions, if a segment has it.
+pub struct ConsolidationRow { key: RowKey, row: RowState, old: Option<(RowState, Option<u64>)> }
+
+/// What a consolidation changes in the index.
+pub struct IndexUpdate {
+    /// The counters it numbered its documents from. The index it is applied to must have them.
+    base_next_doc_id: std.BTreeMap<str, u64>
+    next_doc_id: std.BTreeMap<str, u64>
+    /// By model and field: documents and tokens.
+    stats_delta: std.BTreeMap<str, std.BTreeMap<str, (i64, i64)>>
+    /// Documents it supersedes.
+    deleted: std.BTreeMap<str, DocSet64> = std.BTreeMap.new<str, DocSet64>()
+    /// Its file, a new run of tier 0, unless it changes no entry.
+    file: Option<IndexFileMeta> = .None
+    /// The fingerprint of the writer's schema. The first write records it.
+    schema: str
+}
+
+pub struct Consolidated {
+    segment: SegmentFile
+    /// The bytes of `update.file`.
+    index_file: Option<Vec<u8>>
+    update: IndexUpdate
+    /// For each row given: the largest document id its versions carry from now on.
+    docs: Vec<Option<u64>>
+}
+
+/// Build the segment and the index file of a consolidation. Rows of system models get no
+/// document. Fails `Invalid` for a row given twice, and for a live flushed row without a
+/// document id, which no segment of such a store holds.
+pub fn consolidate(schema: SchemaDescriptor, index: ServerIndex, fingerprint: str, rows: Vec<ConsolidationRow>, segment_id: str, options: SegmentOptions, index_file_id: str) -> Consolidated needs { BlockHost } fails { Error, StoreError } {
+    let changes = DocChanges.new(index.next_doc_id, index.stats)
+    let docs: Vec<Option<u64>> = []
+    let new_docs: Vec<Option<u64>> = []
+    for r in rows {
+        let doc: Option<u64> = .None
+        let old_doc: Option<u64> = .None
+        if r.old is .Some(old) { old_doc = old.1 }
+        if !is_system_model(r.key.model) {
+            let before: Option<(RowState, u64)> = .None
+            if r.old is .Some(old) && !old.0.is_deleted() {
+                let .Some(id) = old.1 else { fail StoreError.Invalid }
+                before = .Some((old.0.clone(), id))
+            }
+            doc = changes.apply(schema, r.key, before, r.row)?
+        }
+        new_docs.push(doc)
+        docs.push(larger(old_doc, doc))
+    }
+    let order: Vec<u64> = [i for i in 0..rows.len()]
+    order.sort_by { a, b => rows[a].key.cmp(rows[b].key) }
+    let w = SegmentWriter.new(segment_id, options)
+    for i in order { w.push(rows[i].key, Packed.encode(rows[i].row), new_docs[i])? }
+    let segment = w.finish()?
+    let update = IndexUpdate {
+        base_next_doc_id: index.next_doc_id.clone(), next_doc_id: changes.next_doc_id(), stats_delta: stats_delta(index.stats, changes.stats())?,
+        deleted: changes.deleted(), schema: fingerprint.clone()
+    }
+    let index_file: Option<Vec<u8>> = .None
+    if changes.build_file(index_file_id, schema, options.transformer)? is .Some(f) {
+        update.file = .Some(f.meta.clone())
+        index_file = .Some(f.bytes.clone())
+    }
+    Consolidated { segment, index_file, update, docs }
+}
+
+/// `x`, the index that the swap of a consolidation found, after its update. Fails `Invalid`
+/// if documents were numbered since the update was computed: there must be one writer.
+pub fn ServerIndex.apply_update(x: ServerIndex, u: IndexUpdate) -> ServerIndex fails { StoreError } {
+    let models = u.base_next_doc_id.keys_cloned()
+    models.append_move(u.next_doc_id.keys_cloned())
+    for m in models { if (x.next_doc_id.get_cloned(m) ?? 0) != (u.base_next_doc_id.get_cloned(m) ?? 0) { fail .Invalid } }
+    let next = x.clone()
+    let used = false
+    x.next_doc_id.for_each { _, n => if n != 0 { used = true } }
+    if x.runs.is_empty() && x.levels.is_none() && !used && x.schema.is_empty() { next.schema = u.schema.clone() }
+    u.next_doc_id.for_each { m, n => next.next_doc_id.insert(m.clone(), n) }
+    next.stats = add_stats_delta(x.stats, u.stats_delta)?
+    add_dead_sets(mut next.runs, u.deleted)
+    if u.file is .Some(f) {
+        if next.runs.any({ r => r.id == f.id }) { fail .Invalid }
+        if IndexRun.new(0, [f.clone()]) is .Some(run) { next.runs.push(run) }
+    }
+    next
+}
+
+/// The manifest that queries and `check_index` read: these segments, and every run with its files.
+pub fn ServerIndex.to_manifest(x: ServerIndex, levels: Option<IndexLevels>, move segments: Vec<SegmentMeta>, flushed_seq: u64, schema_version: u32) -> Manifest fails { StoreError } {
+    let index = IndexManifest { runs: x.resolve_runs(levels)?, next_doc_id: x.next_doc_id.clone(), stats: x.stats.clone() }
+    Manifest { head_seq: flushed_seq, flushed_seq, schema_version, segments, index }
+}
+
+/// The merge that does `job` over `runs`, which must have their files. The inputs are
+/// positions in `runs`; the delete lists of all runs apply.
+pub fn RunJob.merge_spec(job: RunJob, runs: Vec<IndexRun>, schema: SchemaDescriptor, id_prefix: str, target_file_bytes: u64 = INDEX_FILE_BYTES) -> IndexMergeSpec {
+    let spec = IndexMergeSpec {
+        inputs: [], models: schema.models.keys_cloned(), target_file_bytes, analyzers: job.analyzers(runs),
+        keep_deletes: .Some(job.keep_deletes.clone()), id_prefix: id_prefix.clone()
+    }
+    for i in job.first..job.end { spec.inputs.push([MergeFile.of(f) for f in runs[i].files]) }
+    for r in runs { for f in r.files { if f.deletes > 0 { spec.delete_sources.push(MergeFile.of(f)) } } }
+    spec
+}
+
+/// The runs of an index after a compaction or a rebuild, and the object that lists the files
+/// of those which the manifest does not name, unless there are none.
+pub struct IndexLayout { runs: Vec<IndexRun>, levels: Option<IndexLevels> }
+
+priv fn IndexLayout.new(move runs: Vec<IndexRun>, named: Vec<str>) -> IndexLayout {
+    let levels = IndexLevels {}
+    for r in mut runs { if !named.contains(r.id) { levels.runs.insert(r.id.clone(), std.mem.take(mut r.files)) } }
+    IndexLayout { runs, levels: if levels.runs.is_empty() { .None } else { .Some(levels) } }
+}
+
+/// The layout after `job`, picked from `x`, wrote `outputs`. Runs that stay keep their place,
+/// and stay named in the manifest if they were.
+pub fn ServerIndex.after_job(x: ServerIndex, levels: Option<IndexLevels>, job: RunJob, move outputs: Vec<IndexFileMeta>) -> IndexLayout fails { StoreError } {
+    let named = [r.id.clone() for r in x.runs if !r.files.is_empty()]
+    IndexLayout.new(finish_run_job(x.resolve_runs(levels)?, job, outputs), named)
+}
+
+/// The layout after a rebuild: one run of `outputs` in place of all.
+pub fn ServerIndex.after_reindex(x: ServerIndex, move outputs: Vec<IndexFileMeta>) -> IndexLayout {
+    let runs: Vec<IndexRun> = []
+    if IndexRun.new(rebuild_tier(x.runs), outputs) is .Some(run) { runs.push(run) }
+    IndexLayout.new(runs, [])
+}
+
+/// What a rebuild counted, and the fingerprint of the schema it was made for.
+pub struct Reindexed { stats: std.BTreeMap<str, std.BTreeMap<str, FieldStats>>, next_doc_id: std.BTreeMap<str, u64>, schema: str }
+
+/// `current` after a compaction or rebuild that read `base` and laid its runs out as
+/// `layout`, whose files the object `levels` lists. Consolidations may have landed since:
+/// their runs stay, and documents they superseded in the runs `replaced` count for the new
+/// run. `None` if `current` changed in another way; the work is then lost.
+pub fn rebase_index(base: ServerIndex, current: ServerIndex, layout: Vec<IndexRun>, replaced: Vec<str>, levels: Option<str>, reindexed: Option<Reindexed>) -> Option<ServerIndex> fails { StoreError } {
+    let n = base.runs.len()
+    if current.levels != base.levels || current.runs.len() < n || (reindexed.is_none() && current.schema != base.schema) { return .None }
+    let landed: u64 = 0
+    for i in 0..n {
+        let was = base.runs[i].clone()
+        if current.runs[i].dead < was.dead { return .None }
+        let more = current.runs[i].dead - was.dead
+        was.dead = current.runs[i].dead
+        if was != current.runs[i] { return .None }
+        if replaced.contains(was.id) { landed = landed.checked_add(more) catch { std.Overflow { .. } => fail .Invalid } }
+    }
+    for i in n..current.runs.len() { if current.runs[i].tier != 0 || current.runs[i].files.is_empty() { return .None } }
+    let next = current.clone()
+    next.runs = layout.clone()
+    for r in mut next.runs {
+        r.dead = landed
+        for i in 0..n { if current.runs[i].id == r.id && !replaced.contains(r.id) { r.dead = current.runs[i].dead } }
+    }
+    for i in n..current.runs.len() { next.runs.push(current.runs[i].clone()) }
+    next.levels = levels.clone()
+    if reindexed is .Some(x) {
+        next.stats = add_stats_delta(x.stats, stats_delta(base.stats, current.stats)?)?
+        x.next_doc_id.for_each { m, id => next.next_doc_id.insert(m.clone(), std.num.max(next.next_doc_id.get_cloned(m) ?? 0, id)) }
+        next.schema = x.schema.clone()
+    }
+    .Some(next)
+}
+
+/// Estimated bytes of postings in one batch of a rebuild.
+pub const REINDEX_BATCH_BYTES: u64 = 8_388_608
+
+/// Rebuilds an index from every flushed row, in any order, with the ids stored with them.
+/// It writes index files in batches; `merge_spec` then joins them. Ids stay as they are, so
+/// consolidations that land meanwhile stay valid.
+pub struct Reindex {
+    /// Estimated bytes of postings that wait for the next file.
+    buffered: u64 = 0
+    docs: u64 = 0
+    priv budget: u64 = REINDEX_BATCH_BYTES
+    priv pool: PostingPool = PostingPool {}
+    priv counts: DocChanges = DocChanges {}
+    /// The documents met, by model.
+    priv seen: Vec<(str, DocSet64)> = []
+}
+
+pub fn Reindex.new(budget: u64 = REINDEX_BATCH_BYTES) -> Reindex { Reindex { budget: std.num.max(budget, 1) } }
+
+/// Whether it is time for `take_file`.
+pub fn Reindex.is_full(x: Reindex) -> bool { x.buffered >= x.budget }
+
+/// Add a row, merged over its segment versions, with the largest id stored with them. Fails
+/// `Invalid` for a live row without an id, or with the id of another live row.
+pub fn Reindex.add(mut x: Reindex, schema: SchemaDescriptor, key: RowKey, row: RowState, doc: Option<u64>) fails { Error, StoreError } {
+    if is_system_model(key.model) { return }
+    let .Some(e) = DocEntries.of(schema, key.model, row)? else { return }
+    let .Some(id) = doc else { fail StoreError.Invalid }
+    if id == std.u64.MAX { fail StoreError.Invalid }
+    let i = x.seen.find_index({ s => s.0 == key.model }) ?? x.seen.len()
+    if i == x.seen.len() { x.seen.push((key.model.clone(), DocSet64 {})) }
+    if !x.seen[i].1.insert(id) { fail StoreError.Invalid }
+    let m = x.counts.model(key.model)
+    x.counts.models[m].next = .Some(std.num.max(x.counts.models[m].next ?? 0, id + 1))
+    count_doc(mut x.counts.models[m].stats, e.field_lens, true)
+    x.pool.add_doc(key.model, key.id, id, e)?
+    x.buffered += 24 * (1 + e.plain.len() + e.text.len()) + key.id.len()
+    x.docs += 1
+}
+
+/// Write what waits as the index file `id`; `None` if nothing does.
+pub fn Reindex.take_file(mut x: Reindex, id: str, schema: SchemaDescriptor, transformer: Transformer = Transformer {}) -> Option<IndexOutput> needs { BlockHost } fails { StoreError } {
+    x.buffered = 0
+    std.mem.replace(mut x.pool, PostingPool {}).write(id, schema, transformer)?
+}
+
+/// Statistics and counters of the rows added, for `rebase_index`.
+pub fn Reindex.result(x: Reindex, fingerprint: str) -> Reindexed {
+    Reindexed { stats: x.counts.stats(), next_doc_id: x.counts.next_doc_id(), schema: fingerprint.clone() }
+}
+
+/// The merge that joins the files of a rebuild. Each of `inputs` is one file, or the
+/// outputs of an earlier such merge.
+pub fn reindex_merge_spec(inputs: Vec<Vec<IndexFileMeta>>, schema: SchemaDescriptor, id_prefix: str, target_file_bytes: u64 = INDEX_FILE_BYTES) -> IndexMergeSpec {
+    let spec = IndexMergeSpec {
+        inputs: [], models: schema.models.keys_cloned(), target_file_bytes, analyzers: schema_analyzers(schema),
+        keep_deletes: .Some([]), interleave: true, id_prefix: id_prefix.clone()
+    }
+    for files in inputs { spec.inputs.push([MergeFile.of(f) for f in files]) }
+    spec
+}

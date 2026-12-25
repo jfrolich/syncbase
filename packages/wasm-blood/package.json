@@ -1,0 +1,26 @@
+{
+  "name": "@syncbase/wasm-blood",
+  "version": "0.0.2",
+  "private": true,
+  "description": "Syncbase's Blood engine compiled to WebAssembly, with the API of @syncbase/wasm",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./pkg": "./binding.js",
+    "./syncbase_wasm_bg.wasm": {
+      "types": "./wasm-module.d.ts",
+      "default": "./pkg/syncbase_wasm_bg.wasm"
+    }
+  },
+  "files": [
+    "dist",
+    "binding.js",
+    "binding.d.ts",
+    "pkg",
+    "wasm-module.d.ts"
+  ]
+}

@@ -1,0 +1,268 @@
+/// Posting lists and row ids as queries read them from index files.
+namespace syncbase.core
+
+/// A list that a query reads from every index file that can hold it: that of one key, or
+/// those of a range of keys, both ends included.
+@derive(Eq, Ord)
+pub struct ListReq {
+    range: bool
+    model: str
+    index: str
+    /// The key, if it is one.
+    lo: Option<str>
+    hi: Option<str>
+}
+
+fn ListReq.key(model: str, index: str, key: str) -> ListReq { ListReq { range: false, model: model.clone(), index: index.clone(), lo: .Some(key.clone()), hi: .None } }
+fn ListReq.whole(model: str, index: str) -> ListReq { ListReq { range: true, model: model.clone(), index: index.clone(), lo: .None, hi: .None } }
+
+fn ListReq.posting_key(q: ListReq) -> PostingKey { PostingKey { model: q.model.clone(), index: q.index.clone(), key: q.lo.clone() ?? "" } }
+
+priv fn included(k: Option<str>) -> std.Bound<str> { if k is .Some(s) { .Included(s.clone()) } else { .Unbounded } }
+
+fn ListReq.posting_range(q: ListReq) -> PostingRange { PostingRange { model: q.model.clone(), index: q.index.clone(), min: included(q.lo), max: included(q.hi) } }
+
+/// Whether a file with keys from `lo` to `hi` can hold the list.
+fn ListReq.may_be_in(q: ListReq, lo: PostingKey, hi: PostingKey) -> bool {
+    if q.range {
+        let r = q.posting_range()
+        return !r.is_below(PosRef.of(hi)) && !r.is_above(PosRef.of(lo))
+    }
+    let k = q.posting_key()
+    lo <= k && k <= hi
+}
+
+/// The blocks `first..end` of such a file that hold the list.
+fn ListReq.blocks_in(q: ListReq, f: IndexFooter) -> (u64, u64) { if q.range { f.blocks_for_range(q.posting_range()) } else { f.blocks_for(q.posting_key()) } }
+
+/// Append `s` so that no two lists of strings make the same name.
+priv fn push_name(mut out: str, s: str) {
+    std.text.push_u64(mut out, s.len())
+    out.push(":")
+    out.push(s)
+}
+
+/// The name of the list of `object` in the cache of lists.
+fn ListReq.name_in(q: ListReq, object: str) -> str {
+    let out = std.text.with_capacity(object.len() + q.model.len() + q.index.len() + 32)
+    out.push(if q.range { "r" } else { "k" })
+    push_name(mut out, object)
+    push_name(mut out, q.model)
+    push_name(mut out, q.index)
+    if q.lo is .Some(s) { push_name(mut out, s) } else { out.push("-") }
+    if q.hi is .Some(s) { push_name(mut out, s) }
+    out
+}
+
+/// Most documents a key of a range keeps in the common vector.
+const RANGE_INLINE_DOCS: u64 = 16
+const NO_SET: u32 = 0xffff_ffff
+
+@derive(Copy)
+struct RangeKey { key_end: u64, doc_end: u64, set: u32 }
+
+/// What one file holds of a list. The keys of a range ascend and share one buffer, since an
+/// ordered index has about a key for each document; so do their documents, but for keys of
+/// many, which have a set.
+pub struct FileList {
+    /// Of one key.
+    priv ids: DocSet64 = DocSet64 {}
+    /// Of one key of a full-text index: ascending, with the counts and length codes.
+    priv docs: Vec<u64> = []
+    priv tfs: Vec<u32> = []
+    priv len_codes: Vec<u8> = []
+    /// Of a range, whose short keys have their documents in `docs`.
+    priv keys: str = ""
+    priv entries: Vec<RangeKey> = []
+    priv sets: Vec<DocSet64> = []
+}
+
+fn FileList.weight(l: FileList) -> u64 {
+    let n = 64 + 2 * l.ids.len() + 16 * l.tfs.len() + l.keys.len() + 12 * l.entries.len()
+    if l.tfs.is_empty() { n += 8 * l.docs.len() }
+    for s in l.sets { n += 64 + 2 * s.len() }
+    n
+}
+
+@inline(always)
+fn FileList.key(l: FileList, i: u64) -> view str { l.keys[(if i == 0 { 0 } else { l.entries[i - 1].key_end })..l.entries[i].key_end] }
+
+@inline(always)
+fn FileList.first_doc(l: FileList, i: u64) -> u64 { if i == 0 { 0 } else { l.entries[i - 1].doc_end } }
+
+@inline(always)
+fn FileList.set(l: FileList, i: u64) -> view DocSet64 { l.sets[l.entries[i].set.to_u64()] }
+
+/// Keys of a range whose documents are joined at once: each has few, so one after the other every
+/// union would walk all before it.
+struct KeyDocs { priv docs: Vec<u64> = [], priv sets: Vec<u64> = [] }
+/// Take in key number `i` of `l`.
+fn KeyDocs.take(mut d: KeyDocs, l: FileList, i: u64) {
+    if l.entries[i].set != NO_SET { d.sets.push(i) } else { for j in l.first_doc(i)..l.entries[i].doc_end { d.docs.push(l.docs[j]) } }
+}
+/// Add the documents to `out`; all keys were of `l`.
+fn KeyDocs.add_to(move d: KeyDocs, l: FileList, mut out: DocSet64) {
+    // To sort many sets by their parts takes longer than to join two.
+    if d.sets.len() <= 2 { for i in d.sets { out.union_with(l.set(i)) } } else {
+        let sets: Vec<view DocSet64> = [l.set(i) for i in d.sets]
+        out.union_all(sets)
+    }
+    out.insert_all(d.docs)
+}
+
+/// Add the documents of every key to `out`.
+fn FileList.add_all_to(l: FileList, mut out: DocSet64) {
+    let all = KeyDocs {}
+    for i in 0..l.entries.len() { all.take(l, i) }
+    all.add_to(l, mut out)
+}
+
+/// How many documents of key number `i` are in `s`.
+fn FileList.count_in(l: FileList, i: u64, s: DocSet64) -> u64 {
+    if l.entries[i].set != NO_SET { return l.set(i).intersect_len(s) }
+    let n: u64 = 0
+    for j in l.first_doc(i)..l.entries[i].doc_end { if s.contains(l.docs[j]) { n += 1 } }
+    n
+}
+
+/// The first key of a range at or above `k`, or above it.
+fn FileList.lower(l: FileList, k: str, above: bool) -> u64 {
+    let (lo, hi): (u64, u64) = (0, l.entries.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let order = l.key(mid).cmp(k)
+        if order == .Less || (above && order == .Equal) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Add ascending documents to the last key, or to a new one after it.
+fn FileList.push_docs(mut l: FileList, key: str, ids: Vec<u64>) {
+    let n = l.entries.len()
+    if n == 0 || l.key(n - 1) != key {
+        l.keys.push(key)
+        l.entries.push(RangeKey { key_end: l.keys.len(), doc_end: l.docs.len(), set: NO_SET })
+        n += 1
+    }
+    let set = l.entries[n - 1].set
+    if set == NO_SET {
+        let first = l.first_doc(n - 1)
+        if l.docs.len() - first + ids.len() <= RANGE_INLINE_DOCS && (l.docs.len() == first || l.docs[l.docs.len() - 1] < ids[0]) {
+            for d in ids { l.docs.push(d) }
+            l.entries[n - 1].doc_end = l.docs.len()
+            return
+        }
+        // Too many for the common vector, or a damaged file names them out of order.
+        let s = DocSet64 {}
+        for j in first..l.docs.len() { let _ = s.insert(l.docs[j]) }
+        l.docs.truncate(first)
+        l.entries[n - 1].doc_end = first
+        set = l.sets.len().to_u32()
+        l.entries[n - 1].set = set
+        l.sets.push(s)
+    }
+    for d in ids { let _ = l.sets[set.to_u64()].insert(d) }
+}
+
+/// Append what the next block of the file holds of the list.
+fn FileList.add_block(mut l: FileList, q: ListReq, b: IndexBlock, mut f: Frame) fails { Error } {
+    if !q.range {
+        let .Some(i) = b.find(q.posting_key()) else { return }
+        let kind = b.lists[i].kind
+        for j in b.lists[i].first..b.lists[i].end {
+            f.decode(kind, b.frames[j].header, b.body(j))?
+            for d in f.docs { let _ = l.ids.insert(d) }
+            if kind is .FullText {
+                l.docs.append_cloned(f.docs)
+                l.tfs.append_cloned(f.tfs)
+                l.len_codes.append_cloned(f.len_codes)
+            }
+        }
+        return
+    }
+    let r = q.posting_range()
+    let ids: Vec<u64> = []
+    for i in b.lists.view_of().partition_point({ x => r.is_below(PosRef.of(x.key)) })..b.lists.len() {
+        if r.is_above(PosRef.of(b.lists[i].key)) { break }
+        ids.clear()
+        for j in b.lists[i].first..b.lists[i].end {
+            f.decode(b.lists[i].kind, b.frames[j].header, b.body(j))?
+            ids.append_cloned(f.docs)
+        }
+        l.push_docs(b.lists[i].key.key, ids)
+    }
+}
+
+/// The row ids of documents of one model in one index file, ascending by document.
+pub struct DocTable {
+    priv docs: Vec<u64> = []
+    priv ends: Vec<u64> = []
+    priv text: str = ""
+    /// Where runs of ascending row ids start. A flush numbers its rows in the order of their
+    /// ids, so there are few.
+    priv runs: Vec<u64> = []
+}
+
+fn DocTable.len(t: DocTable) -> u64 { t.docs.len() }
+
+@inline(always)
+fn DocTable.id(t: DocTable, i: u64) -> view str { t.text[(if i == 0 { 0 } else { t.ends[i - 1] })..t.ends[i]] }
+
+/// Whether it holds every document from its first to its last.
+@inline(always)
+fn DocTable.is_dense(t: DocTable) -> bool { t.docs.len() > 0 && t.docs[t.docs.len() - 1] - t.docs[0] == t.docs.len() - 1 }
+
+/// Where `doc` is, looking from position `from` on.
+@inline(always)
+fn DocTable.find(t: DocTable, doc: u64, from: u64 = 0) -> Option<u64> {
+    let n = t.docs.len()
+    if n == 0 || doc < t.docs[0] || doc > t.docs[n - 1] { return .None }
+    if t.is_dense() { return .Some(doc - t.docs[0]) }
+    let i = gallop(t.docs, from, doc)
+    if i < n && t.docs[i] == doc { .Some(i) } else { .None }
+}
+
+/// Add a document above all others; the last one again is left out.
+fn DocTable.push(mut t: DocTable, doc: u64, id: str) {
+    let n = t.docs.len()
+    if n > 0 && t.docs[n - 1] == doc { return }
+    if n == 0 || t.id(n - 1) >= id { t.runs.push(n) }
+    t.docs.push(doc)
+    t.text.push(id)
+    t.ends.push(t.text.len())
+}
+
+/// Both tables in one. For a document in both, `a` counts.
+fn DocTable.merged(a: DocTable, b: DocTable) -> DocTable {
+    let out = DocTable { docs: Vec.with_capacity<u64>(a.len() + b.len()), ends: Vec.with_capacity<u64>(a.len() + b.len()) }
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a.docs[i] <= b.docs[j]) {
+            out.push(a.docs[i], a.id(i))
+            i += 1
+        } else {
+            out.push(b.docs[j], b.id(j))
+            j += 1
+        }
+    }
+    out
+}
+
+/// The first position at or after `from` whose document is not below `doc`: near ones first,
+/// since lists that are merged step a few places each time.
+@inline
+priv fn gallop(docs: Vec<u64>, from: u64, doc: u64) -> u64 {
+    let n = docs.len()
+    let near = std.num.min(n, from.saturating_add(16))
+    let lo = from
+    while lo < near && docs[lo] < doc { lo += 1 }
+    if lo < near || lo >= n { return lo }
+    let (hi, step): (u64, u64) = (lo, 1)
+    while hi < n && docs[hi] < doc {
+        lo = hi + 1
+        hi += step
+        step *= 2
+    }
+    hi = std.num.min(hi, n)
+    lo + docs.view_of()[lo..hi].partition_point { d => d < doc }
+}

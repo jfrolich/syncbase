@@ -406,7 +406,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       const tail: TailSource = (model, partitionIds, fresh) => {
         if (scopeKey) return room ? room.readScopeTail(model).then(snapshot => ({ "": snapshot })) : {};
         if (hotReadSource === "r2-only") return {};
-        const key = `${model}\x1f${partitionIds.join("\x1f")}`;
+        const key = JSON.stringify([model, ...partitionIds]);
         let snapshot = fresh ? undefined : tails.get(key);
         if (!snapshot) {
           snapshot = Promise.resolve(config.getSequencer(env, auth.workspaceId).readTail(model, partitionIds));

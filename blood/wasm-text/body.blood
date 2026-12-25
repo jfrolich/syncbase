@@ -1,0 +1,649 @@
+/// Query results as the body of an HTTP response, without the wire JSON and the JS objects in
+/// between: the JSON that `JSON.stringify` writes (bytes as `{"__u8":[...]}`), or the `SBW1`
+/// that `encodeWire` writes, for `{ ...fromWireQueryResult(wire), headSeq }`, and the same of
+/// an aggregate.
+///
+/// Values go through JS on that path, so here too: every number is a JS number, an object
+/// lists its integer keys first, and a `Json` value is parsed and written again.
+namespace syncbase.wasm_text
+
+priv struct Body {
+    w: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire: bool
+    /// Whether the JSON needs a comma before the next name or item.
+    more: bool = false
+}
+
+priv fn Body.object(mut b: Body, n: u64) {
+    b.more = false
+    if !b.wire { b.w.push_byte('{'); return }
+    b.w.push_byte(9)
+    syncbase.core.write_varint(mut b.w, n)
+}
+priv fn Body.array(mut b: Body, n: u64) {
+    b.more = false
+    if !b.wire { b.w.push_byte('['); return }
+    b.w.push_byte(8)
+    syncbase.core.write_varint(mut b.w, n)
+}
+priv fn Body.end(mut b: Body, close: u8) {
+    if !b.wire { b.w.push_byte(close) }
+    b.more = true
+}
+/// Before each item of an array.
+@inline(always)
+priv fn Body.item(mut b: Body) {
+    if b.more && !b.wire { b.w.push_byte(',') }
+    b.more = true
+}
+/// Only text that JS parsed is `loose`: it can hold a surrogate, which UTF-8 does not have.
+priv fn Body.name(mut b: Body, k: [u8], loose: bool = false) {
+    b.item()
+    if b.wire { b.wire_blob(k, loose); return }
+    b.quote(k, loose)
+    b.w.push_byte(':')
+}
+/// A name that JSON writes as it is.
+priv fn Body.key(mut b: Body, k: str) {
+    b.item()
+    if b.wire { syncbase.core.write_varint(mut b.w, k.len()); b.w.push_str(k); return }
+    b.w.push_byte('"')
+    b.w.push_str(k)
+    b.w.push_str("\":")
+}
+priv fn may_hold_surrogate(s: [u8]) -> bool { std.bytes.find_byte_opt(s, 0xed).is_some() }
+
+/// Bytes with their length; each surrogate becomes U+FFFD, which is as long.
+priv fn Body.wire_blob(mut b: Body, s: [u8], loose: bool = false) {
+    syncbase.core.write_varint(mut b.w, s.len())
+    if !loose || !may_hold_surrogate(s) { b.w.push_bytes(s); return }
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s[i] != 0xed || i + 1 >= s.len() || s[i + 1] < 0xa0 { continue }
+        b.w.push_bytes(s[from..i])
+        b.w.push_bytes([0xef, 0xbf, 0xbd])
+        from = i + 3
+    }
+    b.w.push_bytes(s[from..])
+}
+
+priv const HEX: str = "0123456789abcdef"
+
+/// Whether JSON writes a byte of `s` in another way. In one function, for the short texts of rows.
+@overflow(wrap)
+priv fn needs_escape(s: [u8]) -> bool {
+    let ones: u64 = 0x0101_0101_0101_0101
+    let n = s.len()
+    if n < 8 {
+        for c in s { if c < 0x20 || c == '"' || c == '\\' { return true } }
+        return false
+    }
+    let at: u64 = 0
+    loop {
+        let x = std.bytes.load_u64_le(s, at)
+        let (q, b) = (x ^ (ones * 0x22), x ^ (ones * 0x5c))
+        if (((x - ones * 0x20) & ~x) | ((q - ones) & ~q) | ((b - ones) & ~b)) & (ones * 0x80) != 0 { return true }
+        if at + 8 == n { return false }
+        // The last eight may have been seen in part.
+        at = std.num.min(at + 8, n - 8)
+    }
+}
+
+test "texts that need an escape are found" {
+    for n in 0..40 {
+        let s: Vec<u8> = Vec.filled(n, 0xc3)
+        assert !needs_escape(s)
+        for i in 0..n {
+            for c in 0..256 {
+                s[i] = c.to_u8()
+                assert needs_escape(s) == (c < 0x20 || c == 0x22 || c == 0x5c)
+            }
+            s[i] = 0x7f
+        }
+    }
+}
+
+/// `QuoteJSONString`. `s` is UTF-8 that may hold surrogates that are not a pair.
+priv fn Body.quote(mut b: Body, s: [u8], loose: bool = false) {
+    b.w.push_byte('"')
+    if (if s.len() < 40 { !needs_escape(s) } else { std.json.find_escape(s, 0) == s.len() }) && (!loose || !may_hold_surrogate(s)) {
+        b.w.push_bytes(s)
+        b.w.push_byte('"')
+        return
+    }
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        if c >= 0x20 && c != '"' && c != '\\' && c != 0xed { continue }
+        if c == 0xed && (i + 2 >= s.len() || s[i + 1] < 0xa0) { continue }
+        b.w.push_bytes(s[from..i])
+        from = i + 1
+        match c {
+            '"' => b.w.push_str("\\\"")
+            '\\' => b.w.push_str("\\\\")
+            8 => b.w.push_str("\\b")
+            9 => b.w.push_str("\\t")
+            10 => b.w.push_str("\\n")
+            12 => b.w.push_str("\\f")
+            13 => b.w.push_str("\\r")
+            0xed => {
+                b.push_escape(0xd000 | ((s[i + 1] & 0x3f).to_u32() << 6) | (s[i + 2] & 0x3f).to_u32())
+                from = i + 3
+            }
+            _ => b.push_escape(c.to_u32())
+        }
+    }
+    b.w.push_bytes(s[from..])
+    b.w.push_byte('"')
+}
+priv fn Body.push_escape(mut b: Body, unit: u32) {
+    b.w.push_str("\\u")
+    for i in 0..4u32 { b.w.push_byte(HEX.byte(((unit >> (12 - 4 * i)) & 15).to_u64())) }
+}
+
+priv fn Body.text(mut b: Body, s: [u8], loose: bool = false) {
+    if !b.wire { b.quote(s, loose); return }
+    b.w.push_byte(6)
+    b.wire_blob(s, loose)
+}
+priv fn Body.null(mut b: Body) { if b.wire { b.w.push_byte(0) } else { b.w.push_str("null") } }
+priv fn Body.flag(mut b: Body, x: bool) {
+    if b.wire { b.w.push_byte(if x { 3 } else { 2 }) } else { b.w.push_str(if x { "true" } else { "false" }) }
+}
+priv fn Body.bytes(mut b: Body, x: [u8]) {
+    if b.wire {
+        b.w.push_byte(7)
+        syncbase.core.write_varint(mut b.w, x.len())
+        b.w.push_bytes(x)
+        return
+    }
+    b.w.push_str("{\"__u8\":[")
+    for i in 0..x.len() {
+        if i > 0 { b.w.push_byte(',') }
+        b.w.push_str("${x[i]}")
+    }
+    b.w.push_str("]}")
+}
+priv fn Body.number(mut b: Body, x: f64) {
+    if !b.wire {
+        if x == x.trunc() && x.abs() < 1e15 { b.w.push_i64(x.to_i64()) } else { b.w.push_str(js_number_text(x)) }
+        return
+    }
+    match syncbase.core.WireValue.number(x) {
+        .Int(i) => { b.w.push_byte(4); b.w.push_u32_le(i.to_u32()) }
+        _ => { b.w.push_byte(5); b.w.push_u64_le(x.to_bits()) }
+    }
+}
+priv fn Body.count(mut b: Body, name: str, n: u64) {
+    b.key(name)
+    b.number(n.to_f64())
+}
+
+/// `Number.prototype.toString`, or `null` for a number that JSON cannot hold.
+priv fn js_number_text(x: f64) -> str {
+    if !x.is_finite() { return "null" }
+    if x == 0.0 { return "0" }
+    let size = x.abs()
+    if size < 1e15 && x == x.trunc() { return "${x.to_i64()}" }
+    if size >= 1e-6 && size < 1e21 { return syncbase.core.float_text(x, false) }
+    let plain = syncbase.core.float_text(size, false)
+    let point = plain.find(".") ?? plain.len()
+    let digits: str = ""
+    let skipped: u64 = 0
+    for i in 0..plain.len() {
+        if i == point { continue }
+        if digits.is_empty() && plain.byte(i) == '0' { skipped += 1; continue }
+        digits.push(plain[i..i + 1])
+    }
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    let out: str = if x < 0.0 { "-" } else { "" }
+    out.push(digits[..1])
+    if end > 1 { out.push("."); out.push(digits[1..end]) }
+    // The first digit stands for 10^exp.
+    let exp = point.to_i64() - skipped.to_i64() - 1
+    out.push(if exp > 0 { "e+" } else { "e-" })
+    out.push("${exp.abs()}")
+    out
+}
+
+/// The array index that a property key names; JS lists those keys first.
+priv fn array_index(k: [u8]) -> Option<u32> {
+    if k.is_empty() || k.len() > 10 || (k.len() > 1 && k[0] == '0') { return .None }
+    let n: u64 = 0
+    for c in k {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n < 0xffffffff { .Some(n.to_u32()) } else { .None }
+}
+
+/// The order in which JS lists `n` keys, of which `indexes` are array indexes, with their place.
+priv fn js_order(move indexes: Vec<(u32, u64)>, n: u64) -> Vec<u64> {
+    if indexes.is_empty() { return [i for i in 0..n] }
+    let first: Vec<bool> = [false for _ in 0..n]
+    for x in indexes { first[x.1] = true }
+    indexes.sort()
+    let out: Vec<u64> = [x.1 for x in indexes]
+    for i in 0..n { if !first[i] { out.push(i) } }
+    out
+}
+
+/// What `JSON.parse` answers. Strings are UTF-8 in which a surrogate may stand alone.
+priv enum JsJson { Null, Bool(bool), Number(f64), Text(Vec<u8>), Array(Vec<JsJson>), Object(Vec<(Vec<u8>, JsJson)>) }
+
+@derive(Copy)
+priv struct JsReader { s: [u8], at: u64 = 0 }
+@derive(Copy)
+priv struct NotJson {}
+
+/// Deepest nesting read; deeper text stays a string.
+priv const JS_DEPTH: u64 = 512
+
+priv fn js_parse(s: [u8]) -> JsJson fails { NotJson } {
+    let r = JsReader { s }
+    let v = r.value(0)?
+    r.space()
+    if r.at != s.len() { fail NotJson {} }
+    v
+}
+
+priv fn JsReader.peek(r: JsReader) -> u8 { if r.at < r.s.len() { r.s[r.at] } else { 0 } }
+priv fn JsReader.space(mut r: JsReader) { while r.at < r.s.len() && (r.s[r.at] == ' ' || (r.s[r.at] >= 9 && r.s[r.at] <= 13 && r.s[r.at] != 11 && r.s[r.at] != 12)) { r.at += 1 } }
+priv fn JsReader.eat(mut r: JsReader, c: u8) -> bool {
+    if r.peek() != c || r.at >= r.s.len() { return false }
+    r.at += 1
+    true
+}
+priv fn JsReader.word(mut r: JsReader, w: str) fails { NotJson } {
+    if r.s.len() - r.at < w.len() || std.bytes.cmp(r.s[r.at..r.at + w.len()], w) != .Equal { fail NotJson {} }
+    r.at += w.len()
+}
+priv fn JsReader.digits(mut r: JsReader) fails { NotJson } {
+    let from = r.at
+    while r.peek() >= '0' && r.peek() <= '9' { r.at += 1 }
+    if r.at == from { fail NotJson {} }
+}
+
+priv fn JsReader.value(mut r: JsReader, depth: u64) -> JsJson fails { NotJson } {
+    if depth > JS_DEPTH { fail NotJson {} }
+    r.space()
+    match r.peek() {
+        'n' => { r.word("null")?; .Null }
+        't' => { r.word("true")?; .Bool(true) }
+        'f' => { r.word("false")?; .Bool(false) }
+        '"' => .Text(r.text()?)
+        '[' => {
+            r.at += 1
+            let items: Vec<JsJson> = []
+            r.space()
+            if r.eat(']') { return .Array(items) }
+            loop {
+                items.push(r.value(depth + 1)?)
+                r.space()
+                if r.eat(']') { return .Array(items) }
+                if !r.eat(',') { fail NotJson {} }
+            }
+        }
+        '{' => {
+            r.at += 1
+            let items: Vec<(Vec<u8>, JsJson)> = []
+            // A repeated key keeps its place and takes the last value.
+            let places = std.BTreeMap.new<str, u64>()
+            r.space()
+            if r.eat('}') { return .Object(items) }
+            loop {
+                r.space()
+                let key = r.text()?
+                r.space()
+                if !r.eat(':') { fail NotJson {} }
+                let v = r.value(depth + 1)?
+                if places.get_cloned(key_name(key)) is .Some(i) { items[i].1 = v } else {
+                    places.insert(key_name(key), items.len())
+                    items.push((key, v))
+                }
+                r.space()
+                if r.eat('}') { return .Object(items) }
+                if !r.eat(',') { fail NotJson {} }
+            }
+        }
+        _ => .Number(r.number()?)
+    }
+}
+
+/// A key as a string, to share the code of maps by string. Half of a surrogate pair is not UTF-8.
+priv fn key_name(key: [u8]) -> str {
+    if (try syncbase.core.utf8(key)) is .Ok(s) { return "s$s" }
+    let out = "b"
+    for b in key { out.push("$b,") }
+    out
+}
+
+priv fn JsReader.number(mut r: JsReader) -> f64 fails { NotJson } {
+    let from = r.at
+    let _ = r.eat('-')
+    if r.eat('0') { if r.peek() >= '0' && r.peek() <= '9' { fail NotJson {} } } else { r.digits()? }
+    if r.eat('.') { r.digits()? }
+    if r.eat('e') || r.eat('E') {
+        if !r.eat('+') { let _ = r.eat('-') }
+        r.digits()?
+    }
+    let text = syncbase.core.utf8(r.s[from..r.at]) catch { _ => fail NotJson {} }
+    std.num.parse_f64(text) catch { _ => fail NotJson {} }
+}
+
+/// Append a code point, or a surrogate that joins with the one before it to one.
+priv fn push_unit(mut out: Vec<u8>, unit: u32) {
+    let n = out.len()
+    let c = unit
+    if unit >= 0xdc00 && unit <= 0xdfff && n >= 3 && out[n - 3] == 0xed && out[n - 2] >= 0xa0 && out[n - 2] < 0xb0 {
+        let high = ((out[n - 2] & 0x0f).to_u32() << 6) | (out[n - 1] & 0x3f).to_u32()
+        out.truncate(n - 3)
+        c = 0x10000 + (high << 10) + (unit - 0xdc00)
+    }
+    if c < 0x80 { out.push(c.to_u8()); return }
+    if c < 0x800 { out.push((0xc0 | (c >> 6)).to_u8()) } else {
+        if c < 0x10000 { out.push((0xe0 | (c >> 12)).to_u8()) } else {
+            out.push((0xf0 | (c >> 18)).to_u8())
+            out.push((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        }
+        out.push((0x80 | ((c >> 6) & 0x3f)).to_u8())
+    }
+    out.push((0x80 | (c & 0x3f)).to_u8())
+}
+
+priv fn JsReader.text(mut r: JsReader) -> Vec<u8> fails { NotJson } {
+    if !r.eat('"') { fail NotJson {} }
+    let out: Vec<u8> = []
+    loop {
+        let from = r.at
+        while r.at < r.s.len() && r.s[r.at] >= 0x20 && r.s[r.at] != '"' && r.s[r.at] != '\\' { r.at += 1 }
+        for i in from..r.at { out.push(r.s[i]) }
+        if r.eat('"') { return out }
+        if !r.eat('\\') { fail NotJson {} }
+        let c = r.peek()
+        r.at += 1
+        let unit: u32 = match c {
+            '"' | '\\' | '/' => c.to_u32()
+            'b' => 8
+            'f' => 12
+            'n' => 10
+            'r' => 13
+            't' => 9
+            'u' => r.hex4()?
+            _ => fail NotJson {}
+        }
+        push_unit(mut out, unit)
+    }
+}
+
+priv fn JsReader.hex4(mut r: JsReader) -> u32 fails { NotJson } {
+    let n: u32 = 0
+    for _ in 0..4 {
+        let c = r.peek()
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail NotJson {} }
+        n = (n << 4) | d.to_u32()
+        r.at += 1
+    }
+    n
+}
+
+priv fn Body.js(mut b: Body, v: JsJson) {
+    match v {
+        .Null => b.null()
+        .Bool(x) => b.flag(x)
+        .Number(x) => b.number(x)
+        .Text(s) => b.text(s, true)
+        .Array(items) => {
+            b.array(items.len())
+            for x in items { b.item(); b.js(x) }
+            b.end(']')
+        }
+        .Object(items) => {
+            let indexes: Vec<(u32, u64)> = []
+            for i in 0..items.len() { if array_index(items[i].0) is .Some(n) { indexes.push((n, i)) } }
+            b.object(items.len())
+            for i in js_order(indexes, items.len()) { b.name(items[i].0, true); b.js(items[i].1) }
+            b.end('}')
+        }
+    }
+}
+
+/// `wireValueToJsValue`.
+priv fn Body.value(mut b: Body, v: syncbase.core.Value) {
+    match v {
+        .Null => b.null()
+        .Bool(x) => b.flag(x)
+        .I64(i) => b.number(i.to_f64())
+        .F64(x) => if x.is_finite() { b.number(x) } else { b.null() }
+        .String(s) => b.text(s)
+        .Bytes(x) => b.bytes(x)
+        .Json(s) => {
+            let parsed: Option<JsJson> = try js_parse(s)
+            if parsed is .Some(j) { b.js(j) } else { b.text(s) }
+        }
+    }
+}
+
+priv fn Body.columns(mut b: Body, m: std.BTreeMap<str, syncbase.core.Value>) {
+    let keys = m.keys_cloned()
+    let indexes: Vec<(u32, u64)> = []
+    for i in 0..keys.len() { if array_index(keys[i]) is .Some(n) { indexes.push((n, i)) } }
+    b.object(keys.len())
+    for i in js_order(indexes, keys.len()) {
+        b.name(keys[i])
+        if m.get_view(keys[i]) is .Some(v) { b.value(v) }
+    }
+    b.end('}')
+}
+
+/// Stored rows were checked when they were read, so their values decode.
+priv fn Body.scalar(mut b: Body, data: [u8]) {
+    // A text comes from its bytes: the tag, the length and the UTF-8.
+    if data[0] == 4 { b.text(data[5..]); return }
+    let r = syncbase.core.Input.new(data)
+    let v: Option<syncbase.core.Value> = try r.value()
+    b.value(v ?? .Null)
+}
+
+/// `rustJsonToRowState`; `order` is that of its fields.
+priv fn Body.row(mut b: Body, p: syncbase.core.Packed, row: syncbase.core.PackedParts, order: Vec<u64>) {
+    let data = p.bytes.view_of()
+    // Only a CRDT has more than its bytes to write.
+    let decoded: Option<syncbase.core.RowState> = if p.crdts { try p.decode() } else { .None }
+    b.object(if row.partition.is_some() { 7 } else { 6 })
+    b.key("fields")
+    b.object(row.fields.len())
+    for i in order {
+        let f = row.fields[i]
+        b.name(data[f.name.0..f.name.1])
+        b.object(3)
+        b.count("seq", f.seq)
+        b.key("kind")
+        b.text(if f.crdt { "crdt" } else { "scalar" })
+        b.key("value")
+        if !f.crdt { b.scalar(data[f.value.0..f.value.1]) } else if decoded is .Some(x) { b.crdt(x.fields[i].crdt) }
+        b.end('}')
+    }
+    b.end('}')
+    b.key("deletedAt")
+    if row.deleted { b.number(row.deleted_at.to_f64()) } else { b.null() }
+    b.count("recreatedSeq", row.recreated)
+    b.count("syncGroupsSeq", row.groups_seq)
+    b.key("syncGroups")
+    b.array(row.groups.len())
+    for g in row.groups { b.item(); b.text(data[g.0..g.1]) }
+    b.end(']')
+    b.count("updatedSeq", row.updated)
+    if row.partition is .Some(at) { b.key("partition"); b.text(data[at.0..at.1]) }
+    b.end('}')
+}
+
+priv fn Body.crdt(mut b: Body, c: syncbase.core.CrdtFieldState) {
+    b.object(3)
+    b.key("checkpoint")
+    b.bytes(c.checkpoint)
+    b.count("checkpointCoveredSeq", c.covered)
+    b.key("updates")
+    b.array(c.updates.len())
+    for u in c.updates {
+        b.item()
+        b.object(2)
+        b.count("seq", u.seq)
+        b.key("bytes")
+        b.bytes(u.bytes)
+        b.end('}')
+    }
+    b.end(']')
+    b.end('}')
+}
+
+priv fn Body.hit(mut b: Body, h: syncbase.core.QueryHit) {
+    let score = h.score
+    if score is .Some(s) { if !s.is_finite() { score = .None } }
+    b.object(2 + (if score.is_some() { 1u64 } else { 0 }) + (if h.row.is_some() { 1u64 } else { 0 }))
+    b.key("id")
+    b.text(h.id)
+    b.key("fields")
+    let row: Option<syncbase.core.PackedParts> = .None
+    let order: Vec<u64> = []
+    if h.row is .Some(p) {
+        // Stored rows were checked when they were read, so this finds every part.
+        row = try p.view().parts()
+        if row is .Some(x) {
+            let indexes: Vec<(u32, u64)> = []
+            for i in 0..x.fields.len() { if array_index(p.bytes[x.fields[i].name.0..x.fields[i].name.1]) is .Some(n) { indexes.push((n, i)) } }
+            order = js_order(indexes, x.fields.len())
+            b.object(x.fields.count { f => !f.crdt })
+            for i in order {
+                let f = x.fields[i]
+                if f.crdt { continue }
+                b.name(p.bytes[f.name.0..f.name.1])
+                b.scalar(p.bytes[f.value.0..f.value.1])
+            }
+            b.end('}')
+        } else { b.null() }
+    } else { b.columns(h.fields) }
+    if score is .Some(s) {
+        b.key("score")
+        b.number(s)
+    }
+    if h.row is .Some(p) && row is .Some(x) {
+        b.key("row")
+        b.row(p, x, order)
+    }
+    b.end('}')
+}
+
+/// Statistics go to the client as their wire JSON is read by JS.
+priv fn Body.reread(mut b: Body, text: [u8]) {
+    let v: Option<JsJson> = try js_parse(text)
+    b.js(v ?? .Null)
+}
+
+priv fn Body.cursor(mut b: Body, c: syncbase.core.QueryCursor) {
+    b.object(5 + (if c.score_stats.is_some() { 1u64 } else { 0 }) + (if c.partition_score_stats.is_empty() { 0u64 } else { 1 }))
+    b.count("version", c.version.to_u64())
+    b.key("model")
+    b.text(c.model)
+    b.key("bindingHash")
+    b.text(c.binding_hash)
+    b.key("sortValues")
+    b.array(c.sort_values.len())
+    for v in c.sort_values { b.item(); b.value(v) }
+    b.end(']')
+    b.key("lastId")
+    b.text(c.last_id)
+    if c.score_stats is .Some(s) {
+        b.key("scoreStats")
+        b.reread(syncbase.core.to_json(s))
+    }
+    if !c.partition_score_stats.is_empty() {
+        b.key("partitionScoreStats")
+        b.reread(syncbase.core.to_json(c.partition_score_stats))
+    }
+    b.end('}')
+}
+
+priv fn new_body(wire: bool) -> Body {
+    let b = Body { wire }
+    if wire { b.w.push_bytes(b"SBW\x01") }
+    b
+}
+
+pub fn query_body(q: syncbase.core.QueryResult, head_seq: f64, wire: bool) -> std.bytes.Bytes {
+    let b = new_body(wire)
+    // Each scalar of a row is written twice.
+    let size: u64 = 256
+    for h in q.hits { size += 256 + (if h.row is .Some(p) { p.bytes.len() * 3 } else { 0 }) }
+    b.w.reserve(size)
+    b.object(3 + (if q.total.is_some() { 1u64 } else { 0 }) + (if q.next_cursor.is_some() { 1u64 } else { 0 }))
+    b.key("hits")
+    b.array(q.hits.len())
+    for h in q.hits { b.item(); b.hit(h) }
+    b.end(']')
+    b.key("hasNext")
+    b.flag(q.has_next)
+    if q.total is .Some(n) { b.count("total", n) }
+    if q.next_cursor is .Some(c) {
+        b.key("nextCursor")
+        b.cursor(c)
+    }
+    b.key("headSeq")
+    b.number(head_seq)
+    b.end('}')
+    move b.w
+}
+
+pub fn aggregate_body(a: syncbase.core.AggregateResult, head_seq: f64, wire: bool) -> std.bytes.Bytes {
+    let b = new_body(wire)
+    b.object(4)
+    b.key("groups")
+    b.array(a.groups.len())
+    for g in a.groups {
+        b.item()
+        b.object(1)
+        b.key("columns")
+        b.columns(g.columns)
+        b.end('}')
+    }
+    b.end(']')
+    b.count("totalGroups", a.total_groups)
+    b.key("hasNext")
+    b.flag(a.has_next)
+    b.key("headSeq")
+    b.number(head_seq)
+    b.end('}')
+    move b.w
+}
+
+priv fn restringified(text: str) -> Option<str> {
+    let v: Option<JsJson> = try js_parse(text)
+    let .Some(j) = v else { return .None }
+    let b = new_body(false)
+    b.js(j)
+    try syncbase.core.utf8(b.w)
+}
+
+test "numbers print as JS prints them" {
+    let cases: Vec<(f64, str)> = [
+        (0.0, "0"), (-0.0, "0"), (1.0, "1"), (-5.0, "-5"), (0.5, "0.5"), (0.1 + 0.2, "0.30000000000000004"), (1e21, "1e+21"), (1e20, "100000000000000000000"),
+        (123456789012345680000.0, "123456789012345680000"), (1e-6, "0.000001"), (1e-7, "1e-7"), (1.5e-7, "1.5e-7"), (-2.5e-10, "-2.5e-10"),
+        (1.7976931348623157e308, "1.7976931348623157e+308"), (5e-324, "5e-324"), (1e15, "1000000000000000"), (123.456, "123.456"),
+        (9223372036854775807.0, "9223372036854776000"), (std.f64.NAN, "null")
+    ]
+    for c in cases { assert js_number_text(c.0) == c.1 }
+}
+
+test "JSON is written as JS writes what it parsed" {
+    let cases: Vec<(str, str)> = [
+        ("{\"b\":1,\"a\":2,\"10\":3,\"2\":4,\"01\":5,\"-1\":6}", "{\"2\":4,\"10\":3,\"b\":1,\"a\":2,\"01\":5,\"-1\":6}"),
+        ("{\"a\":1,\"b\":2,\"a\":3}", "{\"a\":3,\"b\":2}"),
+        (" [1.0, 1e2, -0, 1E400, 0.000001, 1e-7 ] ", "[1,100,0,null,0.000001,1e-7]"),
+        ("\"\\u00e9\\/\\ud83d\\ude00\\ud800 \\u001f\\u007f\"", "\"é/😀\\ud800 \\u001f\x7f\""),
+        ("{\"4294967295\":2,\"4294967294\":1}", "{\"4294967294\":1,\"4294967295\":2}"),
+        ("[true,false,null,{}]", "[true,false,null,{}]"), ("\"line\\nbreak\"", "\"line\\nbreak\"")
+    ]
+    for c in cases { assert restringified(c.0) == .Some(c.1.clone()) }
+    for bad in ["", "01", "1.", ".5", "[1,]", "{\"a\" 1}", "nul", "\"\t\"", "1 2", "{'a':1}", "+1", "[", "\"\\x\""] { assert restringified(bad).is_none() }
+}

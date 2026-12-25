@@ -1,0 +1,59 @@
+/// Blood's half of the C interface that UniFFI 0.28 gives `crates/syncbase-ffi`, so that the Swift
+/// and Kotlin sources it generated work with either library. `boundary.c` has the other half, and
+/// calls `sbffi_run` (`run.blood`) for all that needs Blood.
+namespace syncbase.ffi
+
+@repr(C) @derive(Copy)
+pub struct RustBuffer { capacity: u64, len: u64, data: std.ffi.MutPtr<u8> }
+
+/// `code`: 0 is success, 1 an `FfiError` in `error`, 2 a panic with its message.
+@repr(C) @derive(Copy)
+pub struct RustCallStatus { code: i8, error: RustBuffer }
+
+/// What `NativeCommandHandler` is to the host.
+@repr(C) @derive(Copy)
+pub struct HandlerTable { apply: u64, free: u64 }
+
+pub extern service C {
+    fn malloc(n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "malloc";
+    fn free(p: std.ffi.MutPtr<u8>) = "free";
+    fn copy_in(to: std.ffi.MutPtr<u8>, from: [u8]) -> std.ffi.MutPtr<u8> = "memcpy";
+}
+
+pub extern service State {
+    fn random() -> u32 = "sbffi_random";
+    fn handlers() -> u64 = "sbffi_handlers";
+    fn copy_out(mut to: [u8], from: std.ffi.MutPtr<u8>) = "sbffi_copy_out";
+    fn handler_scope(inside: i32) = "sbffi_handler_scope";
+    fn object_new(value: u64) -> u64 = "sbffi_object_new";
+    fn object_lock(p: u64, outside: i32) -> i32 = "sbffi_object_lock";
+    fn object_value(p: u64) -> u64 = "sbffi_object_value";
+    fn object_client(p: u64) -> u32 = "sbffi_object_client";
+    fn object_made(p: u64, value: u64) = "sbffi_object_made";
+    fn object_unlock(p: u64, poison: i32) = "sbffi_object_unlock";
+    fn object_note(p: u64, head_seq: u64, schema_version: u64, pending: u64, last_write: u64, marks: i32) = "sbffi_object_note";
+    fn object_partitions(p: u64, json: [u8]) = "sbffi_object_partitions";
+}
+
+pub extern service Host {
+    @indirect fn apply(fp: u64, handle: u64, move name: RustBuffer, move model: RustBuffer, move id: RustBuffer, move current: RustBuffer, move payload: RustBuffer, out: std.ffi.MutPtr<RustBuffer>, status: std.ffi.MutPtr<RustCallStatus>);
+    @indirect fn release(fp: u64, handle: u64);
+}
+
+pub fn no_buffer() -> RustBuffer { RustBuffer { capacity: 0, len: 0, data: std.ffi.MutPtr.null<u8>() } }
+
+/// A buffer with room for `n` bytes and `len` 0. Kotlin refuses a null pointer even for none.
+fn room(n: u64) -> RustBuffer needs { C } {
+    let data = C.malloc(std.ffi.CSize.from_u64(std.num.max(n, 1)))
+    assert !data.is_null()
+    RustBuffer { capacity: std.num.max(n, 1), len: 0, data }
+}
+
+pub fn buffer(bytes: [u8]) -> RustBuffer needs { C } {
+    let b = room(bytes.len())
+    if bytes.len() > 0 { let _ = C.copy_in(b.data, bytes) }
+    b.len = bytes.len()
+    b
+}
+
+fn free_buffer(b: RustBuffer) needs { C } { if !b.data.is_null() { C.free(b.data) } }

@@ -1,0 +1,97 @@
+namespace syncbase.core
+
+priv fn merge_export(mut all: std.BTreeMap<RowKey,RowState>, move key: RowKey, packed: Packed) fails { Error } {
+    let row = packed.decode()?
+    if all.remove(key) is .Some(prev) {
+        prev.merge_from(row)?
+        all.insert(move key,move prev)
+    } else { all.insert(move key,move row) }
+}
+priv fn export_layer(mut all: std.BTreeMap<RowKey,RowState>, mem: MemLayer) fails { Error } {
+    let at = mem.first()
+    while !mem.at_end(at) {
+        merge_export(mut all,mem.key_at(at),mem.row_at(at))?
+        at = mem.next(at)
+    }
+}
+
+// Match manifest order even when importing out-of-order sequences. A whole
+// store export never populates or evicts a foreground block-cache entry.
+pub fn SyncbaseEngine.export_confirmed_rows(e: SyncbaseEngine, include_tombstones: bool) -> Vec<(RowKey,RowState)>
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    let all = std.BTreeMap.new<RowKey,RowState>()
+    let cache = BlockCache.new(0)
+    for meta in e.manifest.segments {
+        let s = StoredSegment.open_kept(meta.id,e.transformer,e.caches.footers,mut cache)?
+        let cursor = StoredCursor {}
+        while cursor.fill(s,mut cache)? {
+            let key = cursor.key()?
+            let item = cursor.take()
+            merge_export(mut all,move key,item.row)?
+        }
+    }
+    if e.frozen is .Some(f) { export_layer(mut all,f.view().mem)? }
+    export_layer(mut all,e.memtable)?
+    let out: Vec<(RowKey,RowState)> = []
+    while all.pop_first() is .Some(item) {
+        if include_tombstones || item.1.visible() { out.push(move item) }
+    }
+    out
+}
+
+priv fn unauthorized_layer(mem: MemLayer, allowed: Vec<str>, kept: std.BTreeSet<RowKey>, mut keys: std.BTreeSet<RowKey>) fails { Error } {
+    let at = mem.first()
+    while !mem.at_end(at) {
+        let row = mem.row_at(at).decode()?
+        if unauthorized(row.groups,allowed) && !kept.contains(mem.key_at(at)) { let _ = keys.insert(mem.key_at(at)) }
+        at = mem.next(at)
+    }
+}
+
+/// Rows of other groups than the allowed ones, also where only pending writes hold them. A confirmed row
+/// that the user may read stays when just a pending write moved it into such a group: the server
+/// would not send it again.
+priv fn unauthorized_keys(e: SyncbaseEngine, allowed: Vec<str>) -> Vec<RowKey>
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    let keys = std.BTreeSet.new<RowKey>()
+    let kept = std.BTreeSet.new<RowKey>()
+    for item in move e.export_confirmed_rows(true)? {
+        if unauthorized(item.1.groups,allowed) { let _ = keys.insert(move item.0) }
+        else if item.1.visible() { let _ = kept.insert(move item.0) }
+    }
+    unauthorized_layer(e.overlay.materialized,allowed,kept,mut keys)?
+    for name in e.named.keys_cloned() {
+        if e.named.get_view(name) is .Some(ov) { unauthorized_layer(ov.materialized,allowed,kept,mut keys)? }
+    }
+    keys.to_vec_cloned()
+}
+
+/// The confirmed rows of `models` that none of `slices` (`(model, index, key)`; index `id`: one row)
+/// holds, the ones that changed last first. A host cleans them up, or follows them by id, when it
+/// opens a replica.
+pub fn SyncbaseEngine.uncovered_rows(e: SyncbaseEngine, models: Vec<str>, slices: Vec<(str,str,str)>, mut caches: ReadCaches) -> Vec<RowKey>
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError, QueryError } {
+    let found: Vec<(RowKey,u64)> = []
+    for model in models {
+        let ids = std.BTreeSet.new<str>()
+        let lists: Vec<(str,str)> = []
+        for s in slices {
+            if s.0 != model { continue }
+            if s.1 == "id" { let _ = ids.insert(s.2.clone()) } else { lists.push((s.1.clone(),s.2.clone())) }
+        }
+        for row in move e.confirmed_view().outside(model,lists,mut caches)? {
+            if !ids.contains(row.0.id) { found.push((move row.0,row.1.updated())) }
+        }
+    }
+    let order: Vec<u64> = [i for i in 0..found.len()]
+    order.sort_by { a, b => found[b].1.cmp(found[a].1).then(a.cmp(b)) }
+    [found[i].0.clone() for i in order]
+}
+
+priv fn belongs_to_scope(key: RowKey, row: RowState, fields: Vec<(str,str)>, scope_id: str) -> bool fails { Error } {
+    for pair in fields {
+        if pair.0 != key.model { continue }
+        if row.scalar_field(pair.1)? is .Some(value) && value is .String(s) && s == scope_id { return true }
+    }
+    false
+}

@@ -1,0 +1,55 @@
+namespace syncbase.core
+
+fn plain_file(id: str, first: u64) -> IndexOutput needs { BlockHost } fails { StoreError } {
+    let w = IndexWriter.new(id)
+    let key = PostingKey { model: "M", index: "status", key: "open" }
+    for doc in first..first + 300 { w.add(key, Posting { doc })? }
+    w.finish()?
+}
+
+test "a merge job takes exactly the ranges it asked for, and is over after a failure" {
+    provide { BlockHost.None } {
+        let file = plain_file("a", 1)?
+        let spec = IndexMergeSpec { inputs: [[MergeFile.of(file.meta)]], id_prefix: "m" }
+        let bytes = file.bytes.view_of()
+        let loc = file.meta.footer
+        let footer = bytes[loc.offset..loc.offset + loc.len.to_u64()]
+        for wrong in 0..3 {
+            let job = IndexMergeJob.new(spec.clone())?
+            let first = job.step([])?
+            assert first is .Need(_)
+            let bad: Vec<[u8]> = match wrong { 0 => [], 1 => [footer[1..]], _ => [footer, footer] }
+            let failed: Option<MergeStep> = try job.step(bad)
+            assert failed.is_none()
+            let again: Option<MergeStep> = try job.step([footer])
+            assert again.is_none()
+        }
+    }
+}
+
+test "a merge job refuses a footer location that does not end its file" {
+    provide { BlockHost.None } {
+        let f = MergeFile.of(plain_file("a", 1)?.meta)
+        for offset in [0u64, f.footer.offset + 1, std.u64.MAX] {
+            let bad = MergeFile { footer: FooterLoc { offset, ..f.footer }, ..f.clone() }
+            let job = IndexMergeJob.new(IndexMergeSpec { inputs: [[bad]], id_prefix: "m" })?
+            let step: Option<MergeStep> = try job.step([])
+            assert step.is_none()
+        }
+    }
+}
+
+test "a cursor reports a damaged frame at every call, not only the first" {
+    provide { BlockHost.None } {
+        let file = plain_file("a", 1)?
+        let f = IndexFile.read(file.bytes, "index/a.sbidx")?
+        let blocks = [f.load(0)?]
+        blocks[0].frames[1].header.last_doc += 1
+        let c = ListCursor.new(f.footer.blocks.at(0).first.key()?, blocks)
+        assert c.seek(128, blocks)? == .Some(128)
+        for _ in 0..2 {
+            let next: Option<Option<u64>> = try c.next(blocks)
+            assert next.is_none()
+        }
+    }
+}

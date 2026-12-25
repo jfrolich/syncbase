@@ -1,0 +1,145 @@
+/// Arguments and answers as UniFFI encodes them: numbers big-endian, an `i32` length before
+/// each text or list inside a buffer, and a byte before an optional value.
+namespace syncbase.ffi
+
+/// What `sbffi_run` is given besides the object.
+struct Given { n: [u64], a: [u8], b: [u8], c: [u8], d: [u8], e: [u8] }
+
+enum Answer {
+    Nothing,
+    Number(u64),
+    /// A whole buffer.
+    Text(str),
+    Json(std.bytes.Bytes),
+    MaybeText(Option<str>),
+    MaybeJson(Option<std.bytes.Bytes>),
+    Blob(Vec<u8>),
+    /// A buffer that is ready to be sent.
+    Ready(RustBuffer),
+    Names(Vec<str>),
+}
+
+// The hosts encode what they send, so these only trap on bytes that are not from one.
+fn length(data: [u8], at: u64) -> u64 { std.bytes.load_u32_be(data, at).to_u64() }
+
+fn text(data: [u8]) -> str fails { Failure } {
+    std.text.from_utf8_slice(data) catch { _ => fail .Panic("invalid UTF-8 in an argument") }
+}
+
+/// The same at the end of `s`.
+fn text_into(mut s: str, data: [u8]) fails { Failure } {
+    std.text.push_utf8(mut s, data) catch { _ => fail .Panic("invalid UTF-8 in an argument") }
+}
+
+fn is_text(data: [u8]) -> bool { (try std.bytes.validate_utf8(data)).is_ok() }
+
+/// The contents of `Vec<u8>`.
+fn blob_in(data: [u8]) -> [u8] { data[4..4 + length(data, 0)] }
+
+/// The contents of `Option<String>`.
+fn maybe_text(data: [u8]) -> Option<[u8]> { if data[0] == 0 { .None } else { .Some(blob_in(data[1..])) } }
+
+fn maybe_owned(data: [u8]) -> Option<str> fails { Failure } {
+    let .Some(b) = maybe_text(data) else { return .None }
+    .Some(text(b)?)
+}
+
+fn maybe_u64(data: [u8]) -> Option<u64> { if data[0] == 0 { .None } else { .Some(std.bytes.load_u64_be(data, 1)) } }
+fn maybe_u32(data: [u8]) -> Option<u64> { if data[0] == 0 { .None } else { .Some(length(data, 1)) } }
+
+fn blobs_in(data: [u8]) -> Vec<Vec<u8>> {
+    let (out, at): (Vec<Vec<u8>>, u64) = ([], 4)
+    for _ in 0..length(data, 0) {
+        let b = blob_in(data[at..])
+        out.push(syncbase.yjs.copied(b))
+        at += 4 + b.len()
+    }
+    out
+}
+
+fn names_in(data: [u8]) -> Vec<str> fails { Failure } { [text(b)? for b in blobs_in(data)] }
+
+priv fn text_at(data: [u8], mut at: u64) -> str fails { Failure } {
+    let b = blob_in(data[at..])
+    at += 4 + b.len()
+    text(b)?
+}
+
+priv fn slice_at(data: [u8], mut at: u64) -> (str, str, str) fails { Failure } {
+    let model = text_at(data, mut at)?
+    let index = text_at(data, mut at)?
+    (model, index, text_at(data, mut at)?)
+}
+
+/// A `ReplicaSlice`: model, index and key.
+fn slice_in(data: [u8]) -> (str, str, str) fails { Failure } {
+    let at: u64 = 0
+    slice_at(data, mut at)?
+}
+
+fn slices_in(data: [u8]) -> Vec<(str, str, str)> fails { Failure } {
+    let at: u64 = 4
+    [slice_at(data, mut at)? for _ in 0..length(data, 0)]
+}
+
+priv fn push_text(mut w: std.bytes.Bytes, s: str) {
+    w.push_u32_be(s.len().to_u32())
+    w.push_str(s)
+}
+
+fn slices_out(slices: Vec<(str, str, str)>) -> Answer {
+    let w = std.bytes.Bytes.new()
+    w.push_u32_be(slices.len().to_u32())
+    for x in slices {
+        push_text(mut w, x.0)
+        push_text(mut w, x.1)
+        push_text(mut w, x.2)
+    }
+    .Json(w)
+}
+
+fn path_in(data: [u8]) -> Vec<u32> { [std.bytes.load_u32_be(data, 4 + 4 * i) for i in 0..length(data, 0)] }
+
+fn send_buffer(mut out: [u64], head: [u8], body: [u8]) needs { C, std.Unsafe } {
+    let b = room(head.len() + body.len())
+    if head.len() > 0 { let _ = C.copy_in(b.data, head) }
+    if body.len() > 0 { let _ = C.copy_in(std.ffi.MutPtr.from_raw<u8>(b.data.raw() + head.len()), body) }
+    b.len = head.len() + body.len()
+    put_buffer(mut out, b)
+}
+
+priv fn put_buffer(mut out: [u64], b: RustBuffer) {
+    out[2] = b.capacity
+    out[3] = b.len
+    out[4] = b.data.raw()
+}
+
+priv fn sized(some: bool, n: u64) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    if some { w.push_byte(1) }
+    w.push_u32_be(n.to_u32())
+    w.into_vec()
+}
+
+fn Answer.send(x: Answer, mut out: [u64]) needs { C, std.Unsafe } {
+    match x {
+        .Nothing => {}
+        .Number(n) => { out[1] = n }
+        .Text(s) => send_buffer(mut out, [], s)
+        .Json(b) => send_buffer(mut out, [], b)
+        .Blob(b) => {
+            let n = b.len().to_u32()
+            let head: [u8; 4] = [(n >> 24).to_u8(), (n >> 16).to_u8(), (n >> 8).to_u8(), n.to_u8()]
+            send_buffer(mut out, head, b)
+        }
+        .Ready(b) => put_buffer(mut out, b)
+        .MaybeText(m) => { if m is .Some(s) { send_buffer(mut out, sized(true, s.len()), s) } else { send_buffer(mut out, [], [0]) } }
+        .MaybeJson(m) => { if m is .Some(b) { send_buffer(mut out, sized(true, b.len()), b) } else { send_buffer(mut out, [], [0]) } }
+        .Names(names) => {
+            let w = std.bytes.Bytes.new()
+            w.push_u32_be(names.len().to_u32())
+            for s in names { push_text(mut w, s) }
+            send_buffer(mut out, [], w)
+        }
+    }
+}

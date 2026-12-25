@@ -1,0 +1,151 @@
+namespace syncbase.server
+
+/// Writes an answer value by value: as JSON, like `JSON.stringify` of what the client gets, or as
+/// SBW1, byte for byte what `encode_wire` writes. SBW1 needs the length of a container up front.
+struct Out {
+    binary: bool
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The next value or key of the open container follows another one.
+    priv comma: bool = false
+}
+/// For a value inside another one.
+fn Out.new(binary: bool) -> Out { Out { binary } }
+/// For a whole message.
+fn Out.message(binary: bool) -> Out {
+    let o = Out { binary, bytes: std.bytes.Bytes.with_capacity(256) }
+    if binary { o.bytes.push_bytes(MAGIC) }
+    o
+}
+priv const MAGIC: [u8; 4] = [83,66,87,1]
+/// A message without what tells that it is SBW1.
+fn body_of(message: [u8], binary: bool) -> [u8] { if binary { message[MAGIC.len()..] } else { message } }
+
+@inline(always)
+priv fn Out.sep(mut o: Out) { if o.comma { o.bytes.push_byte(',') } else { o.comma = true } }
+priv fn Out.blob(mut o: Out, b: [u8]) { syncbase.core.write_varint(mut o.bytes,b.len()); o.bytes.push_bytes(b) }
+
+/// A key that needs no escape.
+@inline(always)
+fn Out.key(mut o: Out, name: str) {
+    if o.binary { o.blob(name); return }
+    if o.comma { o.bytes.push_u16_le(0x222c) } else { o.bytes.push_byte('"') }
+    o.bytes.push_str(name)
+    o.bytes.push_u16_le(0x3a22)
+    o.comma = false
+}
+fn Out.any_key(mut o: Out, name: [u8]) {
+    if o.binary { o.blob(name); return }
+    if o.comma { o.bytes.push_byte(',') }
+    std.json.push_str_bytes(mut o.bytes,name)
+    o.bytes.push_byte(':')
+    o.comma = false
+}
+fn Out.null(mut o: Out) { if o.binary { o.bytes.push_byte(0) } else { o.sep(); o.bytes.push_bytes("null") } }
+fn Out.bool(mut o: Out, b: bool) {
+    if o.binary { o.bytes.push_byte(if b { 3 } else { 2 }); return }
+    o.sep()
+    o.bytes.push_str(if b { "true" } else { "false" })
+}
+/// Text in UTF-8.
+fn Out.text(mut o: Out, s: [u8]) {
+    if o.binary { o.bytes.push_byte(6); o.blob(s) } else { o.sep(); std.json.push_str_bytes(mut o.bytes,s) }
+}
+fn Out.float(mut o: Out, x: f64) {
+    let int = x >= -9007199254740991.0 && x <= 9007199254740991.0 && x.to_i64().to_f64() == x
+    if int { o.int(x.to_i64()); return }
+    if o.binary { o.bytes.push_byte(5); o.bytes.push_u64_le(x.to_bits()); return }
+    o.sep()
+    o.bytes.push_str(if x.is_finite() { syncbase.core.float_text(x,false) } else { "null" })
+}
+/// A number of JavaScript, so not all integers over 53 bits.
+fn Out.int(mut o: Out, n: i64) {
+    if n < -9007199254740991 || n > 9007199254740991 { o.float(n.to_f64()); return }
+    if !o.binary { o.sep(); o.bytes.push_i64(n); return }
+    if n >= -2147483648 && n <= 2147483647 { o.bytes.push_byte(4); o.bytes.push_u32_le(n.to_i32().to_u32()) }
+    else { o.bytes.push_byte(5); o.bytes.push_u64_le(n.to_f64().to_bits()) }
+}
+fn Out.seq(mut o: Out, n: u64) { if n <= 9007199254740991 { o.int(n.to_i64()) } else { o.float(n.to_f64()) } }
+fn Out.data(mut o: Out, b: [u8]) {
+    if o.binary { o.bytes.push_byte(7); o.blob(b); return }
+    o.sep()
+    o.bytes.push_bytes("{\"__u8\":[")
+    for i in 0..b.len() {
+        if i > 0 { o.bytes.push_byte(',') }
+        o.bytes.push_u64(b[i].to_u64())
+    }
+    o.bytes.push_bytes("]}")
+}
+/// Leave a place for a value.
+fn Out.gap(mut o: Out) { if !o.binary { o.sep() } }
+/// A value that was written elsewhere, or the items of a list.
+fn Out.raw(mut o: Out, b: [u8]) { if !o.binary { o.sep() }; o.bytes.push_bytes(b) }
+@inline(always)
+priv fn Out.open(mut o: Out, tag: u8, n: u64, bracket: u8) {
+    if o.binary { o.bytes.push_byte(tag); syncbase.core.write_varint(mut o.bytes,n); return }
+    o.sep()
+    o.bytes.push_byte(bracket)
+    o.comma = false
+}
+@inline(always)
+priv fn Out.close(mut o: Out, bracket: u8) { if !o.binary { o.bytes.push_byte(bracket); o.comma = true } }
+fn Out.list(mut o: Out, n: u64) { o.open(8,n,'[') }
+fn Out.end_list(mut o: Out) { o.close(']') }
+fn Out.object(mut o: Out, n: u64) { o.open(9,n,'{') }
+fn Out.end(mut o: Out) { o.close('}') }
+fn Out.texts(mut o: Out, list: Vec<str>) {
+    o.list(list.len())
+    for s in list { o.text(s) }
+    o.end_list()
+}
+
+fn Out.wire(mut o: Out, v: syncbase.core.WireValue) {
+    if o.binary { syncbase.core.write_wire(mut o.bytes,v); return }
+    match v {
+        .Null | .Undefined => o.null()
+        .Bool(b) => o.bool(b)
+        .Int(n) => o.int(n.to_i64())
+        .Float(x) => o.float(x)
+        .String(s) => o.text(s)
+        .Bytes(b) => o.data(b)
+        .Array(items) => {
+            o.list(items.len())
+            for item in items { o.wire(item) }
+            o.end_list()
+        }
+        .Object(items) => {
+            o.object(items.len())
+            for pair in items {
+                if pair.1 is .Undefined { continue }
+                o.any_key(pair.0); o.wire(pair.1)
+            }
+            o.end()
+        }
+    }
+}
+fn Out.value(mut o: Out, v: syncbase.core.Value) {
+    match v {
+        .Null => o.null(), .Bool(b) => o.bool(b), .I64(i) => o.int(i), .F64(x) => o.float(x), .String(s) => o.text(s), .Bytes(b) => o.data(b)
+        .Json(_) => o.wire(js_of(v))
+    }
+}
+/// The scalar at the reader, as `value` writes it.
+fn Out.scalar(mut o: Out, mut r: syncbase.core.Input) fails { syncbase.core.Error } {
+    let next = r
+    if next.byte()? == 4 { let _ = r.byte()?; o.text(r.blob()?) } else { o.value(r.value()?) }
+}
+
+/// Items for a list whose length is not known yet.
+struct Items { out: Out, n: u64 = 0 }
+fn Items.new(binary: bool) -> Items { Items { out: Out.new(binary) } }
+fn Out.items(mut o: Out, list: Items) {
+    o.list(list.n)
+    o.bytes.push_bytes(list.out.bytes.view_of())
+    o.end_list()
+}
+
+pub fn to_json(v: syncbase.core.WireValue) -> str { std.text.from_utf8_lossy(emit(v,false)) }
+pub fn emit(v: syncbase.core.WireValue, binary: bool) -> Vec<u8> {
+    let o = Out.message(binary)
+    o.wire(v)
+    o.bytes.into_vec()
+}

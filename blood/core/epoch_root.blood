@@ -1,0 +1,30 @@
+namespace syncbase.core
+
+pub fn read_manifest(key: str) -> Option<Versioned<ManifestV2>> needs { ObjectStore } fails { ObjectError, Error } {
+    let .Hit(item) = ObjectStore.get_if_modified(key, .None)? else { return .None }
+    .Some(Versioned<ManifestV2> { value: ManifestV2.from_json(item.data)?, etag: move item.etag })
+}
+pub fn swap_manifest(key: str, etag: str, m: ManifestV2) -> str needs { ObjectStore } fails { ObjectError, EpochError, Error } {
+    ObjectStore.put_if(key, to_json(m), .IfMatch(etag.clone())) catch {
+        ObjectError.Conflict => {
+            if read_manifest(key)? is .Some(current) && current.value.epoch > m.epoch { fail EpochError.Fenced(m.epoch) }
+            fail ObjectError.Conflict
+        }
+        e => fail e
+    }
+}
+priv fn fence_root(key: str, epoch: u64) -> Versioned<ManifestV2> needs { ObjectStore } fails { ObjectError, EpochError, Error } {
+    loop {
+        let current = read_manifest(key)?
+        let cond = previous(current)
+        let value = ManifestV2 {}
+        if move current is .Some(item) {
+            if item.value.epoch > epoch { fail EpochError.Fenced(epoch) }
+            if item.value.epoch == epoch { return move item }
+            value = move item.value
+        }
+        value.epoch = epoch
+        let etag = ObjectStore.put_if(key, to_json(value), cond) catch { ObjectError.Conflict => continue, e => fail e }
+        return Versioned<ManifestV2> { value, etag }
+    }
+}

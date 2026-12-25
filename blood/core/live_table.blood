@@ -1,0 +1,242 @@
+namespace syncbase.core
+
+priv enum Remote { Local, LocalFirst, Waiting, Answered(SubResult), Window(SubResult) }
+priv struct Sub {
+    req: SubscribeRequest, which: LiveView, key: Option<(str,str)>, scored: bool, reads: Option<Vec<str>>
+    last: Option<SubResult> = .None, members: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    dirty: bool = true, remote: Remote = .Local, window_adj: i64 = 0
+    /// The host asks the server for a newer answer (`LiveTable.asked`).
+    asked: bool = false
+    /// The server's events put a matching row in a window that the replica did not hold: only the
+    /// next answer tells whether the total has it.
+    uncounted: bool = false
+    /// The tab keeps the result it shows (`members` names its rows) until something at least as
+    /// new comes: an answer, `go_local`, or a local write that changes the result.
+    keep: bool = false
+    /// Rows left with a sync group the user lost: it runs with the next update, however short.
+    lost: bool = false
+}
+/// The tab keeps an earlier result: its rows stay, and the engine does not run it.
+priv fn keeps_result(s: Sub) -> bool { s.keep || s.remote is .Waiting }
+/// Whether the tab shows an earlier result, from this host or the one before it.
+priv fn shows(s: Sub) -> bool { s.keep || s.last.is_some() || s.req.shown.is_some() }
+/// Whether the server is asked for something `result` misses: rows that follow a page some rows
+/// left, or the total with a row that entered.
+priv fn is_short(s: Sub, result: SubResult) -> bool {
+    let .Window(facts) = s.remote else { return false }
+    if s.lost || !s.asked { return false }
+    let .Some(last) = s.last else { return false }
+    s.uncounted || (facts.has_next && result.ids.len() < last.ids.len())
+}
+priv fn counts_window(s: Sub) -> bool { s.remote is .Window(_) && (s.req.mode == .Count || s.req.spec.include_total) }
+priv fn holds_rows(s: Sub) -> bool { s.req.mode == .Rows || s.req.mode == .Get }
+priv struct Tab {
+    subs: Vec<Sub> = []
+    held: std.BTreeMap<(LiveView,RowKey),u64> = std.BTreeMap.new<(LiveView,RowKey),u64>()
+    // Probing a write needs the distinct views, not every key held by the tab.
+    held_counts: std.BTreeMap<LiveView,u64> = std.BTreeMap.new<LiveView,u64>()
+    held_order: std.VecDeque<(LiveView,RowKey)> = std.VecDeque.new<(LiveView,RowKey)>()
+    touched: std.BTreeSet<(LiveView,RowKey)> = std.BTreeSet.new<(LiveView,RowKey)>()
+    crdt_held: std.BTreeMap<(LiveView,RowKey),Vec<HeldCrdt>> = std.BTreeMap.new<(LiveView,RowKey),Vec<HeldCrdt>>()
+    applied: u64 = 0, sent: u64 = 0, rejects: Vec<LiveReject> = [], confirmed: Vec<u64> = []
+    reads: Vec<(u32,LiveView,Vec<RowKey>)> = [], resume_after: Option<u32> = .None, deferred: bool = false
+    remote_rows: std.BTreeMap<(LiveView,RowKey),RowState> = std.BTreeMap.new<(LiveView,RowKey),RowState>()
+}
+pub struct LiveTable {
+    priv tabs: SortedMap<u32,Tab> = SortedMap.new<u32,Tab>()
+    epoch: u64 = 0, stats: LiveStats = LiveStats {}
+    priv max_held: u64 = DEFAULT_MAX_HELD_ROWS, priv chunk: u64 = 64
+    priv origin: SortedMap<str,(u32,u64)> = SortedMap.new<str,(u32,u64)>()
+    priv applied_ids: SortedMap<str,bool> = SortedMap.new<str,bool>()
+    priv applied_order: std.VecDeque<str> = std.VecDeque.new<str>()
+    priv recent: std.VecDeque<RowKey> = std.VecDeque.new<RowKey>()
+    priv recent_specs: Vec<(QuerySpec,Option<SyncFilter>)> = []
+}
+pub fn LiveTable.new() -> LiveTable { LiveTable {} }
+pub fn LiveTable.reset_stats(mut l: LiveTable) { l.stats = LiveStats {} }
+pub fn LiveTable.set_max_held_rows(mut l: LiveTable, n: u64) { l.max_held = std.num.max(n,1) }
+pub fn LiveTable.set_touched_chunk(mut l: LiveTable, n: u64) { l.chunk = std.num.max(n,1) }
+pub fn LiveTable.is_empty(l: LiveTable) -> bool {
+    let empty = true
+    l.tabs.for_each { _,t => if !t.subs.is_empty() || !t.held.is_empty() { empty = false } }
+    empty
+}
+pub fn LiveTable.subscription_count(l: LiveTable) -> u64 {
+    let n: u64 = 0
+    l.tabs.for_each { _,t => n += t.subs.len() }
+    n
+}
+pub fn LiveTable.connect(mut l: LiveTable, tab: u32) { let _ = l.tabs.insert(tab,Tab {}) }
+pub fn LiveTable.disconnect(mut l: LiveTable, tab: u32) { let _ = l.tabs.remove(tab) }
+pub fn LiveTable.subscribe(mut l: LiveTable, tab: u32, move req: SubscribeRequest, schema: SchemaDescriptor) fails { Error } {
+    if schema.get_model(req.spec.model).is_none() { fail .Corrupt }
+    let which = req.view()
+    let key: Option<(str,str)> = .None
+    if req.mode != .Get { key = equality_key(req.spec.filter) }
+    else if req.ids.len() == 1 { key = .Some(("_id","s${req.ids[0]}")) }
+    let scored = (req.mode == .Rows || req.mode == .Ids) && scores_full_text(req.spec.filter,schema,req.spec.model)
+    let t = l.tabs.remove(tab) ?? Tab {}
+    t.subs.retain { s => s.req.sub_id != req.sub_id }
+    let reads = fields_read(req,scored)
+    let members = std.BTreeSet.new<str>()
+    if req.shown is .Some(ids) { for id in ids { let _ = members.insert(id.clone()) } }
+    t.subs.push(Sub { req, which, key, scored, reads, members })
+    t.subs.sort_by { a,b => a.req.sub_id.cmp(b.req.sub_id) }
+    let _ = l.tabs.insert(tab,move t)
+}
+priv fn member_rows(s: Sub) -> Vec<(LiveView,RowKey)> {
+    let out: Vec<(LiveView,RowKey)> = []
+    for id in move s.members.to_vec_cloned() { out.push((s.which.clone(),RowKey { model: s.req.spec.model.clone(), id })) }
+    out
+}
+/// The rows a subscription kept in the tab are checked again with the next update.
+priv fn recheck(mut t: Tab, move rows: Vec<(LiveView,RowKey)>) {
+    for pair in move rows { if t.held.contains(pair) { let _ = t.touched.insert(move pair) } }
+}
+/// Subscription `i` runs with the next update. The rows it kept in the tab, if it kept any, are
+/// checked again with it. One that waits for rows that left the replica runs on what is there; one
+/// the tab shows no result of goes on waiting.
+priv fn run_again(mut t: Tab, i: u64) {
+    t.subs[i].dirty = true
+    let kept = t.subs[i].keep
+    if t.subs[i].remote is .Waiting && shows(t.subs[i]) {
+        t.subs[i].remote = .LocalFirst
+        kept = true
+    }
+    t.subs[i].keep = false
+    if kept { let rows = member_rows(t.subs[i]); recheck(mut t,move rows) }
+}
+/// `run_again` of the subscriptions that keep a result, on `models` or on any.
+priv fn run_kept(mut t: Tab, models: Option<std.BTreeSet<str>>) {
+    for i in 0..t.subs.len() {
+        if !keeps_result(t.subs[i]) { continue }
+        if models is .Some(some) && !some.contains(t.subs[i].req.spec.model) { continue }
+        run_again(mut t,i)
+    }
+}
+priv fn prune_remote(mut t: Tab) {
+    if t.remote_rows.is_empty() { return }
+    let named = std.BTreeSet.new<(LiveView,RowKey)>()
+    for s in t.subs {
+        if s.remote is .Answered(r) {
+            for id in r.ids { let _ = named.insert((s.which.clone(),RowKey { model: s.req.spec.model.clone(), id: id.clone() })) }
+        }
+    }
+    for k in move t.remote_rows.keys_cloned() {
+        if !named.contains(k) {
+            let _ = t.remote_rows.remove(k)
+            if t.held.contains(k) { let _ = t.touched.insert(move k) }
+        }
+    }
+}
+pub fn LiveTable.unsubscribe(mut l: LiveTable, tab: u32, sub: u32) {
+    let .Some(t) = l.tabs.remove(tab) else { return }
+    if t.subs.find_index({ s => s.req.sub_id == sub }) is .Some(i) && (try t.subs.remove(i)) is .Ok(s) {
+        if holds_rows(s) {
+            for id in move s.members.to_vec_cloned() {
+                if l.recent.len() == 1024 { let _ = l.recent.pop_front() }
+                l.recent.push_back(RowKey { model: s.req.spec.model.clone(), id })
+            }
+        }
+        if s.req.mode != .Get && s.req.mode != .Aggregate && !l.recent_specs.any({ pair => to_json(pair.0).into_vec() == to_json(s.req.spec).into_vec() }) {
+            if l.recent_specs.len() == 16 { assert (try l.recent_specs.remove(0)).is_ok() }
+            l.recent_specs.push((s.req.spec.clone(),s.req.sync_filter.clone()))
+        }
+        if keeps_result(s) { recheck(mut t,member_rows(s)) }
+        if !(s.remote is .Local) { prune_remote(mut t) }
+    }
+    let _ = l.tabs.insert(tab,move t)
+}
+priv fn remote_mode(mut l: LiveTable, tab: u32, sub: u32, wait: bool) -> bool {
+    let .Some(t) = l.tabs.remove(tab) else { return false }
+    let ok = false
+    for s in mut t.subs {
+        if s.req.sub_id != sub || s.req.mode == .Get || s.which is .Overlay(_) { continue }
+        ok = true
+        if wait {
+            // One that lost rows runs with the next update, without them.
+            if s.lost { continue }
+            // The count, the total and where more rows follow of a window stay the server's last.
+            if s.remote is .Window(_) { s.keep = true } else { s.remote = .Waiting }
+        } else if s.remote is .Local { s.remote = .LocalFirst }
+    }
+    let _ = l.tabs.insert(tab,move t)
+    ok
+}
+pub fn LiveTable.local_first(mut l: LiveTable, tab: u32, sub: u32) -> bool { remote_mode(mut l,tab,sub,false) }
+pub fn LiveTable.hold_remote(mut l: LiveTable, tab: u32, sub: u32) -> bool { remote_mode(mut l,tab,sub,true) }
+pub fn LiveTable.is_waiting(l: LiveTable, tab: u32, sub: u32) -> bool {
+    let .Some(t) = l.tabs.get_view(tab) else { return false }
+    t.subs.any { s => s.req.sub_id == sub && keeps_result(s) }
+}
+/// The tab shows a result for the subscription, from the host before this one, that may be newer
+/// than what the engine gives: it keeps that until an answer, `go_local`, or a local write that
+/// changes the result. False when it never waits (a point read, a named overlay).
+pub fn LiveTable.keep(mut l: LiveTable, tab: u32, sub: u32) -> bool {
+    let .Some(t) = l.tabs.remove(tab) else { return false }
+    let ok = false
+    for s in mut t.subs {
+        if s.req.sub_id == sub && s.req.mode != .Get && !(s.which is .Overlay(_)) { s.keep = true; ok = true }
+    }
+    let _ = l.tabs.insert(tab,move t)
+    ok
+}
+/// The host asks the server for the subscription again: its page does not get shorter for a change
+/// of the server's until the answer, or `unanswered`.
+pub fn LiveTable.asked(mut l: LiveTable, tab: u32, sub: u32) {
+    let .Some(t) = l.tabs.remove(tab) else { return }
+    for s in mut t.subs { if s.req.sub_id == sub { s.asked = true } }
+    let _ = l.tabs.insert(tab,move t)
+}
+/// The server did not answer the subscription: it shows what the engine gives.
+pub fn LiveTable.unanswered(mut l: LiveTable, tab: u32, sub: u32) {
+    let .Some(t) = l.tabs.remove(tab) else { return }
+    if t.subs.find_index({ s => s.req.sub_id == sub }) is .Some(i) {
+        t.subs[i].asked = false
+        if keeps_result(t.subs[i]) { run_again(mut t,i) }
+    }
+    let _ = l.tabs.insert(tab,move t)
+}
+priv fn forget_held(mut t: Tab, hk: (LiveView,RowKey)) {
+    if t.held.remove(hk).is_none() { return }
+    if t.held_counts.remove(hk.0) is .Some(n) && n > 1 { t.held_counts.insert(hk.0.clone(),n-1) }
+}
+pub fn LiveTable.release(mut l: LiveTable, tab: u32, which: LiveView, keys: Vec<RowKey>) {
+    let .Some(t) = l.tabs.remove(tab) else { return }
+    for key in keys {
+        forget_held(mut t,(which.clone(),key.clone()))
+        for s in mut t.subs {
+            if s.which == which && s.req.spec.model == key.model && holds_rows(s) && s.members.contains(key.id) { s.dirty = true }
+        }
+    }
+    let _ = l.tabs.insert(tab,move t)
+}
+pub fn LiveTable.read(mut l: LiveTable, tab: u32, req: u32, move which: LiveView, move keys: Vec<RowKey>) {
+    let t = l.tabs.remove(tab) ?? Tab {}
+    t.reads.push((req,move which,move keys))
+    let _ = l.tabs.insert(tab,move t)
+}
+pub fn LiveTable.last_result(l: LiveTable, tab: u32, sub: u32) -> Option<SubResult> {
+    let t = l.tabs.get_view(tab)?
+    let i = t.subs.find_index({ s => s.req.sub_id == sub })?
+    t.subs[i].last.clone()
+}
+pub fn LiveTable.held_rows(l: LiveTable, tab: u32) -> Vec<(Option<str>,RowKey,u64)> {
+    let out: Vec<(Option<str>,RowKey,u64)> = []
+    if l.tabs.get_view(tab) is .Some(t) { t.held.for_each { k,h => out.push((k.0.name(),k.1.clone(),h)) } }
+    out
+}
+pub fn LiveTable.invalidate_all(mut l: LiveTable) {
+    l.epoch += 1; l.stats.fallbacks += 1
+    for tab in l.tabs.keys_cloned() {
+        let .Some(t) = l.tabs.remove(tab) else { continue }
+        for s in mut t.subs { s.dirty = true }
+        for key in move t.held.keys_cloned() { let _ = t.touched.insert(move key) }
+        let _ = l.tabs.insert(tab,move t)
+    }
+}
+pub fn LiveTable.has_update(l: LiveTable, tab: u32) -> bool {
+    let .Some(t) = l.tabs.get_view(tab) else { return false }
+    t.subs.any({ s => s.dirty && !keeps_result(s) }) || !t.touched.is_empty() || !t.reads.is_empty() ||
+        !t.rejects.is_empty() || !t.confirmed.is_empty() || t.applied != t.sent
+}

@@ -1,0 +1,78 @@
+/// Writes JSON as serde_json does, without spaces. Unlike `std.json.Writer` it does not check
+/// that the caller closes what it opens, so that a field is one or two calls.
+namespace syncbase.core
+
+pub struct JsonWriter {
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whether a comma must come before the next key or value.
+    priv more: bool = false
+}
+
+pub fn JsonWriter.new() -> JsonWriter { JsonWriter {} }
+pub fn JsonWriter.finish_bytes(move w: JsonWriter) -> std.bytes.Bytes { let JsonWriter { out, .. } = move w; out }
+
+@inline(always)
+priv fn JsonWriter.next(mut w: JsonWriter) {
+    if w.more { w.out.push_byte(',') }
+    w.more = true
+}
+
+priv fn JsonWriter.open(mut w: JsonWriter, c: u8) {
+    w.next()
+    w.out.push_byte(c)
+    w.more = false
+}
+priv fn JsonWriter.close(mut w: JsonWriter, c: u8) {
+    w.out.push_byte(c)
+    w.more = true
+}
+pub fn JsonWriter.begin_object(mut w: JsonWriter) { w.open('{') }
+pub fn JsonWriter.end_object(mut w: JsonWriter) { w.close('}') }
+pub fn JsonWriter.begin_array(mut w: JsonWriter) { w.open('[') }
+pub fn JsonWriter.end_array(mut w: JsonWriter) { w.close(']') }
+
+@inline(always)
+priv fn JsonWriter.quote(mut w: JsonWriter, s: str) {
+    if plain_end(s, 0) == s.len() {
+        w.out.push_byte('"')
+        w.out.push_str(s)
+        w.out.push_byte('"')
+    } else { std.json.push_str(mut w.out, s) }
+}
+
+pub fn JsonWriter.key(mut w: JsonWriter, name: str) {
+    w.next()
+    w.quote(name)
+    w.out.push_byte(':')
+    w.more = false
+}
+pub fn JsonWriter.str(mut w: JsonWriter, s: str) { w.next(); w.quote(s) }
+pub fn JsonWriter.u64(mut w: JsonWriter, x: u64) { w.next(); w.out.push_u64(x) }
+pub fn JsonWriter.i64(mut w: JsonWriter, x: i64) { w.next(); w.out.push_i64(x) }
+/// A value that is JSON already.
+pub fn JsonWriter.raw(mut w: JsonWriter, json: [u8]) { w.next(); w.out.push_bytes(json) }
+pub fn JsonWriter.null(mut w: JsonWriter) { w.raw("null") }
+pub fn JsonWriter.bool(mut w: JsonWriter, x: bool) { w.raw(if x { "true" } else { "false" }) }
+
+pub fn JsonWriter.field_str(mut w: JsonWriter, name: str, s: str) { w.key(name); w.str(s) }
+pub fn JsonWriter.field_u64(mut w: JsonWriter, name: str, x: u64) { w.key(name); w.u64(x) }
+pub fn JsonWriter.field_i64(mut w: JsonWriter, name: str, x: i64) { w.key(name); w.i64(x) }
+pub fn JsonWriter.field_bool(mut w: JsonWriter, name: str, x: bool) { w.key(name); w.bool(x) }
+pub fn JsonWriter.field_null(mut w: JsonWriter, name: str) { w.key(name); w.null() }
+pub fn JsonWriter.field_raw(mut w: JsonWriter, name: str, json: [u8]) { w.key(name); w.raw(json) }
+
+test "JSON is written with its commas and escapes" {
+    let w = JsonWriter.new()
+    w.begin_object()
+    w.field_str("a", "x\"\\\n\u{1}\u{e9}")
+    w.key("k\"")
+    w.begin_array()
+    w.begin_object(); w.end_object()
+    w.begin_array(); w.end_array()
+    w.u64(18446744073709551615); w.i64(-3); w.bool(true); w.null(); w.str(""); w.raw("1.5")
+    w.end_array()
+    w.field_bool("b", false)
+    w.field_null("n")
+    w.end_object()
+    assert (w.finish_bytes().into_str() ?? "") == "{\"a\":\"x\\\"\\\\\\n\\u0001\u{e9}\",\"k\\\"\":[{},[],18446744073709551615,-3,true,null,\"\",1.5],\"b\":false,\"n\":null}"
+}

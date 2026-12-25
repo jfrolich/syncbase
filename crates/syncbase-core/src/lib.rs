@@ -21,6 +21,7 @@ pub mod segment;
 pub mod storage;
 pub mod value;
 pub mod wire;
+pub mod yjs;
 
 #[cfg(test)]
 #[path = "../tests/common/ids.rs"]
@@ -50,7 +51,7 @@ pub use error::{Error, Result};
 pub use layer::{MemLayer, ModelPostings, ReadView, TextDoc};
 pub use manifest::{Coverage, Cursors, FieldStats, FooterLoc, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord, SliceKey};
 pub use mutation::{
-    normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
+    check_crdt_op, normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
     write_error, DroppedWrite, LocalWrite, PendingMutation, Route,
 };
 pub use overlay::OptimisticOverlay;
@@ -93,7 +94,7 @@ pub use storage::{
     ObjectEntry, ObjectRead, ObjectStore, PutCondition, StoreOp, WalStore, WriteFault,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use storage::{FsObjectStore, FsWalStore};
+pub use storage::{create_dir_durable, FsObjectStore, FsWalStore};
 pub use value::{
     decode_rows, encode_row, encode_rows, RowsFrameCursor, CrdtFieldState, FieldEntry, FieldValue, RowBytes, RowKey, RowState, Value,
 };

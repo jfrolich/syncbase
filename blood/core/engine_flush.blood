@@ -1,0 +1,129 @@
+namespace syncbase.core
+
+@derive(Copy, Eq)
+priv enum FlushPhase { Rows, File, Seal, Warm, Lists, Publish }
+priv struct FlushJob {
+    id: str, index_id: str, phase: FlushPhase = .Rows
+    changes: DocChanges
+    // The last row written. A place in the layer would not survive `set_rows_only`, which
+    // builds the layer again with other chunks.
+    cursor: Option<RowKey> = .None
+    unsorted: u64 = 0
+    ids: std.BTreeMap<RowKey,u64> = std.BTreeMap.new<RowKey,u64>()
+    writer: Option<SegmentWriter>, file: Option<PoolWriter> = .None
+    written: Vec<str> = []
+    segment: Option<(SegmentMeta,SegmentFooter)> = .None
+    index_file: Option<IndexFileMeta> = .None
+    index_footer: Option<IndexFooter> = .None
+    warm: Vec<RowKey> = [], warm_at: u64 = 0
+    warm_specs: Vec<(QuerySpec,Option<SyncFilter>)> = []
+    planned: bool = false
+    lists: Vec<ListWarm> = []
+}
+
+priv fn start_flush(mut e: SyncbaseEngine) -> Option<FlushJob> fails { Error } {
+    if e.frozen.is_none() {
+        if e.memtable.is_empty() { return .None }
+        let active = MemLayer.new()
+        active.set_rows_only(e.memtable.rows_only(),e.schema)?
+        e.frozen = .Some(Box.new(Frozen { mem: std.mem.replace(mut e.memtable,move active),
+            bases: std.mem.replace(mut e.bases,FlushedBases {}), head: e.manifest.head_seq,
+            replay_records: e.manifest.replay.len(), logged: e.replay_logged }))
+    }
+    let .Some(frozen) = e.frozen else { fail .Corrupt }
+    let generation = e.manifest.generation+1
+    let prefix = engine_object_id("seg-l0",mut e.next_segment_num,generation)?
+    let id = "$prefix-s${frozen.view().head}"
+    let index_id = engine_object_id("idx",mut e.next_segment_num,generation)?
+    let writer = SegmentWriter.new(id,SegmentOptions { schema_version: e.manifest.schema_version, transformer: e.transformer })
+    .Some(FlushJob { id, index_id, writer: .Some(move writer),
+        changes: DocChanges.new(e.manifest.index.next_doc_id,e.manifest.index.stats) })
+}
+
+priv fn flush_rows(mut j: FlushJob, frozen: Frozen, schema: SchemaDescriptor, transformer: Transformer,
+    mut budget: StepBudget, lookup: |RowKey| -> Result<Option<(RowState,u64)>,Error>) -> bool
+    needs { BlockHost, StepClock } fails { Error, StoreError } {
+    let .Some(writer) = j.writer.take() else { fail Error.Corrupt }
+    let at = layer_after(frozen.mem,j.cursor)
+    while !frozen.mem.at_end(at) {
+        let key = frozen.mem.key_at(at)
+        let packed = frozen.mem.row_at(at)
+        let row = packed.decode()?
+        let doc: Option<u64> = .None
+        if frozen.bases.entries.get_view(key) is .Some(base) {
+            doc = j.changes.apply(schema,key,base.doc,row)?
+        } else {
+            let .Ok(old) = lookup(key) else { fail Error.Corrupt }
+            doc = j.changes.apply(schema,key,old,row)?
+        }
+        writer.push(key,packed,doc)?
+        j.cursor = .Some(key.clone())
+        if doc is .Some(id) { j.ids.insert(move key,id) }
+        at = frozen.mem.next(at)
+        if !budget.spend(1) { j.writer = .Some(move writer); return false }
+    }
+    j.writer = .Some(move writer)
+    j.unsorted = j.changes.lists()
+    j.file = j.changes.file_writer(j.index_id,schema,transformer)?
+    j.phase = .File
+    true
+}
+
+priv fn write_lists(mut file: PoolWriter, mut unsorted: u64, mut budget: StepBudget) -> bool needs { StepClock, BlockHost } fails { StoreError } {
+    // The pool kept these lists sorted during insertion. Charge the same
+    // work at the same point as Rust's 512-list sort runs (not deletes).
+    while unsorted != 0 {
+        unsorted = unsorted.saturating_sub(512)
+        if !budget.spend(8) { return false }
+    }
+    file.write_while({ pace => match pace { .Spent(n) => budget.spend(n), .Large => budget.alone() } })?
+}
+
+priv fn flush_files(mut j: FlushJob, t: Transformer, mut budget: StepBudget) -> bool
+    needs { StepClock, BlockHost, ObjectStore } fails { Error, StoreError, ObjectError } {
+    if j.phase == .File {
+        if j.file.take() is .Some(writer) {
+            if !write_lists(mut writer,mut j.unsorted,mut budget)? || !budget.alone() { j.file = .Some(move writer); return false }
+            let file = writer.finish()?
+            let key = index_object_key(file.meta.id)
+            let loc = file.meta.footer
+            let bytes = file.bytes.view_range(loc.offset,loc.offset+loc.len.to_u64())
+            j.index_footer = .Some(IndexFooter.read(bytes,loc,key,t)?)
+            j.written.push(key.clone())
+            ObjectStore.put(key,file.bytes)?
+            j.index_file = .Some(move file.meta)
+        }
+        j.phase = .Seal
+    }
+    if j.phase == .Seal {
+        if !budget.alone() { return false }
+        let .Some(writer) = j.writer.take() else { fail Error.Corrupt }
+        let file = writer.finish()?
+        j.written.push(j.id.clone())
+        ObjectStore.put(j.id,file.bytes)?
+        j.segment = .Some((move file.meta,move file.footer))
+        j.phase = .Warm
+    }
+    true
+}
+
+// Writes since the freeze remain in the WAL and active layer. Only the
+// frozen prefix of replay records is consumed by this manifest swap.
+priv fn flush_manifest(mut e: SyncbaseEngine, mut j: FlushJob, meta: SegmentMeta) -> Vec<str> needs { WalStore } fails { Error, ObjectError } {
+    let .Some(f) = e.frozen else { fail Error.Corrupt }
+    let next = e.manifest.clone()
+    next.generation += 1
+    next.flushed_seq = std.num.max(next.flushed_seq,f.view().head)
+    next.head_seq = std.num.max(next.head_seq,f.view().head)
+    next.segments.push(meta.clone())
+    let dropped = take_replay_prefix(mut next,f.view().replay_records)
+    let gone = j.changes.deleted()
+    add_dead_sets(mut next.index.runs,gone)
+    if j.index_file.take() is .Some(file) && IndexRun.new(0,[move file]) is .Some(run) { next.index.runs.push(move run) }
+    next.index.next_doc_id = j.changes.next_doc_id()
+    next.index.stats = j.changes.stats()
+    save_files(next,mut j.written)?
+    e.manifest = move next
+    extend_delete_sets(mut e.deleted,gone)
+    dropped
+}
