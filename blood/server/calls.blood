@@ -187,6 +187,8 @@ enum Note {
     /// The message is dealt with, the next may come. `true`: a commit's answer follows.
     Ready(u64,bool)
     Frames(u64,Vec<u8>), Committed(u64,Vec<u8>)
+    /// A commit failed that the peer gave no id.
+    Failed(u64)
 }
 struct Post {
     notes: std.sync.Channel<Note> = std.sync.Channel.new<Note>(0)

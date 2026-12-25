@@ -54,6 +54,8 @@ priv fn Reply.send(move r: Reply, post: Post, move data: Vec<u8>) {
 fn Reply.refuse(move r: Reply, post: Post) {
     match r {
         .Http(job,binary) => { let _ = job.complete(send_answer(error_answer(),binary)) }
+        // Nothing else tells the peer of a write without an id.
+        .Peer(peer,Ask { id: .None, .. }) => post.send(.Failed(peer))
         .Peer(peer,ask) => post.send(.Committed(peer,answer_frames("mutate",ask,error_answer())))
     }
 }
@@ -76,13 +78,13 @@ fn Lane.nudge(l: Lane, s: std.sync.Shared<Space>) needs { std.sys.Fs } {
 }
 
 /// Take the commits for the workspace of `first`, up to a limit, and leave the others.
-priv fn take_group(move first: Ticket, mut queue: Vec<Ticket>, most: u64) -> (std.sync.Shared<Space>,Vec<Commit>,Vec<Reply>) needs { std.sys.Fs } {
+priv fn take_group(move first: Ticket, mut queue: Vec<Ticket>, lost: Lost, most: u64) -> (std.sync.Shared<Space>,Vec<Commit>,Vec<Reply>) needs { std.sys.Fs } {
     match first { Ticket { space, commit, reply } => {
         let n = commit.mutations.len()
         let requests: Vec<Commit> = [move commit]
         let replies: Vec<Reply> = [move reply]
         for t in move std.mem.replace(mut queue,[]) {
-            if n >= most || t.commit.user.workspace_id != requests[0].user.workspace_id { queue.push(move t); continue }
+            if n >= most || lost.has(t.reply) || t.commit.user.workspace_id != requests[0].user.workspace_id { queue.push(move t); continue }
             match t { Ticket { space: again, commit: c, reply: r } => {
                 let_go(move again)
                 n += c.mutations.len(); requests.push(move c); replies.push(move r)
@@ -92,19 +94,34 @@ priv fn take_group(move first: Ticket, mut queue: Vec<Ticket>, most: u64) -> (st
     } }
 }
 
+/// Peers with a write that failed and that had no id. A later write of theirs would go before the
+/// one that they send again: none is taken until they connect anew, with another number.
+priv struct Lost { peers: std.BTreeSet<u64> = std.BTreeSet.new<u64>() }
+priv fn Lost.add(mut l: Lost, r: Reply) {
+    if r is .Peer(peer,Ask { id: .None, .. }) {
+        l.peers.insert(peer)
+        // The first came first, and are long gone.
+        if l.peers.len() > 2*MOST_SOCKETS { let _ = l.peers.pop_first() }
+    }
+}
+priv fn Lost.has(l: Lost, r: Reply) -> bool { r is .Peer(peer,_) && l.peers.contains(peer) }
+
 priv const CROWD: u64 = 16
 fn writer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
     defer l.syncs.close()
     let queue: Vec<Ticket> = []
     // Groups to go until commits come one at a time again.
     let crowd: u64 = 0
+    let lost = Lost {}
     loop {
         if queue.is_empty() { match next(l.writes) { .Some(t) => queue.push(move t), .None => break } }
         let .Some(first) = queue.try_remove(0) else { break }
         for _ in 0..l.writes.len() { match l.writes.try_recv() { .Ok(t) => queue.push(move t), .Err(_) => break } }
-        let (space,requests,replies) = take_group(move first,mut queue,opts.max_group_mutations)
+        if lost.has(first.reply) { first.refuse(post); continue }
+        let (space,requests,replies) = take_group(move first,mut queue,lost,opts.max_group_mutations)
         let (applied,file,due) = space.with { s => write_group(s,mut requests,opts) }
         if due { l.nudge(space) }
+        if applied is .None { for r in replies { lost.add(r) } }
         let group = Group { space, replies, applied, file }
         // If commits come one at a time, sync here: that saves a switch to the other thread.
         // Otherwise the next ones are applied meanwhile, and all share the sync that follows.
