@@ -195,6 +195,15 @@ test "after a sync that failed a workspace answers nothing" {
         provide { std.sys.Net.Live } { post.close() }
         // The second sync succeeds, and proves nothing.
         assert !good && again && frames.len() == 1 && frames[0].contains("storage error") && status == 500
+        // Nor does one after that of a job.
+        let s = Space.open("/e","w",opts)?
+        defer s.close()
+        assert put(s,"1",opts)
+        good = true
+        at = 0
+        while good && at < 1000 { at += 2; std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 }); good = (try s.keep_log(1)).is_ok() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert !good && s.failed.load(.Acquire)
     } }
 }
 test "a commit that waits for its sync fails if the writer's sync of that file did" {
@@ -388,4 +397,46 @@ test "a power loss between a slice of a job and its syncs, or amid them, loses n
         assert std.text.from_utf8_lossy(read_call(s,user,.Bootstrap(["m"]),false,opts).body).contains(rid(1))
     } } } }
     assert flushed > 0 && flushed < 56 && waited > 0
+}
+
+test "after a power loss an edit is there with its id or not at all, though a flush came before the sync of the log" {
+    let opts = Options { auth: .Dev, wal_fsync: true }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    let (flushed,failed): (u64,u64) = (0,0)
+    // The second time another process flushes what the first one left in the log. From `at` 1 on a
+    // write of the flush fails. Then the power goes at once, or after the workspace went on if it can.
+    for restarted in [false,true] { for at in 0..32u64 { for seed in 1..5u64 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        if restarted {
+            let s = Space.open("/d","w",opts)?
+            defer s.close()
+            for id in ["a","b"] { assert repeat(s,id,opts).is_empty() }
+        }
+        {
+            let s = Space.open("/d","w",opts)?
+            defer s.close()
+            if !restarted { for id in ["a","b"] { assert repeat(s,id,opts).is_empty() } }
+            if at > 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 12+at, space: 0 }) }
+            let force = true
+            let more: Option<bool> = .Some(true)
+            provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
+                while (more ?? false) && s.later.with({ mut l => l.manifest.is_none() }) { more = s.slice_when_free(opts,mut force) }
+            }
+            // This edit keeps the log, so that the ids of the others are nowhere else.
+            let _ = repeat(s,"c",opts)
+            while more ?? false { more = s.step(opts,mut force) }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if more.is_none() {
+                failed += 1
+                if seed % 2 == 0 && !s.failed.load(.Acquire) { force = true; while s.step(opts,mut force) ?? false {} }
+            }
+        }
+        std.sim.Disk.crash(seed)
+        let s = Space.open("/d","w",opts)?
+        defer s.close()
+        if s.engine.read({ e => e.manifest.flushed_seq }) > 0 { flushed += 1 }
+        // Each edit has one number, however often it is sent.
+        for id in ["a","b","c"] { let _ = repeat(s,id,opts) }
+        assert s.engine.read({ e => e.head_seq() }) == 3
+    } } } } }
+    assert flushed > 100 && failed > 10
 }

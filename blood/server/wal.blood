@@ -46,6 +46,8 @@ pub fn ServerWal.open(root: str, fsync: bool) -> ServerWal from {} needs { std.s
         files.push((first,"$dir/${entry.name}"))
     }
     files.sort_by_key { f => f.0 }
+    // Whoever wrote the newest may have died before it synced it. The others were synced by then.
+    if fsync && files.len() > 0 { syncbase.native_store.sync_file(files[files.len()-1].1)? }
     let (ids,old_ids) = SavedIds.open(root)?
     ServerWal { root: root.clone(), files, fsync, ids, old_ids }
 }

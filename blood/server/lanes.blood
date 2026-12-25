@@ -147,7 +147,10 @@ fn Space.barrier(s: Space, file: LogFile) -> bool needs { std.sys.Fs } {
                 .Ok(fd) => { close_file(std.mem.replace(mut held.fd,.Some(move fd))); held.number = file.number }
             }
         }
-        if held.fd is .Some(fd) { (try std.sys.Fs.sync(fd,.Ordered)).is_ok() } else { false }
+        let good = if held.fd is .Some(fd) { (try std.sys.Fs.sync(fd,.Ordered)).is_ok() } else { false }
+        // Said at once: the next sync of the file, as that of a job may be, would not tell of it.
+        if !good { s.failed.store(true,.Release) }
+        good
     }
 }
 /// Answer a group once it is durable, after clients that catch up can see it.
