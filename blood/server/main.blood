@@ -53,11 +53,6 @@ priv fn sockets(rt: Runtime) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } 
     }
 }
 
-pub extern service Allocator { @target(os: "linux") fn set(option: i32, value: i32) -> i32 = "mallopt" }
-/// Map every large block apart, so that it goes back to the system when it is freed. Left alone
-/// `malloc` keeps more and larger ones, for each thread, once it has seen some come and go.
-priv fn map_large_blocks() needs { Allocator } { if std.os.linux() { let _ = Allocator.set(-3,262144) } }
-
 /// Another descriptor of the listener. Reactors that are idle take the connections that come.
 pub extern service Dup { fn dup(fd: i32) -> i32 = "dup" }
 
@@ -171,7 +166,6 @@ pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks,
 pub fn main() -> u8 {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live,
         std.sys.SystemProcess, std.sys.Random.Live, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live } {
-        provide { Allocator } { map_large_blocks() }
         let args = std.os.args()
         let .Some(path) = arg(args,"schema") else { return usage("--schema <schema.json | syncbase.lock.json> is required") }
         let .Ok(data) = try std.sys.Fs.read(path) else { return usage("--schema $path: cannot read schema") }
