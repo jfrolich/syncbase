@@ -464,6 +464,8 @@ fn handlers_fail_with_the_same_text() {
         "{\"ops\":[{\"op\":\"delete\",\"model\":\"Issue\",\"id\":\"n\"},{\"op\":\"patch\",\"model\":\"Issue\",\"id\":\"short\",\"fields\":{}}]}",
         "{\"ops\":[{\"op\":\"delete\",\"model\":\"Issue\",\"id\":\"n\"},{\"op\":\"patch\",\"model\":\"Issue\",\"id\":\"n\",\"fields\":{\"votes\":1}}]}",
         "{\"ops\":[{\"op\":\"crdtUpdate\",\"model\":\"Issue\",\"id\":\"n\",\"field\":\"title\",\"update\":[1]}]}",
+        "{\"ops\":[{\"op\":\"crdtUpdate\",\"model\":\"Issue\",\"id\":\"n\",\"field\":\"body\",\"update\":[1,2,3]}]}",
+        "{\"ops\":[{\"op\":\"crdtUpdate\",\"model\":\"Issue\",\"id\":\"n\",\"field\":\"votes\",\"update\":[1,2,3]}]}",
         "{\"ops\":[{\"op\":\"crdtUpdate\",\"model\":\"Issue\",\"id\":\"n\",\"field\":\"body\",\"update\":[1,1,128,128,128,128,16,0,4,1,1,97,1,33,0]}]}"] {
         let s = &s.replace("\"id\":\"n\"", &format!("\"id\":\"{}\"", rid("n")));
         on(&format!("say {s}"), &|e| shown(&e.try_apply_local("me:2".into(), say(s))));

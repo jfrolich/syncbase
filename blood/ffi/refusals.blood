@@ -128,13 +128,18 @@ fn local_refusal(w: syncbase.core.LocalWrite, which: syncbase.core.LiveView, mut
     // Without the commands: to run them again would call the app twice.
     let why = provide { NoCommands } { e.write_refusal(w, which, mut caches) }
     e.caches = move caches
-    if why is .Some(s) { return .Some(.Engine("validation error: $s")) }
+    if why is .Some(s) { return .Some(refused_for(s)) }
     if write_refusal(w.op, e) is .Some(f) { return .Some(f) }
     for op in std.hot.with_box<Note, Vec<syncbase.core.MutationOp>>(note, { n => n.answers.clone() }) {
         if syncbase.core.write_error(e.schema, op) is .Some(s) { return .Some(.Engine("validation error: $s")) }
-        if !syncbase.core.CrdtHost.accepts_op(e.schema, op) { return .Some(yjs_refusal(.Client)) }
+        if syncbase.core.crdt_error(e.schema, op) is .Some(s) { return .Some(refused_for(s)) }
     }
     .None
+}
+
+/// A client id over 32 bits has an error of its own; the core says it in the server's words.
+priv fn refused_for(why: str) -> Failure {
+    if why.starts_with("invalid mutation: ") { yjs_refusal(.Client) } else { .Engine("validation error: $why") }
 }
 
 /// Why `op` is refused, if its commands all went well: first what keeps it from being expanded.
