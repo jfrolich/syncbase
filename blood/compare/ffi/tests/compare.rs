@@ -59,6 +59,24 @@ fn both(what: &str, f: impl Fn() -> String) {
     same(what, a, b);
 }
 
+/// The generated Swift and Kotlin refuse a library whose checksums are not those they were made with.
+#[test]
+fn the_checksums_are_those_of_the_packages() {
+    let Some(libs) = libs() else { return };
+    let kotlin = include_str!("../../../../packages/kotlin/src/main/kotlin/uniffi/syncbase_ffi/syncbase_ffi.kt");
+    let mut found = 0;
+    for line in kotlin.lines() {
+        let Some((name, want)) = line.trim().strip_prefix("if (lib.").and_then(|l| l.split_once("() != ")) else { continue };
+        let Some(want) = want.split('.').next().and_then(|n| n.parse::<u16>().ok()) else { continue };
+        for (which, lib) in ["rust", "other"].iter().zip(libs) {
+            let f: unsafe extern "C" fn() -> u16 = unsafe { std::mem::transmute(lib.symbol(name.to_string().leak())) };
+            assert_eq!(unsafe { f() }, want, "{which}: {name}");
+        }
+        found += 1;
+    }
+    assert_eq!(found, 47);
+}
+
 fn result<T: std::fmt::Debug>(r: Result<T, FfiError>) -> String { shown(&r.map_err(Broken::Error)) }
 
 const BAD_JSON: [&str; 40] = [
@@ -334,6 +352,37 @@ fn text_past_the_end_of_bold_text_is_bold() {
     finish();
 }
 
+/// Where the short way to a frame ends: long lists and objects, numbers of more digits, `$bytes`.
+#[test]
+fn frames_of_long_lists_and_numbers_are_the_same() {
+    let list = |n: usize| format!("[{}]", vec!["7"; n].join(","));
+    let object = |n: usize| format!("{{{}}}", (0..n).map(|i| format!("\"k{i}\":{i}")).collect::<Vec<_>>().join(","));
+    let numbers = "[0,-0,7,-7,999999999,1000000000,2147483647,2147483648,4294967296,0.5,1e3,10E-1]";
+    let texts = [list(127), list(128), list(300), object(127), object(128), numbers.into(), format!("[{},{}]", list(3), object(200)),
+        "{\"a\":[{\"$bytes\":[1,2]},{\"$bytes\":[]}],\"$bytes\":3}".into(), "{\"\\u0024bytes\":[9]}".into(), " [ 1 , {} , [] ] ".into(),
+        "[01]".into(), "[1,]".into(), "[1] 2".into(), "[\"\\ud800\"]".into(), "[1".into()];
+    for j in texts { both(&format!("encode {j}"), || result(encode_wire_json(j.clone()))); }
+    finish();
+}
+
+/// Where the short way to the groups of a row ends: escapes, long numbers, lists, equal names.
+#[test]
+fn groups_of_odd_rows_are_the_same() {
+    let values = ["1", "0", "-0", "-7", "999999999", "1000000000", "12345678901234567890", "1.50", "1e3", "1e999", "01", "true", "false", "null", "tru",
+        "\"\"", "\"x y\"", "\"é{b}\"", "\"a\\n\\\"\"", "\"\\ud800\"", "\"\u{7f}\"", "\"\n\"", "[]", "[1,null,\"q\"]", "[1e999]", "{\"b\":2}"];
+    let templates = ["[\"a:{a}\"]", "[ \"{a}{b}\" , \"{b\",\"{}\",\"{{a}}\",\"{a b}\",\"\"]", "[\"\\u007ba}\",\"{a}\\n\"]", "[\"é{aé}{A_1}\"]", "[]", "[\"{a}\",]", "[\"{a}\"] 1", "[\"{a}\",1]", "[\"{b}\""];
+    for v in values { for t in templates {
+        for row in [format!("{{\"a\":{v}}}"), format!(" {{ \"a\" : 5 , \"b\" : {v} , \"a\" : \"last\" }} "), format!("{{\"\\u0061\":{v},\"A_1\":2}}"), format!("{{\"a\":{v}}}}}"), format!("{{\"a\":{v},}}"), format!("{{\"a\":{v}")] {
+            both(&format!("groups {t} of {row}"), || result(eval_sync_groups(t.into(), row.clone())));
+        }
+    } }
+    for n in [126, 127, 128] {
+        let row = format!("{{\"b\":1,\"a\":{}{}}}", "[".repeat(n), "]".repeat(n));
+        both(&format!("groups {n} deep"), || result(eval_sync_groups("[\"{b}\"]".into(), row.clone())));
+    }
+    finish();
+}
+
 #[test]
 fn functions_answer_the_same_text() {
     for j in ["1", "1.0", "-0.0", "1e300", "123456789012345678901", "18446744073709551615", "-9223372036854775808", "[]", "{}", "{\"b\":1,\"a\":{\"$bytes\":[1,2]}}", "{\"$bytes\":[256]}", "{\"$bytes\":1}", "{\"$bytes\":[1],\"x\":1}", "{\"$bytes\":[-1]}", "{\"a\":1,\"a\":2}", "\"\\u0000\\ud83e\\udd8a\"", "null"] {
@@ -445,6 +494,19 @@ fn file_stores_fail_with_the_same_text() {
     });
     run(&|d| { let e = open(d).unwrap(); filled(&e); std::fs::remove_dir_all(d.join("wal")).unwrap(); shown(&e.try_apply_server_batch(json!({ "events": [{ "seq": 41, "clientEventId": null, "op": put("z", "z", 1, "eng") }], "headSeq": 41 }).to_string())) });
     run(&|d| { let e = open(d).unwrap(); filled(&e); std::fs::remove_dir_all(d.join("wal")).unwrap(); std::fs::write(d.join("wal"), "").unwrap(); shown(&e.try_set_schema_version(4)) });
+    // A write that fails knows only the descriptor, but the error names the file.
+    #[cfg(target_os = "linux")]
+    run(&|d| {
+        let e = open(d).unwrap();
+        filled(&e);
+        let log = d.join("wal/wal.jsonl");
+        std::fs::remove_file(&log).unwrap();
+        // It takes nothing but a number, and unlike `/dev/full` it can be read afterwards.
+        std::os::unix::fs::symlink("/proc/self/oom_score_adj", &log).unwrap();
+        let said = shown(&e.try_apply_server_batch(json!({ "events": [{ "seq": 41, "clientEventId": null, "op": put("z", "z", 1, "eng") }], "headSeq": 41 }).to_string()));
+        assert!(said.contains("wal.jsonl: "), "{said}");
+        said
+    });
     // The log takes the event, the save of the manifest fails, and so do later writes until a reopen.
     run(&|d| {
         let e = open(d).unwrap();

@@ -37,7 +37,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let libs = [Lib::load(&args[1]), Lib::load(&args[2])];
     let only = args.get(3).cloned().unwrap_or_default();
-    println!("| Call | Rust µs | Blood µs | Blood / Rust |\n| --- | ---: | ---: | ---: |");
+    println!("| Call | Rust µs | Blood µs | Blood / Rust | Of most rounds |\n| --- | ---: | ---: | ---: | --- |");
     // The middle time of a call over rounds that change from one library to the other.
     let rounds = std::env::var("ROUNDS").map_or(15, |n| n.parse().unwrap());
     let bench = |name: &str, calls: usize, setup: &dyn Fn() -> Box<dyn FnMut(usize)>| {
@@ -53,9 +53,12 @@ fn main() {
                 });
             }
         }
-        for t in &mut times { t.sort_by(f64::total_cmp) }
+        // The ratios of the rounds without the outer eighths.
+        let mut each: Vec<f64> = times[0].iter().zip(&times[1]).map(|(a, b)| b / a).collect();
+        for t in times.iter_mut().chain([&mut each]) { t.sort_by(f64::total_cmp) }
+        let (low, high) = (each[each.len() / 8], each[each.len() - 1 - each.len() / 8]);
         let [a, b] = times.map(|t| t[t.len() / 2]);
-        println!("| {name} | {a:.2} | {b:.2} | {:.2} |", b / a);
+        println!("| {name} | {a:.2} | {b:.2} | {:.2} | {low:.2} to {high:.2} |", b / a);
     };
     let engines = libs.map(|_| std::cell::OnceCell::new());
     let engine = || engines[(!std::ptr::eq(lib(), libs[0])) as usize].get_or_init(|| filled(None)).clone();
@@ -89,7 +92,7 @@ fn main() {
     let batches = |dir: bool, n: usize| move || -> Box<dyn FnMut(usize)> {
         let d = tempfile::tempdir().unwrap();
         let e = SyncbaseNativeEngine::open(schema(), dir.then(|| d.path().to_str().unwrap().into())).unwrap();
-        let all: Vec<String> = (0..300).map(|i| batch(i * n, n)).collect();
+        let all: Vec<String> = (0..rounds * if n == 1 { 20 } else { 5 }).map(|i| batch(i * n, n)).collect();
         Box::new(move |i| { let _ = &d; e.apply_server_batch(all[i].clone()).unwrap(); })
     };
     bench("applyServerBatch, 1 event", 20, &batches(false, 1));
@@ -113,6 +116,8 @@ fn main() {
     });
 
     bench("new document", 2000, &|| Box::new(|_| { YrsDocument::new(); }));
+    bench("new document and its first letter", 1000, &|| Box::new(|_| { YrsDocument::new().insert_text("t".into(), 0, "x".into()); }));
+    bench("encodeStateVector, one client", 2000, &|| { let d = YrsDocument::new(); d.insert_text("t".into(), 0, "x".into()); Box::new(move |_| { d.encode_state_vector(); }) });
     bench("encodeStateVector, empty", 2000, &|| { let d = YrsDocument::new(); Box::new(move |_| { d.encode_state_vector(); }) });
     bench("encodeDiff, all known", 2000, &|| { let d = YrsDocument::new(); d.insert_text("t".into(), 0, "word ".repeat(2000)); let v = d.encode_state_vector(); Box::new(move |_| { d.encode_diff(v.clone()).unwrap(); }) });
     bench("insertText, 1 letter", 500, &|| { let d = YrsDocument::new(); Box::new(move |i| { d.insert_text("t".into(), i as u32, "x".into()); }) });

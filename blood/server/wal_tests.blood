@@ -60,3 +60,27 @@ test "what a failed write left is gone when the log goes on in another file" {
         assert next == 22
     } } }
 }
+test "a log that is kept from the first reading ends with a change" {
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        {
+            let log = ServerWal.open("/w",false)?
+            defer log.close()
+            log.append([event_of(1),event_of(2),event_of(3)])?
+        }
+        let log = ServerWal.open("/w",false)?
+        defer log.close()
+        assert log.read_first(2)?.len() == 1
+        assert log.last_seq() == 3
+        // All of it, also what the engine had, and once more from the disk.
+        assert log.read_history(0)?.len() == 3
+        assert log.read_history(0)?.len() == 3
+        assert log.read_first(0)?.len() == 3
+        assert log.read_history(2)?.len() == 1
+        let _ = log.read_first(0)?
+        log.append([event_of(4)])?
+        assert log.read_history(0)?.len() == 4
+        let _ = log.read_first(0)?
+        log.trim_up_to(4)?
+        assert log.read_history(0)?.is_empty()
+    } }
+}

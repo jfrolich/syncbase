@@ -257,6 +257,13 @@ pub service WalStore {
     /// The last manifest saved, or `Manifest.new()`.
     fn load_manifest() -> Manifest fails { ObjectError };
     fn save_manifest(m: Manifest) fails { ObjectError };
+    /// `append_events` and then `save_manifest`: what is saved never takes the place of the last
+    /// before the events are durable. `appended` tells whether they are, also if the save fails.
+    fn append_and_save(events: Vec<CommittedEvent>, m: Manifest, mut appended: bool) fails { ObjectError } {
+        WalStore.append_events(events)?
+        appended = true
+        WalStore.save_manifest(m)?
+    }
 }
 
 /// A log and a manifest in memory.

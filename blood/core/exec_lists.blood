@@ -93,16 +93,28 @@ fn FileList.first_doc(l: FileList, i: u64) -> u64 { if i == 0 { 0 } else { l.ent
 @inline(always)
 fn FileList.set(l: FileList, i: u64) -> view DocSet64 { l.sets[l.entries[i].set.to_u64()] }
 
-/// Add the documents of key number `i` to `out`.
-fn FileList.add_to(l: FileList, i: u64, mut out: DocSet64) {
-    if l.entries[i].set != NO_SET { out.union_with(l.set(i)) } else { for j in l.first_doc(i)..l.entries[i].doc_end { let _ = out.insert(l.docs[j]) } }
+/// Keys of a range whose documents are joined at once: each has few, so one after the other every
+/// union would walk all before it.
+struct KeyDocs { priv docs: Vec<u64> = [], priv sets: Vec<u64> = [] }
+/// Take in key number `i` of `l`.
+fn KeyDocs.take(mut d: KeyDocs, l: FileList, i: u64) {
+    if l.entries[i].set != NO_SET { d.sets.push(i) } else { for j in l.first_doc(i)..l.entries[i].doc_end { d.docs.push(l.docs[j]) } }
+}
+/// Add the documents to `out`; all keys were of `l`.
+fn KeyDocs.add_to(move d: KeyDocs, l: FileList, mut out: DocSet64) {
+    // To sort many sets by their parts takes longer than to join two.
+    if d.sets.len() <= 2 { for i in d.sets { out.union_with(l.set(i)) } } else {
+        let sets: Vec<view DocSet64> = [l.set(i) for i in d.sets]
+        out.union_all(sets)
+    }
+    out.insert_all(d.docs)
 }
 
 /// Add the documents of every key to `out`.
 fn FileList.add_all_to(l: FileList, mut out: DocSet64) {
-    let sets: Vec<view DocSet64> = []
-    for i in 0..l.entries.len() { if l.entries[i].set != NO_SET { sets.push(l.set(i)) } else { l.add_to(i, mut out) } }
-    out.union_all(sets)
+    let all = KeyDocs {}
+    for i in 0..l.entries.len() { all.take(l, i) }
+    all.add_to(l, mut out)
 }
 
 /// How many documents of key number `i` are in `s`.

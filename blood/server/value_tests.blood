@@ -1,5 +1,10 @@
 namespace syncbase.server
 
+priv fn op_js(op: syncbase.core.MutationOp) -> str {
+    let o = Out.new(false)
+    o.op(op)
+    std.text.from_utf8_lossy(o.bytes.view_of())
+}
 test "lockfile codecs and ordered JSON and SBW1 mutations" {
     let schema = load_schema("{\"lockfileVersion\":1,\"schemaVersion\":9,\"ir\":{\"models\":[{\"name\":\"M\",\"crdtFields\":[{\"name\":\"doc\",\"codec\":\" YJS \"}]}]}}")?
     assert schema.schema_version == 9 && schema.descriptor.codec_for("M","doc") is .Some(s) && s == "yrs"
@@ -7,9 +12,39 @@ test "lockfile codecs and ordered JSON and SBW1 mutations" {
     let v = parse_json(body)?
     let decoded = parse_body(emit(v,true),true)?
     assert to_json(decoded) == body
-    assert mutation_op(decoded)?.action is .CrdtUpdate(f,b) && f == "doc" && b == [1,255]
-    assert to_json(op_js(mutation_op(decoded)?)) == body
+    let op = mutation_op(move decoded)?
+    assert op.action is .CrdtUpdate(f,b) && f == "doc" && b == [1,255]
+    assert op_js(op) == body
+    let twice = parse_json("{\"op\":\"put\",\"model\":\"M\",\"id\":\"old\",\"id\":\"x\",\"fields\":{\"b\":\"1\",\"a\":[1],\"b\":2}}")?
+    assert op_js(mutation_op(move twice)?) == "{\"op\":\"put\",\"model\":\"M\",\"id\":\"x\",\"fields\":{\"a\":[1],\"b\":2}}"
     assert (try parse_json("{\"__u8\":[256]}")) is .Err(_)
+}
+
+priv fn shown(b: Batch) -> str {
+    let o = Out.message(false)
+    o.batch(b)
+    std.text.from_utf8_lossy(o.bytes.view_of())
+}
+/// What `encode_wire` writes of the same value.
+test "an answer is written in SBW1 as its value would be" {
+    let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "M", id: "\"é" }, action: .Put([("a",.I64(5000000000)),("b",.F64(-0.0)),("c",.Json("[1,{\"x\":null}]")),("d",.F64(1.5)),("e",.Bytes([1])),("f",.Null),("g",.I64(-7))]), groups: .Some(["g"]) }
+    let event = syncbase.core.CommittedEvent.new(3,.None,op)
+    event.coalesced_client_event_ids = .Some(["x","y"])
+    let texts: Vec<Vec<u8>> = []
+    for binary in [false,true] {
+        let b = Batch.new(binary,9)
+        b.events.record(History { event: event.clone(), groups: .Some(EventGroups { after: ["g"], removed: ["h"] }) })
+        b.events.record(History { event: event.clone() })
+        b.rejected = [("r","no")]
+        b.evicted = [syncbase.core.RowKey { model: "M", id: "2" }]
+        b.acked = ["z"]
+        b.prev_seq = .Some(8)
+        let o = Out.message(binary)
+        o.batch(b)
+        texts.push(o.bytes.into_vec())
+    }
+    assert texts[1] == emit(parse_json(texts[0])?,true)
+    assert to_json(parse_body(texts[1],true)?) == std.text.from_utf8_lossy(texts[0])
 }
 
 test "typed filters and compound partial keys" {
@@ -18,5 +53,5 @@ test "typed filters and compound partial keys" {
     assert spec.filter is .Some(.And { clauses }) && clauses.len() == 2 && clauses[0] is .Eq { value: .I64(42), .. } && clauses[1] is .Eq { value: .Bool(true), .. }
     let read = read_body(parse_json("{\"spec\":{\"model\":\"M\",\"filter\":{\"type\":\"range\",\"field\":\"x\",\"gt\":null,\"lte\":2.5}},\"analyze\":true}")?)?
     assert read.analyze && read.spec.filter is .Some(.Range { gt: .None, lte: .Some(.F64(n)), .. }) && n == 2.5
-    assert to_json(server_batch(Batch { head_seq: 3, delta: .Some((false,true)) })) == "{\"events\":[],\"rejected\":[],\"headSeq\":3,\"rebootstrapRequired\":false,\"hasMore\":true}"
+    assert shown(Batch { events: Items.new(false), head_seq: 3, delta: .Some((false,true)) }) == "{\"events\":[],\"rejected\":[],\"headSeq\":3,\"rebootstrapRequired\":false,\"hasMore\":true}"
 }

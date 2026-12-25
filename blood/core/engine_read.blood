@@ -23,6 +23,13 @@ pub fn SyncbaseEngine.overlay_view(e: view SyncbaseEngine, name: str) -> ReadVie
 pub fn SyncbaseEngine.tail_view(e: view SyncbaseEngine, which: LiveView) -> ReadView fails { Error } {
     match which { .Confirmed => e.confirmed_view(), .Optimistic => e.view(), .Overlay(name) => e.overlay_view(name)? }
 }
+/// The row of `key` without overlays, deleted or not, for which these make no view.
+pub fn SyncbaseEngine.get_confirmed(e: view SyncbaseEngine, key: RowKey, mut caches: ReadCaches) -> Option<Packed> needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    get_confirmed_row(mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut caches,key)?
+}
+/// Whether nothing but overlays and the active layer can hold `key`, and that layer's row of it.
+pub fn SyncbaseEngine.only_active(e: SyncbaseEngine, key: RowKey) -> bool { e.frozen is .None && !e.manifest.segments.any({ s => s.may_hold(key) }) }
+pub fn SyncbaseEngine.get_active(e: SyncbaseEngine, key: RowKey) -> Option<view Packed> { e.memtable.get(key) }
 pub fn SyncbaseEngine.get_raw_confirmed(e: SyncbaseEngine, model: str, id: str, mut caches: ReadCaches) -> Option<RowState>
     needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
     let key = RowKey { model: model.clone(), id: id.clone() }
@@ -56,6 +63,13 @@ pub fn SyncbaseEngine.scan_range(e: SyncbaseEngine, model: str, start: Option<st
 pub fn SyncbaseEngine.scan_model(e: SyncbaseEngine, model: str, filter: Option<SyncFilter>, mut caches: ReadCaches,
     which: LiveView = .Optimistic) -> Vec<(RowKey,Packed)> needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
     e.scan_range(model,.None,.None,.None,filter,mut caches,which)?
+}
+/// Pass the id of every visible row of a model without overlays to `visit`, ascending, and the row.
+pub fn SyncbaseEngine.visit_confirmed(e: SyncbaseEngine, model: str, filter: Option<SyncFilter>, mut caches: ReadCaches, visit: |str, Packed| -> ())
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    let plain = if e.frozen is .Some(f) { f.view().rewritten.is_empty() } else { true }
+    if plain { e.confirmed_view().visit_range(model,.None,.None,.None,filter,mut caches,visit)?; return }
+    for pair in e.scan_model(model,filter,mut caches,.Confirmed)? { visit(pair.0.id,pair.1) }
 }
 
 priv fn raw_lookup(v: ReadView, mut caches: ReadCaches, key: RowKey) -> Result<Option<RowState>,Error>

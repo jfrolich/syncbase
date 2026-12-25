@@ -181,7 +181,7 @@ priv fn Request.read(op: u32, x: Given) -> Request fails { Failure } {
 
 priv fn serve_engine(mut e: syncbase.core.SyncbaseEngine, mut caches: syncbase.core.ReadCaches, note: u64, op: u32, x: Given, move request: Request) -> Answer
     needs { syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
-    if op == OP_GET || (op >= OP_SCAN_MODEL && op <= OP_EXPLAIN_IN_OVERLAY_JSON) {
+    if op >= OP_SCAN_MODEL && op <= OP_EXPLAIN_IN_OVERLAY_JSON {
         return read_engine(e, mut caches, note, op, x)?
     }
     std.mem.swap(mut e.caches, mut caches)
@@ -272,16 +272,50 @@ priv fn segment_json(m: Option<syncbase.core.SegmentMeta>) -> Answer { if m is .
 
 priv fn read_engine(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.core.ReadCaches, note: u64, op: u32, x: Given) -> Answer
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Failure } {
-    if op == OP_GET { return get_row(e, mut caches, note, x)? }
     if op >= OP_QUERY_JSON { return query_engine(e, mut caches, note, op, x)? }
     scan_engine(e, mut caches, note, op, x)?
 }
 
-priv fn get_row(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.core.ReadCaches, note: u64, x: Given) -> Answer
-    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Failure } {
-    let (model, id) = (text(x.a)?, text(x.b)?)
-    let row = e.view().get(model, id, mut caches) catch { _ => fail left(note) }
-    if row is .Some(r) { .MaybeJson(.Some(syncbase.core.to_json(r))) } else { .MaybeJson(.None) }
+/// `get`, straight into `out`, whose status this sets unless it fails. Many a small value is made
+/// where it stays: to move one that was just written makes the processor wait.
+@inline(always)
+fn get_row(raw: u64, model: [u8], id: [u8], mut out: [u64]) needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
+    let key = syncbase.core.RowKey { model: "", id: "" }
+    text_into(mut key.model, model)?
+    text_into(mut key.id, id)?
+    let .Claimed(ticket) = std.hot.try_box_ticket<EngineCell>(raw, ENGINE_KEY) else { fail .Panic("an object is not in its place") }
+    let (lease, cell) = std.hot.box_open<EngineCell>(move ticket)
+    let result = try find_row(mut cell.one[0], key, mut out)
+    std.hot.box_restore(move lease, move cell)
+    if move result is .Err(f) { fail f }
+}
+
+priv fn send_row(row: syncbase.core.Packed, mut out: [u64]) needs { C, std.Unsafe } {
+    if row.is_deleted() { return }
+    Answer.MaybeJson(.Some(row_json(row))).send(mut out)
+}
+
+@inline(always)
+priv fn find_row(mut e: NativeEngine, key: syncbase.core.RowKey, mut out: [u64]) needs { C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
+    if !e.core.overlay.materialized.is_empty() && e.core.overlay.materialized.get(key) is .Some(row) { send_row(row, mut out); return }
+    if e.core.only_active(key) {
+        if e.core.get_active(key) is .Some(row) { send_row(row, mut out) }
+        return
+    }
+    if get_stored(mut e, key)? is .Some(row) { send_row(row, mut out) }
+}
+
+priv fn get_stored(mut e: NativeEngine, key: syncbase.core.RowKey) -> Option<syncbase.core.Packed> needs { C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
+    match e.stores {
+        .Memory(objects, wal) => provide { syncbase.core.ObjectStore.Memory(objects) } { e.core.get_confirmed(key, mut e.caches) catch { _ => fail left(e.note) } }
+        .Files(root) => {
+            let result: Result<Option<syncbase.core.Packed>, Failure> = provide { NotedFs(e.note) } { provide { syncbase.native_store.FsObjectStore(Stores.dir(root, "objects")) } { provide { NotedObjects(e.note) } {
+                try { e.core.get_confirmed(key, mut e.caches) catch { _ => fail left(e.note) } }
+            } } }
+            let _ = finish_note(e.note)
+            match move result { .Ok(r) => r, .Err(f) => fail f }
+        }
+    }
 }
 
 // Not inlined: a function clears its whole frame, and this one's is 4 KB.
@@ -325,7 +359,7 @@ priv fn query_engine(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.
     let q = syncbase.core.QuerySpec.from_json(spec) catch { _ => fail json_failure(spec) }
     let allowed = filter_in(filter)?
     match op {
-        OP_QUERY_JSON | OP_QUERY_IN_OVERLAY_JSON => .Json(syncbase.core.to_json(v.query(q, allowed, mut caches) catch { _ => fail left(note, .Some(query_failure(e.schema, q, .Query))) }))
+        OP_QUERY_JSON | OP_QUERY_IN_OVERLAY_JSON => .Json(result_json(v.query(q, allowed, mut caches) catch { _ => fail left(note, .Some(query_failure(e.schema, q, .Query))) }))
         OP_COUNT_QUERY_JSON | OP_COUNT_QUERY_IN_OVERLAY_JSON => .Number(v.count_query(q, allowed, mut caches) catch { _ => fail left(note, .Some(query_failure(e.schema, q, .Count))) })
         OP_AGGREGATE_JSON | OP_AGGREGATE_IN_OVERLAY_JSON => .Json(syncbase.core.to_json(v.aggregate(q, allowed, mut caches) catch { _ => fail left(note, .Some(query_failure(e.schema, q, .Aggregate))) }))
         _ => {

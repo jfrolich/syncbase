@@ -258,17 +258,3 @@ fn written_json(pending: Vec<syncbase.core.PendingMutation>, affected: Vec<syncb
     w.end_object()
     .Json(w.finish_bytes())
 }
-
-/// `[[key, row]]`.
-fn rows_json(rows: Vec<(syncbase.core.RowKey, syncbase.core.Packed)>) -> Answer {
-    let w = std.json.Writer.new()
-    w.begin_array()
-    for r in rows {
-        w.begin_array()
-        syncbase.core.RowKey.write_json(r.0, mut w)
-        syncbase.core.Packed.write_json(r.1, mut w)
-        w.end_array()
-    }
-    w.end_array()
-    .Json(w.finish_bytes())
-}

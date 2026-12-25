@@ -39,23 +39,63 @@ pub fn read_optional(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { 
     .Some(move data)
 }
 
-priv fn stage(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Truncate)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, data)?
-    std.sys.Fs.sync(fd, .Stable)?
+/// A new file for `path`, written and not yet synced.
+fn stage(path: str, data: [u8]) -> (str, std.os.Fd) from {} needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seq) = std.sys.Fs.temp_seed(path)
+    let tmp = "$path%t$pid-$seq"
+    let fd = std.sys.Fs.open(tmp, .Truncate)?
+    std.sys.Fs.write_all(fd, data) catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove(tmp) ?? ()
+        fail e
+    } }
+    (tmp, move fd)
 }
-
+/// Take back what `stage` made.
+fn discard(move staged: (str, std.os.Fd)) needs { std.sys.Fs } {
+    let (tmp, fd) = move staged
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.remove(tmp) ?? ()
+}
+/// Put what `stage` made in the place of `path`, once it is durable.
+fn publish(root: str, path: str, move staged: (str, std.os.Fd)) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let (tmp, fd) = move staged
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    if synced.is_err() || (try std.sys.Fs.rename(tmp, path)).is_err() {
+        std.sys.Fs.remove(tmp) ?? ()
+        fail .Storage
+    }
+    sync_dir(root)?
+}
 pub fn replace(root: str, name: str, data: [u8]) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     let path = "$root/$name"
-    let (pid, seq) = std.sys.Fs.temp_seed(name)
-    let tmp = "$path%t$pid-$seq"
-    try {
-        stage(tmp, data)?
-        std.sys.Fs.rename(tmp, path)?
-    } catch { _ => {
-        std.sys.Fs.remove(tmp) catch { _ => fail .Storage }
-        fail .Storage
-    } }
-    sync_dir(root)?
+    publish(root, path, stage(path, data) catch { _ => fail .Storage })?
+}
+
+/// The app provides it, for `EagerFs`.
+pub shareable extern service Disk {
+    @target(os: "linux") fn begin_write(fd: i32, at: i64, n: i64, flags: u32) -> i32 = "sync_file_range"
+}
+priv const SYNC_FILE_RANGE_WRITE: u32 = 2
+
+priv fn begin(fd: std.os.Fd, at: u64, n: u64) needs { std.sys.Fs, Disk } {
+    if !std.os.linux() || std.sys.Fs.native_fd(fd).is_none() { return }
+    let _ = Disk.begin_write(fd.borrow().raw_fd(), at.to_i64(), n.to_i64(), SYNC_FILE_RANGE_WRITE)
+}
+
+/// The disk begins on what is written at once, and not only at the sync: meanwhile there are other
+/// things to do, or to write. This makes nothing durable, and what fails here the sync still tells.
+/// Not `on` where nothing is synced.
+pub layer EagerFs(on: bool): std.sys.Fs needs { std.sys.Fs, Disk } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.write_at_non_append_fd(fd, at, bytes)?
+        if on { begin(fd, at, n) }
+        n
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+        if on { begin(fd, 0, 0) }
+    }
+    ..
 }

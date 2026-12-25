@@ -26,6 +26,11 @@ fn text(data: [u8]) -> str fails { Failure } {
     std.text.from_utf8_slice(data) catch { _ => fail .Panic("invalid UTF-8 in an argument") }
 }
 
+/// The same at the end of `s`.
+fn text_into(mut s: str, data: [u8]) fails { Failure } {
+    std.text.push_utf8(mut s, data) catch { _ => fail .Panic("invalid UTF-8 in an argument") }
+}
+
 /// The contents of `Vec<u8>`.
 fn blob_in(data: [u8]) -> [u8] { data[4..4 + length(data, 0)] }
 

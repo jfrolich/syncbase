@@ -15,7 +15,7 @@ doctest = false
 real = { package = "syncbase-server", path = "../../crates/syncbase-server" }
 syncbase-core = { path = "../../crates/syncbase-core" }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 
 [dev-dependencies]
 base64 = "0.22"

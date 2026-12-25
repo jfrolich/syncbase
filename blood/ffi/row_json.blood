@@ -1,0 +1,163 @@
+/// Rows and query results as JSON, straight from the bytes of the rows: the same text as
+/// `syncbase.core.to_json` gives. Most of a result is keys that need no escape.
+namespace syncbase.ffi
+
+priv fn put_text(mut o: std.bytes.Bytes, s: [u8]) { std.json.push_str_bytes(mut o, s) }
+
+/// A scalar with its type, from the reader.
+priv fn put_scalar(mut o: std.bytes.Bytes, mut r: syncbase.core.Input) fails { syncbase.core.Error } {
+    let next = r
+    let tag = next.byte()?
+    if tag != 2 && tag != 4 && tag != 6 { o.push_bytes(syncbase.core.to_json(r.value()?)); return }
+    let _ = r.byte()?
+    if tag == 2 { o.push_str("{\"t\":\"I64\",\"v\":"); o.push_i64(r.long()?.to_i64()) } else {
+        o.push_str(if tag == 4 { "{\"t\":\"String\",\"v\":" } else { "{\"t\":\"Json\",\"v\":" })
+        put_text(mut o, r.blob()?)
+    }
+    o.push_byte('}')
+}
+
+/// Rows that are stored were checked when they were read, so they decode.
+fn put_row(mut o: std.bytes.Bytes, x: syncbase.core.Packed) { assert (try write_row(mut o, x)).is_ok() }
+
+priv fn write_row(mut o: std.bytes.Bytes, x: syncbase.core.Packed) fails { syncbase.core.Error } {
+    let r = syncbase.core.Input.new(x.as_bytes())
+    let updated = r.long()?
+    let flags = r.byte()?
+    let deleted: Option<u64> = if (flags & 1) != 0 { .Some(r.long()?) } else { .None }
+    let partition: Option<str> = if (flags & 4) != 0 { .Some(r.text()?) } else { .None }
+    let recreated = r.long()?
+    let groups_seq = r.long()?
+    let groups = r
+    let ng = r.count(4)?
+    for _ in 0..ng { let _ = r.blob()? }
+    o.push_str("{\"fields\":{")
+    let nf = r.count(14)?
+    for i in 0..nf {
+        if i > 0 { o.push_byte(',') }
+        put_text(mut o, r.blob()?)
+        o.push_str(":{\"seq\":")
+        o.push_u64(r.long()?)
+        if r.flag()? {
+            o.push_str(",\"value\":{\"kind\":\"Crdt\",\"data\":")
+            o.push_bytes(syncbase.core.to_json(r.crdt_state()?))
+        } else {
+            o.push_str(",\"value\":{\"kind\":\"Scalar\",\"data\":")
+            put_scalar(mut o, mut r)?
+        }
+        o.push_str("}}")
+    }
+    o.push_str("},\"deleted_at\":")
+    if deleted is .Some(at) { o.push_u64(at) } else { o.push_str("null") }
+    o.push_str(",\"sync_groups\":[")
+    let _ = groups.count(4)?
+    for i in 0..ng {
+        if i > 0 { o.push_byte(',') }
+        put_text(mut o, groups.blob()?)
+    }
+    o.push_str("],\"updated_seq\":")
+    o.push_u64(updated)
+    o.push_str(",\"recreated_seq\":")
+    o.push_u64(recreated)
+    o.push_str(",\"sync_groups_seq\":")
+    o.push_u64(groups_seq)
+    if (flags & 2) != 0 { o.push_str(",\"incomplete\":true") }
+    if partition is .Some(p) { o.push_str(",\"partition\":"); put_text(mut o, p) }
+    o.push_byte('}')
+}
+
+fn row_json(x: syncbase.core.Packed) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(512)
+    put_row(mut o, x)
+    o
+}
+
+/// `[[key, row]]`.
+fn rows_json(rows: Vec<(syncbase.core.RowKey, syncbase.core.Packed)>) -> Answer {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('[')
+    for i in 0..rows.len() {
+        o.push_str(if i > 0 { ",[{\"model\":" } else { "[{\"model\":" })
+        put_text(mut o, rows[i].0.model)
+        o.push_str(",\"id\":")
+        put_text(mut o, rows[i].0.id)
+        o.push_str("},")
+        put_row(mut o, rows[i].1)
+        o.push_byte(']')
+    }
+    o.push_byte(']')
+    .Json(o)
+}
+
+priv fn put_hit(mut o: std.bytes.Bytes, h: syncbase.core.QueryHit) {
+    o.push_str("{\"id\":")
+    put_text(mut o, h.id)
+    if h.score is .Some(s) { o.push_str(",\"score\":"); o.push_str(syncbase.core.float_text(s, true)) }
+    o.push_str(",\"fields\":")
+    let .Some(row) = h.row else {
+        o.push_bytes(syncbase.core.to_json(h.fields))
+        o.push_byte('}')
+        return
+    }
+    o.push_byte('{')
+    let first = true
+    let good = true
+    let read = try row.each_scalar_at({ name, at =>
+        if !first { o.push_byte(',') }
+        first = false
+        put_text(mut o, name)
+        o.push_byte(':')
+        let r = at
+        if (try put_scalar(mut o, mut r)).is_err() { good = false }
+    })
+    assert good && read.is_ok()
+    o.push_str("},\"row\":")
+    put_row(mut o, row)
+    o.push_byte('}')
+}
+
+fn result_json(x: syncbase.core.QueryResult) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"hits\":[")
+    for i in 0..x.hits.len() {
+        if i > 0 { o.push_byte(',') }
+        put_hit(mut o, x.hits[i])
+    }
+    o.push_byte(']')
+    if x.total is .Some(n) { o.push_str(",\"total\":"); o.push_u64(n) }
+    o.push_str(if x.has_next { ",\"hasNext\":true" } else { ",\"hasNext\":false" })
+    if x.next_cursor is .Some(c) { o.push_str(",\"nextCursor\":"); o.push_bytes(syncbase.core.to_json(c)) }
+    o.push_byte('}')
+    o
+}
+
+/// Everything a row can hold, for a comparison with what the core writes.
+priv fn sample(partition: Option<str>, deleted: bool) -> syncbase.core.Packed {
+    let row = syncbase.core.RowState { updated: 9007199254740993, recreated: 3, groups_seq: 4, groups: ["a\"b","é"], incomplete: deleted }
+    if deleted { row.deleted = true; row.deleted_at = 7 }
+    if partition is .Some(p) { row.partitioned = true; row.partition = p.clone() }
+    let values: Vec<syncbase.core.Value> = [.Null, .Bool(true), .Bool(false), .I64(-9223372036854775808), .I64(0), .F64(1.0), .F64(-0.5), .F64(1e300),
+        .String(""), .String("line\n\"\\ é🦊\u{1}"), .Bytes([]), .Bytes([0,255]), .Json("{\"a\":[1,\"x\"]}")]
+    for i in 0..values.len() {
+        let w = std.bytes.Bytes.new()
+        values[i].encode(mut w)
+        row.fields.push(syncbase.core.FieldEntry { name: "f${10+i}\"", seq: i, scalar: w.into_vec() })
+    }
+    row.fields.push(syncbase.core.FieldEntry { name: "z", seq: 5, crdt: syncbase.core.CrdtFieldState { checkpoint: [1,2], covered: 6, updates: [syncbase.core.Update { seq: 8, bytes: [3] }] } })
+    syncbase.core.Packed.encode(row)
+}
+test "rows and results are the text that the core writes" {
+    let rows: Vec<syncbase.core.Packed> = [sample(.None,false), sample(.Some("p\"q"),true), syncbase.core.Packed.encode(syncbase.core.RowState { updated: 1 })]
+    let hits: Vec<syncbase.core.QueryHit> = []
+    for r in rows {
+        assert row_json(r).view_of() == syncbase.core.to_json(r).view_of()
+        hits.push(syncbase.core.QueryHit { id: "i\n", score: .Some(1.5), row: .Some(r.clone()) })
+    }
+    let fields = std.BTreeMap.new<str, syncbase.core.Value>()
+    fields.insert("a", .String("x"))
+    hits.push(syncbase.core.QueryHit { id: "p", fields })
+    for some in [false, true] {
+        let x = syncbase.core.QueryResult { hits: if some { hits.clone() } else { [] }, total: if some { .Some(12) } else { .None }, has_next: some }
+        assert result_json(x).view_of() == syncbase.core.to_json(x).view_of()
+    }
+}

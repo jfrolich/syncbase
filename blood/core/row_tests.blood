@@ -128,6 +128,19 @@ test "packed rows join like decoded ones" {
     }
 }
 
+test "a NaN counts as a changed scalar" {
+    let zero: f64 = 0.0
+    let numbers: Vec<(f64, bool)> = [(zero / zero, true), (1.5, false)]
+    for (x, differs) in numbers {
+        let value = std.bytes.Bytes.new()
+        value.push_byte(3)
+        value.push_u64_le(x.to_bits())
+        let row = Packed.encode(RowState { fields: [FieldEntry { name: "n", seq: 1, scalar: value.into_vec() }] })
+        let changed = row.changed_scalars(row)? ?? []
+        assert changed.len() == (if differs { 1 } else { 0 })
+    }
+}
+
 test "the parts of a packed row are those of the decoded one" {
     let row = RowState { updated: 9, deleted: true, deleted_at: 7, partitioned: true, partition: "p", recreated: 3, groups_seq: 4, groups: ["a", "gé"], fields: [
         FieldEntry { name: "c", seq: 8, scalar: [], crdt: CrdtFieldState { checkpoint: [1, 2], covered: 2, updates: [Update { seq: 5, bytes: [3] }] } },

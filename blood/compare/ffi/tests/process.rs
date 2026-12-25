@@ -28,6 +28,38 @@ impl NativeCommandHandler for Echoes {
     fn apply(&self, _: String, _: String, _: String, _: Option<String>, payload: String) -> String { json!({ "error": payload }).to_string() }
 }
 
+/// A child process has a copy of all that its parent's threads kept for later.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_process_has_client_ids_of_its_own() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    unsafe extern "C" {
+        fn fork() -> i32;
+        fn _exit(code: i32) -> !;
+        fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
+    }
+    let ids = || (0..100).flat_map(|_| (YrsDocument::new().client_id() as u32).to_le_bytes()).collect::<Vec<u8>>();
+    let mut seen = std::collections::HashSet::new();
+    let mut all = ids();
+    for _ in 0..3 {
+        let (mut from, to) = std::io::pipe().unwrap();
+        let child = unsafe { fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            let done = unsafe { std::fs::File::from_raw_fd(to.as_raw_fd()) }.write_all(&ids()).is_ok();
+            unsafe { _exit(!done as i32) }
+        }
+        drop(to);
+        from.read_to_end(&mut all).unwrap();
+        let mut status = 1;
+        assert!(unsafe { waitpid(child, &mut status, 0) } == child && status == 0);
+        all.extend(ids());
+    }
+    assert_eq!(all.len(), 700 * 4);
+    for id in all.chunks(4) { assert!(seen.insert(id.to_vec()), "a client id came twice") }
+}
+
 /// Each way through the interface with a megabyte, whose buffer is freed once by whoever got it.
 #[test]
 fn buffers_are_freed() {
@@ -36,8 +68,10 @@ fn buffers_are_freed() {
     let list = format!("[\"{big}\"]");
     let (e, d) = (with_handler(Arc::new(Echoes)), YrsDocument::new());
     d.set_text("t".into(), big.clone());
-    let steps: [(&str, &dyn Fn()); 6] = [
+    let steps: [(&str, &dyn Fn()); 7] = [
         ("an argument and an error", &|| assert!(e.query_json(list.clone(), None).is_err())),
+        // It has a way of its own through the C part.
+        ("the arguments of `get`", &|| assert!(e.get("Issue".into(), big.clone()).unwrap().is_none())),
         ("an answer", &|| assert_eq!(d.get_text("t".into()).len(), big.len())),
         ("a list and bytes", &|| { let _ = merge_yrs_updates(vec![vec![255; 1 << 20]]).is_err(); }),
         ("an optional argument", &|| assert!(e.query_json("{}".into(), Some(list.clone())).is_err())),
@@ -59,7 +93,8 @@ fn buffers_are_freed() {
 #[ignore = "takes all the places, so run it alone"]
 fn more_objects_than_blood_has_places() {
     let mut docs = vec![];
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (0..70_000).for_each(|_| docs.push(YrsDocument::new()))));
+    // A document takes its place with its first call.
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (0..70_000).for_each(|_| { let d = YrsDocument::new(); d.insert_text("t".into(), 0, "y".into()); docs.push(d) })));
     eprintln!("{} documents: {:?}", docs.len(), refused.err().map(|e| e.downcast_ref::<String>().cloned()));
     assert!(docs.len() > 60_000);
     docs.truncate(docs.len() - 10);

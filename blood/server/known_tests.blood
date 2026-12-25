@@ -1,0 +1,25 @@
+namespace syncbase.server
+
+test "ids stay known until enough newer ones came, whatever their hashes" {
+    let k = Known.new(std.crypto.SipKey.from_bytes([7u8; 16]))
+    // Numbers that wrap soon, and a table that grows from nothing.
+    k.most = 8192
+    k.first = 4294967290
+    assert !k.contains("") && !k.contains("a")
+    k.add_id("")
+    k.add_id("a")
+    k.add_id("a")
+    assert k.order.len() == 2 && k.contains("") && k.contains("a") && !k.contains("b")
+    for i in 2..k.most { k.add_id("$i") }
+    assert k.order.len() == k.most && k.contains("") && k.contains("a")
+    // These push out the oldest, of which some come again.
+    for i in 0..4000u64 { k.add_id("n$i"); if i % 100 == 99 { k.add_id("${i-50}") } }
+    assert k.order.len() == k.most && !k.contains("") && !k.contains("a") && k.contains("n0") && k.contains("49")
+    let held: u64 = 0
+    for i in 2..k.most { if k.contains("$i") { held += 1 } }
+    for i in 0..4000u64 { assert k.contains("n$i") }
+    assert held+4000 == k.most && !k.contains("2") && k.contains("${k.most-1}")
+    let used: u64 = 0
+    for w in k.slots { if w != 0 { used += 1 } }
+    assert used == k.most && k.slots.len() == k.most*2
+}

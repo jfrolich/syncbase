@@ -53,9 +53,11 @@ message until `scripts/build-wasm-blood.sh` has run. Nothing else needs a Blood 
   works only in this repository. Give its module to a host that takes one as an argument.
   `SYNCBASE_ENGINE` exists only in our test scripts and benchmarks; published packages do not read it.
 - **Swift and Kotlin**: link the library of `scripts/build-ffi-blood.sh` in place of the Rust one.
-- **Server**: `cd blood && blood build server --release -o syncbase-server`. It takes the options of
-  the Rust server and reads its files. Both take the commands `flush`, `settle` and `describe` on
-  standard input, and over HTTP (`/_admin/flush` and so on) only with `--dev-auth`.
+- **Server**: `cd blood && blood build server --release --lto full -o syncbase-server`. It takes
+  the options of the Rust server and reads its files. Both take the commands `flush`, `settle` and
+  `describe` on standard input, and over HTTP (`/_admin/flush` and so on) only with `--dev-auth`.
+  Without `--lto full` it is about a tenth slower. It needs a processor with AVX2, unlike the Rust
+  server; `BLOOD_CPU=generic` builds one for any 64-bit x86.
 
 ## Differences from Rust
 
@@ -81,6 +83,9 @@ differs is a bug.
   with the mergers registered on the engine. Rust uses the built-in ones.
 - A failed read of the store is reported as one. After it, jobs may read blocks again that Rust has
   in its cache, and counters in file names may differ.
+- A store of files writes the new manifest beside the old one before it syncs the log, and puts it
+  in place after. Rust writes it after the sync. A crash in between leaves a `manifest.json%t` file,
+  which nothing reads.
 
 **Error texts**
 
@@ -106,6 +111,8 @@ Both follow Yjs in what an update does, and `yrs` in where an edit made here goe
   Rust library ends the app. Our Swift package turns what an app's command throws into an error
   itself, so only an app that uses the generated bindings directly sees this.
 - After an internal failure, a document cannot be used again. Rust would go on with it.
+- `headSeq` and `schemaVersion` do not wait for a call on another thread: they answer what the last
+  call that ended left. Rust waits for the call under way.
 - A process can hold about 65,500 objects.
 - There are no libraries for Intel Macs, the iOS simulator on them, or 32-bit and x86-64 Android.
 
@@ -119,3 +126,5 @@ Both follow Yjs in what an update does, and `yrs` in where an edit made here goe
 - A WebSocket handshake of any version is accepted. Rust answers 426 unless it is version 13.
 - `--host` takes an IPv4 address only.
 - `--lanes` groups of threads share the workspaces. In Rust each workspace has its own threads.
+- As many threads as there are cores, at most 8, read the requests and answer the short ones.
+  `--threads` is the most that do the rest; they start when they are needed.

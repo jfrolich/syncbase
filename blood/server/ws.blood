@@ -59,40 +59,73 @@ fn Socket.new(move detached: http.DetachedConn, move session: Session) -> Socket
 fn Socket.close(move s: Socket) needs { std.sys.Net } {
     match s { Socket { fd, .. } => std.sys.Net.close_quiet(move fd) }
 }
-priv fn put_frame(mut out: std.bytes.Bytes, v: syncbase.core.WireValue, binary: bool) {
-    http.ws_encode_frame_into(mut out,true,if binary { 2 } else { 1 },emit(v,binary),.None)
+priv fn put_frame(mut out: std.bytes.Bytes, o: Out) {
+    http.ws_encode_frame_into(mut out,true,if o.binary { 2 } else { 1 },o.bytes.view_of(),.None)
 }
-priv fn send(mut s: Socket, v: syncbase.core.WireValue) { put_frame(mut s.tx,v,s.binary) }
-priv fn delta_frame(batch: syncbase.core.WireValue) -> syncbase.core.WireValue { .Object([("type",.String("delta")),("batch",batch.clone())]) }
+priv fn send(mut s: Socket, v: syncbase.core.WireValue) {
+    let o = Out.message(s.binary)
+    o.wire(v)
+    put_frame(mut s.tx,o)
+}
+priv fn delta_message(b: Batch) -> Out {
+    let o = Out.message(b.events.out.binary)
+    o.object(2)
+    o.key("type"); o.text("delta")
+    o.key("batch"); o.batch(b)
+    o.end()
+    o
+}
 /// Tell a peer that commits up to `head` did not reach it.
 priv fn send_gap(mut s: Socket, head: u64) {
     s.last = std.num.max(s.last,head)
-    send(mut s,delta_frame(server_batch(Batch { head_seq: 0, prev_seq: .Some(head) })))
+    let b = Batch.new(s.binary,0)
+    b.prev_seq = .Some(head)
+    put_frame(mut s.tx,delta_message(b))
 }
 
 fn kind_of(msg: syncbase.core.WireValue) -> str { if msg.get("type") is .Some(.String(kind)) { kind.clone() } else { "" } }
 fn needs_engine(kind: str) -> bool { kind == "mutate" || kind == "query" || kind == "aggregate" || kind == "explain" || kind == "delta" }
 
 /// The frames that answer a call other than a commit, or a commit that failed.
-fn answer_frames(kind: str, ask: Ask, move a: Answer) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    let id: syncbase.core.WireValue = if ask.id is .Some(v) { v.clone() } else { .Null }
+fn answer_frames(kind: str, ask: Ask, a: Answer) -> Vec<u8> {
+    let frames = std.bytes.Bytes.new()
+    let o = Out.message(ask.binary)
     if a.status != 200 {
         if kind == "mutate" && ask.id is .None { return [] }
-        let error: syncbase.core.WireValue = if a.value.get("error") is .Some(e) { e.to_owned() } else { .Null }
-        put_frame(mut out,.Object([("type",.String("error")),("id",id),("error",error),("status",.Int(a.status.to_i32()))]),ask.binary)
-    } else if kind == "delta" && ask.id is .None { put_frame(mut out,delta_frame(a.value),ask.binary) }
-    else { put_frame(mut out,.Object([("type",.String("result")),("id",id),("result",a.value)]),ask.binary) }
-    out.into_vec()
+        o.object(4)
+        o.key("type"); o.text("error")
+        o.id(ask)
+        o.key("error")
+        if a.plain { o.null() } else { o.text(a.error) }
+        o.key("status"); o.int(a.status.to_i64())
+    } else {
+        let live = kind == "delta" && ask.id is .None
+        o.object(if live { 2 } else { 3 })
+        o.key("type"); o.text(if live { "delta" } else { "result" })
+        if live { o.key("batch") } else { o.id(ask); o.key("result") }
+        o.raw(body_of(a.body,ask.binary))
+    }
+    o.end()
+    put_frame(mut frames,o)
+    frames.into_vec()
 }
-fn commit_frames(ask: Ask, b: Option<Batch>) -> Vec<u8> {
-    let .Some(batch) = b else { return answer_frames("mutate",ask,error_answer()) }
-    if ask.id is .Some(_) { return answer_frames("mutate",ask,Answer { value: server_batch(batch) }) }
+priv fn Out.id(mut o: Out, ask: Ask) { o.key("id"); if ask.id is .Some(v) { o.wire(v) } else { o.null() } }
+fn commit_frames(ask: Ask, a: Applied, told: Told) -> Vec<u8> {
+    let frames = std.bytes.Bytes.new()
+    if ask.id is .Some(_) {
+        let o = Out.message(ask.binary)
+        o.object(3)
+        o.key("type"); o.text("result")
+        o.id(ask)
+        o.key("result"); o.batch(a.batch(told,ask.binary))
+        o.end()
+        put_frame(mut frames,o)
+        return frames.into_vec()
+    }
     // The events arrive as everyone's do; refusals and retries go to the sender alone.
-    let out = std.bytes.Bytes.new()
-    if !batch.rejected.is_empty() { put_frame(mut out,delta_frame(server_batch(Batch { head_seq: 0, rejected: batch.rejected.clone() })),ask.binary) }
-    if !batch.acked.is_empty() { put_frame(mut out,delta_frame(server_batch(Batch { head_seq: 0, acked: batch.acked.clone() })),ask.binary) }
-    out.into_vec()
+    if !told.rejected.is_empty() { let b = Batch.new(ask.binary,0); b.rejected = told.rejected.clone(); put_frame(mut frames,delta_message(b)) }
+    if !told.acked.is_empty() { let b = Batch.new(ask.binary,0); b.acked = told.acked.clone(); put_frame(mut frames,delta_message(b)) }
+    frames.into_vec()
 }
 
 /// Every WebSocket, for the one thread that reads and writes them.
@@ -209,46 +242,56 @@ priv fn pump(mut c: Crowd, i: u64, rt: Runtime, reading: bool, now: u64) -> bool
     true
 }
 
-priv fn shares(allowed: Vec<str>, groups: Vec<str>) -> bool {
-    for g in groups { if allowed.contains(g) { return true } }
-    false
-}
-pub struct Published { workspace_id: str, head: u64, records: Vec<(History,Vec<u32>)> }
+struct Published { workspace_id: str, head: u64, records: Vec<History> }
 
-priv fn publish(mut s: Socket, p: Published) {
+/// A frame of a commit group that a peer got. Most peers get the same.
+priv struct Sent { binary: bool, prev: u64, picks: Vec<u64>, gone: Vec<u64>, frame: std.bytes.Bytes }
+priv const MOST_SENT: u64 = 8
+
+priv fn publish(mut s: Socket, p: Published, mut sent: Vec<Sent>) {
     let .Some(joined) = s.joined else { s.missed = std.num.max(s.missed,p.head); return }
     if p.head <= joined { return }
     if s.tx.len() >= MOST_UNSENT || s.lagged.is_some() { s.lagged = .Some(p.head); return }
-    let batch = Batch { head_seq: p.head, prev_seq: .Some(std.num.max(s.last,joined)) }
+    let prev = std.num.max(s.last,joined)
+    let picks: Vec<u64> = []
     // Rows that moved out of the peer's groups, unless a later commit here brings them back: the
     // peer takes the events first, and would then drop them.
-    let gone = std.BTreeMap.new<syncbase.core.RowKey,u64>()
-    for (r,hashes) in p.records {
-        let visible = true
-        if r.groups is .Some(g) && !g.after.is_empty() {
-            visible = shares(s.user.sync_groups,g.after)
-            if !visible && shares(s.user.sync_groups,g.removed) { gone.insert(r.event.op.key.clone(),r.event.seq) }
-        } else if r.event.op.groups is .Some(groups) && !groups.is_empty() { visible = shares(s.user.sync_groups,groups) }
-        if !visible { continue }
-        let subscribed = hashes.is_empty() || s.subscriptions.is_empty()
-        for h in hashes { if s.subscriptions.get_view(h) is .Some(_) { subscribed = true; break } }
-        if subscribed { let _ = gone.remove(r.event.op.key); batch.events.push(r.clone()) }
-    }
-    if !batch.events.is_empty() {
-        s.last = std.num.max(s.last,p.head)
-        // In one frame: after the events alone the peer would not ask for this group again.
-        gone.for_each { k,_n => batch.evicted.push(k.clone()) }
-        send(mut s,delta_frame(server_batch(batch)))
-    } else if !gone.is_empty() {
-        let keys: Vec<syncbase.core.WireValue> = []
-        let seq: u64 = 0
-        gone.for_each { k,n =>
-            keys.push(.Object([("model",.String(k.model.clone())),("id",.String(k.id.clone()))]))
-            seq = std.num.max(seq,n)
+    let gone: Vec<u64> = []
+    for i in 0..p.records.len() {
+        let r = p.records[i]
+        if !r.visible_to(s.user.sync_groups) {
+            if r.taken_from(s.user.sync_groups) { gone.retain { k => p.records[k].event.op.key != r.event.op.key }; gone.push(i) }
+            continue
         }
-        send(mut s,.Object([("type",.String("evict")),("keys",.Array(keys)),("seq",syncbase.core.WireValue.number(seq.to_f64())),
-            ("headSeq",syncbase.core.WireValue.number(p.head.to_f64()))]))
+        let subscribed = r.hashes.is_empty() || s.subscriptions.is_empty()
+        for h in r.hashes { if s.subscriptions.get_view(h) is .Some(_) { subscribed = true; break } }
+        if subscribed { if !gone.is_empty() { gone.retain { k => p.records[k].event.op.key != r.event.op.key } }; picks.push(i) }
     }
+    if !picks.is_empty() { s.last = std.num.max(s.last,p.head) } else if gone.is_empty() { return }
+    for x in sent { if x.binary == s.binary && x.prev == prev && x.picks == picks && x.gone == gone { s.tx.push_bytes(x.frame.view_of()); return } }
+    let keys = gone.clone()
+    keys.sort_by_key { k => p.records[k].event.op.key.clone() }
+    let evicted: Vec<syncbase.core.RowKey> = [p.records[k].event.op.key.clone() for k in keys]
+    let frame = std.bytes.Bytes.new()
+    if !picks.is_empty() {
+        let batch = Batch.new(s.binary,p.head)
+        batch.prev_seq = .Some(prev)
+        for i in picks { batch.events.record(p.records[i]) }
+        // In one frame: after the events alone the peer would not ask for this group again.
+        batch.evicted = evicted
+        put_frame(mut frame,delta_message(batch))
+    } else {
+        let o = Out.message(s.binary)
+        o.object(4)
+        o.key("type"); o.text("evict")
+        o.key("keys"); o.row_keys(evicted)
+        o.key("seq"); o.seq(p.records[gone[gone.len()-1]].event.seq)
+        o.key("headSeq"); o.seq(p.head)
+        o.end()
+        put_frame(mut frame,o)
+    }
+    s.tx.push_bytes(frame.view_of())
+    if sent.len() < MOST_SENT { sent.push(Sent { binary: s.binary, prev, picks, gone, frame }) }
 }
 
 /// The frame of a peer's presence as others get it: who sent it is not for the peer to say.
@@ -282,7 +325,7 @@ priv fn broadcast(mut c: Crowd, from: u64, frame: syncbase.core.WireValue) {
     }
 }
 /// Close a socket, and tell the others unless the same client is back already.
-priv fn leave(mut c: Crowd, i: u64) needs { std.sys.Net, std.sys.Clock } {
+priv fn leave(mut c: Crowd, rt: Runtime, i: u64) needs { std.sys.Net, std.sys.Clock } {
     let back = for k in 0..c.list.len() {
         if k != i && c.list[k].user.workspace_id == c.list[i].user.workspace_id && c.list[k].user.user_id == c.list[i].user.user_id && c.list[k].client_id == c.list[i].client_id { break true }
     } else { false }
@@ -292,6 +335,7 @@ priv fn leave(mut c: Crowd, i: u64) needs { std.sys.Net, std.sys.Clock } {
             ("timestampMs",syncbase.core.WireValue.number((std.sys.Clock.wall().ns/1000000).to_f64()))])
         broadcast(mut c,i,gone)
     }
+    let _ = rt.post.open.fetch_sub(1,.AcqRel)
     let _ = c.at.remove(c.list[i].id)
     let last = c.list.len()-1
     if i != last { c.list.swap(i,last); c.at.insert(c.list[i].id,i) }
@@ -300,9 +344,10 @@ priv fn leave(mut c: Crowd, i: u64) needs { std.sys.Net, std.sys.Clock } {
 
 priv fn on_note(mut c: Crowd, rt: Runtime, n: Note) {
     if n is .Published(p) {
+        let sent: Vec<Sent> = []
         for i in 0..c.list.len() {
             if c.list[i].closing || c.list[i].user.workspace_id != p.workspace_id { continue }
-            publish(mut c.list[i],p)
+            publish(mut c.list[i],p,mut sent)
             c.hot.push(c.list[i].id)
         }
         return
@@ -329,7 +374,8 @@ priv fn enter(mut c: Crowd, mut p: std.sys.Poller, rt: Runtime, move s: Socket) 
     // Edges: one event when bytes or room arrive, so a socket that waits costs nothing.
     let all = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
     if c.list.len() >= MOST_SOCKETS || (try std.sys.Poll.register_fd(mut p,s.fd.borrow(),std.sys.Token { raw: s.id },all)).is_err() { s.close(); return }
-    // Read the head once the socket is in the list of those that commits go to.
+    // Read the head once the socket is among those that commits go to.
+    let _ = rt.post.open.fetch_add(1,.AcqRel)
     let head = rt.open_head(s.user.workspace_id)
     if head.is_some() { s.joined = head } else { rt.calls.send(.Join(s.id,s.user.workspace_id.clone())) }
     c.at.insert(s.id,c.list.len())
@@ -360,7 +406,7 @@ fn attend(rt: Runtime, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll,
             if !pump(mut c,i,rt,end.is_none(),now) {
                 // `leave` closes it, which takes it from the poller too.
                 std.sys.Poll.deregister_fd(mut p,c.list[i].fd.borrow()) ?? ()
-                leave(mut c,i)
+                leave(mut c,rt,i)
             }
         }
         if rt.post.notes.len() > 0 { c.hot.push(0) }

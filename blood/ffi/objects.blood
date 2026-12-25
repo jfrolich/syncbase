@@ -1,4 +1,4 @@
-/// The Blood value behind an object that the host holds: `state.c` keeps the lock and the
+/// The Blood value behind an object that the host holds: `boundary.c` keeps the lock and the
 /// count, a shared `std.hot` box the value. Whoever has the lock takes the value out of the box
 /// and puts it back.
 namespace syncbase.ffi

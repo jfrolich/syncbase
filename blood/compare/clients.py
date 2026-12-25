@@ -251,6 +251,7 @@ class Listener(threading.Thread):
         self.rows, self.cursor, self.heard = None, 0, None
         self.past = collections.defaultdict(lambda: collections.deque(maxlen=8))  # what became of each row
         self.trail = collections.deque(maxlen=16)  # what the listener did, and when
+        self.latest = set()  # the rows of the last events: rows can leave before there were any
 
     def did(self, what):
         self.trail.append((round(time.time()-start, 1), *what))

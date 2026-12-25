@@ -15,12 +15,19 @@ pub struct Options {
     delta_retain: u64 = 50000
     /// Sets of caches per workspace: that many reads run at once.
     readers: u64 = 4
+    /// For the hashes of client event ids and row ids, which clients choose: random in a server.
+    id_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16])
     /// Groups of threads that write and run jobs, each for a share of the workspaces.
     lanes: u64 = 4
     /// Threads that answer requests.
     workers: u64 = 8
+    /// Threads that read requests, each for the connections it took, and answer the shortest.
+    reactors: u64 = 1
 }
-pub struct Answer { status: u16 = 200, value: syncbase.core.WireValue }
+/// The answer to a call: `body` is the whole message, or `error` why there is none.
+struct Answer { status: u16 = 200, body: Vec<u8> = [], error: str = "", plain: bool = false }
+fn Answer.of(move o: Out) -> Answer { match o { Out { bytes, .. } => Answer { body: bytes.into_vec() } } }
+fn Answer.refuse(status: u16, error: str) -> Answer { Answer { status, error: error.clone() } }
 priv fn decode(data: [u8]) -> str {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -52,8 +59,12 @@ priv fn response(status: u16, move bytes: Vec<u8>, mime: str) -> http.Outcome {
     .Reply(http.Response.bytes(status,move bytes).with_content_type(mime).with_header("access-control-allow-origin","*"))
 }
 fn plain(status: u16, text: str) -> http.Outcome { response(status,syncbase.core.copy_bytes(text),"text/plain") }
-fn reply(status: u16, v: syncbase.core.WireValue, binary: bool) -> http.Outcome {
-    response(status,emit(v,binary),if binary { BINARY_MIME } else { "application/json" })
+fn send_body(status: u16, move body: Vec<u8>, binary: bool) -> http.Outcome { response(status,move body,if binary { BINARY_MIME } else { "application/json" }) }
+fn reply(status: u16, v: syncbase.core.WireValue, binary: bool) -> http.Outcome { send_body(status,emit(v,binary),binary) }
+fn send_answer(move a: Answer, binary: bool) -> http.Outcome {
+    if a.status == 200 { return send_body(200,a.body,binary) }
+    if a.plain { return plain(a.status,a.error) }
+    reply(a.status,.Object([("error",.String(a.error))]),binary)
 }
 fn upgrade_required(opts: Options, v: f64, ws: bool) -> Option<syncbase.core.WireValue> {
     if !v.is_finite() || v >= opts.min_client_version.to_f64() { return .None }
@@ -106,30 +117,51 @@ fn route(rt: Runtime, req: http.Request) -> Routed needs { std.sys.Fs, std.sys.C
     let read = path == "/sync/delta" || path == "/sync/bootstrap" || path == "/sync/partial"
     let write = path == "/sync/query" || path == "/sync/aggregate" || path == "/sync/explain" || path == "/sync/mutate" || path == "/sync/partial-batch"
     if !(post && (read || write)) && !(get && read) { return .Done(plain(404,"Not Found")) }
-    match dispatch(rt,user,path[6..].clone(),query,body) {
+    match dispatch(rt,user,path[6..].clone(),query,move body,binary) {
         .Commit(mutations) => .Commit(user,mutations,binary)
-        .Answer(a) => {
-            if a.status == 400 && a.value is .String(text) { return .Done(plain(400,text)) }
-            .Done(reply(a.status,a.value,binary))
-        }
+        .Answer(a) => .Done(send_answer(move a,binary))
     }
 }
 
-/// The answer to a point read if nothing makes it wait, neither a lock nor the disk: `None` leaves
-/// the request, or what is wrong with it, to the request threads.
+/// The answer to a point read, or to a client that catches up and missed nothing, if nothing makes
+/// it wait, neither a lock nor the disk: `None` leaves the request, or what is wrong with it, to
+/// the request threads.
 fn read_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
-    if req.body_bytes().len() > 2 || std.text.from_utf8_lossy(req.path()) != "/sync/partial" { return .None }
-    let query = query_pairs(req.query())
-    let (model,id) = (first(query,"model")?,first(query,"value")?)
-    let index = first(query,"index")?
-    if (index != "id" && index != "_id") || first(query,"limit").is_some() || first(query,"cursor").is_some() || rt.opts.schema.get_model(model) is .None { return .None }
-    if req.body_bytes().len() > 0 && std.text.from_utf8_lossy(req.body_bytes()) != "{}" { return .None }
+    if req.body_bytes().len() > 0 && std.bytes.cmp(req.body_bytes(),"{}") != .Equal { return .None }
+    let path = std.text.from_utf8_lossy(req.path())
+    if path == "/sync/partial" {
+        let query = query_pairs(req.query())
+        let (model,id) = (first(query,"model")?,first(query,"value")?)
+        let index = first(query,"index")?
+        if (index != "id" && index != "_id") || first(query,"limit").is_some() || first(query,"cursor").is_some() || rt.opts.schema.get_model(model) is .None { return .None }
+        return answer_here(rt,req,query,{ s,user,binary => s.point_here(model,id,user.sync_groups,rt.opts.schema_version,binary) })
+    }
+    if path == "/sync/delta" {
+        let query = query_pairs(req.query())
+        let after = (try std.num.parse_f64(first(query,"lastSeq")?)).ok()?
+        if !after.is_finite() || after < 0.0 { return .None }
+        return answer_here(rt,req,query,{ s,_,binary => s.nothing_after(count_of(after),binary) })
+    }
+    .None
+}
+/// The same for a query, if it is likely to be short: it takes less time than to have a thread do it.
+fn query_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
+    let body: Option<syncbase.core.WireValue> = try parse_body(req.body_bytes(),(req.header("content-type") ?? "").contains(BINARY_MIME))
+    answer_here(rt,req,query_pairs(req.query()),{ s,user,binary =>
+        match query_of(rt.opts,user,"query",body?) {
+            .Ok(pair) => s.read_now("query",pair.1,pair.0.sync_groups,rt.opts.schema_version,binary)
+            .Err(_) => .None
+        }
+    })
+}
+priv fn answer_here(rt: Runtime, req: http.Request, query: Vec<(str,str)>, f: |Space,User,bool| -> Option<Out>) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
     let user = who(rt.opts,req)?
     if outdated(rt.opts,req,query).is_some() { return .None }
     let space = rt.spaces.find(user.workspace_id)?
-    let value = space.with { s => s.point_here(model,id,user.sync_groups,rt.opts.schema_version) }
+    let binary = wants_binary(req)
+    let o = space.with { s => f(s,user,binary) }
     let_go(move space)
-    .Some(reply(200,value?,wants_binary(req)))
+    .Some(send_answer(Answer.of(o?),binary))
 }
 
 /// Bodies longer than this are read only for callers who may send them.
@@ -137,7 +169,7 @@ priv const FREE_BODY: u64 = 65536
 /// Handshakes whose connection has yet to arrive.
 priv const MOST_PENDING: u64 = 4096
 
-layer Routes(rt: Runtime): http.Exchange needs { std.sys.Clock, std.sys.Net } {
+layer Routes(rt: Runtime, front: u64): http.Exchange needs { std.sys.Clock, std.sys.Net } {
     let pending: std.sync.Mutex<std.BTreeMap<u64,Session>> = std.sync.Mutex.new(std.BTreeMap.new<u64,Session>())
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get,"/sync/ws",1,http.RoutePolicy { route_kind: .Upgrade })?
@@ -178,6 +210,8 @@ layer Routes(rt: Runtime): http.Exchange needs { std.sys.Clock, std.sys.Net } {
     }
     fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         let .Some(s) = pending.with { mut map => map.remove(flight.raw()) } else { return .Some(move detached) }
+        // The thread of the WebSockets has it from here.
+        rt.calls.fronts[front].gone()
         rt.post.add(Socket.new(move detached,move s))
         .None
     }

@@ -1,13 +1,13 @@
 Package {
     name: "syncbase.ffi"
-    caps: [.Fs, .Random]
+    caps: [.Fs]
     deps: [
         Dep { name: "syncbase.core", caps: [] }
         Dep { name: "syncbase.native_store", caps: [.Fs] }
         Dep { name: "syncbase.yjs", caps: [] }
     ]
     ffi: Ffi {
-        symbols: ["ffi_syncbase_ffi_*", "uniffi_syncbase_ffi_*", "sbffi_*", "syncbase_rt_*", "malloc", "calloc", "realloc", "free", "memcpy", "@indirect"]
-        common: Link { c_sources: ["state.c"] }
+        symbols: ["sbffi_*", "malloc", "free", "memcpy", "@indirect"]
+        common: Link { c_sources: ["boundary.c", "exports.c"] }
     }
 }

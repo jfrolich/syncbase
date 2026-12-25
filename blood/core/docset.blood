@@ -323,9 +323,20 @@ priv fn DocContainer.intersect_len(a: DocContainer, b: DocContainer) -> u64 {
     n
 }
 
+/// Set the bits of `values` in a bitmap.
+priv fn DocContainer.add_values(mut a: DocContainer, values: Vec<u16>) {
+    for v in values {
+        let (w, bit) = ((v >> 6).to_u64(), (v & 63).to_u64())
+        let word = a.words[w]
+        a.bits += (~word >> bit) & 1
+        a.words[w] = word | (1 << bit)
+    }
+}
+
 /// Add the values of `b`. A bitmap changes in place.
 priv fn DocContainer.union_with(mut a: DocContainer, b: DocContainer) {
-    if a.kind is .Array && b.kind is .Array {
+    // What is too much for an array becomes a bitmap below, without a merge first.
+    if a.kind is .Array && b.kind is .Array && (b.values.len() <= 64 || a.values.len() + b.values.len() <= ARRAY_LIMIT) {
         if b.values.len() <= 64 {
             for v in b.values { let _ = a.insert(v) }
             return
@@ -355,18 +366,16 @@ priv fn DocContainer.union_with(mut a: DocContainer, b: DocContainer) {
         out.truncate(n)
         for k in i..a.values.len() { out.push(a.values[k]) }
         for k in j..b.values.len() { out.push(b.values[k]) }
-        a = DocContainer.from_values(out)
+        a = DocContainer { values: out }
         return
     }
-    if a.kind is .Bitmap && b.kind is .Array {
-        for v in b.values {
-            let (w, bit) = ((v >> 6).to_u64(), (v & 63).to_u64())
-            let word = a.words[w]
-            a.bits += (~word >> bit) & 1
-            a.words[w] = word | (1 << bit)
-        }
+    if a.kind is .Array && b.kind is .Bitmap {
+        let few = std.mem.take(mut a.values)
+        a = b.clone()
+        a.add_values(few)
         return
     }
+    if a.kind is .Bitmap && b.kind is .Array { a.add_values(b.values); return }
     let words = if a.kind is .Bitmap { std.mem.take(mut a.words) } else { a.to_words() }
     if b.kind is .Bitmap { for i in 0..BITMAP_WORDS { words[i] |= b.words[i] } }
     for v in b.values { words[(v >> 6).to_u64()] |= 1 << (v & 63).to_u64() }
@@ -528,6 +537,9 @@ pub fn DocSet.optimize_runs(mut s: DocSet) {
     }
 }
 
+/// The ids `key << 16 | low` for the bits of `words`, which are not all zero.
+fn DocSet.of_words(key: u16, move words: Vec<u64>) -> DocSet { DocSet { chunks: [DocChunk { key, set: DocContainer.from_words(words) }] } }
+
 pub fn DocSet.union_with(mut a: DocSet, b: DocSet) { for c in b.chunks { a.add_chunk(c.key, c.set) } }
 
 priv fn DocSet.add_chunk(mut a: DocSet, key: u16, set: DocContainer) {
@@ -550,8 +562,8 @@ pub fn DocSet.union_all(mut a: DocSet, sets: Vec<view DocSet>) {
             n += c.len()
             found.push(move c)
         }
-        // A bitmap is for many values: it takes a walk over all its words.
-        if found.len() > 2 && n >= BITMAP_WORDS / 2 {
+        // One by one takes about half this many steps; a bitmap a walk over all its words.
+        if found.len() > 2 && found.len() * n >= 2 * BITMAP_WORDS {
             a.add_chunk(key, DocContainer.union_all(found))
         } else { for c in found { a.add_chunk(key, c) } }
     }

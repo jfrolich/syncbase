@@ -74,7 +74,7 @@ priv fn decode_replay_keys(bytes: [u8]) -> Vec<RowKey> fails { Error } {
     keys
 }
 
-priv fn logged_event(ev: CommittedEvent) -> WalRecord {
+pub fn logged_event(ev: CommittedEvent) -> WalRecord {
     let bytes = std.bytes.Bytes.new()
     bytes.push_bytes(ev.to_json())
     WalRecord { seq: ev.seq, event: bytes.into_vec() }
@@ -83,13 +83,12 @@ priv fn logged_event(ev: CommittedEvent) -> WalRecord {
 // Appending to the WAL and saving the head are separate write boundaries.
 // A failed save rolls the in-memory head back but not the durable append.
 priv fn save_head(mut e: SyncbaseEngine, head: u64, events: Vec<CommittedEvent>) needs { WalStore } fails { ObjectError } {
-    if !events.is_empty() {
-        WalStore.append_events(events) catch { err => { note_log_ahead(mut e); fail err } }
-        e.replay_logged += events.len()
-    }
-    let old = e.manifest.head_seq
+    let (old, appended) = (e.manifest.head_seq, false)
     e.manifest.head_seq = head
-    WalStore.save_manifest(e.manifest) catch { err => { e.manifest.head_seq = old; note_log_ahead(mut e); fail err } }
+    let saved = if events.is_empty() { try WalStore.save_manifest(e.manifest) } else { try WalStore.append_and_save(events, e.manifest, mut appended) }
+    if appended { e.replay_logged += events.len() }
+    // The log can hold events of an append that failed too, if it could not take them back.
+    if saved is .Err(err) { e.manifest.head_seq = old; note_log_ahead(mut e); fail err }
 }
 
 // After a write failed: whether the WAL kept an event of it, or cannot tell.

@@ -7,4 +7,5 @@ Package {
         Dep { name: "syncbase.native_store", caps: [.Fs] }
         Dep { name: "syncbase.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
     ]
+    ffi: Ffi { symbols: ["dup"] }
 }

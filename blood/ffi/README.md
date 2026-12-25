@@ -31,22 +31,31 @@ need more than 512 KB of stack for its deepest input: set `SYNCBASE_FFI_STACK_KB
 
 ## How a call runs
 
-1. The host calls an export of `exports.blood`. That enters the calling thread into Blood's
-   runtime, whichever thread it is, and calls `call` in `abi.blood`.
-2. `call` runs `sbffi_run` (`run.blood`), a second export, which does the work. For a method it
-   locks the object, takes its value out of a `std.hot` box and puts it back.
-3. `call` frees the arguments, lets go of the reference that the host made for the call, and
+1. The host calls a C function of `exports.c`, which calls `sbffi_call` in `boundary.c`.
+2. That calls `sbffi_run` (`run.blood`), an export of Blood, which does the work. It enters the
+   calling thread into Blood's runtime, whichever thread it is, and sets the point to which a trap
+   returns. For a method it locks the object, takes its value out of a `std.hot` box and puts it
+   back. `get`, which apps call most, and the state vector of a document have shorter
+   exports of their own, `sbffi_get` and `sbffi_state_vector`: for them `boundary.c` holds the lock.
+3. `sbffi_call` frees the arguments, lets go of the reference that the host made for the call, and
    writes the status.
 
-`headSeq` and `schemaVersion` skip step 2: each call to an engine leaves both numbers in the
-object's header, and they are read there under the same lock.
+What needs no Blood stays in C, since entering Blood takes tens of nanoseconds: buffers, copies of
+a pointer, new documents, and `headSeq` and `schemaVersion`. A new document has only a client id: its
+first call makes the Blood value. Each call to an engine leaves these two numbers in the
+object's header. They are read there without the lock, so while another thread's call is under way
+they answer what the last call left, where Rust waits for that call to end.
 
-A trap ends only `sbffi_run`. `call` then reports status 2 with the trap's text, as Rust reports a
-panic, and the object is lost: an engine answers `Poisoned` from then on, and a document an
-internal error. Its memory is not given back. A stack overflow, or a signal, ends the process.
+A trap ends only the export. `sbffi_call` then reports status 2 with the trap's text, as Rust
+reports a panic, and the object is lost: an engine answers `Poisoned` from then on, and a document
+an internal error. Its memory is not given back. A stack overflow, or a signal, ends the process.
 
-`state.c` has the header that the host's pointer leads to: a count of references, a lock, and
-whether the object is lost.
+`boundary.c` also has the header that the host's pointer leads to: a count of references, a lock,
+and whether the object is lost.
+
+Blood exports only its own functions from a library, so `blood build syncbase.ffi` alone does not
+make one that the hosts can use. `scripts/build-ffi-blood.sh` adds the C functions: to a shared
+library through `cc.sh`, and to an archive by making its one object itself. It checks the result.
 
 ## When `crates/syncbase-ffi` changes
 

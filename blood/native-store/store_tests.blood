@@ -74,3 +74,67 @@ test "whichever write of an append to the JSONL log fails, none of it stays" {
     } } } }
     assert failed > 2
 }
+test "a manifest saved with an append is never ahead of the log, whatever fails before the power does" {
+    let (failed, kept): (u64, u64) = (0, 0)
+    for at in 1..16 { for seed in 0..12u64 { provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        provide { FsWalStore(open("/w")?) } {
+            let m = syncbase.core.Manifest.new()
+            let done: u64 = 0
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            for n in 1..4u64 {
+                m.head_seq = n
+                let appended = false
+                let ev = syncbase.core.CommittedEvent.new(n, .None, syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "a" }, action: .Delete })
+                let result = try syncbase.core.WalStore.append_and_save([ev], m, mut appended)
+                if appended { done = n }
+                if result.is_err() { assert syncbase.core.WalStore.load_manifest()?.head_seq <= n; failed += 1; break }
+                assert appended && syncbase.core.WalStore.load_manifest()?.head_seq == n
+            }
+            std.sim.Disk.crash(seed)
+            let head = syncbase.core.WalStore.load_manifest()?.head_seq
+            let log = [r.seq for r in syncbase.core.WalStore.read_from(0)?]
+            assert head <= log.len() && log == [n for n in 1..log.len() + 1]
+            // What was told to be durable is.
+            assert log.len() >= done
+            kept += head
+        }
+    } } } }
+    assert failed > 60 && kept > 0
+}
+
+layer NoCommands: syncbase.core.CommandHost {
+    fn lookup(source: u64, key: syncbase.core.RowKey) -> Result<Option<syncbase.core.RowState>, syncbase.core.Error> { .Err(.Corrupt) }
+    fn execute(handler: u32, key: syncbase.core.RowKey, current: Option<syncbase.core.RowState>, payload: syncbase.core.Value) -> Result<Vec<syncbase.core.MutationOp>, syncbase.core.Error> { .Err(.Corrupt) }
+}
+test "whichever step of a commit fails, no event takes the number of one that the log kept" {
+    let (failed, refused, again): (u64, u64, u64) = (0, 0, 0)
+    for at in 1..24 { for seed in 0..6u64 { provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        let schema = syncbase.core.SchemaDescriptor.new()
+        schema.add_model(syncbase.core.ModelSchema { name: "m" })
+        provide { FsObjectStore(open("/o")?), FsWalStore(open("/w")?), syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None, NoCommands } {
+            let e = syncbase.core.SyncbaseEngine.open(schema.clone())?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            let (made, broke): (u64, bool) = (0, false)
+            for n in 1..7u64 {
+                let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "$n" }, action: .Put([]) }
+                let result: Option<syncbase.core.CommittedEvent> = try e.commit_authoritative(.Some("$n"), op)
+                if result.is_some() { made += 1; assert !broke; if failed > 0 { again += 1 }; continue }
+                failed += 1
+                // The log holds what was answered, and an event more only if nothing follows it.
+                let log = syncbase.core.WalStore.read_events(0)?
+                assert e.head_seq() == made && e.replay_logged <= log.len()
+                assert e.must_reopen() == (log.len() > made)
+                if broke { refused += 1 }
+                broke = e.must_reopen()
+            }
+            if seed > 0 { std.sim.Disk.crash(seed) }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let log = [ev.seq for ev in syncbase.core.WalStore.read_events(0)?]
+            assert log.len() >= made && log == [n for n in 1..log.len() + 1]
+            let next = syncbase.core.SyncbaseEngine.open(schema.clone())?
+            assert next.head_seq() == log.len() && next.replay_logged == log.len() && !next.must_reopen()
+            assert next.commit_authoritative(.None, syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "last" }, action: .Put([]) })?.seq == log.len() + 1
+        }
+    } } } }
+    assert failed > 60 && refused > 20 && again > 20
+}

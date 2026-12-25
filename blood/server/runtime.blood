@@ -23,6 +23,9 @@ struct Runtime {
     opts: Options
     spaces: Registry
     lanes: Vec<Lane>
+    /// Lanes that get their threads now, with their first workspace: a server that starts has
+    /// better to do.
+    first: std.sync.Channel<u64> = std.sync.Channel.new<u64>(0)
     post: Post = Post {}
     calls: Calls
     stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -30,12 +33,13 @@ struct Runtime {
 fn Runtime.new(root: str, opts: Options) -> Runtime {
     let lanes: Vec<Lane> = []
     for _ in 0..std.num.max(opts.lanes,1) { lanes.push(Lane {}) }
-    Runtime { opts: opts.clone(), spaces: Registry { root: root.clone(), list: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<Space>>()) }, lanes, calls: Calls.new() }
+    Runtime { opts: opts.clone(), spaces: Registry { root: root.clone(), list: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<Space>>()) }, lanes, calls: Calls.new(std.num.max(opts.workers,1),std.num.max(opts.reactors,1)) }
 }
 fn Runtime.close(move rt: Runtime) needs { std.sys.Fs, std.sys.Net } {
-    match rt { Runtime { spaces, lanes, post, calls, .. } => {
+    match rt { Runtime { spaces, lanes, first, post, calls, .. } => {
+        let _ = first.into_vec()
         for l in move lanes { l.close(post) }
-        calls.close()
+        calls.drop()
         post.close()
         match spaces { Registry { list, opening, .. } => {
             let _ = opening.into_inner()
@@ -44,7 +48,9 @@ fn Runtime.close(move rt: Runtime) needs { std.sys.Fs, std.sys.Net } {
     } }
 }
 /// The threads that share a workspace's commits, syncs and jobs.
-fn Runtime.lane(rt: Runtime, id: str) -> view Lane { rt.lanes[std.hash.crc32(id).to_u64() % rt.lanes.len()] }
+fn Runtime.lane(rt: Runtime, id: str) -> view Lane { rt.lanes[rt.lane_of(id)] }
+priv fn Runtime.lane_of(rt: Runtime, id: str) -> u64 { std.hash.crc32(id).to_u64() % rt.lanes.len() }
+fn Runtime.start_lane(rt: Runtime, i: u64) { if rt.lanes[i].begins() { let _ = rt.first.send(i) } }
 
 /// The workspace `id`, opened if it is not yet.
 fn Runtime.space(rt: Runtime, id: str) -> Option<std.sync.Shared<Space>> needs { std.sys.Fs } {
@@ -58,17 +64,18 @@ fn Runtime.space(rt: Runtime, id: str) -> Option<std.sync.Shared<Space>> needs {
                 rt.spaces.list.with { mut v => v.push(s.share()) }
                 // The log may hold more than a flush takes, and a job may have been cut off.
                 rt.lane(id).nudge(s)
+                rt.start_lane(rt.lane_of(id))
                 .Some(move s)
             }
         }
     }
 }
 
-fn error_answer() -> Answer { Answer { status: 500, value: .Object([("error",.String("storage error"))]) } }
+fn error_answer() -> Answer { Answer.refuse(500,"storage error") }
 
 /// Queue a commit; `reply` hears of it once it is durable.
 fn Runtime.commit(rt: Runtime, move commit: Commit, move reply: Reply) needs { std.sys.Fs } {
-    let .Some(space) = rt.space(commit.user.workspace_id) else { reply.answer(rt.post,.None); return }
+    let .Some(space) = rt.space(commit.user.workspace_id) else { reply.refuse(rt.post); return }
     let l = rt.lane(commit.user.workspace_id)
     match l.writes.send(Ticket { space, commit, reply }) {
         .Ok(_) => {}
@@ -76,11 +83,11 @@ fn Runtime.commit(rt: Runtime, move commit: Commit, move reply: Reply) needs { s
     }
 }
 /// A row for a client that may see it, with a head at which it was so.
-priv fn point_value(s: Space, found: (Option<syncbase.core.Packed>,u64), model: str, id: str, groups: Vec<str>, version: u32, mut head: u64) -> Option<syncbase.core.WireValue> {
+priv fn point_value(s: Space, found: (Option<syncbase.core.Packed>,u64), model: str, id: str, groups: Vec<str>, version: u32, binary: bool, mut head: u64) -> Option<Out> {
     // The row was the same at every head since its last change.
     if found.0 is .Some(row) { head = row.updated() }
-    let v: Option<syncbase.core.WireValue> = try point_result(found.0,model,id,groups,std.num.max(head,std.num.min(found.1,s.head())),version)
-    v
+    let o: Option<Out> = try point_result(found.0,model,id,groups,std.num.max(head,std.num.min(found.1,s.head())),version,binary)
+    o
 }
 /// An object store for those who must not wait for the disk.
 layer InMemory: syncbase.core.ObjectStore {
@@ -95,7 +102,7 @@ layer InMemory: syncbase.core.ObjectStore {
     fn list_after(prefix: str, start_after: Option<str>, limit: Option<u64>) -> Vec<syncbase.core.ObjectEntry> fails { syncbase.core.ObjectError } { fail .Storage }
 }
 /// A point read that waits for nothing, or `None`.
-fn Space.point_here(s: Space, model: str, id: str, groups: Vec<str>, version: u32) -> Option<syncbase.core.WireValue> {
+fn Space.point_here(s: Space, model: str, id: str, groups: Vec<str>, version: u32, binary: bool) -> Option<Out> {
     if s.failed.load(.Acquire) { return .None }
     let seen: Option<Option<(Option<syncbase.core.Packed>,u64)>> = provide { InMemory, syncbase.core.BlockHost.None } {
         let got = s.caches.try_lend { mut c => s.engine.try_read { e =>
@@ -106,16 +113,29 @@ fn Space.point_here(s: Space, model: str, id: str, groups: Vec<str>, version: u3
         got?
     }
     let head: u64 = 0
-    let value = point_value(s,(seen?)?,model,id,groups,version,mut head)
+    let value = point_value(s,(seen?)?,model,id,groups,version,binary,mut head)
     if s.head() < head { .None } else { value }
 }
-fn read_call(s: Space, user: User, call: Call, opts: Options) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+/// What `Space.delta` tells a client that has every event, or `None`.
+fn Space.nothing_after(s: Space, after: u64, binary: bool) -> Option<Out> {
+    let head = s.head()
+    if after < head || s.failed.load(.Acquire) { return .None }
+    let b = Batch.new(binary,head)
+    b.delta = .Some((false,false))
+    let o = Out.message(binary)
+    o.batch(b)
+    .Some(o)
+}
+fn read_call(s: Space, user: User, call: Call, binary: bool, opts: Options) -> Answer needs { std.sys.Fs, std.sys.Clock } {
     if s.failed.load(.Acquire) { return error_answer() }
     let head: u64 = 0
-    let value: Option<syncbase.core.WireValue> = match call {
-        .Delta(after,limit) => { let batch: Option<Batch> = try s.delta(after,user.sync_groups,limit,opts); if batch is .Some(b) { .Some(server_batch(b)) } else { .None } }
+    let value: Option<Out> = match call {
+        .Delta(after,limit) => {
+            let batch: Option<Batch> = try s.delta(after,user.sync_groups,limit,binary,opts)
+            if batch is .Some(b) { let o = Out.message(binary); o.batch(b); .Some(o) } else { .None }
+        }
         .Bootstrap(models) => provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
-            s.look { e,mut c => { head = e.head_seq(); let v: Option<syncbase.core.WireValue> = try bootstrap(e,mut c,models,user.sync_groups,opts.schema_version); v } }
+            s.look { e,mut c => { head = e.head_seq(); let o: Option<Out> = try bootstrap(e,mut c,models,user.sync_groups,opts.schema_version,binary); o } }
         }
         .Point(model,id) => {
             // Decode and format the row after others have the engine again.
@@ -125,13 +145,13 @@ fn read_call(s: Space, user: User, call: Call, opts: Options) -> Answer needs { 
                     if move row is .Some(r) { .Some((move r,e.head_seq())) } else { .None }
                 }
             }
-            if found is .Some(pair) { point_value(s,pair,model,id,user.sync_groups,opts.schema_version,mut head) } else { .None }
+            if found is .Some(pair) { point_value(s,pair,model,id,user.sync_groups,opts.schema_version,binary,mut head) } else { .None }
         }
-        .Partial(spec) => return s.read("partial",spec,user.sync_groups,false,opts.schema_version)
-        .Read(kind,body) => return s.read(kind,body.spec,user.sync_groups,body.analyze,opts.schema_version)
+        .Partial(spec) => return s.read("partial",spec,user.sync_groups,false,opts.schema_version,binary)
+        .Read(kind,body) => return s.read(kind,body.spec,user.sync_groups,body.analyze,opts.schema_version,binary)
     }
     if !s.durable(head) { return error_answer() }
-    if move value is .Some(v) { Answer { value: move v } } else { error_answer() }
+    if move value is .Some(o) { Answer.of(o) } else { error_answer() }
 }
 
 priv fn run_command(s: Space, name: str, opts: Options) -> str needs { std.sys.Fs, std.sys.Clock } {
@@ -153,16 +173,16 @@ fn Runtime.command(rt: Runtime, name: str, workspace: Option<str>) -> str needs 
         for line in lines { if line != "ok" { return line.clone() } }
         "ok"
 }
-fn Runtime.request(rt: Runtime, user: User, call: Call) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+fn Runtime.request(rt: Runtime, user: User, call: Call, binary: bool) -> Answer needs { std.sys.Fs, std.sys.Clock } {
         let .Some(space) = rt.space(user.workspace_id) else { return error_answer() }
-        let answer = space.with { s => read_call(s,user,call,rt.opts) }
+        let answer = space.with { s => read_call(s,user,call,binary,rt.opts) }
         let_go(move space)
         answer
 }
-/// The durable head of a workspace that is open.
+/// The durable head of a workspace that is open, for a WebSocket.
 fn Runtime.open_head(rt: Runtime, id: str) -> Option<u64> {
     rt.spaces.list.with { mut v =>
-        for s in v { if s.with({ x => x.id == id }) { return .Some(s.with({ x => x.head() })) } }
+        for s in v { if s.with({ x => x.id == id }) { return .Some(s.with({ x => x.head_for_live() })) } }
         .None
     }
 }

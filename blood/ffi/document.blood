@@ -3,24 +3,39 @@ namespace syncbase.ffi
 
 const DOC_KEY: std.hot.BoxKey<syncbase.yjs.YrsDocument> = std.hot.box_key<syncbase.yjs.YrsDocument>()
 
-/// Yjs tells the replicas apart by it, so no two documents may have the same.
-priv fn client_id() -> u32 needs { std.sys.Random } fails { Failure } {
-    let b = std.sys.Random.bytes(4) catch { _ => fail Failure.Panic("the system has no random numbers") }
-    std.num.max(std.bytes.load_u32_le(b, 0), 1)
+/// The host let go of the document for the last time. After a trap there is nothing in the box.
+fn drop_document(raw: u64) {
+    if move std.hot.try_box_lease<syncbase.yjs.YrsDocument>(raw, DOC_KEY) is .Claimed(pair) {
+        let (lease, _) = move pair
+        std.hot.box_retire(move lease)
+    }
 }
 
-fn on_document(op: u32, this: u64, x: Given) -> Answer needs { C, State, std.Unsafe, std.sys.Random } fails { Failure } {
-    if op == OP_DOC_NEW { return give(syncbase.yjs.YrsDocument.new(client_id()?), DOC_KEY)? }
+fn on_document(op: u32, this: u64, x: Given) -> Answer needs { C, State, std.Unsafe } fails { Failure } {
     if op == OP_DOC_FROM_UPDATE {
-        let id = client_id()?
+        let id = State.random()
+        if id == 0 { fail .Panic("the system has no random numbers") }
         let d = syncbase.yjs.YrsDocument.from_update(id, blob_in(x.a)) catch { e => fail yjs_refusal(e) }
         return give(move d, DOC_KEY)?
     }
     let raw = enter(this, false) catch { _ => fail Failure.Panic("the document was lost when an earlier call broke off") }
+    if raw == 0 { return first_call(op, this, x)? }
     let (lease, d) = take(raw, DOC_KEY)?
     let result = try document_call(mut d, op, x)
     std.hot.box_restore(move lease, move d)
     State.object_unlock(this, 0)
+    match move result { .Ok(a) => a, .Err(e) => fail e }
+}
+
+/// A call to a document that `boundary.c` made, which has a client id and no Blood value yet.
+priv fn first_call(op: u32, this: u64, x: Given) -> Answer needs { C, State, std.Unsafe } fails { Failure } {
+    let d = syncbase.yjs.YrsDocument.new(State.object_client(this))
+    let result = try document_call(mut d, op, x)
+    let boxed = std.hot.try_box_new_shared_with_key<syncbase.yjs.YrsDocument>(move d, DOC_KEY)
+    if boxed is .Ok(raw) { State.object_made(this, raw) }
+    State.object_unlock(this, 0)
+    // Nobody hears of what the call did, so the document stays as it was.
+    if boxed.is_err() { fail .Panic("no room for another object") }
     match move result { .Ok(a) => a, .Err(e) => fail e }
 }
 

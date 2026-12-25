@@ -9,28 +9,57 @@ test "the engine recovers grouped server events, persists the flush and remember
         let user = User { user_id: "a", workspace_id: "a/b", sync_groups: ["g"] }
         let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([("x",.I64(1))]), groups: .Some(["g"]) }
         let m = Mutation { client_event_id: "a", coalesced: [], op: .Ok(op) }
-        let req = Commit { user: user.clone(), mutations: [m.clone(),m.clone()] }
+        let reqs: Vec<Commit> = [Commit { user: user.clone(), mutations: [m.clone(),m.clone()] }]
         {
             let s = Space.open(tmp.path(),"a/b",opts)?
             defer s.close()
-            let group = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply([req],opts) }
+            let group = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply(mut reqs,opts) }
             let .Some((group,_)) = group else { assert false; return }
-            assert group.answers[0].acked == ["a"] && group.answers[0].events.len() == 1
+            assert group.answers[0].acked == ["a"] && group.answers[0].count == 1
         }
         {
             let s = Space.open(tmp.path(),"a/b",opts)?
             defer s.close()
-            assert s.recent.with({ mut r => r.head }) == 1 && s.known.with({ mut k => k.ids.contains("a") })
-            assert s.delta(0,["g"],0,opts)?.events.len() == 1 && s.delta(0,["b"],0,opts)?.events.is_empty()
+            assert s.head() == 1 && s.known.with({ mut k => k.contains("a") })
+            assert s.delta(0,["g"],0,false,opts)?.events.n == 1 && s.delta(0,["b"],0,false,opts)?.events.n == 0
             let force = true
             while s.step(opts,mut force) ?? false {}
             assert s.engine.read({ e => e.memtable_len() }) == 0
         }
         let s = Space.open(tmp.path(),"a/b",opts)?
         defer s.close()
-        assert s.recent.with({ mut r => r.head }) == 1 && s.engine.read({ e => e.manifest.flushed_seq }) == 1
-        let result = read_call(s,user,.Bootstrap(["m"]),opts)
-        assert result.value.get("rows") is .Some(.Array(rows)) && rows.len() == 1
+        assert s.head() == 1 && s.engine.read({ e => e.manifest.flushed_seq }) == 1
+        let result = parse_json(read_call(s,user,.Bootstrap(["m"]),false,opts).body)?
+        assert result.get("rows") is .Some(.Array(rows)) && rows.len() == 1
+    }
+}
+
+test "a row is written from its bytes with every kind of value, the same in JSON and SBW1" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let opts = Options { auth: .Dev, wal_fsync: false }
+        opts.schema.add_model(syncbase.core.ModelSchema { name: "m", fields: [syncbase.core.FieldSchema { name: "doc", field_type: .Crdt, crdt_codec: .Some("yrs") }] })
+        let s = Space.open(tmp.path(),"w",opts)?
+        defer s.close()
+        let key = syncbase.core.RowKey { model: "m", id: "1" }
+        let fields: Vec<(str,syncbase.core.Value)> = [("a",.String("x\"\n\u{e9}")),("b",.I64(-7)),("c",.F64(1.5)),("d",.Bool(true)),("e",.Null),("f",.Json("[1,{\"y\":\"z\"}]")),("g",.Bytes([0,255])),("h",.String(""))]
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: ["g"] }
+        let ops: Vec<syncbase.core.MutationOp> = [syncbase.core.MutationOp { key: key.clone(), action: .Put(fields), groups: .Some(["g"]) },
+            syncbase.core.MutationOp { key: key.clone(), action: .CrdtUpdate("doc",[1,1,5,0,4,1,1,116,1,97,0]) }]
+        let list: Vec<Mutation> = []
+        for op in ops { list.push(Mutation { client_event_id: "${list.len()}", coalesced: [], op: .Ok(op.clone()) }) }
+        let reqs: Vec<Commit> = [Commit { user: user.clone(), mutations: list }]
+        assert (provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply(mut reqs,opts) }).is_some()
+        s.settled.store(2,.Release)
+        let text = std.text.from_utf8_lossy(read_call(s,user,.Bootstrap(["m"]),false,opts).body)
+        let at = "\"kind\":\"scalar\",\"value\":"
+        assert text.contains("\"a\":{\"seq\":1,$at\"x\\\"\\n\u{e9}\"}") && text.contains("\"b\":{\"seq\":1,$at-7}") && text.contains("\"c\":{\"seq\":1,${at}1.5}")
+        assert text.contains("\"d\":{\"seq\":1,${at}true}") && text.contains("\"e\":{\"seq\":1,${at}null}") && text.contains("\"f\":{\"seq\":1,$at[1,{\"y\":\"z\"}]}")
+        assert text.contains("\"g\":{\"seq\":1,$at{\"__u8\":[0,255]}}") && text.contains("\"h\":{\"seq\":1,$at\"\"}")
+        assert text.contains("\"doc\":{\"seq\":2,\"kind\":\"crdt\"") && text.contains("\"syncGroups\":[\"g\"]")
+        assert read_call(s,user,.Bootstrap(["m"]),true,opts).body == emit(parse_json(text)?,true)
+        assert read_call(s,user,.Point("m","1"),true,opts).body == emit(parse_json(read_call(s,user,.Point("m","1"),false,opts).body)?,true)
     }
 }
 
@@ -50,9 +79,10 @@ test "a commit with a Yjs client id over 32 bits is rejected with the reason, an
             list.push(Mutation { client_event_id: id.clone(), coalesced: [], op: .Ok(op) })
         }
         let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
-        let done = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply([Commit { user, mutations: list }],opts) }
+        let reqs: Vec<Commit> = [Commit { user, mutations: list }]
+        let done = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply(mut reqs,opts) }
         let .Some((done,_)) = done else { assert false; return }
-        assert done.answers[0].events.len() == 2 && done.answers[0].rejected.len() == 1
+        assert done.answers[0].count == 2 && done.answers[0].rejected.len() == 1
         assert done.answers[0].rejected[0].0 == "b" && done.answers[0].rejected[0].1.contains("32 bits")
         assert s.log.with({ mut w => w.last_seq() }) == 2
     }
@@ -82,6 +112,8 @@ test "a commit is published before its answer and a retry is acknowledged" {
         let m = Mutation { client_event_id: "a", coalesced: [], op: .Ok(syncbase.core.MutationOp {
             key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) }) }
         let rt = Runtime.new(tmp.path(),opts)
+        // As if a WebSocket were there to be told.
+        rt.post.open.store(1,.Release)
         let (frames,published) = scope {
             let w = fork { writer(rt.lanes[0],rt.post,rt.opts) }
             let y = fork { syncer(rt.lanes[0],rt.post,rt.opts) }
@@ -98,10 +130,11 @@ test "a commit is published before its answer and a retry is acknowledged" {
     }
 }
 
+priv fn write_one(s: Space, move list: Vec<Commit>, opts: Options) -> (Option<Applied>,Option<LogFile>,bool) needs { std.sys.Fs } { write_group(s,mut list,opts) }
 priv fn put(s: Space, id: str, opts: Options) -> bool needs { std.sys.Fs } {
     let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: id.clone() }, action: .Put([]) }
     let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
-    write_group(s,[Commit { user, mutations: [Mutation { client_event_id: id.clone(), coalesced: [], op: .Ok(op) }] }],opts).0.is_some()
+    write_one(s,[Commit { user, mutations: [Mutation { client_event_id: id.clone(), coalesced: [], op: .Ok(op) }] }],opts).0.is_some()
 }
 test "a failed write fails its commit, and stops the workspace if the log has it" {
     let opts = Options { auth: .Dev, wal_fsync: false }
@@ -125,7 +158,7 @@ test "a failed write fails its commit, and stops the workspace if the log has it
         defer s.close()
         let last: u64 = 0
         for h in s.log.with({ mut w => try w.read_history(0) })? { assert h.event.seq == last+1; last += 1 }
-        for id in acked { assert s.known.with({ mut k => k.ids.contains(id) }) }
+        for id in acked { assert s.known.with({ mut k => k.contains(id) }) }
         assert put(s,"f",opts)
     } } }
     assert failed > 0 && stopped > 0
@@ -138,20 +171,23 @@ test "after a sync that failed a workspace answers nothing" {
         let space = std.sync.Shared.new(Space.open("/d","w",opts)?)
         let post = Post {}
         let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) }
-        let (applied,path,_) = space.with { s => write_group(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", coalesced: [], op: .Ok(op.clone()) }] }],opts) }
-        let file = path ?? ""
+        let (applied,path,_) = space.with { s => write_one(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", coalesced: [], op: .Ok(op.clone()) }] }],opts) }
+        let .Some(file) = path else { assert false; return }
         // The number of the write to fail counts from the first of the disk: run after it.
         let good = true
         let at: u64 = 0
-        while good && at < 1000 { at += 2; std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 }); good = barrier(file) }
-        let again = barrier(file)
+        while good && at < 1000 { at += 2; std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 }); good = space.with { s => s.barrier(file) } }
+        let again = space.with { s => s.barrier(file) }
         let replies = Vec.new_linear<Reply>()
         replies.push(.Peer(1,Ask { id: .Some(.Int(1)), binary: false }))
-        let group = Group { space: space.share(), replies, applied, path }
+        // The answer that was written meanwhile must not go out.
+        let data = answers_of(replies,applied)
+        let group = Group { space: space.share(), replies, applied, file: .Some(file), data: data.clone() }
+        assert data.len() == 1 && !std.text.from_utf8_lossy(data[0]).contains("storage error")
         group.finish(post,opts,good)
         let frames: Vec<str> = []
         for _ in 0..post.notes.len() { match post.notes.try_recv() { .Ok(.Committed(_,data)) => frames.push(std.text.from_utf8_lossy(data)), _ => assert false } }
-        let status = space.with { s => read_call(s,user,.Delta(0,0),opts).status }
+        let status = space.with { s => read_call(s,user,.Delta(0,0),false,opts).status }
         let_go(move space)
         provide { std.sys.Net.Live } { post.close() }
         // The second sync succeeds, and proves nothing.
@@ -168,7 +204,7 @@ test "a commit that waits for its sync fails if the writer's sync of that file d
         space.with { s => s.log.with { mut w => w.rotate = 1 } }
         let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) }
         let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
-        let (applied,path,_) = space.with { s => write_group(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", coalesced: [], op: .Ok(op.clone()) }] }],opts) }
+        let (applied,file,_) = space.with { s => write_one(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", coalesced: [], op: .Ok(op.clone()) }] }],opts) }
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
         let next = space.with { s => put(s,"2",opts) }
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
@@ -176,8 +212,8 @@ test "a commit that waits for its sync fails if the writer's sync of that file d
         let lost = !next && space.with({ s => s.log.with { mut w => w.current.is_some() && w.files.len() == 1 } })
         let replies = Vec.new_linear<Reply>()
         replies.push(.Peer(1,Ask { id: .Some(.Int(1)), binary: false }))
-        let good = barrier(path ?? "")
-        let group = Group { space: space.share(), replies, applied, path }
+        let good = if file is .Some(f) { space.with { s => s.barrier(f) } } else { false }
+        let group = Group { space: space.share(), replies, applied, file }
         group.finish(post,opts,good)
         let refused = false
         for _ in 0..post.notes.len() { match post.notes.try_recv() { .Ok(.Committed(_,data)) => { if std.text.from_utf8_lossy(data).contains("storage error") { refused = true } }, _ => {} } }
@@ -187,7 +223,7 @@ test "a commit that waits for its sync fails if the writer's sync of that file d
     } } }
     assert found > 0
 }
-priv fn text_of(v: Option<syncbase.core.WireValue>) -> str { if v is .Some(x) { to_json(x) } else { "none" } }
+priv fn text_of(o: Option<Out>) -> str { if o is .Some(x) { std.text.from_utf8_lossy(x.bytes.view_of()) } else { "none" } }
 test "a read that must not wait finds rows in memory, and leaves those on the disk to others" {
     let opts = Options { auth: .Dev, wal_fsync: false }
     opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
@@ -195,30 +231,45 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         let s = Space.open("/d","w",opts)?
         defer s.close()
         let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
-        let (applied,_,_) = write_group(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", coalesced: [], op: .Ok(syncbase.core.MutationOp {
+        let (applied,_,_) = write_one(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", coalesced: [], op: .Ok(syncbase.core.MutationOp {
             key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) }) }] }],opts)
         // Not before the log has it.
-        assert s.point_here("m","1",[],1).is_none()
+        assert s.point_here("m","1",[],1,false).is_none() && s.nothing_after(0,false).is_some() && s.head() == 0
         let .Some(done) = applied else { assert false; return }
-        s.remember(done.publication,opts.delta_retain)
-        let full = read_call(s,user,.Point("m","1"),opts).value
-        assert text_of(s.point_here("m","1",[],1)) == to_json(full)
+        {
+            let post = Post {}
+            s.publish(post,mut done.records,done.head,opts)
+            provide { std.sys.Net.Live } { post.close() }
+        }
+        let full = std.text.from_utf8_lossy(read_call(s,user,.Point("m","1"),false,opts).body)
+        assert text_of(s.point_here("m","1",[],1,false)) == full
+        // Who missed something is for `Space.delta`; the others get what that would say.
+        assert s.nothing_after(0,false).is_none()
+        for after in 1..3u64 { assert text_of(s.nothing_after(after,false)) == std.text.from_utf8_lossy(read_call(s,user,.Delta(after,5),false,opts).body) }
+        let all = ReadBody { spec: syncbase.core.QuerySpec { model: "m" } }
+        let now = text_of(s.read_now("query",all,[],1,false))
+        assert now.contains("\"1\"") && now == std.text.from_utf8_lossy(read_call(s,user,.Read("query",all.clone()),false,opts).body)
         let force = true
         while s.step(opts,mut force) ?? false {}
-        assert s.point_here("m","1",[],1).is_none()
-        let again = read_call(s,user,.Point("m","1"),opts).value
-        assert to_json(again) == to_json(full) && text_of(s.point_here("m","1",[],1)) == to_json(full)
+        assert s.read_now("query",all,[],1,false).is_none()
+        assert s.point_here("m","1",[],1,false).is_none()
+        let again = std.text.from_utf8_lossy(read_call(s,user,.Point("m","1"),false,opts).body)
+        assert again == full && text_of(s.point_here("m","1",[],1,false)) == full
         // All sets of caches are in use.
         for _ in 0..opts.readers { s.caches.seats.acquire(1) }
-        assert s.point_here("m","1",[],1).is_none()
+        assert s.point_here("m","1",[],1,false).is_none() && s.read_now("query",all,[],1,false).is_none()
         s.caches.seats.release(opts.readers)
+        let _ = read_call(s,user,.Read("query",all.clone()),false,opts)
+        assert text_of(s.read_now("query",all,[],1,false)) == now
+        s.failed.store(true,.Release)
+        assert s.nothing_after(1,false).is_none() && s.read_now("query",all,[],1,false).is_none()
     } }
 }
 
 priv fn repeat(s: Space, id: str, opts: Options) -> Vec<str> needs { std.sys.Fs } {
     let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: id.clone() }, action: .Put([]) }
     let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
-    let done = write_group(s,[Commit { user, mutations: [Mutation { client_event_id: id.clone(), coalesced: [], op: .Ok(op) }] }],opts).0
+    let done = write_one(s,[Commit { user, mutations: [Mutation { client_event_id: id.clone(), coalesced: [], op: .Ok(op) }] }],opts).0
     if done is .Some(a) { a.answers[0].acked.clone() } else { ["failed"] }
 }
 test "a commit repeated after a flush and a restart is acknowledged, whichever write of the flush fails" {
