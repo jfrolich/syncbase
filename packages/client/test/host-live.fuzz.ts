@@ -1909,6 +1909,8 @@ class SyncWorld extends CacheWorld {
    */
   async offlineEdits(): Promise<void> {
     const r = this.r5;
+    // A tab that did not connect since a clear may not write.
+    if (this.aboutSaved) await this.online();
     await this.settleAll();
     this.srv.down = true;
     this.transport!.drop();
