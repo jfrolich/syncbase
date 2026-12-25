@@ -47,10 +47,10 @@ pub fn DocEntries.of(schema: SchemaDescriptor, model: str, row: RowState) -> Opt
         for f in m.fields {
             if !f.full_text || e.field_lens.any({ x => x.0 == f.name }) { continue }
             let .Some(.String(text)) = row.scalar_field(f.name)? else { continue }
-            let (tokens, len) = tokenize_full_text_counts(text)
+            let tokens = Tokens.of(text)
             if tokens.is_empty() { continue }
-            e.field_lens.push((f.name.clone(), len))
-            for t in tokens { e.text.push((EntryKey { index: full_text_index_name(f.name), key: t.0.clone() }, t.1, len)) }
+            e.field_lens.push((f.name.clone(), tokens.total))
+            for i in 0..tokens.len() { e.text.push((EntryKey { index: full_text_index_name(f.name), key: utf8(tokens.get(i))? }, tokens.count(i), tokens.total)) }
         }
     }
     e.text.sort_by { a, b => a.0.cmp(b.0) }

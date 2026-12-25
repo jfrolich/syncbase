@@ -74,11 +74,7 @@ priv fn decode_replay_keys(bytes: [u8]) -> Vec<RowKey> fails { Error } {
     keys
 }
 
-pub fn logged_event(ev: CommittedEvent) -> WalRecord {
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_bytes(ev.to_json())
-    WalRecord { seq: ev.seq, event: bytes.into_vec() }
-}
+pub fn logged_event(ev: CommittedEvent) -> WalRecord { WalRecord { seq: ev.seq, event: to_json(ev).into_vec() } }
 
 // Appending to the WAL and saving the head are separate write boundaries.
 // A failed save rolls the in-memory head back but not the durable append.

@@ -280,12 +280,12 @@ priv fn apply_write(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x: 
     if op == OP_APPLY_LOCAL {
         let id = text(x.a)?
         let done = e.apply_local(move id, w.clone()) catch { _ => fail left(note, local_refusal(w, .Optimistic, mut e, note)) }
-        return written_json([move done.0], done.1, true)?
+        return written_json([move done.0], done.1, true)
     }
     let (name, id) = (text(x.a)?, text(x.b)?)
     if !e.named.contains(name) { fail no_overlay(name) }
     let done = e.apply_local_to_overlay(name, move id, w.clone()) catch { _ => fail left(note, local_refusal(w, .Overlay(name.clone()), mut e, note)) }
-    written_json([move done.0], done.1, true)?
+    written_json([move done.0], done.1, true)
 }
 
 priv fn change_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x: Given) -> Answer
@@ -307,7 +307,7 @@ priv fn change_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x
             let name = text(x.a)?
             if !e.named.contains(name) { fail no_overlay(name) }
             let done = e.promote_overlay(name) catch { _ => fail left(note, promotion_refusal(name, e, note)) }
-            written_json(done.0, done.1, false)?
+            written_json(done.0, done.1, false)
         }
         OP_DISCARD_OVERLAY => {
             let name = text(x.a)?

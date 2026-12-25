@@ -56,10 +56,10 @@ priv fn values(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.cor
             let text = r.text()?
             let query = r.text()?
             let terms = syncbase.core.full_text_query_terms(query, r.flag()?)
-            let counts = syncbase.core.tokenize_full_text_counts(text)
+            let counts = syncbase.core.Tokens.of(text)
             w.push_u32_le(syncbase.core.full_text_len(text))
-            w.push_u32_le(counts.1)
-            for pair in counts.0 { syncbase.core.write_blob(mut w, pair.0); w.push_u32_le(pair.1) }
+            w.push_u32_le(counts.total)
+            for i in 0..counts.len() { syncbase.core.write_blob(mut w, counts.get(i)); w.push_u32_le(counts.count(i)) }
             w.push_byte(if syncbase.core.full_text_matches(syncbase.core.tokenize_full_text(text), terms.0, terms.1) { 1 } else { 0 })
             for t in terms.0 { syncbase.core.write_blob(mut w, t) }
             if terms.1 is .Some(s) { w.push_byte(1); syncbase.core.write_blob(mut w, s) } else { w.push_byte(0) }

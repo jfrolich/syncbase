@@ -32,21 +32,21 @@ pub fn TextDoc.tf(d: TextDoc, token: str) -> u32 {
 
 /// The tokens that are more than once in a field: their number, where each ends in the text at the end
 /// with its count, and that text. None for a field without one, as most short ones are.
-priv fn repeated(tokens: Vec<(str, u32)>) -> Option<Vec<u8>> {
+priv fn repeated(tokens: Tokens) -> Option<Vec<u8>> {
     let n: u64 = 0
     let size: u64 = 0
-    for t in tokens { if t.1 > 1 { n += 1; size += t.0.len() } }
+    for i in 0..tokens.len() { if tokens.count(i) > 1 { n += 1; size += tokens.get(i).len() } }
     if n == 0 { return .None }
     let w = std.bytes.Bytes.with_capacity(4 + 8 * n + size)
     w.push_u32_le(n.to_u32())
     let end: u32 = 0
-    for t in tokens {
-        if t.1 < 2 { continue }
-        end += t.0.len().to_u32()
+    for i in 0..tokens.len() {
+        if tokens.count(i) < 2 { continue }
+        end += tokens.get(i).len().to_u32()
         w.push_u32_le(end)
-        w.push_u32_le(t.1)
+        w.push_u32_le(tokens.count(i))
     }
-    for t in tokens { if t.1 > 1 { w.push_str(t.0) } }
+    for i in 0..tokens.len() { if tokens.count(i) > 1 { w.push_bytes(tokens.get(i)) } }
     .Some(w.into_vec())
 }
 
@@ -414,9 +414,9 @@ priv fn add_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
     lists[i].add(key, slot)
 }
 
-priv fn KeyLists.add(mut l: KeyLists, key: str, slot: u32) {
+priv fn KeyLists.add(mut l: KeyLists, key: [u8], slot: u32) {
     let (p, found) = l.keys.search_text(key)
-    if found { l.keys.chunks[p.chunk].values[p.at].insert(slot) } else { l.keys.insert_at(p, key.clone(), SlotList.of(slot)) }
+    if found { l.keys.chunks[p.chunk].values[p.at].insert(slot) } else { l.keys.insert_at(p, std.text.from_utf8_slice(key) ?? "", SlotList.of(slot)) }
 }
 
 priv fn drop_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
@@ -425,7 +425,7 @@ priv fn drop_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
     if lists[i].keys.is_empty() { let _ = lists.try_remove(i) }
 }
 
-priv fn KeyLists.drop(mut l: KeyLists, key: str, slot: u32) {
+priv fn KeyLists.drop(mut l: KeyLists, key: [u8], slot: u32) {
     let .Some(p) = l.keys.find_text(key) else { return }
     l.keys.chunks[p.chunk].values[p.at].remove(slot)
     if l.keys.value(p).is_empty() { let _ = l.keys.remove_at(p) }
@@ -449,21 +449,21 @@ priv fn ModelPostings.set_text(mut m: ModelPostings, slot: u32, texts: Vec<TextC
         let i = m.texts.find_index({ t => t.field == x.field }) ?? m.texts.len()
         if i == m.texts.len() { m.texts.push(TextField { field: x.field.clone() }) }
         if counted { m.texts[i].uncount(slot) }
-        m.texts[i].put(slot, x.len, x.new)
+        m.texts[i].put(slot, x.new)
         if m.texts[i].held == 0 { let _ = m.texts.try_remove(i) }
         m.set_tokens(full_text_index_name(x.field), slot, x.old, x.new)
     }
 }
 
 /// Both lists of tokens ascend: one walk finds what left and what came.
-priv fn ModelPostings.set_tokens(mut m: ModelPostings, index: str, slot: u32, old: Vec<(str, u32)>, new: Vec<(str, u32)>) {
+priv fn ModelPostings.set_tokens(mut m: ModelPostings, index: str, slot: u32, old: Tokens, new: Tokens) {
     let l = m.lists.find_index({ l => l.index == index }) ?? m.lists.len()
     if l == m.lists.len() { m.lists.push(KeyLists { index: index.clone(), keys: SortedMap.new<str, SlotList>() }) }
     let (i, j) = (0u64, 0u64)
     while i < old.len() || j < new.len() {
-        let order: Ordering = if i == old.len() { .Greater } else if j == new.len() { .Less } else { old[i].0.cmp(new[j].0) }
-        if order == .Less { m.lists[l].drop(old[i].0, slot) }
-        if order == .Greater { m.lists[l].add(new[j].0, slot) }
+        let order: Ordering = if i == old.len() { .Greater } else if j == new.len() { .Less } else { text_order(old.get(i), new.get(j)) }
+        if order == .Less { m.lists[l].drop(old.get(i), slot) }
+        if order == .Greater { m.lists[l].add(new.get(j), slot) }
         if order != .Greater { i += 1 }
         if order != .Less { j += 1 }
     }
@@ -477,12 +477,13 @@ priv fn TextField.uncount(mut t: TextField, slot: u32) {
 }
 
 /// Set how many tokens a slot has, and which more than once.
-priv fn TextField.put(mut t: TextField, slot: u32, len: u32, tokens: Vec<(str, u32)>) {
+priv fn TextField.put(mut t: TextField, slot: u32, tokens: Tokens) {
     if t.len(slot) > 0 {
         t.held -= 1
         t.lens[slot.to_u64()] = 0
         if !t.repeats.is_empty() { let _ = t.repeats.remove(slot) }
     }
+    let len = tokens.total
     if len == 0 { return }
     while t.lens.len() <= slot.to_u64() { t.lens.push(0) }
     t.lens[slot.to_u64()] = len
@@ -491,9 +492,8 @@ priv fn TextField.put(mut t: TextField, slot: u32, len: u32, tokens: Vec<(str, u
     if repeated(tokens) is .Some(r) { let _ = t.repeats.insert(slot, r) }
 }
 
-/// The tokens of a full-text field, ascending with their counts, before a write and after it, and
-/// its length in tokens after.
-priv struct TextChange { field: str, old: Vec<(str, u32)>, new: Vec<(str, u32)>, len: u32 }
+/// The tokens of a full-text field before a write and after it.
+priv struct TextChange { field: str, old: Tokens, new: Tokens }
 
 /// The full-text fields that differ between two versions of a row and have a token in one of them.
 priv fn text_changes(schema: SchemaDescriptor, model: str, old: Option<view RowState>, new: Option<view RowState>) -> Vec<TextChange> fails { Error } {
@@ -504,16 +504,15 @@ priv fn text_changes(schema: SchemaDescriptor, model: str, old: Option<view RowS
         if !f.full_text { continue }
         for j in 0..i { if m.fields[j].full_text && m.fields[j].name == f.name { break } } else {
             if old is .Some(a) && new is .Some(b) && a.same_scalar(b, f.name) { continue }
-            let was = tokens_of(old, f.name)?
-            let (now, len) = tokens_of(new, f.name)?
-            if !was.0.is_empty() || !now.is_empty() { out.push(TextChange { field: f.name.clone(), old: was.0, new: now, len }) }
+            let (was, now) = (tokens_of(old, f.name)?, tokens_of(new, f.name)?)
+            if !was.is_empty() || !now.is_empty() { out.push(TextChange { field: f.name.clone(), old: was, new: now }) }
         }
     }
     out
 }
 
-priv fn tokens_of(row: Option<view RowState>, field: str) -> (Vec<(str, u32)>, u32) fails { Error } {
-    if row is .Some(r) && r.scalar_field(field)? is .Some(.String(text)) { tokenize_full_text_counts(text) } else { ([], 0) }
+priv fn tokens_of(row: Option<view RowState>, field: str) -> Tokens fails { Error } {
+    if row is .Some(r) && r.scalar_field(field)? is .Some(.String(text)) { Tokens.of(text) } else { Tokens {} }
 }
 
 /// The row, if it is not deleted: a deleted one is in no list.
