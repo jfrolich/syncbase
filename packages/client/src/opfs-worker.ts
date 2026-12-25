@@ -769,7 +769,7 @@ export class OpfsWorkerHost {
   /**
    * Forget everything saved: the rows, what they cover, the drafts and the unsent writes
    * (`droppedWrites`). They leave the engine at once, and a load that runs ends; resolves once the
-   * files are gone, and throws when the browser did not delete one (call it again).
+   * files are gone, and throws when the browser did not delete one, or save `clearId` (call it again).
    */
   async clear(clearId: string): Promise<void> {
     const ready = this.requireReady();

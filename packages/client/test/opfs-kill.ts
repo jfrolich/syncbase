@@ -341,8 +341,8 @@ async function session(world: World, files: Map<string, Uint8Array>, { scenario 
     }
   })();
   const clear = async () => {
-    await app.store.clearPersistence();
-    cleared();
+    // On storage with no room at all the clear cannot be saved, and the app hears so.
+    await app.store.clearPersistence().then(cleared, (err: Error) => { if (err.message !== "Quota exceeded") throw err; });
     await app.store.connect();
   };
   if (scenario.startsWith("clear in")) {
