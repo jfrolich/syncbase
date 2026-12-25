@@ -562,8 +562,12 @@ async fn on_message(
             let ws = ws.clone();
             let out = out.clone();
             let (sender_groups, subscriptions) = (c.user.sync_groups.clone(), c.subscriptions.clone());
+            // Queued here: of two tasks the later may run first, and the client's writes have an order.
+            let commit = ws.commit(req);
             tokio::spawn(async move {
-                let result = ws.commit(req).await;
+                let result = commit.await;
+                // The workspace stays open until its commit is done.
+                drop(ws);
                 let frames = match (result, id) {
                     (Ok(o), Some(id)) => {
                         vec![result_frame(binary, &id, |e| value::mutate_result(e, &o))]
