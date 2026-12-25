@@ -485,6 +485,30 @@ def a_commit_repeated_after_a_flush_and_a_restart_is_known(exe, d, probe):
 
 
 @case
+def a_batch_over_a_row_that_cannot_be_read_is_not_rejected(exe, d, probe):
+    """A client drops an edit that is rejected, and tries again after a failure."""
+    with Server(exe, d) as s:
+        s.put('1')
+        assert s.call('/_admin/flush')['result'] == 'ok'
+    with Server(exe, d) as s:
+        assert s.raw('/_admin/describe', None, method='GET')[0] == 200
+        assert s.call('delta', dict(lastSeq=1))['headSeq'] == 1
+        objects, away = d/'ws-default'/'objects', d/'away'
+        op = dict(op='batch', model='Team', id='1', ops=[dict(op='patch', model='Team', id='1', fields=dict(name='new'))])
+        body = json.dumps(with_rids(dict(mutations=[dict(clientEventId='batch', op=op)])))
+        objects.rename(away)
+        objects.mkdir()
+        answers = [s.raw('mutate', body)]
+        objects.rmdir()
+        away.rename(objects)
+        status, raw = s.raw('mutate', body)
+        answers.append((status, len(json.loads(raw).get('events', []))))
+        s.kill()
+        s.p.stderr.read()
+    return expect(answers == [(500, b'{"error":"storage error"}'), (200, 1)], answers)
+
+
+@case
 def malformed_frames_close_only_their_socket(exe, d, probe):
     answers = []
     with Server(exe, d) as s, Peer(s, 'ok') as ok:
