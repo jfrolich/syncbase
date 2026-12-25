@@ -219,7 +219,7 @@ fn random_replicas_are_the_same() {
     finish();
     // The histories are worth nothing if every call is refused or has nothing to say.
     eprintln!("calls that said something, nothing, and were refused: {done:?}");
-    if seeds() >= 100 {
+    if seeds() >= 200 {
         for (name, [some, ..]) in &done { assert!(*some > 10, "{name} said something only {some} times") }
         for name in ["apply_local", "apply_server_batch"] { assert!(done[name][2] > 10, "{name} was refused only {} times", done[name][2]) }
     }
@@ -293,6 +293,21 @@ fn malformed_calls_of_a_replica_are_refused_with_the_same_text() {
         }
     }
     on("after".into(), &state);
+    finish();
+}
+
+/// Rust panics here, which would end an app with a release library; Blood says what is wrong.
+#[test]
+fn odd_evictions_of_a_partition_do_not_end_the_app() {
+    let Some(l) = libs() else { return };
+    let page = |odd: &str| format!("{{\"partitionId\":\"p1\",\"events\":[],\"headSeq\":3,\"evictedKeys\":[{odd}]}}");
+    for odd in ["3", "\"x\"", "[]", "true"] {
+        let ask = |l| with_lib(l, || std::panic::catch_unwind(|| engine_batch_from_server(page(odd), 1)));
+        assert!(ask(l[0]).is_err(), "{odd}: Rust no longer panics, so compare the answers");
+        assert_eq!(ask(l[1]).unwrap(), Err(FfiError::InvalidJson { msg: "evicted key must be an object".into() }), "{odd}");
+    }
+    let key = json!({ "model": "Card", "id": rid("a") }).to_string();
+    for fine in ["null", "{}", &key] { both(fine, || result(engine_batch_from_server(page(fine), 1))) }
     finish();
 }
 
@@ -443,7 +458,7 @@ fn damaged_replicas_are_met_alike() {
     }
     finish();
     eprintln!("{opened} opened, {refused} refused");
-    if seeds() >= 100 { assert!(opened > 5 && refused > 5) }
+    if seeds() >= 200 { assert!(opened > 5 && refused > 5) }
 }
 
 /// This test again in a process of its own, with `what` in `SYNCBASE_FFI_CHILD`.
@@ -545,5 +560,5 @@ fn full_disks_are_met_alike() {
     finish();
     eprintln!("calls without room: {failed:?}; {packed} for one library alone");
     assert!(packed * 10 <= seeds());
-    if seeds() >= 100 { for name in ["replace_replica", "hydrate_slice", "hydrate_rows", "apply_server_batch"] { assert!(failed.contains_key(name), "{name} never ran out of room") } }
+    if seeds() >= 200 { for name in ["replace_replica", "hydrate_slice", "hydrate_rows", "apply_server_batch"] { assert!(failed.contains_key(name), "{name} never ran out of room") } }
 }

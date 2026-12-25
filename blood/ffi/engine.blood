@@ -347,6 +347,7 @@ priv fn read_engine(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.c
 
 /// Text in a buffer that may be too short for it. Byte by byte, which for some letters is quicker
 /// than to copy them.
+@derive(Copy)
 priv struct Short { n: u64, fits: bool }
 
 @inline(always)
