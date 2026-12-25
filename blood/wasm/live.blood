@@ -57,7 +57,6 @@ priv fn live_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
             s.live.read(tab, id, which, keys_arg(arg(mut r)?)?)
         }
         181 => live_mutate(mut s, tab, mut r)?
-        182 => take_update(mut s, tab, arg_opt_f64(mut r)?)?
         183 => put_flag(s.live.has_update(tab))
         184 => {
             let w = syncbase.core.JsonWriter.new()
@@ -114,6 +113,12 @@ priv fn take_update(mut s: Engine, tab: u32, budget_ms: Option<f64>)
         put_bytes(frame)
         return
     }
+    put_bytes(reworded(mut s, tab, frame)?)
+}
+
+/// An update whose errors have the words of Rust.
+@inline(never)
+priv fn reworded(mut s: Engine, tab: u32, frame: [u8]) -> Vec<u8> needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error } {
     let (header, rows) = syncbase.core.decode_update(frame)?
     for x in mut header.rejects { if s.rejects.remove(x.client_event_id) is .Some(text) { x.error = text } }
     for x in mut header.results {
@@ -123,7 +128,7 @@ priv fn take_update(mut s: Engine, tab: u32, budget_ms: Option<f64>)
         if s.live.tabs.get_view(tab) is .Some(t) { for sub in t.subs { if sub.req.sub_id == x.sub_id { q = .Some(sub.req.clone()) } } }
         if x.error.is_some() && q is .Some(req) { reword(mut s, req, mut x) }
     }
-    put_bytes(syncbase.core.encode_update(header, rows)?)
+    syncbase.core.encode_update(header, rows)?
 }
 
 /// Run a failed query again to learn what is wrong with it.

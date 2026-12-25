@@ -24,6 +24,7 @@ fn Clashes.note(mut c: Clashes, key: RowKey, a: str, b: str) {
     c.found.insert(key.clone(),if a < b { (a.clone(),b.clone()) } else { (b.clone(),a.clone()) })
 }
 fn Clashes.report(mut c: Clashes, move other: Clashes) {
+    if other.found.is_empty() { return }
     let room = MAX_CLASHES.saturating_sub(c.found.len())
     while room > 0 && other.found.pop_first() is .Some(pair) {
         c.found.insert(move pair.0,move pair.1)

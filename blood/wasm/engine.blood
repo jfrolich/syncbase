@@ -396,8 +396,36 @@ priv fn changing_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
 }
 
 /// Calls that write, and those that read the engine's own state. The numbers are those of
-/// `binding.js`.
+/// `binding.js`. JavaScript engines compile a function as a whole, and only once it runs often, so the
+/// calls that make up most of an app's work are apart from the others.
 priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.StepClock }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    match op {
+        109 => {
+            let id = arg_text(mut r)?
+            apply_write(mut s, id, arg(mut r)?, .None)?
+        }
+        110 => {
+            let batch = batch_arg(arg(mut r)?)?
+            let completions = arg_opt(mut r)?
+            put_text_bytes(affected_json(apply_page(mut s, batch, completions)?))
+        }
+        116 => {
+            let head = arg_opt_u64(mut r)?
+            let frame = arg(mut r)?
+            let rows = if s.live.is_empty() { hydrate_frame(mut s, frame, head)? } else { s.live.hydrate_rows(mut s.e, syncbase.core.decode_rows(frame)?, head, mut s.caches)? }
+            put_text_bytes(affected_json(rows))
+        }
+        182 => {
+            let tab = r.word()?
+            take_update(mut s, tab, arg_opt_f64(mut r)?)?
+        }
+        _ => if op >= 170 { live_op(mut s, op, mut r)? } else if op >= 150 { read_op(mut s, op, mut r)? } else { rare_op(mut s, op, mut r)? }
+    }
+}
+@inline(never)
+priv fn rare_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
     needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.StepClock }
     fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     match op {
@@ -410,15 +438,6 @@ priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
         106 => put_count(s.e.schema_version().to_u64())
         107 => s.e.set_schema_version(r.word()?)?
         108 => put_json(s.e.manifest)
-        109 => {
-            let id = arg_text(mut r)?
-            apply_write(mut s, id, arg(mut r)?, .None)?
-        }
-        110 => {
-            let batch = batch_arg(arg(mut r)?)?
-            let completions = arg_opt(mut r)?
-            put_text_bytes(affected_json(apply_page(mut s, batch, completions)?))
-        }
         111 => s.e.register_command(arg_text(mut r)?, r.word()?)
         112 => {
             if s.ingest.is_some() { fail Refused { text: "an ingest is in progress" } }
@@ -435,12 +454,6 @@ priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
         }
         114 => ingest_step(mut s, arg_f64(mut r)?, r.word()?.to_u64())?
         115 => s.caches.blocks.data.set_budget(r.word()?.to_u64())
-        116 => {
-            let head = arg_opt_u64(mut r)?
-            let frame = arg(mut r)?
-            let rows = if s.live.is_empty() { hydrate_frame(mut s, frame, head)? } else { s.live.hydrate_rows(mut s.e, syncbase.core.decode_rows(frame)?, head, mut s.caches)? }
-            put_text_bytes(affected_json(rows))
-        }
         117 | 130 => {
             changing_op(mut s, op, mut r)?
             s.live.observe_unpredicted(s.e, mut s.caches)
@@ -532,6 +545,6 @@ priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
                 e => fail e
             })
         }
-        _ => if op < 170 { read_op(mut s, op, mut r)? } else { live_op(mut s, op, mut r)? }
+        _ => read_op(mut s, op, mut r)?
     }
 }

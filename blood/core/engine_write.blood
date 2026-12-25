@@ -51,7 +51,7 @@ priv fn pending_base(mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCach
 /// Whether each touched row is gone from the optimistic view, or from the overlay `name`.
 priv fn affected_rows(mut e: SyncbaseEngine, name: Option<str>, move touched: Vec<RowKey>) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
-    touched.sort(); touched.dedup()
+    if touched.len() > 1 { touched.sort(); touched.dedup() }
     let out: Vec<AffectedRow> = []
     let mem = mem_stack(e.frozen,e.memtable)
     let named: Option<view OptimisticOverlay> = if name is .Some(n) { e.named.get_view(n) } else { .None }

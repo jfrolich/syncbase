@@ -38,7 +38,10 @@ priv fn remove_held(mut t: Tab, mut d: Delivery, move hk: (LiveView,RowKey)) {
     d.header.removed.push(RemovedRow { view: hk.0.name(), model: move hk.1.model, id: move hk.1.id })
 }
 priv fn prune_held(mut t: Tab, mut d: Delivery, max: u64) {
-    if t.held.len() <= max && t.held_order.len() <= t.held.len()*2+64 { return }
+    if t.held.len() > max || t.held_order.len() > t.held.len()*2+64 { prune_rows(mut t,mut d,max) }
+}
+@inline(never)
+priv fn prune_rows(mut t: Tab, mut d: Delivery, max: u64) {
     let keep = std.VecDeque.new<(LiveView,RowKey)>()
     while t.held_order.pop_front() is .Some(hk) {
         if !t.held.contains(hk) { continue }
@@ -122,25 +125,29 @@ priv fn shown_rows(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, mut caches: R
         for hk in move rows { if current_live(e,hk.0,hk.1,mut caches) is .Some(row) { deliver_row(mut t,mut d,move hk,move row) } }
     }
 }
+/// Send of a row's CRDT fields what the tab lacks, and note what it has now.
+@inline(never)
+priv fn held_crdts(mut t: Tab, mut header: UpdateHeader, hk: (LiveView,RowKey), held: bool, mut packed: Packed) fails { Error } {
+    let old = t.crdt_held.remove(hk)
+    let row = packed.decode()?
+    let fp = crdt_fingerprint(row)
+    if held && old is .Some(prev) {
+        let fields = crdt_delta(prev,fp,mut row)
+        if !fields.is_empty() {
+            packed = Packed.encode(row)
+            header.crdt_deltas.push(CrdtDelta { view: hk.0.name(), model: hk.1.model.clone(), id: hk.1.id.clone(), fields })
+        }
+    }
+    t.crdt_held.insert(hk.clone(),move fp)
+}
 priv fn finish_delivery(mut t: Tab, move d: Delivery) -> Option<Vec<u8>> fails { Error } {
     let moved = d.header.applied_local_seq != t.sent
     t.sent = d.header.applied_local_seq
     let rows: Vec<(RowKey,Packed)> = []
     while d.rows.pop_first() is .Some(pair) {
         let hk = move pair.0
-        let old = t.crdt_held.remove(hk)
-        if pair.1.crdts {
-            let row = pair.1.decode()?
-            let fp = crdt_fingerprint(row)
-            if !d.fresh.contains(hk) && old is .Some(prev) {
-                let fields = crdt_delta(prev,fp,mut row)
-                if !fields.is_empty() {
-                    pair.1 = Packed.encode(row)
-                    d.header.crdt_deltas.push(CrdtDelta { view: hk.0.name(), model: hk.1.model.clone(), id: hk.1.id.clone(), fields })
-                }
-            }
-            t.crdt_held.insert(hk.clone(),move fp)
-        }
+        if pair.1.crdts { held_crdts(mut t,mut d.header,hk,!d.fresh.contains(hk),mut pair.1)? }
+        else if !t.crdt_held.is_empty() { let _ = t.crdt_held.remove(hk) }
         let n = d.header.row_views.len()
         if n > 0 && d.header.row_views[n-1].view == hk.0.name() { d.header.row_views[n-1].count += 1 }
         else { d.header.row_views.push(RowViewRange { view: hk.0.name(), count: 1 }) }
