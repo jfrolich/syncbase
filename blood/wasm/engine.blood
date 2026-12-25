@@ -201,6 +201,16 @@ priv fn check_command(e: syncbase.core.SyncbaseEngine, op: syncbase.core.Mutatio
     if unknown_command(e, op) is .Some(name) { fail Refused { text: "unknown command: $name" } }
 }
 
+/// Why a call failed that was looked at again: `found` then, unless one of its commands failed before
+/// it came to a command that nobody registered. `last` is the failure of a command in the call itself.
+priv fn refused(found: Option<str>, move last: Option<str>) -> Refused needs { Js } {
+    let command = why(0)
+    if found is .Some(text) && (command.is_none() || !text.starts_with("unknown command")) { return Refused { text: text.clone() } }
+    if move command is .Some(text) { return Refused { text } }
+    if move last is .Some(text) { return Refused { text } }
+    Refused { text: core_text(.Corrupt) }
+}
+
 /// Apply a page. Rust says why it refuses one; the engine here knows it when asked.
 priv fn apply_page(mut s: Engine, batch: syncbase.core.ServerBatch, completions: Option<[u8]>) -> Vec<syncbase.core.AffectedRow>
     needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.StepClock }
@@ -208,11 +218,10 @@ priv fn apply_page(mut s: Engine, batch: syncbase.core.ServerBatch, completions:
     let rows: Vec<(syncbase.core.RowKey, syncbase.core.RowState)> = if completions is .Some(frame) { syncbase.core.decode_rows(frame)? } else { [] }
     s.live.apply_server_page(mut s.e, batch, rows, mut s.caches) catch {
         syncbase.core.Error.Corrupt => {
-            if why(0).is_none() {
-                let again: Vec<(syncbase.core.RowKey, syncbase.core.RowState)> = if completions is .Some(frame) { syncbase.core.decode_rows(frame)? } else { [] }
-                if s.e.page_error(batch, again, mut s.caches) is .Some(text) { fail Refused { text } }
-            }
-            fail syncbase.core.Error.Corrupt
+            let last = why(0)
+            let _ = Js.why(2)
+            let again: Vec<(syncbase.core.RowKey, syncbase.core.RowState)> = if completions is .Some(frame) { syncbase.core.decode_rows(frame)? } else { [] }
+            fail refused(s.e.page_error(batch, again, mut s.caches), move last)
         }
         e => fail e
     }
@@ -224,13 +233,14 @@ priv fn apply_write(mut s: Engine, id: str, data: [u8], overlay: Option<str>)
     fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     let (pending, rows) = s.live.apply_local(mut s.e, id.clone(), write_arg(data)?, mut s.caches, overlay) catch {
         syncbase.core.Error.Corrupt => {
-            if why(0).is_none() {
-                let write = write_arg(data)?
-                let which: syncbase.core.LiveView = if overlay is .Some(name) { .Overlay(name.clone()) } else { .Optimistic }
-                if s.e.write_refusal(write, which, mut s.caches) is .Some(text) { fail Refused { text: "validation error: $text" } }
-                check_command(s.e, write.op)?
-            }
-            fail syncbase.core.Error.Corrupt
+            let last = why(0)
+            let _ = Js.why(2)
+            let write = write_arg(data)?
+            let which: syncbase.core.LiveView = if overlay is .Some(name) { .Overlay(name.clone()) } else { .Optimistic }
+            let found: Option<str> = .None
+            if s.e.write_refusal(write, which, mut s.caches) is .Some(text) { found = .Some("validation error: $text") }
+            else if unknown_command(s.e, write.op) is .Some(name) { found = .Some("unknown command: $name") }
+            fail refused(found, move last)
         }
         e => fail e
     }

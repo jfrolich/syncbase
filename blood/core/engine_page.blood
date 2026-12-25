@@ -80,35 +80,6 @@ pub fn SyncbaseEngine.page_refusal(e: SyncbaseEngine, batch: ServerBatch) -> Opt
     .None
 }
 
-/// Why `apply_server_page` refuses the page, in the words of Rust's error: a cursor, a command that nobody
-/// registered, or a completion of a row that the page does not have. `None` for every other reason.
-pub fn SyncbaseEngine.page_error(e: SyncbaseEngine, batch: ServerBatch, completions: Vec<(RowKey,RowState)>, mut caches: ReadCaches) -> Option<str>
-    needs { ObjectStore, BlockHost, CommandHost } {
-    let filtered = e.unlogged && batch.source_filtered
-    let head = e.manifest.head_seq
-    let cursors = e.manifest.partition_seqs.clone()
-    let staged = std.BTreeSet.new<RowKey>()
-    for ev in batch.events {
-        let old = ev.seq <= head && !filtered
-        if batch.partition_seqs is .Some(vector) {
-            if uncovered_event(vector,ev) is .Some(why) { return .Some("validation error: $why") }
-            if ev.partition_id is .Some(pid) {
-                old = ev.seq <= (cursors.get_cloned(pid) ?? 0)
-                if !old { cursors.insert(pid.clone(),ev.seq) }
-            }
-        }
-        if old { continue }
-        if unknown_command(e.commands,ev.op) is .Some(name) { return .Some("unknown command: $name") }
-        head = std.num.max(head,ev.seq)
-        if !completions.is_empty() && e.op_row_keys(ev.op,.Confirmed,mut caches) is .Some(keys) {
-            while keys.pop_first() is .Some(k) { let _ = staged.insert(move k) }
-        }
-    }
-    if completions.any({ pair => !staged.contains(pair.0) }) { return .Some("validation error: unexpected completion") }
-    if e.page_refusal(batch) is .Some(why) { return .Some("validation error: $why") }
-    .None
-}
-
 /// Join rows that were read on their own, and may be ahead of the page, to its rows.
 priv fn complete_rows(mut e: SyncbaseEngine, mut staged: StagedBatch, move completions: Vec<(RowKey,RowState)>)
     needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
@@ -166,6 +137,38 @@ priv fn stage_page(mut e: SyncbaseEngine, batch: ServerBatch, atomic: bool) -> S
     let result = try stage_batch_over(batch,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,e.schema,e.commands,Staging { unlogged: e.unlogged, atomic },mut broken)
     let .Ok(staged) = move result else { store_failure(broken)?; fail Error.Corrupt }
     staged
+}
+
+/// Why `apply_server_page` refuses the page, in the words of Rust's error: a cursor, a command that nobody
+/// registered, or a completion of a row that the page does not have. `None` for every other reason, such
+/// as a command that fails, which has just run again then.
+pub fn SyncbaseEngine.page_error(mut e: SyncbaseEngine, batch: ServerBatch, completions: Vec<(RowKey,RowState)>, mut caches: ReadCaches) -> Option<str>
+    needs { ObjectStore, BlockHost, CommandHost, CrdtHost } {
+    std.mem.swap(mut caches,mut e.caches)
+    let staged: Option<StagedBatch> = try stage_page(mut e,batch,true)
+    std.mem.swap(mut caches,mut e.caches)
+    if move staged is .Some(page) {
+        if completions.any({ pair => !page.changes.rows.contains(pair.0) && !page.clashes.skipped.contains(pair.0) }) { return .Some("validation error: unexpected completion") }
+        let .Some(why) = e.page_refusal(batch) else { return .None }
+        return .Some("validation error: $why")
+    }
+    // Up to the event that it ended at. Commands run once more: a host knows why its own failed.
+    let cursors = e.manifest.partition_seqs.clone()
+    for ev in batch.events {
+        let old = ev.seq <= e.manifest.head_seq && !(e.unlogged && batch.source_filtered)
+        if batch.partition_seqs is .Some(vector) {
+            if uncovered_event(vector,ev) is .Some(why) { return .Some("validation error: $why") }
+            if ev.partition_id is .Some(pid) {
+                old = ev.seq <= (cursors.get_cloned(pid) ?? 0)
+                if !old { cursors.insert(pid.clone(),ev.seq) }
+            }
+        }
+        if old || !(ev.op.action is .Command(_,_) | .Batch(_)) { continue }
+        if e.op_row_keys(ev.op,.Confirmed,mut caches).is_some() { continue }
+        if unknown_command(e.commands,ev.op) is .Some(name) { return .Some("unknown command: $name") }
+        return .None
+    }
+    .None
 }
 
 /// Apply a page of the server and `completions`, rows of it that the client read whole because the

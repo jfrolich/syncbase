@@ -70,6 +70,10 @@ const parts: Record<string, () => Promise<void>> = {
     for (const name of ["compare", "values", "index", "store", "query", "engine"]) {
       await compare(name, ["bun", `blood/compare/${name}.ts`, ...both, "--seeds", values.seeds, ...bench]);
     }
+    // The packages as JavaScript sees them: Rust's as committed, Blood's from this source.
+    const engine = path.join(OUT, "engine.wasm");
+    await build([blood, "build", "syncbase.wasm", "--target", WASM, "--emit", "cdylib", "--opt", "z", "-o", engine], BLOOD_DIR);
+    await compare("binding", ["bun", "blood/compare/binding.ts", "--module", engine, "--seeds", values.seeds]);
   },
 
   async yjs() {

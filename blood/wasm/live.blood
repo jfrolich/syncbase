@@ -92,7 +92,10 @@ priv fn live_mutate(mut s: Engine, tab: u32, mut r: syncbase.core.Input)
     }
     put_none()
     // Only JS knows why a command failed. A re-send runs none and leaves no reject.
-    if why(0) is .Some(text) { let _ = s.rejects.insert(id, text) }
+    let .Some(t) = s.live.tabs.get_view(tab) else { return }
+    if t.rejects.len() == 0 { return }
+    let error: str = t.rejects[t.rejects.len() - 1].error
+    if (error == "invalid mutation" || error.starts_with("unknown command")) && why(0) is .Some(text) { let _ = s.rejects.insert(id, text) }
 }
 
 priv fn has_failed(s: Engine, tab: u32) -> bool {

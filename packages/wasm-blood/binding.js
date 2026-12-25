@@ -188,6 +188,7 @@ function call(op, id, blobs, handle) {
   if (buf !== home || largeBytes !== 0) return callAside(op, id, blobs, handle);
   out = NONE;
   given = blobs;
+  whyCommand = whyObject = undefined;
   if (handle !== undefined) handle.__busy = true;
   depth = 1;
   let ok;
@@ -210,6 +211,7 @@ function callAside(op, id, blobs, handle) {
   const outer = { out, given, thrown, whyCommand, whyObject, taken };
   out = NONE;
   given = blobs;
+  whyCommand = whyObject = undefined;
   if (handle !== undefined) handle.__busy = true;
   depth += 1;
   try {
@@ -401,6 +403,10 @@ const env = {
     taken = undefined;
   },
   js_why(kind) {
+    if (kind === 2) {
+      whyCommand = undefined;
+      return -1n;
+    }
     const why = kind === 0 ? whyCommand : whyObject;
     if (why === undefined) return -1n;
     taken = why;
