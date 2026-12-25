@@ -523,6 +523,47 @@ fn a_replaced_replica_is_the_old_one_or_the_new_one_after_a_crash() {
     }
 }
 
+/// A server that started over has a lower head: the replica takes it, and the events after it. A
+/// crash leaves the old replica, the new one, or an empty one that covers nothing.
+#[test]
+fn a_replica_follows_a_server_that_started_over() {
+    let covers = || Coverage { groups: Some(["g:eng".to_string()].into()), slices: vec![] };
+    let prepare = |disk: &Disk| {
+        let (mut e, _) = disk.open(None);
+        e.set_replica(true).unwrap();
+        e.replace_replica(vec![seed("old", 4, "g:eng")], 5, BTreeMap::new(), covers()).unwrap();
+        e.flush_l0().unwrap();
+        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(6, None, put("late", "wal", "g:eng"))], head_seq: 6, ..Default::default() }).unwrap();
+    };
+    let replace = |e: &mut Engine| e.replace_replica(vec![seed("new", 1, "g:eng")], 1, BTreeMap::new(), covers());
+    let ids = |e: &Engine| state(e).rows.into_iter().map(|(k, _)| k.id).collect::<Vec<_>>();
+    let probe = Disk::default();
+    prepare(&probe);
+    let (mut e, faults) = probe.open(None);
+    let affected = replace(&mut e).unwrap();
+    assert_eq!(affected.iter().map(|a| (a.key.id.as_str(), a.deleted)).collect::<Vec<_>>(), [("late", true), ("new", false), ("old", true)]);
+    for k in 0..=faults.writes.load(Ordering::SeqCst) {
+        let disk = Disk::default();
+        prepare(&disk);
+        let (mut e, _) = disk.open(Some(k));
+        let done = replace(&mut e).is_ok();
+        drop(e);
+        let (mut e, _) = disk.open(None);
+        let covered = e.manifest().coverage.groups.is_some();
+        match (e.head_seq(), covered) {
+            (1, true) => assert_eq!(ids(&e), ["new"]),
+            (6, true) => assert!(!done && ids(&e) == ["late", "old"], "crash at write {k}"),
+            (_, false) => assert!(!done && ids(&e).is_empty(), "crash at write {k}"),
+            (head, true) => panic!("crash at write {k}: head {head}"),
+        }
+        replace(&mut e).unwrap();
+        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(2, None, put("next", "wal", "g:eng"))], head_seq: 2, ..Default::default() }).unwrap();
+        drop(e);
+        let (e, _) = disk.open(None);
+        assert_eq!((e.head_seq(), ids(&e)), (2, vec!["new".to_string(), "next".to_string()]), "crash at write {k}");
+    }
+}
+
 /// `reset_confirmed_state` interrupted at any write leaves either the full
 /// previous rows or no rows at all, never a torn mix (e.g. segments without
 /// the WAL tail, or the WAL tail resurrected on top of an empty manifest).

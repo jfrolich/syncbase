@@ -1565,6 +1565,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Replace every confirmed row and the cursors with a bootstrap's. Pending writes stay, also on
     /// rows it lacks (they may be of a slice hydrated next): the server answers them.
     /// `rows` holds the lists of `coverage` too; one of a list may be newer than `head`.
+    /// A `head` below the replica's is of a server that started over: the old state is cleared
+    /// first, and a crash after that leaves an empty replica that covers nothing.
     pub fn replace_replica(&mut self, rows: Vec<(RowKey, RowState)>, head: u64, partitions: BTreeMap<String, u64>, mut coverage: Coverage) -> Result<Vec<AffectedRow>> {
         coverage.slices.retain(|(_, index, _)| index != "id");
         self.finish_jobs()?;
@@ -1576,8 +1578,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
         let mut clashes = Clashes::default();
         let rows = clashes.one_per_id(rows);
+        let cleared = if head < self.head_seq() { self.reset_confirmed_state()? } else { Vec::new() };
         let keys = self.export_confirmed_rows(true)?.into_iter().map(|(key, _)| key).collect();
-        let affected = self.publish_rows(keys, rows, Some((head, partitions)), Some(coverage))?;
+        let mut affected = self.publish_rows(keys, rows, Some((head, partitions)), Some(coverage))?;
+        if !cleared.is_empty() {
+            affected = self.affected_rows(affected.into_iter().chain(cleared).map(|row| row.key).collect())?;
+        }
         self.clashes.report(clashes);
         Ok(affected)
     }

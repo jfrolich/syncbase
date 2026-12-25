@@ -232,6 +232,20 @@ final class LiveServerTests: XCTestCase {
         try await until("the refusal") { again.isRevoked }
     }
 
+    func testAClientFollowsAServerThatStartedOver() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann")
+        try await ann.connect()
+        for n in 0 ..< 5 { try ann.create("Task", id: id(), fields: ["title": .string("t\(n)")], syncGroups: ["team:a"]) }
+        try await until("the writes") { ann.pendingCount == 0 }
+        _ = try await Self.post("/\(made.id)/reset")
+        try await until("the empty workspace") { ann.connectionState == .connected && ann.rowCount("Task") == 0 }
+        let bob = try client(made, "bob")
+        try await bob.connect()
+        try bob.create("Task", id: id(), fields: ["title": "new"], syncGroups: ["team:a"])
+        try await until("its first write") { ann.rowCount("Task") == 1 }
+    }
+
     func testAClientGoesOnWithANewToken() async throws {
         actor Backend {
             var asked = 0

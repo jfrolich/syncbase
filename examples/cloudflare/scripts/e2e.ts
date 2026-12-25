@@ -395,6 +395,14 @@ async function routingSuite() {
   check("?new still opens a private room there", /^\/linear\/r\/\d{8}-[a-z0-9]{10}\/$/.test(mine), mine);
 }
 
+/** Wait until a room holds a segment of its own writes beside the seed's: a flush runs after the writes were answered. */
+function flushed(room: string): Promise<boolean> {
+  return until("a flush", async () => {
+    const { manifest } = (await debug(room)).sequencer;
+    return manifest.headSeq > LINEAR_SEED_EVENTS && manifest.segments.length >= 2;
+  }, 15_000);
+}
+
 /** Needs `wrangler dev --var TEST_HOOKS:1`: expires a room on demand and checks that nothing is left. */
 async function expirySuite() {
   console.log("\nroom expiry: data, alarm and sockets are all cleaned up");
@@ -407,9 +415,7 @@ async function expirySuite() {
     await eng.current[0]!.save();
     await sleep(10);
   }
-  await sleep(500);
-  const before = await debug(room);
-  check("room has flushed segments before expiry", before.sequencer.manifest.segments.length >= 2, before.sequencer.manifest.segments.length);
+  check("room has flushed segments before expiry", await flushed(room));
   let closed = false;
   const off = (a as any)._transport?.onConnectionState?.((st: string) => {
     if (st === "disconnected") closed = true;
@@ -438,9 +444,7 @@ async function olderFormatSuite() {
     await edited.save();
     await sleep(10);
   }
-  await sleep(500);
-  const before = await debug(room);
-  check("room has its own writes and segments", before.sequencer.manifest.headSeq > LINEAR_SEED_EVENTS && before.sequencer.manifest.segments.length >= 2, before.sequencer.manifest.headSeq);
+  check("room has its own writes and segments", await flushed(room));
   const res = await fetch(`${BASE}${room}/api/test-older-format`, { method: "POST" });
   check("older-format hook ran", res.status === 200 && (await res.text()) === "older", res.status);
   const after = await debug(room);

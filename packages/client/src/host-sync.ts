@@ -1159,7 +1159,9 @@ export class HostSync {
           signal.throwIfAborted();
           // The transport owns retries and cancellation for this attempt.
           await this.confirmGroups(host, given, signal, target?.partitionSeqs && Object.keys(host.partitionSeqs).some(pid => !(pid in target.partitionSeqs!)));
-          await this.catchUp(host, target, signal);
+          // A server that is behind this replica started over: only an answer without a target says so.
+          const startedOver = target && !target.partitionSeqs && target.headSeq < host.workspaceCursor;
+          await this.catchUp(host, startedOver ? undefined : target, signal);
         });
       },
       drained: async signal => {

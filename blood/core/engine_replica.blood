@@ -3,6 +3,8 @@ namespace syncbase.core
 /// Put a bootstrap in the place of every confirmed row and of the cursors, in one save of the manifest.
 /// Pending writes stay, also on rows it lacks (they may be of a slice hydrated next): the server
 /// answers them. `rows` holds the lists of `coverage` too; one of a list may be newer than `head`.
+/// A `head` below the replica's is of a server that started over: the old state is cleared first,
+/// and a crash after that leaves an empty replica that covers nothing.
 pub fn SyncbaseEngine.replace_replica(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>, head: u64, move partitions: std.BTreeMap<str,u64>, move coverage: Coverage) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
     coverage.slices.retain { s => s.1 != "id" }
@@ -12,9 +14,16 @@ pub fn SyncbaseEngine.replace_replica(mut e: SyncbaseEngine, move rows: Vec<(Row
     for (key,row) in rows { if !CrdtHost.accepts_row(e.schema,key.model,row) { fail Error.Corrupt } }
     let clashes = Clashes {}
     let single = clashes.one_per_id(move rows)?
+    let cleared: Vec<AffectedRow> = if head < e.manifest.head_seq { e.reset_confirmed_state()? } else { [] }
     let keys: Vec<RowKey> = []
     for pair in move e.export_confirmed_rows(true)? { keys.push(move pair.0) }
     let affected = publish_rows(mut e,move keys,move single,.Some((head,move partitions)),.Some(move coverage))?
+    if !cleared.is_empty() {
+        let touched: Vec<RowKey> = []
+        for row in move affected { touched.push(move row.key) }
+        for row in move cleared { touched.push(move row.key) }
+        affected = affected_rows(mut e,.None,move touched)?
+    }
     e.clashes.report(move clashes)
     affected
 }

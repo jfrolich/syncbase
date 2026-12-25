@@ -11,7 +11,7 @@
  * A standalone workspace has a room for each `Chat`, with its `Line` rows. The command `ask`
  * on a line starts a job that streams `He`, `Hell` and commits `Hello` once `/:id/finish` is
  * called. `/:id/close?user=&room=` ends a user's access to a room. The token `until:<ms>` is
- * valid until then.
+ * valid until then. `/:id/reset` starts the server again with an empty workspace.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -78,7 +78,7 @@ const authenticator = (members: Members) => (req: Request): AuthenticatedUser | 
 };
 
 interface Workspace { url: string; members: Members; fanout(): WorkspaceFanout; flush(): Promise<unknown>; close(): void;
-  finish?(): void; closeRoom?(user: string, room: string): void }
+  finish?(): void; reset?(): Promise<void>; closeRoom?(user: string, room: string): void }
 
 async function standalone(): Promise<Workspace> {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-native-"));
@@ -101,11 +101,17 @@ async function standalone(): Promise<Workspace> {
     },
   });
   const closed = new Set<string>();
-  const server = await createStandaloneSyncbaseServer({ workspaceId: "ws", models, commands, serverCommands: [ask], outbox: { handlers: [answer] }, beforeWrite, dataDir,
+  const open = (port = 0) => createStandaloneSyncbaseServer({ workspaceId: "ws", models, commands, serverCommands: [ask], outbox: { handlers: [answer] }, beforeWrite, dataDir, port,
     authorizeScope: (auth, key) => closed.has(`${auth.userId} ${key}`) ? { allowed: false } : { allowed: true, acl: { aclSeq: 1, syncGroups: ["team:a"] } },
     authenticate: authenticator(members), schemaVersion: 2, minClientSchemaVersion: 2, flushThresholdEvents: 1_000_000 });
+  let server = await open();
   const close = () => { server.close(); rmSync(dataDir, { recursive: true, force: true }); };
   return { url: server.url, members, fanout: () => server.fanout, flush: () => server.sequencer.flushL0ToR2(), finish, close,
+    async reset() {
+      const { port } = server;
+      close();
+      server = await open(port);
+    },
     closeRoom(user, room) {
       closed.add(`${user} ${room}`);
       server.scopeRoom(room, { aclSeq: 1, syncGroups: ["team:a"] }).fanout.disconnectUser(user);
@@ -168,6 +174,7 @@ const control = Bun.serve({
     else if (action === "revoke") await workspace.fanout().revokeSyncGroups(url.searchParams.get("user")!, [url.searchParams.get("group")!]);
     else if (action === "groups") workspace.members.set(url.searchParams.get("user")!, url.searchParams.get("groups")!.split(",").filter(Boolean));
     else if (action === "finish") workspace.finish!();
+    else if (action === "reset") await workspace.reset!();
     else if (action === "close") workspace.closeRoom!(url.searchParams.get("user")!, url.searchParams.get("room")!);
     else return new Response(null, { status: 404 });
     return Response.json({});

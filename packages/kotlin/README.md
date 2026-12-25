@@ -42,7 +42,7 @@ client.revision.collect {
 
 **Connect.** `connect()` loads the server's state, or only the changes since the saved replica, and throws when that fails. After that the client stays connected and reconnects by itself until `disconnect()` or `close()`. `connectionState`, `headSeq`, `partitionSeqs`, `pendingCount`, `rejections`, `idClashes` and `lastError` are `StateFlow`s.
 
-**Sync groups.** The server answers every connect with those of `syncGroups` the user has. The client removes the rows of every other group it holds, and loads the rows of a group it lacks. Offline it cannot know that access ended, so the saved rows stay until it connects. A new snapshot replaces the saved replica in one write.
+**Sync groups.** The server answers every connect with those of `syncGroups` the user has. The client removes the rows of every other group it holds, and loads the rows of a group it lacks. Offline it cannot know that access ended, so the saved rows stay until it connects. A new snapshot replaces the saved replica in one write. When the server started over (it lost its data, or was reset) the client clears its replica first, then takes the new rows; unsent writes stay.
 
 **Read.** `row(model, id)` and `query(spec)` read the local replica and return plain JSON. `query` takes the web client's `QuerySpec`. `revision` changes whenever the replica does, so read again when it emits.
 

@@ -251,6 +251,36 @@ describe("@syncbase/node standalone self-hosted server", () => {
     }
   });
 
+  test("a client follows a server that started over with an empty workspace", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-reset-"));
+    const open = (port = 0) => createStandaloneSyncbaseServer({ workspaceId: "org", models: [Memo], dataDir: dir, port,
+      authenticate: (req) => ({ workspaceId: "org", userId: new URL(req.url).searchParams.get("user") ?? req.headers.get("x-user")!, syncGroups: ["g"] }) });
+    let srv = await open();
+    const { port, url } = srv;
+    const store = (userId: string) => transportStore({ models: [Memo], userId, syncGroups: ["g"],
+      transport: new WebSocketSyncTransport({ baseUrl: url, userId, reconnectBaseDelayMs: 5 }) });
+    const ann = store("ann"), bob = store("bob");
+    const texts = () => ann.query(Memo).all().map((m) => m.text);
+    try {
+      await ann.connect();
+      for (let i = 0; i < 5; i++) await ann.create(Memo, { text: `old ${i}` }, { id: rid(`old${i}`), syncGroups: ["g"] }).save();
+      await until(() => ann.pendingCount === 0, "commits", 1000);
+      expect(texts()).toHaveLength(5);
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+      srv = await open(port);
+      await until(() => texts().length === 0, "the empty workspace", 2000);
+      await bob.connect();
+      await bob.create(Memo, { text: "new" }, { id: rid("new"), syncGroups: ["g"] }).save();
+      await until(() => texts().join() === "new", "its first write", 1000);
+    } finally {
+      ann.dispose();
+      bob.dispose();
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("a browser on another origin may send every header the client sends", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-node-test-"));
     const secret = "node-adapter-test-secret";

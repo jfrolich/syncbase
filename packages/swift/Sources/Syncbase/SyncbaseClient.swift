@@ -905,7 +905,9 @@ public final class SyncbaseClient {
             let confirmed = roomKey != nil ? [:] : try parseJSON(try engine.confirmGroups(groups: groups)) as? [String: Any] ?? [:]
             changed(Self.affectedModels(try jsonString(confirmed["affected"] ?? [])))
             if lost || confirmed["lacks"] as? Bool == true { try await bootstrap() }
-            try await catchUp(head: target, vector: partitions)
+            // A server that is behind this replica started over: only an answer without a target says so.
+            let startedOver = partitions == nil && target.map { $0 < engine.headSeq() } ?? false
+            try await catchUp(head: startedOver ? nil : target, vector: partitions)
         }
         while !pending.isEmpty, socket === task {
             let frames = pending
