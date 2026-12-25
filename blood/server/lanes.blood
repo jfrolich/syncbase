@@ -181,16 +181,16 @@ fn Group.finish(move g: Group, post: Post, opts: Options, good: bool) needs { st
 }
 /// Keep the events for clients that catch up and tell those that are connected.
 fn Space.publish(s: Space, post: Post, mut records: Vec<History>, head: u64, opts: Options) {
-    let live: Vec<History> = []
-    s.recent.write { mut r =>
+    let events: Option<Page> = try Page.of(records)
+    let watched = s.recent.write { mut r =>
+        // The log took them in the same form. Without them who catches up reads the log.
+        if events is .Some(p) { r.remember(p,opts.delta_retain) } else { r = Recent { head, covered: head } }
+        s.settled.store(r.head,.Release)
         // A WebSocket is counted before it reads the head, with this gate: one that is not
         // counted yet will see the head with these events.
-        if post.open.load(.Acquire) > 0 { live = records.clone() }
-        let list = std.mem.take(mut records)
-        for h in move list { r.remember(move h,opts.delta_retain) }
-        s.settled.store(r.head,.Release)
+        post.open.load(.Acquire) > 0
     }
-    if !live.is_empty() { post.send(.Published(Published { workspace_id: s.id.clone(), head, records: live })) }
+    if watched { post.send(.Published(Published { workspace_id: s.id.clone(), head, records: std.mem.take(mut records) })) }
 }
 fn syncer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
     while next(l.syncs) is .Some(first) {

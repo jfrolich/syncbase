@@ -121,21 +121,22 @@ priv const MAGIC_EVENTS: [u8; 4] = [83,66,69,4]
 pub fn encode_events(mut w: std.bytes.Bytes, events: Vec<syncbase.core.CommittedEvent>, staged: std.BTreeMap<u64,EventGroups>) fails { syncbase.core.Error } {
     w.push_bytes(MAGIC_EVENTS)
     syncbase.core.write_varint(mut w, events.len())
-    for e in events {
-        syncbase.core.write_varint(mut w,e.seq)
-        optional_text(mut w,e.client_event_id)
-        write_op(mut w,e.op,0)?
-        optional_strings(mut w,e.sync_groups)
-        optional_text(mut w,e.partition_id)
-        let .Some(g) = staged.get_view(e.seq) else { strings(mut w,[]); syncbase.core.write_varint(mut w,0); continue }
-        strings(mut w,g.after)
-        syncbase.core.write_varint(mut w,g.routes.len())
-        for r in g.routes {
-            r.key.encode(mut w)
-            if r.before is .Some(b) { w.push_byte(1); audience(mut w,b) } else { w.push_byte(0) }
-            audience(mut w,r.after)
-            if r.full is .Some(op) { w.push_byte(1); write_op(mut w,op,0)? } else { w.push_byte(0) }
-        }
+    let nobody = EventGroups {}
+    for e in events { encode_event(mut w,e,staged.get_view(e.seq) ?? nobody)? }
+}
+fn encode_event(mut w: std.bytes.Bytes, e: syncbase.core.CommittedEvent, g: EventGroups) fails { syncbase.core.Error } {
+    syncbase.core.write_varint(mut w,e.seq)
+    optional_text(mut w,e.client_event_id)
+    write_op(mut w,e.op,0)?
+    optional_strings(mut w,e.sync_groups)
+    optional_text(mut w,e.partition_id)
+    strings(mut w,g.after)
+    syncbase.core.write_varint(mut w,g.routes.len())
+    for r in g.routes {
+        r.key.encode(mut w)
+        if r.before is .Some(b) { w.push_byte(1); audience(mut w,b) } else { w.push_byte(0) }
+        audience(mut w,r.after)
+        if r.full is .Some(op) { w.push_byte(1); write_op(mut w,op,0)? } else { w.push_byte(0) }
     }
 }
 
@@ -207,6 +208,17 @@ priv fn read_route(mut r: syncbase.core.Input) -> Route fails { syncbase.core.Er
     let full: Option<syncbase.core.MutationOp> = if r.flag()? { .Some(read_op(mut r,0)?) } else { .None }
     Route { key, before, after, full }
 }
+fn decode_event(mut r: syncbase.core.Input) -> History fails { syncbase.core.Error } {
+    let seq = r.varint()?
+    let id = maybe_text(mut r)?
+    let event = syncbase.core.CommittedEvent.new(seq, move id, read_op(mut r,0)?)
+    event.sync_groups = maybe_strings(mut r)?
+    event.partition_id = maybe_text(mut r)?
+    let groups = EventGroups { after: read_strings(mut r)? }
+    let routes = r.varint()?
+    for _ in 0..routes { groups.routes.push(read_route(mut r)?) }
+    History { event, groups: .Some(groups) }
+}
 pub fn decode_payload(data: [u8]) -> Vec<History> fails { syncbase.core.Error } {
     let out: Vec<History> = []
     if data.len() < 4 || !std.bytes.eq(data[..3],MAGIC_EVENTS[..3]) {
@@ -217,17 +229,7 @@ pub fn decode_payload(data: [u8]) -> Vec<History> fails { syncbase.core.Error } 
     if data[3] != MAGIC_EVENTS[3] { fail .Corrupt }
     let r = syncbase.core.Input.new(data[4..])
     let n = r.varint()?
-    for _ in 0..n {
-        let seq = r.varint()?
-        let id = maybe_text(mut r)?
-        let event = syncbase.core.CommittedEvent.new(seq, move id, read_op(mut r,0)?)
-        event.sync_groups = maybe_strings(mut r)?
-        event.partition_id = maybe_text(mut r)?
-        let groups = EventGroups { after: read_strings(mut r)? }
-        let routes = r.varint()?
-        for _ in 0..routes { groups.routes.push(read_route(mut r)?) }
-        out.push(History { event, groups: .Some(groups) })
-    }
+    for _ in 0..n { out.push(decode_event(mut r)?) }
     let _ = r.byte() catch { syncbase.core.Error.Eof => return out, e => fail e }
     fail .Corrupt
 }

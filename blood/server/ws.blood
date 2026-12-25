@@ -261,6 +261,9 @@ priv fn read_some(mut s: Socket) -> Option<bool> needs { std.sys.Net } {
     let n = std.sys.Net.recv(s.fd,mut s.rx) catch { e => return if e.kind is .WouldBlock || e.is_interrupted() { .Some(e.is_interrupted()) } else { .None } }
     if n == 0 { .None } else { .Some(true) }
 }
+/// Empty a buffer. Most sockets wait most of the time: there are too many for each to keep the room
+/// of its longest message.
+priv fn reuse(mut b: std.bytes.Bytes) { if b.cap() > 4096 { b = std.bytes.Bytes.new() } else { b.clear() } }
 /// Send what waits, then read while the peer takes its answers. `false` closes the socket.
 priv fn pump(mut c: Crowd, i: u64, rt: Runtime, reading: bool, now: u64) -> bool needs { std.sys.Net } {
     for _ in 0..64 {
@@ -276,13 +279,18 @@ priv fn pump(mut c: Crowd, i: u64, rt: Runtime, reading: bool, now: u64) -> bool
             c.list[i].sent += n
             c.list[i].stuck = .None
         }
-        c.list[i].tx.clear(); c.list[i].sent = 0
+        reuse(mut c.list[i].tx)
+        c.list[i].sent = 0
         if c.list[i].closing { return false }
         if c.list[i].lagged is .Some(head) { c.list[i].lagged = .None; send_gap(mut c.list[i],head); continue }
         if !reading || c.list[i].busy || c.list[i].asked >= MOST_ASKED || c.list[i].joined is .None { return true }
         match http.ws_decode_frame(c.list[i].rx.view_of(),16777216) {
             .Incomplete => {
-                match read_some(mut c.list[i]) { .Some(true) => {}, .Some(false) => return true, .None => return false }
+                match read_some(mut c.list[i]) {
+                    .Some(true) => {}
+                    .Some(false) => { if c.list[i].rx.is_empty() { reuse(mut c.list[i].rx) }; return true }
+                    .None => return false
+                }
             }
             .Frame { frame: f, consumed } => { c.list[i].rx.consume(consumed); if !on_frame(mut c,i,rt,f) { return false } }
             _ => return false
@@ -438,7 +446,13 @@ fn attend(rt: Runtime, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll,
         let now = std.sys.Clock.now()
         for e in events { if c.at.contains(e.token.raw) { c.hot.push(e.token.raw) } }
         for _ in 0..rt.post.sockets.len() { match rt.post.sockets.try_recv() { .Ok(s) => enter(mut c,mut p,rt,move s), .Err(_) => break } }
-        for _ in 0..std.num.min(rt.post.notes.len(),1024u64) { match rt.post.notes.try_recv() { .Ok(n) => on_note(mut c,rt,n), .Err(_) => break } }
+        for _ in 0..std.num.min(rt.post.notes.len(),1024u64) {
+            let .Ok(n) = rt.post.notes.try_recv() else { break }
+            // Send what is for many before there is more of it.
+            let much = n is .Published(p) && p.records.len()*c.list.len() >= 4096
+            on_note(mut c,rt,n)
+            if much { break }
+        }
         if slow { for s in c.list { if s.stuck is .Some(t) && now.saturating_sub(t) >= PATIENCE_NS { c.hot.push(s.id) } } }
         let hot = std.mem.replace(mut c.hot,[])
         hot.sort(); hot.dedup()

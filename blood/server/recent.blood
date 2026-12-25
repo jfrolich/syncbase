@@ -1,0 +1,85 @@
+namespace syncbase.server
+
+/// Events one after the other as `encode_event` writes them. Decoded they take several times as
+/// much, in many small pieces.
+struct Page {
+    /// How many events came before.
+    priv from: u64 = 0
+    seqs: Vec<u64> = []
+    priv ends: Vec<u32> = []
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+priv const PAGE_BYTES: u64 = 65536
+fn Page.of(events: Vec<History>) -> Page fails { syncbase.core.ObjectError } {
+    let p = Page {}
+    let nobody = EventGroups {}
+    for h in events {
+        encode_event(mut p.data,h.event,if h.groups is .Some(g) { g } else { nobody }) catch { _ => fail .Storage }
+        p.close(h.event.seq)
+    }
+    p
+}
+/// What was written since the last event is one too.
+priv fn Page.close(mut p: Page, seq: u64) { p.seqs.push(seq); p.ends.push(p.data.len().to_u32()) }
+priv fn Page.event(p: Page, i: u64) -> [u8] from { p } { p.data.view_range(if i == 0 { 0 } else { p.ends[i-1].to_u64() },p.ends[i].to_u64()) }
+
+/// The events since `covered`, which are durable, for clients that catch up. Oldest first.
+struct Recent {
+    head: u64
+    covered: u64
+    priv full: std.VecDeque<Page> = std.VecDeque.new<Page>()
+    priv last: Page = Page {}
+    /// How many events went. Those of the first page stay with it until it goes.
+    priv gone: u64 = 0
+}
+/// Take in events, and let the oldest go when there are more than `retain`.
+fn Recent.remember(mut r: Recent, events: Page, retain: u64) {
+    for i in 0..events.seqs.len() {
+        let (seq,event) = (events.seqs[i],events.event(i))
+        r.head = std.num.max(r.head,seq)
+        if !r.last.seqs.is_empty() && r.last.data.len()+event.len() > PAGE_BYTES {
+            r.full.push_back(std.mem.replace(mut r.last,Page { from: r.count() }))
+        }
+        r.last.data.push_bytes(event)
+        r.last.close(seq)
+        if r.count()-r.gone > retain { r.forget() }
+    }
+}
+/// How many events ever came.
+priv fn Recent.count(r: Recent) -> u64 { r.last.from+r.last.seqs.len() }
+priv fn Recent.page(r: Recent, i: u64) -> view Page { r.full.get(i) ?? r.last }
+/// Let the oldest event go.
+priv fn Recent.forget(mut r: Recent) {
+    let p = r.page(0)
+    let (at,n) = (r.gone-p.from,p.seqs.len())
+    r.covered = p.seqs[at]
+    r.gone += 1
+    if at+1 == n && r.full.pop_front() is .None { r.last = Page { from: r.gone } }
+}
+/// The page with the first event after `seq`, and its place there: at the end if there is none.
+priv fn Recent.seek(r: Recent, seq: u64) -> (u64,u64) {
+    let (lo,hi): (u64,u64) = (0,r.full.len())
+    while lo < hi { let mid = (lo+hi)/2; let s = r.page(mid).seqs; if s[s.len()-1] <= seq { lo = mid+1 } else { hi = mid } }
+    let p = r.page(lo)
+    (lo,std.num.max(p.seqs.view_of().partition_point({ s => s <= seq }),r.gone.saturating_sub(p.from)))
+}
+/// Whether the events after `after` and up to `head` are all here: a damaged log could lack some.
+fn Recent.whole(r: Recent, after: u64, head: u64) -> bool {
+    let (a,b) = (r.seek(after),r.seek(head))
+    r.page(b.0).from+b.1-r.page(a.0).from-a.1 == head-after
+}
+/// Pass up to `most` events after `after` and up to `head` to `f`, and answer the last one's seq,
+/// or `head` if these were all.
+fn Recent.each_after(r: Recent, after: u64, head: u64, most: u64, f: |History| -> ()) -> u64 fails { syncbase.core.Error } {
+    let (page,at) = r.seek(after)
+    let last = after
+    for _ in 0..most {
+        if at == r.page(page).seqs.len() { page += 1; at = 0 }
+        if page > r.full.len() || r.page(page).seqs[at] > head { return head }
+        let event = syncbase.core.Input.new(r.page(page).event(at))
+        f(decode_event(mut event)?)
+        last = r.page(page).seqs[at]
+        at += 1
+    }
+    if r.page(page).from+at == r.count() { head } else { last }
+}
