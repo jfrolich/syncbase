@@ -3,7 +3,7 @@
 import { misshapen, routed } from "./programs";
 import { type Engine, files, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, oddPages, refusedSave, reusedImport };
+export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, oddPages, refusedSave, refusedLoads, reusedImport };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -422,6 +422,27 @@ function lateAnswers(engines: [Engine, Engine], count: Count) {
   });
   same("late answers", states[0], states[1]);
   count("lateAnswers");
+}
+
+/** A load that is given up, or refused because the app took a row away, leaves no files. */
+function refusedLoads(engines: [Engine, Engine], count: Count) {
+  for (const refused of [false, true]) for (const e of engines) {
+    e.objects.clear();
+    const x = e.instance()!, rows = (...ids: string[]) => new W().bytes(frame(ids.map((id) => titled(1, id, "t"))));
+    x.step(3, rows("a", "b").u64(1).done());
+    x.step(200);
+    const before = new Set(e.objects.keys());
+    x.step(510, rows("a", "c").done());
+    x.step(311);
+    const added = [...e.objects.keys()].filter((key) => !before.has(key));
+    if (!added.length) throw Error("a flushed load has no files");
+    if (refused) x.step(13, new W().str("m").str("a").done());
+    if ((typeof x.step(refused ? 201 : 203) === "number") !== refused) throw Error(`a load was ${refused ? "not " : ""}refused`);
+    const left = added.filter((key) => e.objects.has(key));
+    if (left.length) throw Error(`a load that was ${refused ? "refused" : "given up"} leaves ${left}`);
+    x.drop();
+    count("refusedLoads");
+  }
 }
 
 /** A flush stopped at any row while the frozen layer is rebuilt: ascending ids split its chunks
