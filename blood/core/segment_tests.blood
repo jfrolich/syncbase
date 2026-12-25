@@ -214,14 +214,14 @@ test "a row joins its versions in a block of the reader and in one that the host
             let parts: Vec<Vec<u8>> = [copy_bytes(files[w.at].bytes.view_range(w.offset, w.offset + w.len)) for w in asked]
             let wants: Vec<(Want, u64)> = []
             for w in asked { wants.push((w, wants.len())) }
-            found = io.find_row(key, Supply { wants, bytes: slices(parts) }, mut c)?
+            found = io.find_row(key, .None, Supply { wants, bytes: slices(parts) }, mut c)?
             if !(found is .Unknown) { break }
             asked = std.mem.take(mut io.missing)
             asked.sort()
         }
         // The block of "a" came from its file and is the reader's now.
         let none: Vec<Vec<u8>> = []
-        found = io.find_row(key, Supply { wants: [], bytes: slices(none) }, mut c)?
+        found = io.find_row(key, .None, Supply { wants: [], bytes: slices(none) }, mut c)?
         let .Merged(at) = found else { assert false; return }
         assert [f.name.clone() for f in io.merged[at].row.decode()?.fields] == ["a", "b"]
     }

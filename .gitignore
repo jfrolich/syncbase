@@ -26,3 +26,5 @@ packages/kotlin/build/
 
 # The Blood engine's module, built by scripts/build-wasm-blood.sh
 packages/wasm-blood/pkg/
+
+__pycache__/

@@ -9,7 +9,7 @@ priv fn frozen_masks(frozen: view Option<Box<Frozen>>) -> Option<view TailMasks>
 // own cache and share the engine under a read lock for the view's lifetime.
 pub fn SyncbaseEngine.confirmed_view(e: view SyncbaseEngine) -> ReadView {
     ReadView { schema: e.schema, manifest: e.manifest, transformer: e.transformer,
-        memtable: mem_stack(e.frozen,e.memtable), masked_active: .Some(e.bases.masks), masked_frozen: frozen_masks(e.frozen) }
+        memtable: mem_stack(e.frozen,e.memtable), masked_active: .Some(e.bases.masks), masked_frozen: frozen_masks(e.frozen), whole: true }
 }
 pub fn SyncbaseEngine.view(e: view SyncbaseEngine) -> ReadView {
     // An empty layer changes no answer.
@@ -25,7 +25,9 @@ pub fn SyncbaseEngine.tail_view(e: view SyncbaseEngine, which: LiveView) -> Read
 }
 /// The row of `key` without overlays, deleted or not, for which these make no view.
 pub fn SyncbaseEngine.get_confirmed(e: view SyncbaseEngine, key: RowKey, mut caches: ReadCaches) -> Option<Packed> needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
-    get_confirmed_row(mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut caches,key)?
+    let mem = mem_stack(e.frozen,e.memtable)
+    if mem.get(key) is .Some(p) && p.is_plain() { return .Some(p.to_owned()) }
+    get_confirmed_row(mem,e.manifest,e.transformer,mut caches,key)?
 }
 /// Whether there is no row of `key`, deleted or not, as far as that shows without a file: false
 /// says nothing.
@@ -96,15 +98,15 @@ priv fn raw_lookup(v: ReadView, mut caches: ReadCaches, key: RowKey) -> Result<O
     let broken: Option<ObjectError> = .None
     confirmed_base(v.memtable,v.manifest,v.transformer,mut caches,key,mut broken)
 }
-pub fn SyncbaseEngine.op_row_keys(e: SyncbaseEngine, op: MutationOp, which: LiveView, mut caches: ReadCaches) -> Option<std.BTreeSet<RowKey>>
+pub fn SyncbaseEngine.op_row_keys(e: SyncbaseEngine, op: MutationOp, which: LiveView, mut caches: ReadCaches) -> Option<Vec<RowKey>>
     needs { ObjectStore, BlockHost, CommandHost } {
-    let keys = std.BTreeSet.new<RowKey>()
-    let _ = keys.insert(op.key.clone())
+    let keys: Vec<RowKey> = [op.key.clone()]
     if op.action is .Batch(_) | .Command(_,_) {
         let .Ok(v) = try e.tail_view(which) else { return .None }
         if e.head_seq() == std.u64.MAX { return .None }
         let .Ok(ops) = try e.commands.expand_with(op,e.head_seq()+1,{ key => raw_lookup(v,mut caches,key) }) else { return .None }
-        for item in move ops { let _ = keys.insert(move item.key) }
+        for item in move ops { keys.push(move item.key) }
+        keys.sort(); keys.dedup()
     }
     .Some(move keys)
 }

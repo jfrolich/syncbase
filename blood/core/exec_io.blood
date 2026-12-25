@@ -76,9 +76,10 @@ fn ExecFile.of(f: IndexFileMeta, model: str, cache: CacheUse) -> ExecFile {
     out
 }
 
-/// `number` is what the cache of data blocks calls the segment, and `near` the block of the last row found.
+/// `number` is what the cache of data blocks calls the segment. `near` is the block of the last row found,
+/// `slot` where a pinned one is, and `pos` the place of the row in that.
 /// Ids that have `ExecIo.common`, and then bytes below `lo` or above `hi`, are not in the segment.
-struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, lo: u64 = 0, hi: u64 = std.u64.MAX, byte_size: u64, loc: FooterLoc, footer: u64 = NO_PIN, number: u64 = 0, near: u64 = 0, seen: bool = false }
+struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, lo: u64 = 0, hi: u64 = std.u64.MAX, byte_size: u64, loc: FooterLoc, footer: u64 = NO_PIN, number: u64 = 0, near: u64 = 0, slot: u64 = NO_PIN, pos: u64 = 0, seen: bool = false }
 
 /// Find what the ids at the ends of the segments begin with, and the bytes that follow. Without many
 /// segments that is not worth it.
@@ -376,8 +377,24 @@ fn ExecIo.want_row(mut io: ExecIo, key: RowKey, c: ReadCaches) {
     }
 }
 
-/// Join the versions of a row in all segments. `Unknown` after asking for some.
-fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) -> Found needs { BlockHost } fails { Error, StoreError } {
+/// Where the row of `key` is in the block of the last row found in segment `i`, if it has document `doc`
+/// and lies as far from that row as its document from that one's. A flush numbers its rows in order, so a
+/// scan finds most of its rows with this one look.
+@inline(always)
+fn ExecIo.next_place(io: ExecIo, i: u64, key: KeyRef, doc: u64, c: ReadCaches) -> Option<u64> {
+    let x = io.segments[i]
+    if x.slot == NO_PIN { return .None }
+    let block = c.blocks.data.slots[x.slot].block
+    let last = block.rows[x.pos].doc ?? return .None
+    if doc < last || doc - last >= block.rows.len() - x.pos { return .None }
+    let pos = x.pos + (doc - last)
+    if block.rows[pos].doc != .Some(doc) || !block.is_at(pos, key) { return .None }
+    .Some(pos)
+}
+
+/// Join the versions of a row in all segments, with document `doc` if that is known. `Unknown` after
+/// asking for some.
+fn ExecIo.find_row(mut io: ExecIo, key: RowKey, doc: Option<u64>, s: Supply, mut c: ReadCaches) -> Found needs { BlockHost } fails { Error, StoreError } {
     let out: Found = .Missing
     let joined: Option<StoredRow> = .None
     let ready = true
@@ -386,39 +403,47 @@ fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) ->
     let shared = BlockHost.shares_blocks()
     let start = io.start_of(key.id)
     for i in 0..io.segments.len() {
-        if !io.segments[i].may_hold(key, start) { continue }
-        if !io.segment_footer(i, s, mut c)? {
-            ready = false
-            continue
-        }
-        let at: Option<u64> = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.block_for(key, io.segments[i].near) } else { .None }
-        let .Some(b) = at else { continue }
-        io.segments[i].near = b
-        let near: Option<u64> = if shared { io.near_block(i, b, mut c) } else { .None }
-        if shared {
-            parts += 1
-            if near.is_none() {
-                match io.shared_row(i, b, key, s, mut c)? {
-                    .NoBlock => ready = false
-                    .NoRow => {}
-                    .Row(next) => {
-                        if joined.is_none() && out is .Block { slot: first, pos: at } { joined = .Some(c.blocks.data.slots[first].block.stored_row(at)) }
-                        add_version(mut joined, move next)?
-                    }
-                }
-                continue
-            }
-        } else {
-            near = io.data_block(i, b, s, mut c)?
-            if near.is_none() {
+        let next: Option<u64> = if doc is .Some(d) { io.next_place(i, KeyRef.of(key), d, c) } else { .None }
+        if next.is_none() && !io.segments[i].may_hold(key, start) { continue }
+        let (slot, pos): (u64, u64) = (io.segments[i].slot, next ?? 0)
+        if next.is_some() { parts += 1 } else {
+            if !io.segment_footer(i, s, mut c)? {
                 ready = false
                 continue
             }
+            let at: Option<u64> = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.block_for(key, io.segments[i].near) } else { .None }
+            let .Some(b) = at else { continue }
+            io.segments[i].near = b
+            let near: Option<u64> = if shared { io.near_block(i, b, mut c) } else { .None }
+            if shared {
+                parts += 1
+                if near.is_none() {
+                    match io.shared_row(i, b, key, s, mut c)? {
+                        .NoBlock => ready = false
+                        .NoRow => {}
+                        .Row(next) => {
+                            if joined.is_none() && out is .Block { slot: first, pos: at } { joined = .Some(c.blocks.data.slots[first].block.stored_row(at)) }
+                            add_version(mut joined, move next)?
+                        }
+                    }
+                    continue
+                }
+            } else {
+                near = io.data_block(i, b, s, mut c)?
+                if near.is_none() {
+                    ready = false
+                    continue
+                }
+            }
+            let .Some(found) = near else { continue }
+            slot = found
+            let there = c.blocks.data.slots[slot].block
+            pos = there.place_of(key, doc)
+            if pos == there.rows.len() || !there.is_at(pos, KeyRef.of(key)) { continue }
+            io.segments[i].slot = slot
         }
-        let .Some(slot) = near else { continue }
+        io.segments[i].pos = pos
         let block = c.blocks.data.slots[slot].block
-        let pos = block.lower(key)
-        if pos == block.rows.len() || block.compare(pos, key) != .Equal { continue }
         if out is .Missing && joined.is_none() {
             out = .Block { slot, pos }
             continue

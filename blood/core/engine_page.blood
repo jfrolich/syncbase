@@ -124,6 +124,9 @@ priv fn page_evictions(mut e: SyncbaseEngine, batch: ServerBatch, mut staged: St
     keys
 }
 
+// Apart from `apply_server_page`, as most pages have neither cursors nor evictions, and a JavaScript
+// engine compiles a function as a whole.
+@inline(never)
 priv fn publish_page(mut e: SyncbaseEngine, batch: ServerBatch, mut staged: StagedBatch, move completions: Vec<(RowKey,RowState)>) -> Vec<RowKey>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
     complete_rows(mut e,mut staged,move completions)?

@@ -42,6 +42,8 @@ function text(ptr, len) {
 
 const LARGE = 4096;
 const SCRATCH = 65536;
+/** Pages. */
+const AHEAD = 4;
 let scratch = 0;
 /** The bytes at `scratch`, and where arguments go if not there. */
 let home = new Uint8Array(0);
@@ -57,14 +59,26 @@ let largeBytes = 0;
 /** How many calls are running, each inside the one before. */
 let depth = 0;
 
+/** The memory grew: by a page, or by what the module needed. Take the next pages too, since each new
+ *  buffer costs JavaScriptCore up to 0.3 ms, however large it is. */
+function renew() {
+  try {
+    wasm.memory.grow(AHEAD);
+  } catch {
+    // The module sees for itself whether there is more.
+  }
+  look();
+}
+function look() {
+  home = new Uint8Array(wasm.memory.buffer, scratch, SCRATCH);
+  homeView = new DataView(home.buffer, scratch, SCRATCH);
+}
+
 function start() {
   at = 0;
   if (largeBytes !== 0) large.length = largeBytes = 0;
   if (depth === 0) {
-    if (home.length === 0) {
-      home = new Uint8Array(wasm.memory.buffer, scratch, SCRATCH);
-      homeView = new DataView(home.buffer, scratch, SCRATCH);
-    }
+    if (home.length === 0) renew();
     buf = home;
     view = homeView;
   } else {
@@ -1184,6 +1198,7 @@ function finish(instance, module) {
   wasm.__wasm_call_ctors?.();
   root = wasm.sb_open();
   scratch = wasm.blood_alloc(SCRATCH, 16) >>> 0;
+  look();
   return wasm;
 }
 

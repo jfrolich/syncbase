@@ -2,10 +2,11 @@ namespace syncbase.core
 
 priv fn pending_delta(e: SyncbaseEngine, s: Sub, mut c: ReadCaches) -> i64 needs { ObjectStore, BlockHost, CommandHost } {
     if s.which != .Optimistic || !counts_window(s) { return 0 }
-    let keys = std.BTreeSet.new<RowKey>()
+    let keys: Vec<RowKey> = []
     if !predict_pending(e,e.pending_mutations(),.Optimistic,mut keys,mut c) { return 0 }
+    order_keys(mut keys)
     let delta: i64 = 0
-    while keys.pop_first() is .Some(k) {
+    for k in keys {
         if k.model != s.req.spec.model { continue }
         if live_matches(s,k.id,probe_row(e.confirmed_view(),mut c,k),e.schema) { delta -= 1 }
         if live_matches(s,k.id,probe_row(e.view(),mut c,k),e.schema) { delta += 1 }
@@ -45,7 +46,7 @@ priv fn answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, sub: u32, move res
         assert (try t.subs.insert(i,move s)).is_ok()
         if ok { run_again(mut t,i); prune_remote(mut t) }
     }
-    let _ = l.tabs.insert(tab,move t)
+    l.tabs.insert(tab,move t)
     ok
 }
 pub fn LiveTable.window_answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, sub: u32, move facts: SubResult, mut c: ReadCaches)
@@ -62,7 +63,7 @@ pub fn LiveTable.go_local(mut l: LiveTable, tab: u32, sub: u32) {
         run_again(mut t,i)
         prune_remote(mut t)
     }
-    let _ = l.tabs.insert(tab,move t)
+    l.tabs.insert(tab,move t)
 }
 priv fn remote_rows(t: Tab, e: SyncbaseEngine, s: Sub, r: SubResult, mut c: ReadCaches) -> Vec<(RowKey,Packed)>
     needs { ObjectStore, BlockHost, CommandHost } {
