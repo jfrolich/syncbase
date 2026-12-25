@@ -240,7 +240,15 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       case 8: return r.int(2) ? run("hydrateAsIs", 69, new W().bytes(rows())) : run("hydratePart", 74, new W().bytes(rows()));
       case 9: case 10: return run("commit", 4, new W().str(`c${n}`).str(JSON.stringify(mutation(r, id, ids))));
       case 11: case 12: return run("flush", 11);
-      case 13: return run("evict", 13, key());
+      case 13: {
+        if (r.int(4)) return run("evict", 13, key());
+        // A row goes with a pending write that a draft has too.
+        pending.push(`e${n}`);
+        run("local", 1, new W().str(`e${n}`).str(JSON.stringify({ model: "m", id, op: "put", fields: { title: { t: "String", v: "x" } } })));
+        run("fork", 5, new W().str("d").u8(1));
+        run("evict", 13, new W().str("m").str(id));
+        return taken();
+      }
       case 14: return run("compact", 15, new W().u64(r.int(head + 2)));
       case 15: return run("checkpoint", 12);
       case 16: { const job = r.int(4), w = new W().u8(job); if (job === 2) w.u64(r.int(head + 2)); if (job === 3) w.u8(r.int(2)); return run(`start${job}`, 16, w); }
@@ -255,7 +263,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       }
       case 25: return run(...r.pick<[string, number, W?]>([["abandon", 18], ["finish", 19], ["reclaim", 21, new W().u32(r.pick(kind === "wide" ? [0, 10000000] : [0, 1, 100, 100000])) /* what one unit frees of a layer differs */], ["defer", 20, new W().u8(r.int(2))]]));
       case 26: return r.int(3) ? run("purge", 22, new W().str("g")) : run("reset", 14);
-      case 27: return run(...r.pick<[string, number, W]>([["replica", 9, new W().u8(r.int(2))], ["unlogged", 61, new W().u8(Number(r.int(4) === 0))]]));
+      case 27: return run(...r.pick<[string, number, W]>([["replica", 9, new W().u8(r.int(2))], ["schema", 10, new W().u32(r.int(3))], ["unlogged", 61, new W().u8(Number(r.int(4) === 0))]]));
       case 28: return run(...r.pick<[string, number, W]>([["fork", 5, new W().str("d").u8(r.int(2))], ["draft", 6, new W().str("d").str(`d${n}`).str(JSON.stringify(r.int(2) ? event() : routed(r, event(), n + 2)))], ["promote", 7, new W().str("d")]]));
       case 29:
         run("tailRows", 63, view(), true);
