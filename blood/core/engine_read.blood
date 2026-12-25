@@ -34,7 +34,7 @@ pub fn SyncbaseEngine.lacks(e: SyncbaseEngine, key: KeyRef, caches: ReadCaches) 
     for s in e.manifest.segments {
         if s.min_key is .Some(k) && key.compare(KeyRef.of(k)) == .Less { continue }
         if s.max_key is .Some(k) && key.compare(KeyRef.of(k)) == .Greater { continue }
-        let .Some(f) = caches.footers.segments.get_view(s.id) else { return false }
+        let .Some(f) = caches.footers.segments.peek(s.id) else { return false }
         let .Some(b) = f.bloom else { return false }
         if b.may_contain_ref(key) { return false }
     }
