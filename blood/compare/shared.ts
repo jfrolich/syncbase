@@ -337,11 +337,11 @@ function row(r: Rng): Uint8Array {
   const fields = ["body", "n", "title", "tëxt"].filter(() => r.next() < 0.6);
   w.u32(fields.length);
   for (const f of fields) {
-    w.str(f).u64(seq());
+    const at = seq(); w.str(f).u64(at);
     if (r.next() < 0.7) { w.u8(0); value(w, r); continue; }
-    const covered = r.int(3);
+    const covered = Math.min(r.int(3), at);
     w.u8(1).u64(covered).bytes(Uint8Array.from({ length: r.int(6) }, () => r.int(4)));
-    const updates = Array.from({ length: r.int(4) }, (_, i) => covered + 1 + i);
+    const updates = Array.from({ length: r.int(4) }, (_, i) => covered + 1 + i).filter((s) => s <= at);
     w.u32(updates.length);
     for (const s of updates) w.u64(s).bytes(Uint8Array.of(r.int(3)));
   }
