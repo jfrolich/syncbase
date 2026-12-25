@@ -169,13 +169,7 @@ priv fn Doc.client_slot(d: Doc, client: u64) -> u64 {
 
 /// How many clients have a lower id.
 priv fn Doc.client_rank(d: Doc, client: u64) -> u64 {
-    let lo: u64 = 0
-    let hi = d.order.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if (d.order[mid] >> 32) < client { lo = mid + 1 } else { hi = mid }
-    }
-    lo
+    std.slice.partition_point(d.order, { x => (x >> 32) < client })
 }
 
 priv fn Doc.end_of(d: Doc, v: u64) -> u64 {
@@ -189,15 +183,9 @@ pub fn Doc.clock(d: Doc, client: u64) -> u64 { d.end_of(d.client_slot(client)) }
 // Upper bound: the preceding slot contains the queried clock. Client clocks
 // are contiguous, including tombstones and garbage-collected ranges.
 priv fn upper(slots: Vec<u64>, clock: u64) -> u64 {
-    let hi = slots.len()
-    if hi == 0 || (slots[hi - 1] >> 32) <= clock { return hi }
-    let limit = (clock + 1) << 32
-    let lo: u64 = 0
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2
-        if slots[mid] < limit { lo = mid } else { hi = mid }
-    }
-    if slots[lo] < limit { lo + 1 } else { lo }
+    let n = slots.len()
+    if n == 0 || (slots[n - 1] >> 32) <= clock { return n }
+    std.slice.partition_point(slots, { x => (x >> 32) <= clock })
 }
 
 pub fn Doc.lookup(d: Doc, id: Id) -> u32 {
@@ -426,9 +414,8 @@ pub fn Doc.open(mut d: Doc, owner: u32, name: [u8], keyed: bool, key: [u8]) -> u
     d.heap.push_bytes(key)
     d.live += made.keeps()
     let s = d.branches.len().to_u32()
-    if d.unused.len() != 0 {
-        s = d.unused[d.unused.len() - 1]
-        d.unused.truncate(d.unused.len() - 1)
+    if d.unused.try_pop() is .Some(free) {
+        s = free
         d.branches[s.to_u64()] = made
     } else {
         if d.branches.len() == d.branches.cap() { d.branches.reserve(d.branches.len() / 2) }
@@ -475,8 +462,7 @@ priv fn Seen.add(mut s: Seen, i: u32) {
 
 priv fn Seen.ordinal(s: Seen, i: u32) -> Option<u64> {
     if s.count > 16 { return s.many.get_cloned(i) }
-    for k in 0..s.few.len() { if s.few[k] == i { return .Some(k) } }
-    .None
+    s.few.find_index({ x => x == i })
 }
 
 // YATA: order equal origins by client. An intervening descendant follows its

@@ -121,7 +121,7 @@ priv fn read_common(json: [u8]) -> Option<Position> {
 }
 
 priv fn skip(json: [u8], mut at: u64, what: [u8]) -> bool {
-    if json.len() - at < what.len() || !std.bytes.eq(json[at..at + what.len()], what) { return false }
+    if !std.bytes.starts_with(json[at..], what) { return false }
     at += what.len()
     true
 }

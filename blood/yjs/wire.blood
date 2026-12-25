@@ -180,9 +180,8 @@ pub fn Reader.any_value(mut r: Reader) fails { Error } {
     let left = Frame { count: 1, keys: false }
     loop {
         if left.count == 0 {
-            if stack.len() == 0 { return }
-            left = stack[stack.len() - 1]
-            stack.truncate(stack.len() - 1)
+            let .Some(outer) = stack.try_pop() else { return }
+            left = outer
             continue
         }
         left.count -= 1

@@ -16,8 +16,7 @@ priv fn fields(value: std.json.DocNode) -> Fields {
         keys.push(move key)
         values.push(f.value)
     }
-    let order: Vec<u64> = []
-    for i in 0..keys.len() { order.push(i) }
+    let order = [i for i in 0..keys.len()]
     if !sorted {
         order.sort_by { a, b => keys[a].cmp(keys[b]) }
         let n: u64 = 0
@@ -48,8 +47,7 @@ priv fn is_canonical(s: [u8]) -> bool {
         return end + 2 == s.len() && s[end + 1] == '}'
     }
     if s.len() > 15 || (s[0] == '0' && s.len() > 1) { return false }
-    for b in s { if b < '0' || b > '9' { return false } }
-    true
+    s.all({ b => b >= '0' && b <= '9' })
 }
 
 /// The end of a string without escapes that starts at `from`, or the end of the data.

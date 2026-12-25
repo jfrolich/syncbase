@@ -52,11 +52,11 @@ priv fn run(mut d: Doc, op: u32, index: u32, len: u32, data: [u8]) -> Vec<u8> fa
         11 => {
             let assoc: i8 = if len == 0 { 0 } else { -1 }
             let pos = d.xml_relative_position_json("xml", path_input(data)?, index, assoc)?
-            match pos { .Some(s) => copied(s), .None => [] }
+            if pos is .Some(s) { copied(s) } else { [] }
         }
         12 => {
             let pos = d.xml_resolve_relative_position_json("xml", text(data)?)?
-            match pos { .Some(s) => copied(s), .None => [] }
+            if pos is .Some(s) { copied(s) } else { [] }
         }
         13 => d.xml_replace_fragment_json("xml", text(data)?)?
         14 => d.xml_text_delete("xml", path_input(data)?, index, len)?
