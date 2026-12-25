@@ -48,3 +48,15 @@ test "blocks used since the last round outlive others" {
     b.keep("a",same[2],block_of("r${same[2]}",10))
     assert has(b,"a",same[0]) && !has(b,"a",same[1]) && has(b,"a",same[2])
 }
+test "a block with the hash of another is not taken for it" {
+    let b = Blocks.new(16*100)
+    defer b.close()
+    b.keep("a",0,block_of("r0",10))
+    let shelf = hash_of("a",0) % SHELVES
+    let other: u64 = 1
+    while hash_of("a",other) % SHELVES != shelf { other += 1 }
+    // As if both had the same hash.
+    b.shelves[shelf].with { mut s => s.places.insert(hash_of("a",other),0) }
+    assert b.find("a",0,syncbase.core.RowKey { model: "m", id: "r0" }) is .Row(_)
+    assert b.find("a",other,syncbase.core.RowKey { model: "m", id: "r0" }) is .NoBlock
+}
