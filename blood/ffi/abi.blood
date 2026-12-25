@@ -31,7 +31,7 @@ pub extern service State {
     fn object_client(p: u64) -> u32 = "sbffi_object_client";
     fn object_made(p: u64, value: u64) = "sbffi_object_made";
     fn object_unlock(p: u64, poison: i32) = "sbffi_object_unlock";
-    fn object_note(p: u64, head_seq: u64, schema_version: u64) = "sbffi_object_note";
+    fn object_note(p: u64, head_seq: u64, schema_version: u64, pending: u64, complete: i32) = "sbffi_object_note";
 }
 
 pub extern service Host {

@@ -97,6 +97,8 @@ fn put_or(mut w: std.json.Writer, name: str, j: Option<view syncbase.core.Json>,
     if j is .Some(v) { put(mut w, v) } else { put(mut w, other) }
 }
 
+priv fn put_present(mut w: std.json.Writer, name: str, j: Option<view syncbase.core.Json>) { if j is .Some(v) { w.key(name); put(mut w, v) } }
+
 fn put_list(mut w: std.json.Writer, bytes: [u8]) {
     w.begin_array()
     for b in bytes { w.u64(b.to_u64()) }
@@ -441,10 +443,12 @@ fn put_engine_op(mut w: std.json.Writer, op: view syncbase.core.Json, groups: Op
         for x in ops { put_engine_op(mut w, x)? }
         w.end_array()
     }
+    put_present(mut w, "partition", member(op, "partition"))
     if kind == "command" {
         w.key("payload")
         put_engine_value(mut w, member(op, "payload"))
     }
+    put_present(mut w, "route", member(op, "route"))
     if groups is .Some(g) { put_or(mut w, "sync_groups", .Some(g)) } else { put_groups(mut w, op, kind == "put") }
     if kind == "crdtUpdate" {
         w.key("update")
@@ -459,8 +463,8 @@ fn op_from_client(j: view syncbase.core.Json) -> str fails { Failure } {
     w.finish()
 }
 
-/// An engine's op as a client's.
-priv fn put_client_op(mut w: std.json.Writer, op: view syncbase.core.Json) fails { Failure } {
+/// An engine's op as a client's, for `partition` if there is one.
+fn put_client_op(mut w: std.json.Writer, op: view syncbase.core.Json, partition: Option<view syncbase.core.Json> = .None) fails { Failure } {
     let kind = op_kind(op)?
     let (id, model) = (member(op, "id"), member(op, "model"))
     w.begin_object()
@@ -487,6 +491,7 @@ priv fn put_client_op(mut w: std.json.Writer, op: view syncbase.core.Json) fails
         for x in ops { put_client_op(mut w, x)? }
         w.end_array()
     }
+    put_present(mut w, "partition", partition)
     if kind == "command" {
         w.key("payload")
         if member(op, "payload") is .Some(p) { put_client_value(mut w, p)? } else { w.null() }
@@ -512,7 +517,7 @@ fn mutations_from_engine(j: syncbase.core.Json) -> str fails { Failure } {
         put_or(mut w, "localSeq", member(m, "localSeq"), .Number(.I64(0)))
         let .Some(op) = member(m, "op") else { fail invalid("pending mutation without op") }
         w.key("op")
-        put_client_op(mut w, op)?
+        put_client_op(mut w, op, member(m, "partition"))?
         w.end_object()
     }
     w.end_array()
@@ -530,8 +535,9 @@ priv fn settle(mut w: std.json.Writer, id: view syncbase.core.Json, reason: str)
 
 /// The engine's batch for a server's (`delta` frame or `/sync/delta` page) over a replica at
 /// `head`, or none if it changes nothing. Writes the server answered as already committed
-/// (`ackedClientEventIds`) or carried by an event the replica already holds settle like rejected ones, so the engine drops them from
-/// the pending queue.
+/// (`ackedClientEventIds`) or carried by an event the replica already holds settle like rejected
+/// ones, so the engine drops them from the pending queue. `head` tells nothing of the events of a
+/// partition: the engine has their positions.
 fn batch_from_server(j: syncbase.core.Json, head: u64) -> Option<str> fails { Failure } {
     let (events, settled, max): (std.json.Writer, std.json.Writer, u64) = (std.json.Writer.new(), std.json.Writer.new(), head)
     let none: Vec<syncbase.core.Json> = []
@@ -540,10 +546,11 @@ fn batch_from_server(j: syncbase.core.Json, head: u64) -> Option<str> fails { Fa
     for r in list_of(member(j, "rejected")) ?? none.view_of() { put(mut settled, r) }
     for id in list_of(member(j, "ackedClientEventIds")) ?? none.view_of() { settle(mut settled, id, "already_committed") }
     let nothing: syncbase.core.Json = .Null
+    let (partition, vector) = (text_of(member(j, "partitionId")), member(j, "partitionSeqs"))
     for ev in list_of(member(j, "events")) ?? none.view_of() {
         let primary = member(ev, "clientEventId") ?? nothing
         let .Some(seq) = count_of(member(ev, "seq")) else { fail invalid("event without seq") }
-        if seq <= head { settle(mut settled, primary, "already_committed"); continue }
+        if seq <= head && partition.is_none() && vector.is_none() { settle(mut settled, primary, "already_committed"); continue }
         max = std.num.max(max, seq)
         let .Some(op) = member(ev, "op") else { fail invalid("event without op") }
         // A put without groups keeps the row's: on a replica without the row it would make an
@@ -554,6 +561,8 @@ fn batch_from_server(j: syncbase.core.Json, head: u64) -> Option<str> fails { Fa
         put_or(mut events, "clientEventId", .Some(primary))
         events.key("op")
         put_engine_op(mut events, op, groups)?
+        let own = member(ev, "partitionId")
+        put_present(mut events, "partitionId", if own.is_some() { own } else { member(j, "partitionId") })
         events.field_u64("seq", seq)
         events.end_object()
     }
@@ -561,8 +570,48 @@ fn batch_from_server(j: syncbase.core.Json, head: u64) -> Option<str> fails { Fa
     settled.end_array()
     let (a, b) = (events.finish(), settled.finish())
     let head_seq = std.num.max(count_of(member(j, "headSeq")) ?? 0, max)
-    if a.len() == 2 && b.len() == 2 && head_seq <= head { return .None }
-    .Some("{\"events\":$a,\"headSeq\":$head_seq,\"rejected\":$b}")
+    if a.len() == 2 && b.len() == 2 && head_seq <= head && partition.is_none() && vector.is_none() { return .None }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    assert (try w.field_raw("events", a)).is_ok()
+    if member(j, "evictedKeys") is .Some(keys) {
+        w.key("evictedKeys")
+        if partition is .Some(name) && list_of(.Some(keys)) is .Some(items) {
+            w.begin_array()
+            for x in items { put_eviction(mut w, x, name)? }
+            w.end_array()
+        } else { put(mut w, keys) }
+    }
+    w.field_u64("headSeq", head_seq)
+    if vector is .Some(v) { w.key("partitionSeqs"); put(mut w, v) }
+    else if partition is .Some(name) {
+        w.key("partitionSeqs")
+        w.begin_object()
+        put_or(mut w, name, member(j, "headSeq"))
+        w.end_object()
+    }
+    assert (try w.field_raw("rejected", b)).is_ok()
+    w.end_object()
+    .Some(w.finish())
+}
+
+/// A key that a page of the partition `name` takes away, which names its partition from here on.
+priv fn put_eviction(mut w: std.json.Writer, x: view syncbase.core.Json, name: str) fails { Failure } {
+    if member(x, "partitionId").is_some() { put(mut w, x); return }
+    let none: Vec<(str, syncbase.core.Json)> = []
+    let entries = none.view_of()
+    if x is .Object(list) { entries = list.view_of() }
+    // Rust panics here, which ends the app.
+    else if !(x is .Null) { fail invalid("evicted key must be an object") }
+    let done = false
+    w.begin_object()
+    for i in by_key(entries) {
+        if !done && entries[i].0 > "partitionId" { w.field_str("partitionId", name); done = true }
+        w.key(entries[i].0)
+        put(mut w, entries[i].1)
+    }
+    if !done { w.field_str("partitionId", name) }
+    w.end_object()
 }
 
 priv fn put_bound(mut w: std.json.Writer, f: view syncbase.core.Json, name: str) {

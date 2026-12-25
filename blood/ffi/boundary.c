@@ -22,6 +22,8 @@ struct object {
     struct object *below; // the same
     // The engine's, as the last call left them: 0 and 1 once it is poisoned.
     _Atomic uint64_t head_seq, schema_version;
+    uint64_t pending;     // the engine's local writes, guarded by `lock` like the next
+    int complete;         // whether the engine is a whole replica
 };
 
 static _Atomic(uint64_t) handlers; // the host's callback table
@@ -105,6 +107,8 @@ static struct object *object_new(uint64_t value, uint32_t client) {
     o->poisoned = 0;
     atomic_init(&o->head_seq, 0);
     atomic_init(&o->schema_version, 1);
+    o->pending = 0;
+    o->complete = 0;
     return o;
 }
 uint64_t sbffi_object_new(uint64_t value) { return (uint64_t)(uintptr_t)object_new(value, 0); }
@@ -129,17 +133,19 @@ uint64_t sbffi_object_value(uint64_t p) { return ((struct object *)(uintptr_t)p)
 uint32_t sbffi_object_client(uint64_t p) { return ((struct object *)(uintptr_t)p)->client; }
 void sbffi_object_made(uint64_t p, uint64_t value) { ((struct object *)(uintptr_t)p)->value = value; }
 
-// What an engine's calls tell of it, for `sbffi_number`. The object is locked, or new.
-void sbffi_object_note(uint64_t p, uint64_t head_seq, uint64_t schema_version) {
+// What an engine's calls tell of it, for the two functions for numbers. The object is locked, or new.
+void sbffi_object_note(uint64_t p, uint64_t head_seq, uint64_t schema_version, uint64_t pending, int32_t complete) {
     struct object *o = (struct object *)(uintptr_t)p;
     atomic_store_explicit(&o->head_seq, head_seq, memory_order_release);
     atomic_store_explicit(&o->schema_version, schema_version, memory_order_release);
+    o->pending = pending;
+    o->complete = complete;
 }
 
 // A call broke off while it had the lock.
 static void poison(struct object *o) {
     o->poisoned = 1;
-    sbffi_object_note((uint64_t)(uintptr_t)o, 0, 1);
+    sbffi_object_note((uint64_t)(uintptr_t)o, 0, 1, 0, 0);
 }
 
 void sbffi_object_unlock(uint64_t p, int32_t broken) {
@@ -255,6 +261,21 @@ RustBuffer sbffi_call_get(void *object, RustBuffer model, RustBuffer id, RustCal
     sbffi_free(object, OP_DROP_ENGINE);
     status->code = 0;
     return out[4] ? (RustBuffer){out[2], out[3], (uint8_t *)(uintptr_t)out[4]} : copied("", 1);
+}
+
+// `pendingCount` and `isComplete`, which unlike the numbers above can fail: then as `get` does.
+uint64_t sbffi_call_number(uint32_t op, void *object, RustCallStatus *status) {
+    struct object *o = object;
+    struct args x = {0};
+    if (in_handler()) return sbffi_call(op, object, &x, status).n;
+    pthread_mutex_lock(&o->lock);
+    int poisoned = o->poisoned;
+    uint64_t n = op == OP_IS_COMPLETE ? (uint64_t)o->complete : o->pending;
+    pthread_mutex_unlock(&o->lock);
+    if (poisoned) return sbffi_call(op, object, &x, status).n;
+    sbffi_free(object, OP_DROP_ENGINE);
+    status->code = 0;
+    return n;
 }
 
 // A new document. Its first call makes the Blood value, so that both enter Blood once.

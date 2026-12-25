@@ -69,6 +69,9 @@ for kind, name, args in found:
         head = int(op == "OP_HEAD_SEQ")
         CALLS.append(function(kind, name, ps, f"(void)status; {kind} n = ({kind})sbffi_number(ptr, {head}); sbffi_free(ptr, {drop}); return n;"))
         continue
+    if op in ("OP_IS_COMPLETE", "OP_PENDING_COUNT"):
+        CALLS.append(function(kind, name, ps, f"return ({kind})sbffi_call_number({op}, ptr, status);"))
+        continue
     if op in ("OP_DOC_NEW", "OP_DOC_ENCODE_STATE_VECTOR"):
         own = {"OP_DOC_NEW": "sbffi_new_document(status)", "OP_DOC_ENCODE_STATE_VECTOR": "sbffi_call_state_vector(ptr, status)"}[op]
         CALLS.append(function(kind, name, ps, f"return {own};"))

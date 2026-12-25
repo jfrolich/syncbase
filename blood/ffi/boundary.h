@@ -27,3 +27,4 @@ void *sbffi_new_document(RustCallStatus *status);
 void *sbffi_clone(void *object);
 void sbffi_free(void *object, uint32_t drop_op);
 uint64_t sbffi_number(void *object, int head);
+uint64_t sbffi_call_number(uint32_t op, void *object, RustCallStatus *status);
