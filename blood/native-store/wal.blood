@@ -154,5 +154,6 @@ pub fn open_log(root: str) -> str needs { std.sys.Fs } fails { syncbase.core.Obj
 }
 priv fn pending_path(root: str, local_seq: u64) -> str { "$root/pending/$local_seq.json" }
 priv fn pending(data: [u8]) -> Option<syncbase.core.PendingMutation> {
-    try { .Some(syncbase.core.PendingMutation.parse(syncbase.core.Json.parse(data)?)?) } catch { _ => .None }
+    let .Ok(j) = try syncbase.core.Json.parse(data) else { return .None }
+    try syncbase.core.PendingMutation.parse(j)
 }
