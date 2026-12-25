@@ -91,6 +91,8 @@ differs is a bug.
   with the mergers registered on the engine. Rust uses the built-in ones.
 - A failed read of the store is reported as one. After it, jobs may read blocks again that Rust has
   in its cache, and counters in file names may differ.
+- A read of a row in memory does not look at its flushed version, which it contains. If the segment
+  of that is damaged or cannot be read, the read can fail in Rust and not in Blood.
 - A store of files writes the new manifest beside the old one before it syncs the log, and puts it
   in place after. Rust writes it after the sync. A crash in between leaves a `manifest.json%t` file,
   which nothing reads.
