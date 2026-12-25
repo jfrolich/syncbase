@@ -8,27 +8,14 @@ priv fn version(j: syncbase.core.Json) -> u32 {
 }
 priv fn codec(name: str) -> str {
     let s = std.text.replace(std.text.lower(std.text.trim(name)),"-","_")
-    if s == "yrs" || s == "yjs" { return "yrs" }
-    if s == "pn_counter" || s == "lww_set" || s == "fractional_order" { return s }
-    name.clone()
+    match s { "yrs" | "yjs" => "yrs", "pn_counter" | "lww_set" | "fractional_order" => s, _ => name.clone() }
 }
 priv fn kind(s: str) -> syncbase.core.FieldType fails { syncbase.core.Error } {
-    if s == "int" || s == "float" { return .Number }
-    if s == "bool" { return .Boolean }
-    if s == "bytes" { return .Bytes }
-    if s == "json" { return .Json }
-    if s == "string" || s == "enum" || s == "ref" { return .String }
-    fail .Corrupt
+    match s { "int" | "float" => .Number, "bool" => .Boolean, "bytes" => .Bytes, "json" => .Json, "string" | "enum" | "ref" => .String, _ => fail .Corrupt }
 }
 priv fn strategy(j: syncbase.core.Json) -> syncbase.core.LoadStrategy fails { syncbase.core.Error } {
     if j is .Missing { return .Instant }
-    let s = j.text()?
-    if s == "instant" { return .Instant }
-    if s == "placeholder" { return .Placeholder }
-    if s == "partial" { return .Partial }
-    if s == "explicit" { return .Explicit }
-    if s == "local" { return .Local }
-    fail .Corrupt
+    match j.text()? { "instant" => .Instant, "placeholder" => .Placeholder, "partial" => .Partial, "explicit" => .Explicit, "local" => .Local, _ => fail .Corrupt }
 }
 priv fn list_or_empty(j: syncbase.core.Json) -> Vec<str> fails { syncbase.core.Error } {
     if j is .Missing { return [] }

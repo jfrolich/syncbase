@@ -1,10 +1,9 @@
 namespace syncbase.server
 
-pub struct ReadBody {
-    spec: syncbase.core.QuerySpec
-    sync_groups: Option<Vec<str>> = .None
-    analyze: bool = false
-}
+/// What to do with a query. `Explain(true)` also runs it, and `Page` answers with rows as they are stored.
+@derive(Copy, Eq)
+enum ReadKind { Query, Aggregate, Explain(bool), Page }
+struct ReadBody { spec: syncbase.core.QuerySpec, sync_groups: Option<Vec<str>> = .None, analyze: bool = false }
 
 // Only tag scalar slots, not structural fields such as limits, cursor versions
 // and measure names. The core reader then checks the same AST as native calls.
@@ -31,11 +30,7 @@ priv fn translate(v: syncbase.core.WireValue, context: str) -> syncbase.core.Wir
             y = tagged(x)?
         } else if ((kind == "in" || kind == "notIn") && k == "values") || (context == "after" && k == "sortValues") || ((kind == "and" || kind == "or") && k == "clauses") {
             let .Array(items) = x else { fail .Corrupt }
-            let values: Vec<syncbase.core.WireValue> = []
-            for item in items {
-                values.push(if k == "clauses" { translate(item,"filter")? } else { tagged(item)? })
-            }
-            y = .Array(move values)
+            y = .Array([if k == "clauses" { translate(item,"filter")? } else { tagged(item)? } for item in items])
         } else { y = x.clone() }
         out.push((k.clone(),move y))
     }
@@ -46,7 +41,7 @@ pub fn query_spec(v: syncbase.core.WireValue) -> syncbase.core.QuerySpec fails {
     syncbase.core.QuerySpec.from_json(to_json(translate(v,"spec")?))?
 }
 
-pub fn read_body(body: syncbase.core.WireValue) -> ReadBody fails { syncbase.core.Error } {
+fn read_body(body: syncbase.core.WireValue) -> ReadBody fails { syncbase.core.Error } {
     let spec = if body.get("model") is .Some(m) && m is .String(_) { query_spec(body)? }
         else if body.get("spec") is .Some(s) { query_spec(s)? } else { fail .Corrupt }
     if spec.model == "" { fail .Corrupt }

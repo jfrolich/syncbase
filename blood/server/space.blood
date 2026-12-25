@@ -1,35 +1,5 @@
 namespace syncbase.server
 
-/// The events since `covered`, which are durable, for clients that catch up. Oldest first.
-struct Recent { head: u64, covered: u64, events: std.VecDeque<History> = std.VecDeque.new<History>() }
-fn Recent.remember(mut r: Recent, move h: History, retain: u64) {
-    r.head = std.num.max(r.head,h.event.seq)
-    r.events.push_back(move h)
-    if r.events.len() > retain && r.events.pop_front() is .Some(old) { r.covered = old.event.seq }
-}
-priv fn Recent.seq_at(r: Recent, i: u64) -> u64 { if r.events.get(i) is .Some(h) { h.event.seq } else { std.u64.MAX } }
-/// How many of the events are not after `seq`.
-priv fn Recent.up_to(r: Recent, seq: u64) -> u64 {
-    let (lo,hi): (u64,u64) = (0,r.events.len())
-    while lo < hi { let mid = (lo+hi)/2; if r.seq_at(mid) <= seq { lo = mid+1 } else { hi = mid } }
-    lo
-}
-/// Whether the events after `after` and up to `head` are all here: a damaged log could lack some.
-priv fn Recent.whole(r: Recent, after: u64, head: u64) -> bool { r.up_to(head)-r.up_to(after) == head-after }
-/// Pass up to `most` events after `after` and up to `head` to `f`, and answer the last one's seq,
-/// or `head` if these were all.
-fn Recent.each_after(r: Recent, after: u64, head: u64, most: u64, f: |History| -> ()) -> u64 {
-    let lo = r.up_to(after)
-    let last = after
-    for i in lo..std.num.min(lo+most,r.events.len()) {
-        let .Some(h) = r.events.get(i) else { return head }
-        if h.event.seq > head { return head }
-        f(h)
-        last = h.event.seq
-    }
-    if lo+most >= r.events.len() { head } else { last }
-}
-
 /// One workspace, shared by every thread. Each part has a lock of its own. Who needs several
 /// takes them in the order of the fields, and nobody waits for the network or a sync of the log
 /// under any of them, or for a sync of a job under any but the first.
@@ -88,13 +58,14 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     let .Ok(events) = move replayed else { fail .Storage }
     let head = engine.head_seq()
     let recent = Recent { head, covered: if events.is_empty() { head } else { events[0].event.seq-1 } }
+    recent.remember(Page.of(events)?,opts.delta_retain)
     let known = Known.new(opts.id_key)
     // Unless the store was put back to a state before that commit.
     let old = log.with { mut w => std.mem.replace(mut w.old_ids,OldIds {}) }
     known.reserve(old.count)
     old.each(head) { id => known.add_id(id) }
     log.with { mut w => for h in events { w.keep_id(h.event) } }
-    for h in move events { known.add(h.event); recent.remember(move h,opts.delta_retain) }
+    for h in events { known.add(h.event) }
     Space { id: id.clone(), path, objects, blocks: Blocks.new(opts.cache_bytes/2), caches: Caches.new(opts.readers,opts.cache_bytes/8*3),
         known: std.sync.Mutex.new(move known), warm: std.sync.Mutex.new(Cached.new(opts.cache_bytes/16)),
         engine: Gate.new(move engine), log, recent: Gate.new(move recent), settled: std.sync.Atomic.new(head) }
@@ -167,13 +138,14 @@ priv fn Catchup.take(mut c: Catchup, h: History) {
 priv fn Space.events_after(s: Space, after: u64, head: u64, mut out: Catchup) -> bool needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     let pos = after
     while pos < head && !out.full && !out.seen.blind {
-        let held = s.recent.read { r =>
-            if pos < r.covered { return false }
-            if pos == after && !r.whole(pos,head) { out.seen.blind = true; return true }
-            pos = r.each_after(pos,head,64) { h => out.take(h) }
-            true
+        let held: Option<bool> = s.recent.read { r =>
+            if pos < r.covered { return .Some(false) }
+            if pos == after && !r.whole(pos,head) { out.seen.blind = true; return .Some(true) }
+            let next: Option<u64> = try r.each_after(pos,head,64) { h => out.take(h) }
+            pos = next ?? return .None
+            .Some(true)
         }
-        if held { continue }
+        if held ?? fail .Storage { continue }
         let files = s.log.with { mut w => w.files_after(pos) }
         for h in read_files(files,pos)? { if h.event.seq <= head { out.take(h) } }
         if out.next <= head { return false }

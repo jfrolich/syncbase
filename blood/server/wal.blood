@@ -30,8 +30,8 @@ pub linear struct ServerWal {
     priv staged: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
     priv saved: Option<syncbase.core.Manifest> = .None
     priv ids: SavedIds
-    /// The ids of the events in the log, by seq.
-    priv logged: Vec<(u64,str)> = []
+    /// The ids of the events in the log.
+    priv logged: EventIds = EventIds {}
     /// The ids that were saved when the log was opened.
     old_ids: OldIds
 }
@@ -205,7 +205,7 @@ fn ServerWal.last_seq(log: ServerWal) -> u64 { log.last }
 
 /// Keep the id of an event of the log for when it leaves it.
 fn ServerWal.keep_id(mut log: ServerWal, e: syncbase.core.CommittedEvent) {
-    if e.client_event_id is .Some(id) { log.logged.push((e.seq,id.clone())) }
+    if e.client_event_id is .Some(id) { log.logged.add(e.seq,id) }
 }
 /// How many of the oldest files hold only events up to `seq`, and the last event of those.
 priv fn ServerWal.covered(log: ServerWal, seq: u64) -> (u64,u64) {
@@ -216,20 +216,18 @@ priv fn ServerWal.covered(log: ServerWal, seq: u64) -> (u64,u64) {
 }
 /// Take the ids of the events that a trim up to `seq` takes from the log, and the files for them,
 /// to save them without the lock of the log. None if nothing goes.
-fn ServerWal.take_leaving(mut log: ServerWal, seq: u64) -> Option<(SavedIds,Vec<(u64,str)>)> {
+fn ServerWal.take_leaving(mut log: ServerWal, seq: u64) -> Option<(SavedIds,EventIds)> {
     let (n,last) = log.covered(seq)
     if n == 0 { return .None }
-    let leaving: Vec<(u64,str)> = []
-    let left: Vec<(u64,str)> = []
-    for pair in move std.mem.take(mut log.logged) { if pair.0 <= last { leaving.push(move pair) } else { left.push(move pair) } }
+    let (leaving,left) = log.logged.split(last)
     log.logged = left
     .Some((std.mem.replace(mut log.ids,SavedIds { dir: "" }),leaving))
 }
 /// Give back what `take_leaving` took, with the ids unless they were saved.
-fn ServerWal.put_back(mut log: ServerWal, move ids: SavedIds, move leaving: Vec<(u64,str)>, saved: bool) {
+fn ServerWal.put_back(mut log: ServerWal, move ids: SavedIds, move leaving: EventIds, saved: bool) {
     log.ids = move ids
     if saved { return }
-    for pair in move std.mem.take(mut log.logged) { leaving.push(move pair) }
+    leaving.append(log.logged)
     log.logged = move leaving
 }
 pub fn ServerWal.trim_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {

@@ -25,9 +25,7 @@ layer EngineWal(log: std.sync.Mutex<ServerWal>): syncbase.core.WalStore needs { 
     fn read_from(seq: u64) -> Vec<syncbase.core.WalRecord> fails { syncbase.core.ObjectError } {
         let result = log.with { mut w => try w.read_history(seq) }
         let .Ok(history) = move result else { fail .Storage }
-        let records: Vec<syncbase.core.WalRecord> = []
-        for h in history { records.push(syncbase.core.WalRecord { seq: h.event.seq, event: syncbase.core.copy_bytes(h.event.to_json()) }) }
-        records
+        [syncbase.core.WalRecord { seq: h.event.seq, event: syncbase.core.copy_bytes(h.event.to_json()) } for h in history]
     }
     fn trim_up_to(seq: u64) fails { syncbase.core.ObjectError } {
         let result = log.with { mut w => try w.trim_up_to(seq) }

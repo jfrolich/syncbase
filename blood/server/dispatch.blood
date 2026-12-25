@@ -4,7 +4,7 @@ pub struct Mutation { client_event_id: str, op: Result<syncbase.core.MutationOp,
 pub enum Call {
     /// After which event, how many at most, of which slices and up to which event.
     Delta(u64,u64,Slices,u64)
-    Bootstrap(Vec<str>), Point(str,str), Partial(syncbase.core.QuerySpec), Read(str,ReadBody)
+    Bootstrap(Vec<str>), Point(str,str), Read(ReadKind,syncbase.core.QuerySpec)
 }
 priv fn bad(message: str) -> Answer { Answer.refuse(400,message) }
 priv fn field(v: syncbase.core.WireValue, k: str) -> Option<str> {
@@ -34,7 +34,7 @@ priv fn partial(rt: Runtime, user: User, model: str, index: str, key: str, limit
     if rt.opts.schema.get_model(model) is .None { return bad("unknown model: $model") }
     if (index == "id" || index == "_id") && limit.is_none() && cursor.is_none() { return rt.request(user,.Point(model.clone(),key.clone()),binary) }
     let .Ok(spec) = try partial_spec(rt.opts.schema,model,index,key,limit,cursor) else { return bad("invalid query") }
-    rt.request(user,.Partial(spec),binary)
+    rt.request(user,.Read(.Page,spec),binary)
 }
 /// The answer to a request, or the commit that will answer it.
 enum Step { Answer(Answer), Commit(Vec<Mutation>) }
@@ -100,7 +100,7 @@ priv fn read_for(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, body
     if kind == "bootstrap" {
         let models: Vec<str> = []
         if first(query,"models") is .Some(raw) {
-            for s in std.text.split(raw,",") { if s != "" { models.push(s.clone()) } }
+            models = [s.clone() for s in std.text.split(raw,",") if s != ""]
         } else if strings_of(body,"models") is .Some(list) { models = list }
         else { rt.opts.schema.models.for_each { k,m => if m.load_strategy is .Instant { models.push(k.clone()) } } }
         for m in models { if rt.opts.schema.get_model(m) is .None { return bad("unknown model: $m") } }
@@ -135,7 +135,7 @@ priv fn read_for(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, body
         return Answer.of(o)
     }
     match query_of(rt.opts,user,kind,body) {
-        .Ok(pair) => rt.request(pair.0,.Read(kind.clone(),pair.1),binary)
+        .Ok((mine,body)) => rt.request(mine,.Read(match kind { "aggregate" => .Aggregate, "explain" => .Explain(body.analyze), _ => .Query },body.spec),binary)
         .Err(answer) => answer
     }
 }

@@ -249,23 +249,23 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         // Who missed something is for `Space.delta`; the others get what that would say.
         assert s.no_events_after(0,[],false).is_none()
         for after in 1..3u64 { assert text_of(s.no_events_after(after,[],false)) == std.text.from_utf8_lossy(read_call(s,user,.Delta(after,5,Slices {},std.u64.MAX),false,opts).body) }
-        let all = ReadBody { spec: syncbase.core.QuerySpec { model: "m" } }
-        let now = text_of(s.read_now("query",all,[],1,false))
-        assert now.contains(rid(1)) && now == std.text.from_utf8_lossy(read_call(s,user,.Read("query",all.clone()),false,opts).body)
+        let all = syncbase.core.QuerySpec { model: "m" }
+        let now = text_of(s.read_now(all,[],1,false))
+        assert now.contains(rid(1)) && now == std.text.from_utf8_lossy(read_call(s,user,.Read(.Query,all.clone()),false,opts).body)
         let force = true
         while s.step(opts,mut force) ?? false {}
-        assert s.read_now("query",all,[],1,false).is_none()
+        assert s.read_now(all,[],1,false).is_none()
         assert s.point_here("m",rid(1),[],1,false).is_none()
         let again = std.text.from_utf8_lossy(read_call(s,user,.Point("m",rid(1)),false,opts).body)
         assert again == full && text_of(s.point_here("m",rid(1),[],1,false)) == full
         // All sets of caches are in use.
         for _ in 0..opts.readers { s.caches.seats.acquire(1) }
-        assert s.point_here("m",rid(1),[],1,false).is_none() && s.read_now("query",all,[],1,false).is_none()
+        assert s.point_here("m",rid(1),[],1,false).is_none() && s.read_now(all,[],1,false).is_none()
         s.caches.seats.release(opts.readers)
-        let _ = read_call(s,user,.Read("query",all.clone()),false,opts)
-        assert text_of(s.read_now("query",all,[],1,false)) == now
+        let _ = read_call(s,user,.Read(.Query,all.clone()),false,opts)
+        assert text_of(s.read_now(all,[],1,false)) == now
         s.failed.store(true,.Release)
-        assert s.no_events_after(1,[],false).is_none() && s.read_now("query",all,[],1,false).is_none()
+        assert s.no_events_after(1,[],false).is_none() && s.read_now(all,[],1,false).is_none()
     } }
 }
 

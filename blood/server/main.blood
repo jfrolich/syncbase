@@ -53,6 +53,11 @@ priv fn sockets(rt: Runtime) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } 
     }
 }
 
+pub extern service Allocator { @target(os: "linux") fn set(option: i32, value: i32) -> i32 = "mallopt" }
+/// Map every large block apart, so that it goes back to the system when it is freed. Left alone
+/// `malloc` keeps more and larger ones, for each thread, once it has seen some come and go.
+priv fn map_large_blocks() needs { Allocator } { if std.os.linux() { let _ = Allocator.set(-3,262144) } }
+
 /// Another descriptor of the listener. Reactors that are idle take the connections that come.
 pub extern service Dup { fn dup(fd: i32) -> i32 = "dup" }
 
@@ -78,7 +83,7 @@ priv fn front(rt: Runtime, servers: std.sync.Channel<http.BoundServer>, i: u64, 
 }
 
 /// Start the request threads as they are needed, and wait until they end.
-priv fn run_workers(rt: Runtime) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
+priv fn run_workers(rt: Runtime) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     scope {
         let tasks: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         tasks.push_linear(fork { worker(rt,0) })
@@ -97,6 +102,23 @@ priv fn run_lanes(rt: Runtime) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Cloc
         }
         for t in move tasks { t.join_ok() }
     }
+}
+
+/// The memory that this process takes, in bytes, where the system says.
+priv fn resident() -> Option<u64> needs { std.sys.Fs } {
+    let .Ok(text) = try std.sys.Fs.read("/proc/self/statm") else { return .None }
+    let parts = std.text.split(std.text.from_utf8_lossy(text)," ")
+    if parts.len() < 2 { return .None }
+    let pages: Option<u64> = try std.num.parse_u64(parts[1])
+    .Some(pages?*4096)
+}
+/// Give memory that is free back to the system once there may be much of it: `malloc` keeps what a
+/// flush or a long query leaves, for each thread apart. `kept` is what was in use the last time.
+priv fn trim(mut kept: u64) needs { std.sys.Fs } {
+    let .Some(now) = resident() else { return }
+    if now < kept+std.num.max(kept/4,16777216) { return }
+    let _ = std.mem.trim_heap()
+    kept = resident() ?? now
 }
 
 /// Serve until a signal: `false` if the port or a thread is not to be had.
@@ -126,7 +148,8 @@ pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks,
         workers.push_linear(fork { stdin_loop(rt) })
         tasks.push_linear(fork { sockets(rt) })
         tasks.push_linear(fork { run_lanes(rt) })
-        while !broken.load(.Acquire) { match (try std.sys.Signals.wait(watcher,.Some(1000000000))) { .Ok(.None) => {}, _ => break } }
+        let kept: u64 = 0
+        while !broken.load(.Acquire) { match (try std.sys.Signals.wait(watcher,.Some(1000000000))) { .Ok(.None) => trim(mut kept), _ => break } }
         // Requests that are still here may open any workspace.
         for i in 0..rt.lanes.len() { rt.start_lane(i) }
         rt.first.close()
@@ -148,6 +171,7 @@ pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks,
 pub fn main() -> u8 {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live,
         std.sys.SystemProcess, std.sys.Random.Live, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        provide { Allocator } { map_large_blocks() }
         let args = std.os.args()
         let .Some(path) = arg(args,"schema") else { return usage("--schema <schema.json | syncbase.lock.json> is required") }
         let .Ok(data) = try std.sys.Fs.read(path) else { return usage("--schema $path: cannot read schema") }

@@ -15,7 +15,7 @@ priv fn key_text(v: syncbase.core.Value) -> Option<str> {
         .I64(n) => .Some(syncbase.core.number_text(n.to_f64()))
         .Bool(b) => .Some(if b { "true" } else { "false" })
         .F64(n) => .Some(syncbase.core.number_text(n))
-        .Bytes(b) => { let parts: Vec<str> = []; for x in b { parts.push("$x") }; .Some(std.text.join(parts,",")) }
+        .Bytes(b) => .Some(std.text.join(["$x" for x in b],","))
     }
 }
 priv fn slice_text(row: syncbase.core.RowState, field: str) -> Option<str> fails { syncbase.core.Error } {

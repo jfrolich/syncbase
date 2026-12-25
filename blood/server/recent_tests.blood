@@ -1,0 +1,38 @@
+namespace syncbase.server
+
+priv fn put_of(seq: u64, bytes: u64) -> History {
+    let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "$seq" }, action: .Put([("text",.Bytes(Vec.filled(bytes,seq.to_u8())))]) }
+    History { event: syncbase.core.CommittedEvent.new(seq,.Some("e$seq"),op), groups: .Some(EventGroups { after: ["g"] }) }
+}
+/// The events after `after` in steps of `most`, checked one by one.
+priv fn read_on(r: Recent, after: u64, head: u64, most: u64) -> u64 fails { syncbase.core.Error } {
+    let (pos,next) = (after,after+1)
+    while pos < head {
+        pos = r.each_after(pos,head,most) { h =>
+            assert h.event.seq == next && h.event.op.key.id == "$next" && h.event.client_event_id == .Some("e$next") && h.groups is .Some(g) && g.after == ["g"]
+            next += 1
+        }?
+    }
+    next-1
+}
+test "recent events are found in every page, and the oldest go one by one" {
+    // Two or three to a page, and one that is larger than a page.
+    let r = Recent { head: 10, covered: 10 }
+    for n in 11u64..=40 {
+        r.remember(Page.of([put_of(n,if n == 25 { 90000 } else { 20000+500*n })])?,7)
+        let oldest = std.num.max(n,17)-7
+        assert r.head == n && r.covered == oldest
+        for after in oldest..n { for head in after+1..=n {
+            assert r.whole(after,head)
+            for most in 1u64..5 { assert read_on(r,after,head,most)? == head }
+        } }
+        assert !r.whole(oldest-1,n) || oldest == 10
+    }
+    // One that the log lacks.
+    r.remember(Page.of([put_of(42,10)])?,7)
+    assert !r.whole(39,42) && !r.whole(40,42) && r.whole(41,42)
+    // Nothing is kept.
+    let none = Recent { head: 0, covered: 0 }
+    none.remember(Page.of([put_of(1,10),put_of(2,10)])?,0)
+    assert none.covered == 2 && none.head == 2 && none.each_after(2,2,5,{ _ => })? == 2
+}
