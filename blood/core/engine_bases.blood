@@ -49,6 +49,8 @@ priv fn relens(mut bases: FlushedBases, schema: SchemaDescriptor) fails { Error 
 
 priv struct Frozen {
     mem: MemLayer, bases: FlushedBases, head: u64, replay_records: u64, logged: u64,
+    /// What the segments cover once it is one of them.
+    stored: Stored,
     rewritten: std.BTreeSet<RowKey> = std.BTreeSet.new<RowKey>()
 }
 priv fn mem_stack(frozen: view Option<Box<Frozen>>, active: view MemLayer) -> MemStack {

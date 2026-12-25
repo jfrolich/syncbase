@@ -122,7 +122,8 @@ impl Lib {
                     1 => FfiError::Engine { msg: text() },
                     2 => FfiError::InvalidJson { msg: text() },
                     3 => FfiError::Yrs { msg: text() },
-                    4 => FfiError::Poisoned,
+                    4 => FfiError::Stale,
+                    5 => FfiError::Poisoned,
                     n => panic!("no FfiError has number {n}"),
                 }))
             }
@@ -165,6 +166,7 @@ pub enum FfiError {
     Engine { msg: String },
     InvalidJson { msg: String },
     Yrs { msg: String },
+    Stale,
     Poisoned,
 }
 
@@ -174,6 +176,7 @@ impl std::fmt::Display for FfiError {
             FfiError::Engine { msg } => write!(f, "engine error: {msg}"),
             FfiError::InvalidJson { msg } => write!(f, "invalid JSON: {msg}"),
             FfiError::Yrs { msg } => write!(f, "yrs error: {msg}"),
+            FfiError::Stale => write!(f, "the rows were fetched before others were taken away: fetch them again"),
             FfiError::Poisoned => write!(f, "engine lock poisoned"),
         }
     }
@@ -422,23 +425,19 @@ pub struct SyncbaseNativeEngine {
     at: u64,
     gone: AtomicBool,
     calls: AtomicU64,
-    #[cfg_attr(not(test), allow(dead_code))]
-    opened: (String, Option<String>),
 }
 object!(SyncbaseNativeEngine, "uniffi_syncbase_ffi_fn_clone_syncbasenativeengine", "uniffi_syncbase_ffi_fn_free_syncbasenativeengine");
 
 impl SyncbaseNativeEngine {
     pub fn open(schema_json: String, storage_dir: Option<String>) -> FfiResult<Arc<Self>> {
-        let opened = (schema_json.clone(), storage_dir.clone());
         let at = known(call!(lib(), "uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open"; schema_json => String, storage_dir => Option<String>; u64))?;
-        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), calls: AtomicU64::new(0), opened }))
+        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), calls: AtomicU64::new(0) }))
     }
     pub fn open_with_commands(schema_json: String, storage_dir: Option<String>, commands_json: Option<String>, handled: Vec<String>, handler: Option<Arc<dyn NativeCommandHandler>>) -> FfiResult<Arc<Self>> {
-        let opened = (schema_json.clone(), storage_dir.clone());
         let handle = handler.map(keep_handler);
         let at = known(call!(lib(), "uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open_with_commands";
             schema_json => String, storage_dir => Option<String>, commands_json => Option<String>, handled => Vec<String>, handle => Option<u64>; u64))?;
-        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), calls: AtomicU64::new(0), opened }))
+        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), calls: AtomicU64::new(0) }))
     }
     sure_methods! {
         head_seq() -> u64 = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_head_seq";
@@ -473,32 +472,62 @@ impl SyncbaseNativeEngine {
         search_full_text / try_search_full_text(model: String, field_name: String, query: String, limit: Option<u32>) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_search_full_text";
         set_schema_version / try_set_schema_version(version: u32) -> () = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_set_schema_version";
         confirm_groups / try_confirm_groups(groups: Vec<String>) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups";
+        clear / try_clear() -> () = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_clear";
+        covers_groups / try_covers_groups(given: Vec<String>) -> bool = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_covers_groups";
+        instant_models / try_instant_models() -> Vec<String> = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_instant_models";
+        load_snapshot / try_load_snapshot(rows_json: String, head_seq: u64, partitions_json: String, groups: Vec<String>) -> () = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_load_snapshot";
+        read_token / try_read_token() -> u64 = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_read_token";
         held_slices / try_held_slices() -> Vec<ReplicaSlice> = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_held_slices";
-        hydrate_slice / try_hydrate_slice(slice: ReplicaSlice, rows_json: String) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_slice";
+        hydrate_slice / try_hydrate_slice(slice: Option<ReplicaSlice>, rows_json: String, token: u64) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_slice";
         is_complete / try_is_complete() -> bool = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_is_complete";
         next_writes / try_next_writes(after: u64) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_next_writes";
         partition_seqs / try_partition_seqs() -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs";
         pending_count / try_pending_count() -> u64 = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_count";
-        replace_replica / try_replace_replica(rows_json: String, head_seq: u64, partitions_json: String, groups: Vec<String>, slices: Vec<ReplicaSlice>) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_replace_replica";
         take_dropped_writes / try_take_dropped_writes() -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_dropped_writes";
         take_id_clashes / try_take_id_clashes() -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_id_clashes";
     }
 
-    /// The included tests look inside the engine for its views. The interface has no such
-    /// calls, so these get the same rows by other means.
+    pub fn try_begin_load(&self) -> Outcome<Arc<Self>> {
+        let at = call!(self.lib, "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_begin_load", this self.this(); ; u64)?;
+        Ok(Arc::new(Self { lib: self.lib, at, gone: AtomicBool::new(false), calls: AtomicU64::new(0) }))
+    }
+    pub fn begin_load(&self) -> FfiResult<Arc<Self>> { known(self.try_begin_load()) }
+    pub fn try_finish_load(&self, load: Arc<Self>) -> Outcome<()> {
+        call!(self.lib, "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_finish_load", this self.this(); load.this() => u64; ())
+    }
+    pub fn finish_load(&self, load: Arc<Self>) -> FfiResult<()> { known(self.try_finish_load(load)) }
+    /// A whole load: a bootstrap, and `lists` without rows.
+    pub fn try_replace(&self, rows_json: String, head_seq: u64, partitions_json: String, groups: Vec<String>, lists: Vec<ReplicaSlice>) -> Outcome<()> {
+        let load = self.try_begin_load()?;
+        load.try_load_snapshot(rows_json, head_seq, partitions_json, groups)?;
+        for list in lists { load.try_hydrate_slice(Some(list), "[]".into(), load.try_read_token()?)?; }
+        self.try_finish_load(load)
+    }
+
+    /// The included tests look inside the engine, for which the interface has no calls.
     #[cfg(test)]
-    fn lock(&self) -> FfiResult<&Self> { Ok(self) }
-    #[cfg(test)]
-    fn overlay_view(&self, name: &str) -> FfiResult<View<'_>> { Ok(View::Overlay(self, name.to_string())) }
-    /// What an engine opened on the same files has: no local writes.
-    #[cfg(test)]
-    fn confirmed_view(&self) -> View<'_> { View::Confirmed(self) }
+    fn lock(&self) -> FfiResult<Inside<'_>> { Ok(Inside(self)) }
+}
+
+#[cfg(test)]
+use syncbase_core::{MutationOp, ServerBatch};
+#[cfg(test)]
+const ROWS_KEPT: usize = 1_000;
+
+#[cfg(test)]
+struct Inside<'a>(&'a SyncbaseNativeEngine);
+#[cfg(test)]
+impl<'a> Inside<'a> {
+    fn overlay_view(&self, name: &str) -> FfiResult<View<'a>> { Ok(View::Overlay(self.0, name.to_string())) }
+    fn view(&self) -> View<'a> { View::Main(self.0) }
+    fn clear(&self) -> FfiResult<()> { self.0.clear() }
+    fn apply_server_batch(&self, batch: &ServerBatch) -> FfiResult<String> { self.0.apply_server_batch(serde_json::to_string(batch).unwrap()) }
 }
 
 #[cfg(test)]
 enum View<'a> {
     Overlay(&'a SyncbaseNativeEngine, String),
-    Confirmed(&'a SyncbaseNativeEngine),
+    Main(&'a SyncbaseNativeEngine),
 }
 
 #[cfg(test)]
@@ -510,10 +539,7 @@ impl View<'_> {
                 let found: serde_json::Value = serde_json::from_str(&e.query_in_overlay_json(name.clone(), all, None)?).unwrap();
                 Ok(found["hits"].as_array().unwrap().iter().map(|h| (RowKey::new(model, h["id"].as_str().unwrap()), serde_json::from_value(h["row"].clone()).unwrap())).collect())
             }
-            View::Confirmed(e) => {
-                let again = SyncbaseNativeEngine::open(e.opened.0.clone(), e.opened.1.clone())?;
-                Ok(serde_json::from_str(&again.scan_model(model.into())?).unwrap())
-            }
+            View::Main(e) => Ok(serde_json::from_str(&e.scan_model(model.into())?).unwrap()),
         }
     }
 }

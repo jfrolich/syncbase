@@ -264,6 +264,23 @@ pub service WalStore {
         appended = true
         WalStore.save_manifest(m)?
     }
+    /// The writes of `save_pending` that no `remove_pending` removed, in any order. A store that keeps
+    /// none (a server's, or a browser's, whose host saves them) leaves these three alone.
+    fn load_pending() -> Vec<PendingMutation> fails { ObjectError } { [] }
+    /// Keep a write the server has not confirmed, so that a killed app still sends it.
+    fn save_pending(p: PendingMutation) fails { ObjectError } {}
+    /// Forget the write with the number `local_seq`.
+    fn remove_pending(local_seq: u64) fails { ObjectError } {}
+}
+
+/// The log of the engine that a load fills (`begin_load`): it is never opened again.
+pub layer WalStore.None: WalStore {
+    fn append(records: Vec<WalRecord>) fails { ObjectError } {}
+    fn append_events(events: Vec<CommittedEvent>) fails { ObjectError } {}
+    fn read_from(seq: u64) -> Vec<WalRecord> fails { ObjectError } { [] }
+    fn trim_up_to(seq: u64) fails { ObjectError } {}
+    fn load_manifest() -> Manifest fails { ObjectError } { Manifest.new() }
+    fn save_manifest(m: Manifest) fails { ObjectError } {}
 }
 
 /// A log and a manifest in memory.

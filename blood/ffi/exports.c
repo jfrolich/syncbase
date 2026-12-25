@@ -10,23 +10,29 @@ EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_aggregate_j
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_apply_local(void* ptr, RustBuffer client_event_id, RustBuffer op_json, RustCallStatus *status) { return sbffi_call(OP_APPLY_LOCAL, ptr, &(struct args){.a = client_event_id, .b = op_json}, status).buffer; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_apply_local_to_overlay(void* ptr, RustBuffer name, RustBuffer client_event_id, RustBuffer op_json, RustCallStatus *status) { return sbffi_call(OP_APPLY_LOCAL_TO_OVERLAY, ptr, &(struct args){.a = name, .b = client_event_id, .c = op_json}, status).buffer; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_apply_server_batch(void* ptr, RustBuffer batch_json, RustCallStatus *status) { return sbffi_call(OP_APPLY_SERVER_BATCH, ptr, &(struct args){.a = batch_json}, status).buffer; }
+EXPORT void* uniffi_syncbase_ffi_fn_method_syncbasenativeengine_begin_load(void* ptr, RustCallStatus *status) { return (void *)(uintptr_t)sbffi_call(OP_BEGIN_LOAD, ptr, &(struct args){0}, status).n; }
+EXPORT void uniffi_syncbase_ffi_fn_method_syncbasenativeengine_clear(void* ptr, RustCallStatus *status) { sbffi_call(OP_CLEAR, ptr, &(struct args){0}, status); }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_compact_all(void* ptr, uint64_t tombstone_watermark, RustCallStatus *status) { return sbffi_call(OP_COMPACT_ALL, ptr, &(struct args){.n = {tombstone_watermark}}, status).buffer; }
-EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups(void* ptr, RustBuffer groups, RustCallStatus *status) { return sbffi_call_short(OP_CONFIRM_GROUPS, ptr, &(struct args){.a = groups}, status).buffer; }
+EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups(void* ptr, RustBuffer given, RustCallStatus *status) { return sbffi_call(OP_CONFIRM_GROUPS, ptr, &(struct args){.a = given}, status).buffer; }
 EXPORT uint64_t uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_in_overlay_json(void* ptr, RustBuffer overlay, RustBuffer spec_json, RustBuffer filter_json, RustCallStatus *status) { return (uint64_t)sbffi_call(OP_COUNT_QUERY_IN_OVERLAY_JSON, ptr, &(struct args){.a = overlay, .b = spec_json, .c = filter_json}, status).n; }
 EXPORT uint64_t uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_json(void* ptr, RustBuffer spec_json, RustBuffer filter_json, RustCallStatus *status) { return (uint64_t)sbffi_call(OP_COUNT_QUERY_JSON, ptr, &(struct args){.a = spec_json, .b = filter_json}, status).n; }
+EXPORT int8_t uniffi_syncbase_ffi_fn_method_syncbasenativeengine_covers_groups(void* ptr, RustBuffer given, RustCallStatus *status) { return (int8_t)sbffi_call(OP_COVERS_GROUPS, ptr, &(struct args){.a = given}, status).n; }
 EXPORT void uniffi_syncbase_ffi_fn_method_syncbasenativeengine_create_overlay(void* ptr, RustBuffer name, int8_t from_optimistic, RustCallStatus *status) { sbffi_call(OP_CREATE_OVERLAY, ptr, &(struct args){.a = name, .n = {from_optimistic != 0}}, status); }
 EXPORT int8_t uniffi_syncbase_ffi_fn_method_syncbasenativeengine_discard_overlay(void* ptr, RustBuffer name, RustCallStatus *status) { return (int8_t)sbffi_call(OP_DISCARD_OVERLAY, ptr, &(struct args){.a = name}, status).n; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_evict_rows(void* ptr, RustBuffer keys_json, RustCallStatus *status) { return sbffi_call(OP_EVICT_ROWS, ptr, &(struct args){.a = keys_json}, status).buffer; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_explain_in_overlay_json(void* ptr, RustBuffer overlay, RustBuffer spec_json, RustBuffer filter_json, int8_t analyze, RustCallStatus *status) { return sbffi_call(OP_EXPLAIN_IN_OVERLAY_JSON, ptr, &(struct args){.a = overlay, .b = spec_json, .c = filter_json, .n = {analyze != 0}}, status).buffer; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_explain_json(void* ptr, RustBuffer spec_json, RustBuffer filter_json, int8_t analyze, RustCallStatus *status) { return sbffi_call(OP_EXPLAIN_JSON, ptr, &(struct args){.a = spec_json, .b = filter_json, .n = {analyze != 0}}, status).buffer; }
+EXPORT void uniffi_syncbase_ffi_fn_method_syncbasenativeengine_finish_load(void* ptr, void* load, RustCallStatus *status) { sbffi_call(OP_FINISH_LOAD, ptr, &(struct args){.n = {(uintptr_t)load}}, status); sbffi_free(load, OP_DROP_ENGINE); }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_flush_l0(void* ptr, RustCallStatus *status) { return sbffi_call(OP_FLUSH_L0, ptr, &(struct args){0}, status).buffer; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_get(void* ptr, RustBuffer model, RustBuffer id, RustCallStatus *status) { return sbffi_call_get(ptr, model, id, status); }
 EXPORT uint64_t uniffi_syncbase_ffi_fn_method_syncbasenativeengine_head_seq(void* ptr, RustCallStatus *status) { (void)status; uint64_t n = (uint64_t)sbffi_number(ptr, 1); sbffi_free(ptr, OP_DROP_ENGINE); return n; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_held_slices(void* ptr, RustCallStatus *status) { return sbffi_call(OP_HELD_SLICES, ptr, &(struct args){0}, status).buffer; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_rows(void* ptr, RustBuffer rows_json, RustBuffer head_seq, RustCallStatus *status) { return sbffi_call(OP_HYDRATE_ROWS, ptr, &(struct args){.a = rows_json, .b = head_seq}, status).buffer; }
-EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_slice(void* ptr, RustBuffer slice, RustBuffer rows_json, RustCallStatus *status) { return sbffi_call(OP_HYDRATE_SLICE, ptr, &(struct args){.a = slice, .b = rows_json}, status).buffer; }
+EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_slice(void* ptr, RustBuffer slice, RustBuffer rows_json, uint64_t token, RustCallStatus *status) { return sbffi_call(OP_HYDRATE_SLICE, ptr, &(struct args){.a = slice, .b = rows_json, .n = {token}}, status).buffer; }
+EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_instant_models(void* ptr, RustCallStatus *status) { return sbffi_call(OP_INSTANT_MODELS, ptr, &(struct args){0}, status).buffer; }
 EXPORT int8_t uniffi_syncbase_ffi_fn_method_syncbasenativeengine_is_complete(void* ptr, RustCallStatus *status) { return (int8_t)sbffi_call_short(OP_IS_COMPLETE, ptr, &(struct args){0}, status).n; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_list_overlays(void* ptr, RustCallStatus *status) { return sbffi_call(OP_LIST_OVERLAYS, ptr, &(struct args){0}, status).buffer; }
+EXPORT void uniffi_syncbase_ffi_fn_method_syncbasenativeengine_load_snapshot(void* ptr, RustBuffer rows_json, uint64_t head_seq, RustBuffer partitions_json, RustBuffer groups, RustCallStatus *status) { sbffi_call(OP_LOAD_SNAPSHOT, ptr, &(struct args){.a = rows_json, .b = partitions_json, .c = groups, .n = {head_seq}}, status); }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_next_writes(void* ptr, uint64_t after, RustCallStatus *status) { return sbffi_call_short(OP_NEXT_WRITES, ptr, &(struct args){.n = {after}}, status).buffer; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs(void* ptr, RustCallStatus *status) { return sbffi_call_short(OP_PARTITION_SEQS, ptr, &(struct args){0}, status).buffer; }
 EXPORT uint64_t uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_count(void* ptr, RustCallStatus *status) { return (uint64_t)sbffi_call_short(OP_PENDING_COUNT, ptr, &(struct args){0}, status).n; }
@@ -35,7 +41,7 @@ EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_promote_ove
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_purge_unauthorized_rows(void* ptr, RustBuffer allowed_groups, RustCallStatus *status) { return sbffi_call(OP_PURGE_UNAUTHORIZED_ROWS, ptr, &(struct args){.a = allowed_groups}, status).buffer; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_in_overlay_json(void* ptr, RustBuffer overlay, RustBuffer spec_json, RustBuffer filter_json, RustCallStatus *status) { return sbffi_call(OP_QUERY_IN_OVERLAY_JSON, ptr, &(struct args){.a = overlay, .b = spec_json, .c = filter_json}, status).buffer; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_json(void* ptr, RustBuffer spec_json, RustBuffer filter_json, RustCallStatus *status) { return sbffi_call(OP_QUERY_JSON, ptr, &(struct args){.a = spec_json, .b = filter_json}, status).buffer; }
-EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_replace_replica(void* ptr, RustBuffer rows_json, uint64_t head_seq, RustBuffer partitions_json, RustBuffer groups, RustBuffer slices, RustCallStatus *status) { return sbffi_call(OP_REPLACE_REPLICA, ptr, &(struct args){.a = rows_json, .b = partitions_json, .c = groups, .d = slices, .n = {head_seq}}, status).buffer; }
+EXPORT uint64_t uniffi_syncbase_ffi_fn_method_syncbasenativeengine_read_token(void* ptr, RustCallStatus *status) { return (uint64_t)sbffi_call(OP_READ_TOKEN, ptr, &(struct args){0}, status).n; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_scan_index(void* ptr, RustBuffer model, RustBuffer index_name, RustBuffer key_value, RustCallStatus *status) { return sbffi_call(OP_SCAN_INDEX, ptr, &(struct args){.a = model, .b = index_name, .c = key_value}, status).buffer; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_scan_index_range(void* ptr, RustBuffer model, RustBuffer index_name, RustBuffer min_key, RustBuffer max_key, int8_t inclusive_min, int8_t inclusive_max, RustBuffer limit, int8_t descending, RustCallStatus *status) { return sbffi_call(OP_SCAN_INDEX_RANGE, ptr, &(struct args){.a = model, .b = index_name, .c = min_key, .d = max_key, .e = limit, .n = {inclusive_min != 0, inclusive_max != 0, descending != 0}}, status).buffer; }
 EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_syncbasenativeengine_scan_model(void* ptr, RustBuffer model, RustCallStatus *status) { return sbffi_call(OP_SCAN_MODEL, ptr, &(struct args){.a = model}, status).buffer; }
@@ -106,23 +112,29 @@ EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggrega
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_local(void) { return 55220; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_local_to_overlay(void) { return 37198; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_server_batch(void) { return 9767; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_begin_load(void) { return 59270; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_clear(void) { return 39349; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all(void) { return 52160; }
-EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_confirm_groups(void) { return 2267; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_confirm_groups(void) { return 58686; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_in_overlay_json(void) { return 15391; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_json(void) { return 4111; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_covers_groups(void) { return 8780; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_create_overlay(void) { return 28003; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_discard_overlay(void) { return 17944; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_evict_rows(void) { return 31129; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_in_overlay_json(void) { return 39127; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_json(void) { return 48003; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_finish_load(void) { return 64799; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_flush_l0(void) { return 45865; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_get(void) { return 64673; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_head_seq(void) { return 15234; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_held_slices(void) { return 32777; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_rows(void) { return 52163; }
-EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice(void) { return 17567; }
-EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_is_complete(void) { return 51382; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice(void) { return 6336; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_instant_models(void) { return 48694; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_is_complete(void) { return 58829; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays(void) { return 4750; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_load_snapshot(void) { return 7988; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_next_writes(void) { return 20654; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_partition_seqs(void) { return 2839; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_count(void) { return 59614; }
@@ -131,14 +143,14 @@ EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_promote
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_purge_unauthorized_rows(void) { return 51409; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_in_overlay_json(void) { return 63802; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_json(void) { return 33095; }
-EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_replace_replica(void) { return 4347; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_read_token(void) { return 61614; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index(void) { return 29904; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index_range(void) { return 44197; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_model(void) { return 139; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_schema_version(void) { return 29738; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_search_full_text(void) { return 34632; }
-EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version(void) { return 47670; }
-EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_dropped_writes(void) { return 31583; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version(void) { return 48762; }
+EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_dropped_writes(void) { return 4861; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_id_clashes(void) { return 758; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_yrsdocument_apply_update(void) { return 44927; }
 EXPORT uint16_t uniffi_syncbase_ffi_checksum_method_yrsdocument_client_id(void) { return 17504; }

@@ -14,7 +14,6 @@ priv struct EvictJob {
     replacement: Option<Vec<(RowKey,RowState)>> = .None
     /// The head and the cursors of partitions to save with it.
     cursors: Option<(u64,std.BTreeMap<str,u64>)> = .None
-    coverage: Option<Coverage> = .None
     generation: u64, changes: DocChanges
     phase: EvictPhase = .Scan
     todo: Vec<(StoredSegment,u8)> = []
@@ -153,18 +152,34 @@ priv fn op_has_command(op: MutationOp) -> bool {
     if op.action is .Batch(ops) { for child in ops { if op_has_command(child) { return true } } }
     false
 }
+/// `saved`: these are the writes of the default view, the only ones a store keeps.
 priv fn evict_pending(mut ov: OptimisticOverlay, keys: std.BTreeSet<RowKey>, allowed: Option<Vec<str>>, replacing: bool,
-    mut touched: Vec<RowKey>, mut dropped: Vec<PendingMutation>) -> bool {
+    mut touched: Vec<RowKey>, mut dropped: Vec<DroppedWrite>, saved: bool) -> bool needs { WalStore } {
     let rebase = replacing
     keys.for_each { key => if ov.materialized.contains_key(key) { touched.push(key.clone()); rebase = true } }
     if !replacing {
         for p in move ov.drop_pending_where({ p => op_evicts(p.op,keys,allowed) }) {
             rebase = true
+            if saved { let _ = (try WalStore.remove_pending(p.local_seq)).is_ok() }
             // A draft forked from the default view holds copies of its writes.
-            if !dropped.any({ d => d.client_event_id == p.client_event_id }) { dropped.push(move p) }
+            if !dropped.any({ d => d.write.client_event_id == p.client_event_id }) {
+                dropped.push(DroppedWrite { write: move p,
+                    error: "its row left this client before the server confirmed the write: access to it ended, or the app evicted it" })
+            }
         }
     }
     rebase || ov.pending.any({ p => op_has_command(p.op) })
+}
+
+/// Only these groups are left to the user.
+priv fn Coverage.limit(mut c: Coverage, allowed: Vec<str>) {
+    if c.groups.take() is .Some(held) {
+        let left = std.BTreeSet.new<str>()
+        while held.pop_first() is .Some(g) { if allowed.contains(g) { let _ = left.insert(move g) } }
+        c.groups = .Some(move left)
+    }
+    // Rows of a room may have gone, which the room's own events would not bring back.
+    for scope in move c.cursors.scopes.keys_cloned() { c.cursors.scopes.insert(move scope,0) }
 }
 
 priv fn evict_manifest(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKey>)
@@ -174,14 +189,16 @@ priv fn evict_manifest(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKe
     let revoke = j.allowed.is_some() && (!e.manifest.partition_seqs.is_empty() || e.manifest.coverage.groups.is_some())
     if j.rewritten.is_empty() && in_mem.is_empty() && j.replacement.is_none() && !revoke { return }
     let next = e.manifest.clone()
-    if revoke && j.allowed is .Some(allowed) {
-        next.partition_seqs.clear()
-        if next.coverage.groups.take() is .Some(held) {
-            let left = std.BTreeSet.new<str>()
-            while held.pop_first() is .Some(g) { if allowed.contains(g) { let _ = left.insert(move g) } }
-            next.coverage.groups = .Some(move left)
+    if j.allowed is .Some(allowed) {
+        if revoke { next.partition_seqs.clear() }
+        next.coverage.limit(allowed)
+        if e.stored.take() is .Some(stored) {
+            if revoke { stored.partition_seqs.clear() }
+            stored.coverage.limit(allowed)
+            e.stored = .Some(move stored)
         }
     }
+    if !j.rewritten.is_empty() && j.replacement is .Some(rows) && !rows.is_empty() { e.stored = .None }
     if j.rewritten.is_empty() { next.generation += 1 } else {
         let ids: Vec<str> = []
         let adds: Vec<SegmentMeta> = []
@@ -217,13 +234,12 @@ priv fn evict_manifest(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKe
         next.head_seq = std.num.max(next.head_seq,cursors.0)
         next.partition_seqs = move cursors.1
     }
-    if j.coverage.take() is .Some(coverage) { next.coverage = move coverage }
-    save_files(next,mut j.written)?
+    e.save_files(next,mut j.written)?
     e.manifest = move next
     if !j.rewritten.is_empty() { extend_delete_sets(mut e.deleted,j.changes.deleted()) }
 }
 
-priv fn evict_memory(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKey>) -> bool fails { Error } {
+priv fn evict_memory(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKey>) -> bool needs { WalStore } fails { Error } {
     if !e.unlogged { e.replay_logged += in_mem.len() }
     remove_from_memtable(mut e,in_mem)?
     j.touched.append_cloned(in_mem)
@@ -236,10 +252,10 @@ priv fn evict_memory(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKey>
             mem_upsert(mut e,pair.0,pair.1)?
         }
     }
-    let rebase = evict_pending(mut e.overlay,j.keys,j.allowed,replacing,mut j.touched,mut e.dropped)
+    let rebase = evict_pending(mut e.overlay,j.keys,j.allowed,replacing,mut j.touched,mut e.dropped,true)
     for name in move e.named.keys_cloned() {
         let .Some(ov) = e.named.remove(name) else { fail .Corrupt }
-        if evict_pending(mut ov,j.keys,j.allowed,replacing,mut j.touched,mut e.dropped) { rebase = true }
+        if evict_pending(mut ov,j.keys,j.allowed,replacing,mut j.touched,mut e.dropped,false) { rebase = true }
         let _ = e.named.insert(move name,move ov)
     }
     rebase

@@ -69,7 +69,7 @@ fn buffers_are_freed() {
     let (e, d) = (with_handler(Arc::new(Echoes)), YrsDocument::new());
     d.set_text("t".into(), big.clone());
     let whole = SyncbaseNativeEngine::open(schema(), None).unwrap();
-    whole.replace_replica("[]".into(), 1, format!("{{\"{big}\":1}}"), vec![big.clone()], vec![]).unwrap();
+    whole.try_replace("[]".into(), 1, format!("{{\"{big}\":1}}"), vec![big.clone()], vec![]).unwrap();
     let slice = |key: &str| ReplicaSlice { model: "Issue".into(), index: "id".into(), key: key.into() };
     let steps: [(&str, &dyn Fn()); 14] = [
         ("an argument and an error", &|| assert!(e.query_json(list.clone(), None).is_err())),
@@ -84,8 +84,8 @@ fn buffers_are_freed() {
         ("groups that are held", &|| assert!(whole.confirm_groups(vec![big.clone()]).unwrap().ends_with("false}"))),
         ("groups of no replica", &|| assert!(e.confirm_groups(vec![big.clone()]).unwrap().ends_with("true}"))),
         ("positions", &|| assert_eq!(whole.partition_seqs().unwrap().len(), big.len() + 6)),
-        ("a record", &|| assert_eq!(whole.hydrate_slice(slice(&big), "[]".into()).unwrap(), "[]")),
-        ("a list of records", &|| assert!(whole.replace_replica(list.clone(), 1, "{}".into(), vec![], vec![slice(&big)]).is_err())),
+        ("a record", &|| assert_eq!(whole.hydrate_slice(Some(slice(&big)), "[]".into(), whole.read_token().unwrap()).unwrap(), "[]")),
+        ("a list of records", &|| assert!(whole.try_replace(list.clone(), 1, "{}".into(), vec![], vec![slice(&big)]).is_err())),
         ("a handler", &|| assert!(shown(&e.try_apply_local("a:1".into(), run(json!(big)))).len() > big.len())),
     ];
     for (what, f) in steps {

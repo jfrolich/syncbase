@@ -111,7 +111,7 @@ test "whichever step of a commit fails, no event takes the number of one that th
     for at in 1..24 { for seed in 0..6u64 { provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
         let schema = syncbase.core.SchemaDescriptor.new()
         schema.add_model(syncbase.core.ModelSchema { name: "m" })
-        provide { FsObjectStore(open("/o")?), FsWalStore(open("/w")?), syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None, NoCommands } {
+        provide { FsObjectStore(open("/o")?), FsWalStore(open_log("/w")?), syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None, NoCommands } {
             let e = syncbase.core.SyncbaseEngine.open(schema.clone())?
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
             let (made, broke): (u64, bool) = (0, false)
@@ -137,4 +137,20 @@ test "whichever step of a commit fails, no event takes the number of one that th
         }
     } } } }
     assert failed > 60 && refused > 20 && again > 20
+}
+
+test "pending writes survive a reopen, and what a kill left half written goes" {
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } { provide { FsWalStore(open_log("/a/w")?) } {
+        let write = syncbase.core.PendingMutation { local_seq: 3, client_event_id: "c", op: syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "a" }, action: .Delete }, scope_key: .Some("r:1") }
+        syncbase.core.WalStore.save_pending(write)?
+        write.local_seq = 12
+        syncbase.core.WalStore.save_pending(write)?
+        std.sys.Fs.write("/a/w/pending/13.json", syncbase.core.copy_bytes("{\"localSeq\":13"))?
+        std.sys.Fs.write("/a/w/pending/14.json%t", syncbase.core.copy_bytes(write.to_json()))?
+        syncbase.core.WalStore.remove_pending(3)?
+        syncbase.core.WalStore.remove_pending(3)?
+        let kept = syncbase.core.WalStore.load_pending()?
+        assert kept.len() == 1 && kept[0].to_json() == write.to_json()
+        assert std.sys.Fs.list("/a/w/pending")?.len() == 1
+    } } }
 }

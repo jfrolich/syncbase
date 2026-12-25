@@ -26,6 +26,11 @@ pub extern service State {
     fn copy_out(mut to: [u8], from: std.ffi.MutPtr<u8>) = "sbffi_copy_out";
     fn handler_scope(inside: i32) = "sbffi_handler_scope";
     fn object_new(value: u64) -> u64 = "sbffi_object_new";
+    /// Hold an object longer, and let go of an engine.
+    fn object_keep(p: u64) -> u64 = "sbffi_object_keep";
+    fn engine_free(p: u64) = "sbffi_engine_free";
+    /// Free one that only Blood knows, without its value.
+    fn object_end(p: u64) = "sbffi_object_end";
     fn object_lock(p: u64, outside: i32) -> i32 = "sbffi_object_lock";
     fn object_value(p: u64) -> u64 = "sbffi_object_value";
     fn object_client(p: u64) -> u32 = "sbffi_object_client";

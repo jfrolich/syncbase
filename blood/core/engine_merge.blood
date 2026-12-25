@@ -61,7 +61,7 @@ priv fn step_merge(mut e: SyncbaseEngine, mut j: MergeJob, mut budget: StepBudge
     next.generation += 1
     next.index.runs = move runs
     let .Some(deleted) = j.deleted.take() else { fail Error.Corrupt }
-    save_files(next,mut j.written)?
+    e.save_files(next,mut j.written)?
     e.manifest = move next
     e.deleted = move deleted
     e.caches.footers.prune(e.manifest)

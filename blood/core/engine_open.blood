@@ -14,8 +14,15 @@ pub fn SyncbaseEngine.open(move schema: SchemaDescriptor, transformer: Transform
     let unreplayed: Option<Unreplayed> = if logged > 0 || !m.replay.is_empty() { .Some(Unreplayed { events: move events, records: m.replay.clone() }) } else { .None }
     let e = SyncbaseEngine { schema, manifest: move m, transformer, next_segment_num: num+1, deleted, caches: move caches,
         replay_logged: logged, unreplayed: move unreplayed }
+    e.fit_coverage()
+    e.stored = .Some(e.current_cover())
     // If it waits for a command, the caller registers that on the opened engine.
     let _ = replay_ready(mut e)?
+    let saved = WalStore.load_pending()?
+    if !saved.is_empty() {
+        e.overlay.restore(move saved)
+        let _ = rebase_default(mut e,std.BTreeSet.new<str>())?
+    }
     e
 }
 
@@ -23,15 +30,17 @@ pub fn SyncbaseEngine.reset_confirmed_state(mut e: SyncbaseEngine) -> Vec<Affect
     needs { ObjectStore, BlockHost, WalStore, CommandHost } fails { Error, ObjectError, StoreError } {
     e.abandon_job()
     e.followup = .None
+    e.expire_reads()
     let touched: Vec<RowKey> = []
     for pair in move e.export_confirmed_rows(true)? { touched.push(move pair.0) }
-    let next = reset_manifest(e.manifest)?
+    let next = reset_manifest(e)?
     let obsolete = engine_objects(e.manifest,true)
     e.manifest = move next
     e.memtable.clear()
     e.frozen = .None
     e.bases = FlushedBases {}
     e.replay_logged = 0
+    e.stored = .Some(e.current_cover())
     e.unreplayed = .None
     e.log_ahead = false
     e.deleted.clear()
@@ -57,7 +66,7 @@ pub fn SyncbaseEngine.import_segment(mut e: SyncbaseEngine, data: [u8], id: str,
     e.caches = move cache
     next.head_seq = std.num.max(next.head_seq,staged.meta.max_seq)
     next.segments.push(staged.meta.clone())
-    WalStore.save_manifest(next)?
+    e.save_manifest(next)?
     e.manifest = move next
     e.next_segment_num = num
     e.deleted = move deleted
@@ -102,6 +111,8 @@ pub fn SyncbaseEngine.compact_all_with_migrations(mut e: SyncbaseEngine, move sc
         if result.is_err() { fail Error.Corrupt }
     }
     relens(mut e.bases,e.schema)?
+    e.fit_coverage()
+    e.stored = .None
     let target = std.num.max(version,1)
     let next = e.manifest.clone()
     next.schema_version = target
@@ -109,7 +120,7 @@ pub fn SyncbaseEngine.compact_all_with_migrations(mut e: SyncbaseEngine, move sc
     if next.segments.len() < 2 && !next.segments.any({ s => s.schema_version < target }) {
         next.generation += 1
         let obsolete = reindex_keeping_ids(e.schema,e.transformer,e.caches.footers,mut next,mut num)?
-        WalStore.save_manifest(next)?
+        e.save_manifest(next)?
         e.manifest = move next
         e.next_segment_num = num
         e.deleted.clear()
@@ -118,7 +129,7 @@ pub fn SyncbaseEngine.compact_all_with_migrations(mut e: SyncbaseEngine, move sc
     }
     let opts = CompactOptions { schema_version: .Some(target), migrations, transformer: e.transformer, tombstone_watermark: watermark }
     let out = rewrite_migrated(e.schema,e.crdts,opts,mut next,mut num)?
-    WalStore.save_manifest(next)?
+    e.save_manifest(next)?
     e.manifest = move next
     e.next_segment_num = num
     e.deleted.clear()

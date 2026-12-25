@@ -8,6 +8,8 @@ pub enum Failure {
     InvalidJson(str),
     /// A Yjs update or state vector is malformed, or a path leads nowhere.
     Yrs(str),
+    /// Rows left the replica while others were fetched for it.
+    Stale,
     /// An earlier call broke off while it changed the object.
     Poisoned,
     /// What Rust reports as a panic: the host gets no `FfiError` but an internal error.
@@ -22,7 +24,8 @@ fn Failure.encode(f: Failure) -> (u64, Vec<u8>) {
         .Engine(s) => (1, s.clone())
         .InvalidJson(s) => (2, s.clone())
         .Yrs(s) => (3, s.clone())
-        .Poisoned => (4, "")
+        .Stale => (4, "")
+        .Poisoned => (5, "")
         .Panic(s) => {
             let w = std.bytes.Bytes.new()
             w.push_str(s)
@@ -31,7 +34,7 @@ fn Failure.encode(f: Failure) -> (u64, Vec<u8>) {
     }
     let w = std.bytes.Bytes.new()
     w.push_u32_be(variant)
-    if variant != 4 {
+    if variant < 4 {
         w.push_u32_be(text.len().to_u32())
         w.push_str(text)
     }
@@ -43,6 +46,7 @@ fn Failure.message(f: Failure) -> str {
         .Engine(s) => "engine error: $s"
         .InvalidJson(s) => "invalid JSON: $s"
         .Yrs(s) => "yrs error: $s"
+        .Stale => "the saved data changed while the rows were fetched"
         .Poisoned => "engine lock poisoned"
         .Panic(s) => s.clone()
     }

@@ -611,6 +611,35 @@ fn an_unsent_edit_survives_a_crash_until_the_server_answers_it() {
     }
 }
 
+/// The storage refuses one write of a clear, and the app goes on without a retry: an edit that the
+/// clear dropped is not shown over the rows of a later migration.
+#[test]
+fn an_edit_that_a_failed_clear_dropped_does_not_stay_on_the_screen() {
+    const T1: &str = "00000000-0000-4000-8000-000000000001";
+    let mut dropped = 0;
+    for k in 0.. {
+        let disk = Disk::default();
+        let (mut e, _) = disk.open(None);
+        for title in ["one", "two"] {
+            e.commit_authoritative(None, put(T1, title, "g:eng")).unwrap();
+            e.flush_l0().unwrap();
+        }
+        e.apply_local("a", patch(T1, "mine")).unwrap();
+        drop(e);
+        let (mut e, faults) = disk.open(Some(k));
+        if e.clear().is_ok() {
+            break;
+        }
+        faults.crashed.store(false, Ordering::SeqCst);
+        e.compact_all_with_migrations(schema(), 1, &[], 0, None).unwrap();
+        if let Some(row) = e.get("Todo", T1).unwrap().filter(|_| e.pending_mutations().is_empty()) {
+            assert_eq!(row.scalar_field("title"), Some(&Value::String("two".into())), "write {k} failed");
+            dropped += 1;
+        }
+    }
+    assert!(dropped > 0);
+}
+
 /// `reset_confirmed_state` interrupted at any write leaves either the full
 /// previous rows or no rows at all, never a torn mix (e.g. segments without
 /// the WAL tail, or the WAL tail resurrected on top of an empty manifest).

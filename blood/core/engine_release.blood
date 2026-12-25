@@ -79,6 +79,7 @@ priv fn release_frozen(mut e: SyncbaseEngine, mut j: FlushJob, dropped: Vec<str>
     needs { ObjectStore, WalStore } fails { Error, ObjectError } {
     let .Some(boxed) = e.frozen.take() else { fail Error.Corrupt }
     let f = boxed.take()
+    e.stored = .Some(move f.stored)
     while f.rewritten.pop_first() is .Some(key) {
         if !e.memtable.contains_key(key) { continue }
         let base: Option<(RowState,u64)> = .None

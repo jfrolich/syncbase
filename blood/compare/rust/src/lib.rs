@@ -6,6 +6,7 @@ mod epoch;
 mod extra;
 mod history;
 mod index;
+mod load;
 mod query;
 mod session;
 mod store;

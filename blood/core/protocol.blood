@@ -22,8 +22,9 @@ pub fn SyncFilter.allows_subscriptions(f: SyncFilter, hashes: [u32]) -> bool {
     false
 }
 pub struct RejectedEvent { client_event_id: str, reason: str }
-/// A row left the reader's audience at `seq` of its partition. Pages of one source can say both once.
-pub struct Eviction { key: RowKey, partition_id: Option<str> = .None, seq: Option<u64> = .None }
+/// The event at `seq` took a row out of what the reader follows. An older version of the row must
+/// not come back; one as new as `seq` is of a list the reader asked for since.
+pub struct Eviction { key: RowKey, partition_id: Option<str> = .None, seq: u64 }
 pub struct ServerBatch {
     events: Vec<CommittedEvent> = [], rejected: Vec<RejectedEvent> = [], head_seq: u64 = 0
     /// The host of an unlogged engine left out the events it had already, by the cursor of their source.

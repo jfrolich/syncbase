@@ -35,7 +35,7 @@ impl CrdtMerger for JoinedText {
     }
 }
 
-fn texts(r: &mut BinReader<'_>) -> Result<Vec<String>> {
+pub fn texts(r: &mut BinReader<'_>) -> Result<Vec<String>> {
     (0..r.read_u8()?).map(|_| r.read_str()).collect()
 }
 fn view(r: &mut BinReader<'_>) -> Result<(u8, String)> {
@@ -127,7 +127,6 @@ pub fn operation(
             Some(JobRequest::Evict { .. }) => "evict",
         }),
         69 => affected(w, e.hydrate_rows_frame(r.read_bytes()?, None)?),
-        74 => affected(w, e.hydrate_partial_rows(decode_rows(&r.read_bytes()?)?)?),
         75 => {
             let mut models = vec![];
             for _ in 0..r.read_u8()? {
@@ -150,24 +149,6 @@ pub fn operation(
             });
             w.write_bool(done.is_ok());
         }
-        77 => {
-            let rows = decode_rows(&r.read_bytes()?)?;
-            let head = r.read_u64()?;
-            let mut partitions = std::collections::BTreeMap::new();
-            for _ in 0..r.read_u8()? {
-                partitions.insert(r.read_str()?, r.read_u64()?);
-            }
-            let groups = if r.read_bool()? { Some(texts(r)?.into_iter().collect()) } else { None };
-            let mut slices = vec![];
-            for _ in 0..r.read_u8()? {
-                slices.push((r.read_str()?, r.read_str()?, r.read_str()?));
-            }
-            affected(w, e.replace_replica(rows, head, partitions, Coverage { groups, slices })?);
-        }
-        78 => {
-            let slice = (r.read_str()?, r.read_str()?, r.read_str()?);
-            affected(w, e.hydrate_slice(slice, decode_rows(&r.read_bytes()?)?)?);
-        }
         79 => {
             let (rows, lacks) = e.confirm_groups(&texts(r)?.into_iter().collect())?;
             affected(w, rows);
@@ -182,7 +163,11 @@ pub fn operation(
             }
         }
         83 => {
-            pending(w, &e.take_dropped_writes());
+            for dropped in e.take_dropped_writes() {
+                pending(w, &[dropped.write]);
+                w.write_str(&dropped.error);
+            }
+            w.write_u32(0);
             for clash in e.take_id_clashes() {
                 clash.key.encode(w);
                 w.write_str(&clash.shown);

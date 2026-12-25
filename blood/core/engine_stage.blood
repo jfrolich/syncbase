@@ -114,16 +114,17 @@ pub struct Staging { unlogged: bool = false, atomic: bool = false }
 pub fn stage_batch(batch: ServerBatch, manifest: Manifest, how: Staging, schema: SchemaDescriptor, commands: CommandRegistry,
     lookup: |RowKey| -> Result<ResolvedRow,Error>) -> StagedBatch needs { CommandHost, CrdtHost } fails { Error } {
     let out = StagedBatch { head: manifest.head_seq }
+    // The host follows each source itself (`Coverage.cursors`): its events are new.
     let filtered = how.unlogged && batch.source_filtered
     let quiet = how.unlogged || how.atomic
-    let cursors = if batch.partition_seqs.is_some() { manifest.partition_seqs.clone() } else { std.BTreeMap.new<str,u64>() }
+    let cursors = if !filtered && batch.partition_seqs.is_some() { manifest.partition_seqs.clone() } else { std.BTreeMap.new<str,u64>() }
     let bare = CommandRegistry.new()
     for rejected in batch.rejected { let _ = out.settled.insert(rejected.client_event_id.clone()) }
     for i in 0..batch.events.len() {
         let event = batch.events[i]
         if event.client_event_id is .Some(id) { let _ = out.settled.insert(id.clone()) }
         let old = false
-        if batch.partition_seqs is .Some(vector) {
+        if !filtered && batch.partition_seqs is .Some(vector) {
             if uncovered_event(vector,event).is_some() { fail .Corrupt }
             if event.partition_id is .Some(pid) {
                 old = event.seq <= (cursors.get_cloned(pid) ?? 0)

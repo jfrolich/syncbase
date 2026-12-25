@@ -1,0 +1,111 @@
+namespace syncbase.trial
+
+// Loads beside an engine, and what a replica covers. Codes above 300 are those of an engine, without
+// the 300, on the copy of the load that runs.
+priv fn load_operation(mut h: EngineHandle, code: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes)
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.CrdtHost, syncbase.core.StepClock }
+    fails { syncbase.core.Stale, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    if code >= 300 {
+        let .Some(boxed) = h.load.take() else { fail syncbase.core.Error.Corrupt }
+        let copy = boxed.take()
+        let done = provide { syncbase.core.WalStore.None } { copy_operation(mut copy,code-300,mut r,mut w) }
+        h.load = .Some(Box.new(move copy))
+        if done == 1 { fail syncbase.core.Error.Corrupt }
+        if done == 2 { fail syncbase.core.ObjectError.Storage }
+        return
+    }
+    match code {
+        200 => { drop_load(mut h); h.load = .Some(Box.new(h.engine.begin_load()?)) }
+        201 | 202 => {
+            let .Some(boxed) = h.load.take() else { fail syncbase.core.Error.Corrupt }
+            if code == 201 {
+                let settled = h.engine.finish_load(boxed.take())?
+                for cid in move settled.confirmed.to_vec_cloned() { syncbase.core.write_blob(mut w,cid) }
+                for x in settled.rejected { syncbase.core.write_blob(mut w,x.client_event_id); syncbase.core.write_blob(mut w,x.reason) }
+            } else {
+                h.live.finish_load(mut h.engine,boxed.take(),mut h.caches)?
+            }
+        }
+        203 => drop_load(mut h)
+        204 => write_affected(h.engine.clear()?,mut w)
+        205 => write_affected(h.live.clear(mut h.engine,mut h.caches)?,mut w)
+        206 => w.push_byte(if h.live.confirm_groups(mut h.engine,short_texts(mut r)?,mut h.caches)? { 1 } else { 0 })
+        207 => h.live.reject(r.word()?,r.long()?,r.text()?,r.text()?)
+        208 => w.push_u64_le(h.engine.read_token())
+        209 => {
+            let token = r.long()?
+            if !h.engine.check_read(token) { fail syncbase.core.Stale {} }
+            replica_operation(mut h.engine,211,mut r,mut w)?
+        }
+        _ => replica_operation(mut h.engine,code,mut r,mut w)?
+    }
+}
+priv fn drop_load(mut h: EngineHandle) needs { syncbase.core.ObjectStore } {
+    if h.load.take() is .Some(boxed) { let copy = boxed.take(); copy.discard_load() }
+}
+// 1: refused, 2: the store failed.
+priv fn copy_operation(mut e: syncbase.core.SyncbaseEngine, code: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) -> u32
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.CrdtHost, syncbase.core.StepClock } {
+    try { if code < 30 { engine_operation(mut e,code,mut r,mut w)? } else { replica_operation(mut e,code,mut r,mut w)? }; 0 } catch {
+        syncbase.core.ObjectError.Storage | syncbase.core.ObjectError.NotFound => 2
+        syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.StoreError.Invalid | syncbase.core.StoreError.Transform |
+            syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum |
+            syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => 1
+    }
+}
+priv fn short_texts(mut r: syncbase.core.Input) -> Vec<str> fails { syncbase.core.Error } { [r.text()? for _ in 0..r.byte()?.to_u64()] }
+priv fn slice_list(mut r: syncbase.core.Input) -> Vec<(str,str,str)> fails { syncbase.core.Error } {
+    [(r.text()?,r.text()?,r.text()?) for _ in 0..r.byte()?.to_u64()]
+}
+priv fn put_yes(mut w: std.bytes.Bytes, yes: bool) { w.push_byte(if yes { 1 } else { 0 }) }
+
+/// What a replica covers, and rows that a client fetched.
+priv fn replica_operation(mut e: syncbase.core.SyncbaseEngine, code: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes)
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.CrdtHost }
+    fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    match code {
+        210 => write_affected(e.hydrate_partial_rows(syncbase.core.decode_rows(r.blob()?)?)?,mut w)
+        211 => {
+            let slice = (r.text()?,r.text()?,r.text()?)
+            write_affected(e.hydrate_partial_rows(syncbase.core.decode_rows(r.blob()?)?)?,mut w)
+            if slice.1 != "id" { e.cover_slice(move slice)? }
+        }
+        212 => {
+            let head = r.long()?
+            let partitions = std.BTreeMap.new<str,u64>()
+            for _ in 0..r.byte()? { let pid = r.text()?; partitions.insert(move pid,r.long()?) }
+            e.complete(short_texts(mut r)?,head,move partitions)?
+        }
+        213 => {
+            let p = syncbase.core.json_pull(r.blob()?)
+            let c = syncbase.core.json_cursors(mut p) catch { _ => fail syncbase.core.Error.Corrupt }
+            e.set_cursors(move c)?
+        }
+        214 => e.set_note(r.text()?)?
+        215 => e.drop_slices(slice_list(mut r)?)
+        216 => {
+            let p = syncbase.core.json_pull(r.blob()?)
+            let c = syncbase.core.json_coverage(mut p) catch { _ => fail syncbase.core.Error.Corrupt }
+            e.restore_coverage(move c)
+        }
+        // All that the engine says of it: the manifest as it is now, and as a reopen finds it.
+        217 => {
+            w.push_bytes(syncbase.core.to_json(e.manifest.coverage))
+            for text in [syncbase.core.to_json(e.manifest.partition_seqs),syncbase.core.to_json(e.instant_models()),syncbase.core.to_json(e.missing_models())] {
+                w.push_byte(10)
+                w.push_bytes(text)
+            }
+            w.push_byte(10)
+            put_yes(mut w,e.is_complete())
+            let asked: [Vec<str>; 2] = [["g"],["g","h"]]
+            for groups in asked { put_yes(mut w,e.lacks_groups(groups)); put_yes(mut w,e.covers_groups(groups)) }
+            w.push_u64_le(e.pending_version())
+            w.push_byte(10)
+            if e.stored_manifest() is .Some(m) {
+                w.push_bytes(syncbase.core.to_json(m.partition_seqs))
+                w.push_bytes(syncbase.core.to_json(m.coverage))
+            }
+        }
+        _ => fail syncbase.core.Error.Corrupt
+    }
+}

@@ -37,20 +37,21 @@ priv fn sweep_orphans(m: Manifest) needs { ObjectStore } {
 // Publish a manifest that names the files in `written`. A save can report a failure and still
 // land. The files that the stored manifest names then stay: a reopen needs them. The job deletes
 // the others; a store that does not answer leaves them to the sweep of the next open.
-priv fn save_files(next: Manifest, mut written: Vec<str>) needs { WalStore } fails { ObjectError } {
-    WalStore.save_manifest(next) catch { e => {
+fn SyncbaseEngine.save_files(e: SyncbaseEngine, next: Manifest, mut written: Vec<str>) needs { WalStore } fails { ObjectError } {
+    e.save_manifest(next) catch { err => {
         if (try WalStore.load_manifest()) is .Ok(m) {
             let named = engine_objects(m,true)
             written.retain { key => !named.contains(key) }
         } else { written.clear() }
-        fail e
+        fail err
     } }
     written.clear()
 }
 
 // Do not mutate the live manifest until all three writes have succeeded.
 // A crash between writes leaves a hidden store at the original head.
-priv fn reset_manifest(old: Manifest) -> Manifest needs { WalStore } fails { ObjectError } {
+priv fn reset_manifest(e: SyncbaseEngine) -> Manifest needs { WalStore } fails { ObjectError } {
+    let old = e.manifest
     if old.generation >= std.u64.MAX-1 { fail .Storage }
     let next = Manifest.new()
     next.generation = old.generation+1
@@ -58,12 +59,12 @@ priv fn reset_manifest(old: Manifest) -> Manifest needs { WalStore } fails { Obj
     next.replica = old.replica
     next.head_seq = std.num.max(old.head_seq,old.flushed_seq)
     next.flushed_seq = next.head_seq
-    WalStore.save_manifest(next)?
+    e.save_manifest(next)?
     WalStore.trim_up_to(std.u64.MAX)?
     next.generation += 1
     next.head_seq = 0
     next.flushed_seq = 0
-    WalStore.save_manifest(next)?
+    e.save_manifest(next)?
     next
 }
 
@@ -85,7 +86,7 @@ pub fn logged_event(ev: CommittedEvent) -> WalRecord {
 priv fn save_head(mut e: SyncbaseEngine, head: u64, events: Vec<CommittedEvent>) needs { WalStore } fails { ObjectError } {
     let (old, appended) = (e.manifest.head_seq, false)
     e.manifest.head_seq = head
-    let saved = if events.is_empty() { try WalStore.save_manifest(e.manifest) } else { try WalStore.append_and_save(events, e.manifest, mut appended) }
+    let saved = if events.is_empty() { try e.save_manifest(e.manifest) } else { try WalStore.append_and_save(events, e.manifest, mut appended) }
     if appended { e.replay_logged += events.len() }
     // The log can hold events of an append that failed too, if it could not take them back.
     if saved is .Err(err) { e.manifest.head_seq = old; note_log_ahead(mut e); fail err }

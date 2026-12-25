@@ -71,15 +71,11 @@ priv fn slice_at(data: [u8], mut at: u64) -> (str, str, str) fails { Failure } {
     (model, index, text_at(data, mut at)?)
 }
 
-/// A `ReplicaSlice`: model, index and key.
-fn slice_in(data: [u8]) -> (str, str, str) fails { Failure } {
-    let at: u64 = 0
-    slice_at(data, mut at)?
-}
-
-fn slices_in(data: [u8]) -> Vec<(str, str, str)> fails { Failure } {
-    let at: u64 = 4
-    [slice_at(data, mut at)? for _ in 0..length(data, 0)]
+/// An optional `ReplicaSlice`: model, index and key.
+fn slice_in(data: [u8]) -> Option<(str, str, str)> fails { Failure } {
+    if data[0] == 0 { return .None }
+    let at: u64 = 1
+    .Some(slice_at(data, mut at)?)
 }
 
 priv fn push_text(mut w: std.bytes.Bytes, s: str) {

@@ -55,12 +55,28 @@ pub struct ReplayRecord { seq: u64, kind: ReplayKind, object: str, count: u64 }
 /// The rows of the server that a replica holds.
 @derive(Eq)
 pub struct Coverage {
-    /// The sync groups whose rows it holds, as the server confirmed them. `None`: no bootstrap of this
-    /// schema version was saved, so the client must fetch one, whatever `head_seq` says.
+    /// The sync groups whose rows it holds, as the server confirmed them. `None`: no bootstrap was
+    /// saved whole, so the client must fetch one, whatever `head_seq` says.
     groups: Option<std.BTreeSet<str>> = .None
-    /// The lists of partial models it holds whole, `(model, index, key)`, the one loaded longest ago
+    /// The instant models it holds whole. One that the app's schema adds is not among them, so the
+    /// client fetches a bootstrap (`is_complete`).
+    instant: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    /// The lists of partial models it holds whole, `(model, index, key)`, the one used longest ago
     /// first. Rows held by their id are not named: `held_slices` finds them.
     slices: Vec<(str,str,str)> = []
+    /// How far the rows follow the server, for a client that filters events by their source itself
+    /// (`ServerBatch.source_filtered`). Others use `Manifest.head_seq` and `partition_seqs`.
+    cursors: Cursors = Cursors {}
+    /// What the client keeps beside its rows, in its own format.
+    note: str = ""
+}
+
+/// The last event of each source that a replica contains.
+@derive(Eq)
+pub struct Cursors {
+    workspace: u64 = 0
+    partitions: std.BTreeMap<str,u64> = std.BTreeMap.new<str,u64>()
+    scopes: std.BTreeMap<str,u64> = std.BTreeMap.new<str,u64>()
 }
 
 /// What an engine's storage holds.
@@ -78,7 +94,7 @@ pub struct Manifest {
     replay: Vec<ReplayRecord> = []
     /// Whether this is a client's partial copy of the server's rows.
     replica: bool = false
-    /// What a native client's replica is complete for.
+    /// What a client's replica is complete for.
     coverage: Coverage = Coverage {}
 }
 

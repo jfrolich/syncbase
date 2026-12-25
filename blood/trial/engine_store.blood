@@ -42,4 +42,19 @@ layer HostLog: syncbase.core.WalStore needs { syncbase.core.ObjectHost } {
     fn save_manifest(m: syncbase.core.Manifest) fails { syncbase.core.ObjectError } {
         syncbase.core.ObjectHost.put("@manifest",syncbase.core.to_json(m))?
     }
+    fn load_pending() -> Vec<syncbase.core.PendingMutation> fails { syncbase.core.ObjectError } {
+        let out: Vec<syncbase.core.PendingMutation> = []
+        for key in syncbase.core.ObjectHost.list("@pending/")? {
+            if parsed_pending(syncbase.core.ObjectHost.get(key)?) is .Some(p) { out.push(p) }
+            else { syncbase.core.ObjectHost.delete(key)? }
+        }
+        out
+    }
+    fn save_pending(p: syncbase.core.PendingMutation) fails { syncbase.core.ObjectError } {
+        syncbase.core.ObjectHost.put("@pending/${p.local_seq}",p.to_json())?
+    }
+    fn remove_pending(local_seq: u64) fails { syncbase.core.ObjectError } { syncbase.core.ObjectHost.delete("@pending/$local_seq")? }
+}
+priv fn parsed_pending(data: [u8]) -> Option<syncbase.core.PendingMutation> {
+    try { .Some(syncbase.core.PendingMutation.parse(syncbase.core.Json.parse(data)?)?) } catch { _ => .None }
 }

@@ -78,6 +78,7 @@ pub fn SyncbaseEngine.flush_l0(mut e: SyncbaseEngine) -> Option<SegmentMeta>
         let .Some(done) = e.run_job(.Flush)? else { break }
         last = move done.segment
     }
+    e.stored = .Some(e.current_cover())
     run_due_jobs(mut e)?
     last
 }
@@ -127,5 +128,5 @@ pub fn SyncbaseEngine.replace_scope_confirmed(mut e: SyncbaseEngine, fields: Vec
         if belongs_to_scope(pair.0,pair.1,fields,scope_id)? { keys.push(move pair.0) }
     }
     let cursors = cursors_with(e.manifest,rows)
-    publish_rows(mut e,move keys,move rows,.Some(move cursors),.None)?
+    publish_rows(mut e,move keys,move rows,.Some(move cursors))?
 }

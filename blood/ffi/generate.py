@@ -17,7 +17,7 @@ ops = dict(re.findall(r"const ((?:OP|FIRST|MARK)_\w+): [ui]32 = (\d+)", open(os.
 flat = re.sub(r"(?m)^#.*$", "", re.sub(r"//.*", "", header))
 found = re.findall(r"(\w+\*?)\s*(?:_Nonnull\s+)?(u?n?i?ffi_\w+)\s*\(([^()]*)\)\s*;", flat)
 CALLS, CHECKS, FUTURES = [], [], []
-SHORT = ["OP_IS_COMPLETE", "OP_PENDING_COUNT", "OP_TAKE_ID_CLASHES", "OP_TAKE_DROPPED_WRITES", "OP_NEXT_WRITES", "OP_PARTITION_SEQS", "OP_CONFIRM_GROUPS"]
+SHORT = ["OP_IS_COMPLETE", "OP_PENDING_COUNT", "OP_TAKE_ID_CLASHES", "OP_TAKE_DROPPED_WRITES", "OP_NEXT_WRITES", "OP_PARTITION_SEQS"]
 
 
 def params(text):
@@ -77,14 +77,16 @@ for kind, name, args in found:
         continue
     this = "ptr" if any(k == "void*" for k, _ in ps) else "NULL"
     fields = [f".{slot} = {n}" for slot, n in zip("abcde", [n for k, n in ps if k == "RustBuffer"])]
-    numbers = [number(k, n) for k, n in ps if k not in ("void*", "RustBuffer")]
+    # Another object is a number here, and let go of after the call.
+    others = [n for k, n in ps if k == "void*"][1:]
+    numbers = [f"(uintptr_t){n}" for n in others] + [number(k, n) for k, n in ps if k not in ("void*", "RustBuffer")]
     if numbers: fields.append(".n = {" + ", ".join(numbers) + "}")
     if op == "OP_GET":
         CALLS.append(function(kind, name, ps, f"return sbffi_call_get({', '.join(n for _, n in ps)}, status);"))
         continue
     call = f"{'sbffi_call_short' if op in SHORT else 'sbffi_call'}({op}, {this}, &(struct args){{{', '.join(fields) or '0'}}}, status)"
     back = {"void": "{};", "RustBuffer": "return {}.buffer;", "void*": "return (void *)(uintptr_t){}.n;"}.get(kind, f"return ({kind}){{}}.n;")
-    CALLS.append(function(kind, name, ps, back.format(call)))
+    CALLS.append(function(kind, name, ps, back.format(call) + "".join(f" sbffi_free({n}, OP_DROP_ENGINE);" for n in others)))
 
 out = ["// The C functions that the generated Swift and Kotlin call. Written by `generate.py`.", '#include "boundary.h"', ""]
 out += CALLS

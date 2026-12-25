@@ -1,0 +1,117 @@
+/// What a replica holds and how far it follows the server, and loads beside it (`WasmEngine`).
+namespace syncbase.wasm
+
+priv fn groups_arg(mut r: syncbase.core.Input) -> Vec<str> fails { Refused, syncbase.core.Error } {
+    let groups = strings_arg(arg(mut r)?)?
+    groups.sort()
+    groups.dedup()
+    groups
+}
+
+priv fn slice_arg(mut r: syncbase.core.Input) -> (str, str, str) fails { syncbase.core.Error } { (arg_text(mut r)?, arg_text(mut r)?, arg_text(mut r)?) }
+
+/// The engine as it stands when no call runs: a read borrows it and its caches both.
+priv fn engine_over(move e: syncbase.core.SyncbaseEngine, store: u32) -> Engine {
+    let caches = std.mem.replace(mut e.caches, syncbase.core.ReadCaches.new(0))
+    Engine { e, caches, store }
+}
+priv fn engine_of(move s: Engine) -> syncbase.core.SyncbaseEngine {
+    lend(mut s)
+    let Engine { e, .. } = move s
+    e
+}
+
+/// Take the engine `id` out for good.
+priv fn remove_engine(h: u64, id: u32) -> syncbase.core.SyncbaseEngine fails { Refused } {
+    let (held, root) = lease(h)
+    let taken = try root.engines.take(id)
+    if taken.is_ok() { root.engines.drop(id) }
+    std.hot.box_restore(move held, move root)
+    match move taken { .Ok(boxed) => engine_of(boxed.take()), .Err(e) => fail e }
+}
+
+priv fn begin_load(h: u64, mut s: Engine) needs { Js } fails { syncbase.core.Error } {
+    let load = Box.new(engine_over(s.e.begin_load()?, s.store))
+    let (held, root) = lease(h)
+    let id = root.engines.add(move load)
+    std.hot.box_restore(move held, move root)
+    put_count(id.to_u64())
+}
+
+/// `load`: an engine of `begin_load`, which goes whether this works or not.
+priv fn finish_load(mut s: Engine, move load: syncbase.core.SyncbaseEngine)
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    s.ingest = .None
+    s.live.finish_load(mut s.e, load, mut s.caches) catch {
+        syncbase.core.Stale {} => fail Refused { text: "stale: the saved data changed while the rows were fetched" }
+        e => fail e
+    }
+}
+
+priv fn replica_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    match op {
+        303 => {
+            s.ingest = .None
+            let _ = s.live.clear(mut s.e, mut s.caches)?
+        }
+        304 => Js.put_u64(s.e.read_token())
+        305 => put_flag(s.e.check_read(r.long()?))
+        306 => put_json(s.e.manifest.coverage)
+        307 => {
+            let p = syncbase.core.json_pull(arg(mut r)?)
+            let saved = try { let x = syncbase.core.json_coverage(mut p)?; syncbase.core.json_end(p)?; x } catch { _ => fail bad_json("") }
+            s.e.restore_coverage(move saved)
+        }
+        308 => if s.e.manifest.coverage.groups is .Some(groups) { put_json(groups.to_vec_cloned()) } else { put_none() }
+        309 => put_json(s.e.manifest.coverage.cursors)
+        310 => put_flag(s.e.is_complete())
+        311 => put_json(s.e.instant_models())
+        312 => put_json(s.e.missing_models())
+        // This host follows its sources itself (`setCursors`).
+        313 => {
+            let groups = groups_arg(mut r)?
+            s.e.complete(groups, s.e.head_seq(), std.BTreeMap.new<str, u64>())?
+        }
+        314 => {
+            let p = syncbase.core.json_pull(arg(mut r)?)
+            let cursors = try { let x = syncbase.core.json_cursors(mut p)?; syncbase.core.json_end(p)?; x } catch { _ => fail bad_json("") }
+            s.e.set_cursors(move cursors)?
+        }
+        315 => s.e.set_note(arg_text(mut r)?)?
+        316 => s.e.cover_slice(slice_arg(mut r)?)?
+        317 => {
+            let slice = slice_arg(mut r)?
+            put_flag(s.e.manifest.coverage.slices.contains(slice))
+        }
+        318 => {
+            let p = syncbase.core.json_pull(arg(mut r)?)
+            let gone = try { let x = syncbase.core.json_slices(mut p)?; syncbase.core.json_end(p)?; x } catch { _ => fail bad_json("") }
+            s.e.drop_slices(gone)
+        }
+        319 => {
+            let w = syncbase.core.JsonWriter.new()
+            syncbase.core.write_slices(mut w, s.e.manifest.coverage.slices)
+            put_text_bytes(w.finish_bytes())
+        }
+        320 => {
+            let given = groups_arg(mut r)?
+            let lacks = s.live.confirm_groups(mut s.e, move given, mut s.caches) catch {
+                syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail syncbase.core.Error.Corrupt
+                e => fail e
+            }
+            put_flag(lacks)
+        }
+        321 => put_flag(s.e.lacks_groups(groups_arg(mut r)?))
+        322 => put_flag(s.e.covers_groups(groups_arg(mut r)?))
+        323 => put_count(s.e.pending_version())
+        324 => {
+            let name = arg_text(mut r)?
+            check_overlay(s.e, name)?
+            put_text(pending_list(s.e.overlay_pending_mutations(name)?))
+        }
+        _ => fail Refused { text: "unknown call" }
+    }
+}

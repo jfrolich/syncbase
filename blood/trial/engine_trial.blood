@@ -14,6 +14,7 @@ priv fn write_pending(items: Vec<syncbase.core.PendingMutation>, mut w: std.byte
         syncbase.core.write_blob(mut w,p.client_event_id)
         syncbase.core.write_blob(mut w,p.op.to_json())
         syncbase.core.write_blob(mut w,p.partition ?? "-")
+        syncbase.core.write_blob(mut w,p.scope_key ?? "-")
         w.push_u32_le(p.rows.len().to_u32())
         for key in p.rows { key.encode(mut w) }
     }

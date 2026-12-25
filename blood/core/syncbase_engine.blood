@@ -12,7 +12,6 @@ pub struct SyncbaseEngine {
     named: SortedMap<str,OptimisticOverlay> = SortedMap.new<str,OptimisticOverlay>()
     commands: CommandRegistry = CommandRegistry.new()
     crdts: CrdtRegistry = CrdtRegistry.new()
-    loaded_partials: SortedMap<u32,bool> = SortedMap.new<u32,bool>()
     next_segment_num: u64
     deleted: SortedMap<str,DocSet64>
     priv bases: FlushedBases = FlushedBases {}
@@ -30,9 +29,25 @@ pub struct SyncbaseEngine {
     followup: Option<JobRequest> = .None
     defer_jobs: bool = false
     priv clashes: Clashes = Clashes {}
-    /// Pending writes that went with their row.
-    priv dropped: Vec<PendingMutation> = []
+    /// What `take_dropped_writes` reports.
+    priv dropped: Vec<DroppedWrite> = []
+    /// Grows when what was fetched before may no longer go in (`read_token`).
+    priv token: u64 = 0
+    /// Rows the server took away since `token` changed, each by the partition that says so, with its
+    /// position: an answer from before may still bring one (`taken`).
+    priv evicted: SortedMap<(RowKey,Option<str>),u64> = SortedMap.new<(RowKey,Option<str>),u64>()
+    /// What the segments cover, without the memtable. `None`: a page moved rows from them to the
+    /// memtable, so only the next flush makes them a whole replica again.
+    priv stored: Option<Stored> = .None
+    /// This engine is the copy that a reload fills (`begin_load`).
+    priv load: Option<Load> = .None
 }
+
+/// What the segments cover (`stored_manifest`).
+priv struct Stored { coverage: Coverage, partition_seqs: std.BTreeMap<str,u64> }
+
+/// Local writes that the pages of a reload settled.
+pub struct Settled { confirmed: std.BTreeSet<str> = std.BTreeSet.new<str>(), rejected: Vec<RejectedEvent> = [] }
 
 pub fn SyncbaseEngine.set_rows_only(mut e: SyncbaseEngine, rows_only: bool) fails { Error } {
     e.memtable.set_rows_only(rows_only,e.schema)?
@@ -47,31 +62,37 @@ pub fn SyncbaseEngine.set_replica(mut e: SyncbaseEngine, replica: bool) needs { 
     if e.manifest.replica == replica { return }
     // As in Rust, a save failure here does not undo the local flag.
     e.manifest.replica = replica
-    WalStore.save_manifest(e.manifest)?
+    e.save_manifest(e.manifest)?
 }
 pub fn SyncbaseEngine.is_replica(e: SyncbaseEngine) -> bool { e.manifest.replica }
 pub fn SyncbaseEngine.head_seq(e: SyncbaseEngine) -> u64 { e.manifest.head_seq }
 pub fn SyncbaseEngine.schema_version(e: SyncbaseEngine) -> u32 { e.manifest.schema_version }
-pub fn SyncbaseEngine.set_schema_version(mut e: SyncbaseEngine, version: u32) needs { WalStore } fails { ObjectError } {
-    // The rows are of the old schema: the server sends them again.
-    if e.manifest.schema_version != std.num.max(version,1) { e.manifest.coverage.groups = .None }
-    e.manifest.schema_version = std.num.max(version,1)
-    WalStore.save_manifest(e.manifest)?
+/// Save the version of the app's schema. A new one asks for a bootstrap, and drops the pending writes
+/// of the old one (`take_dropped_writes`).
+pub fn SyncbaseEngine.set_schema_version(mut e: SyncbaseEngine, version: u32)
+    needs { ObjectStore, BlockHost, CommandHost, WalStore } fails { Error, ObjectError } {
+    let (old, next) = (e.manifest.schema_version, std.num.max(version,1))
+    if old != next {
+        // The rows are of the old schema: the server sends them again.
+        e.manifest.coverage.groups = .None
+        // So are the pending writes, which nothing here can migrate.
+        drop_pending(mut e,"it was saved by version $old of the app's schema, which version $version cannot read")?
+        let _ = rebase_default(mut e,std.BTreeSet.new<str>())?
+    }
+    e.manifest.schema_version = next
+    e.save_manifest(e.manifest)?
 }
-pub fn SyncbaseEngine.mark_partial_loaded(mut e: SyncbaseEngine, model: str, index: str, value: str) -> u32 {
-    let hash = subscription_hash(model,index,value)
-    let _ = e.loaded_partials.insert(hash,true)
-    hash
+/// An unlogged engine is never opened again from its WAL: it keeps no second copy of the manifest.
+fn SyncbaseEngine.save_manifest(e: SyncbaseEngine, m: Manifest) needs { WalStore } fails { ObjectError } {
+    if !e.unlogged { WalStore.save_manifest(m)? }
 }
-pub fn SyncbaseEngine.is_partial_loaded(e: SyncbaseEngine, model: str, index: str, value: str) -> bool {
-    e.loaded_partials.contains(subscription_hash(model,index,value))
-}
-pub fn SyncbaseEngine.loaded_subscription_hashes(e: SyncbaseEngine) -> Vec<u32> { e.loaded_partials.keys_cloned() }
 pub fn SyncbaseEngine.has_pending_on_model(e: SyncbaseEngine, model: str) -> bool {
     let at = e.overlay.materialized.seek(RowKey { model: model.clone(), id: "" })
     !e.overlay.materialized.at_end(at) && e.overlay.materialized.key_at(at).model == model
 }
 pub fn SyncbaseEngine.pending_mutations(e: SyncbaseEngine) -> view Vec<PendingMutation> { e.overlay.pending }
+/// Changes with `pending_mutations`.
+pub fn SyncbaseEngine.pending_version(e: SyncbaseEngine) -> u64 { e.overlay.version }
 pub fn SyncbaseEngine.create_overlay(mut e: SyncbaseEngine, name: str, from_optimistic: bool) fails { Error } {
     if name.len() == 0 || e.named.contains(name) { fail .Corrupt }
     let draft = if from_optimistic { e.overlay.clone() } else { OptimisticOverlay.new() }
@@ -83,11 +104,21 @@ pub fn SyncbaseEngine.overlay_pending_mutations(e: SyncbaseEngine, name: str) ->
     ov.pending
 }
 pub fn SyncbaseEngine.discard_overlay(mut e: SyncbaseEngine, name: str) -> bool { e.named.remove(name).is_some() }
-pub fn SyncbaseEngine.stored_manifest(e: SyncbaseEngine) -> Manifest {
+/// The flushed state, as a reopened store restores it: the manifest without its replay records, with
+/// the head of the last flush and what the segments cover. The rows in memory are not in it: their
+/// events come again from the server. `None` when the segments are not a whole replica: flush first.
+pub fn SyncbaseEngine.stored_manifest(e: SyncbaseEngine) -> Option<Manifest> {
+    let .Some(stored) = e.stored else { return .None }
+    if stored.coverage.groups.is_none() && e.manifest.coverage.groups.is_some() { return .None }
     let out = e.manifest.clone()
+    out.coverage = stored.coverage.clone()
+    out.partition_seqs = stored.partition_seqs.clone()
     out.replay.clear()
     out.head_seq = out.flushed_seq
-    out
+    .Some(move out)
+}
+fn SyncbaseEngine.current_cover(e: SyncbaseEngine) -> Stored {
+    Stored { coverage: e.manifest.coverage.clone(), partition_seqs: e.manifest.partition_seqs.clone() }
 }
 pub fn SyncbaseEngine.stored_object_keys(e: SyncbaseEngine) -> Vec<str> { engine_objects(e.manifest,false) }
 pub fn SyncbaseEngine.tail_masks(e: SyncbaseEngine) -> view TailMasks { e.bases.masks }

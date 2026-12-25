@@ -92,7 +92,7 @@ priv fn log_hydration(mut e: SyncbaseEngine, rows: Vec<(RowKey,RowState)>, frame
             else { ObjectStore.put(object,encode_rows(rows))? }
             next.replay.push(ReplayRecord { seq: e.manifest.head_seq, kind: .Rows, object, count: rows.len() })
         }
-        WalStore.save_manifest(next)?
+        e.save_manifest(next)?
         e.manifest = move next
     }
     if !e.unlogged { e.replay_logged += rows.len() }

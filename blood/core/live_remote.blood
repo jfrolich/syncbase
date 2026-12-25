@@ -21,7 +21,9 @@ priv fn answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, sub: u32, move res
         let kept = keeps_result(s)
         result.sub_id = sub
         if move rows is .Some(items) {
-            if !(s.remote is .Local | .LocalFirst) && !(s.which == .Optimistic && e.has_pending_on_model(s.req.spec.model)) {
+            // The page is shown as it is, so it is asked for again without a row taken away since.
+            if !(s.remote is .Local | .LocalFirst) && !(s.which == .Optimistic && e.has_pending_on_model(s.req.spec.model)) &&
+                !items.any({ x => e.taken(x.0,x.1) }) {
                 let ids = std.BTreeSet.new<str>()
                 for id in result.ids { let _ = ids.insert(id.clone()) }
                 for pair in move items {

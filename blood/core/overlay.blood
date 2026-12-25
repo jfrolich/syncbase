@@ -4,9 +4,19 @@ pub struct OptimisticOverlay {
     priv next_local_seq: u64 = 1
     pending: Vec<PendingMutation> = []
     materialized: MemLayer = MemLayer.new()
+    /// Changes with every write that joins or leaves `pending`.
+    version: u64 = 0
 }
 
 pub fn OptimisticOverlay.new() -> OptimisticOverlay { OptimisticOverlay {} }
+
+/// Put saved writes back, in the order of their numbers. The next `rebase` shows them.
+pub fn OptimisticOverlay.restore(mut ov: OptimisticOverlay, move saved: Vec<PendingMutation>) {
+    saved.sort_by { a, b => a.local_seq.cmp(b.local_seq) }
+    ov.next_local_seq = if saved.is_empty() { 1 } else { saved[saved.len()-1].local_seq.saturating_add(1) }
+    ov.pending = move saved
+    ov.version += 1
+}
 
 /// Drop pending writes and return them. The next `rebase` builds the rows again.
 pub fn OptimisticOverlay.drop_pending_where(mut ov: OptimisticOverlay, reject: |PendingMutation| -> bool) -> Vec<PendingMutation> {
@@ -15,6 +25,7 @@ pub fn OptimisticOverlay.drop_pending_where(mut ov: OptimisticOverlay, reject: |
     let kept: Vec<PendingMutation> = []
     for p in move std.mem.take(mut ov.pending) { if reject(p) { dropped.push(move p) } else { kept.push(move p) } }
     ov.pending = move kept
+    ov.version += 1
     dropped
 }
 
@@ -51,8 +62,8 @@ pub fn OptimisticOverlay.push_local(mut ov: OptimisticOverlay, move client_event
         let .Ok(partition) = write.find_partition(shown) else { fail .Corrupt }
         write.partition = move partition
     }
-    let LocalWrite { op, partition, local_seq, .. } = move write
-    let p = PendingMutation { local_seq: local_seq ?? ov.next_local_seq, client_event_id, op, partition }
+    let LocalWrite { op, partition, scope_key, local_seq, .. } = move write
+    let p = PendingMutation { local_seq: local_seq ?? ov.next_local_seq, client_event_id, op, partition, scope_key }
     let at = ov.pending.len()
     while at > 0 && ov.pending[at-1].local_seq > p.local_seq { at -= 1 }
     let keys: Vec<RowKey> = []
@@ -95,6 +106,7 @@ pub fn OptimisticOverlay.push_local(mut ov: OptimisticOverlay, move client_event
         ov.pending.push(p.clone())
     }
     ov.next_local_seq = std.num.max(ov.next_local_seq,p.local_seq.saturating_add(1))
+    ov.version += 1
     (move p,move keys)
 }
 
@@ -146,7 +158,9 @@ pub fn OptimisticOverlay.rebase(mut ov: OptimisticOverlay, settled: std.BTreeSet
     base: |RowKey| -> Result<Option<RowState>, Error>) -> Vec<RowKey> needs { CommandHost } fails { Error } {
     let rebuilt = replay_pending(ov.pending,settled,head,schema,commands,base)?
     let touched = both_keys(ov.materialized,rebuilt)
+    let held = ov.pending.len()
     ov.pending.retain { p => !settled.contains(p.client_event_id) }
+    if ov.pending.len() < held { ov.version += 1 }
     ov.materialized = move rebuilt
     touched
 }

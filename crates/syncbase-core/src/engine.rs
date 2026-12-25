@@ -1366,10 +1366,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.next_segment_num = num;
         self.commit_incoming(seg_id, staged);
 
-        if self.overlay.pending_len() > 0 {
-            self.rebase_default_overlay(&BTreeSet::new())?;
-        }
-        self.rebase_named_overlays()?;
+        self.rebase_all_overlays(&mut BTreeSet::new())?;
         self.run_due_jobs()?;
         Ok(meta)
     }
@@ -1610,10 +1607,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         delete_objects(&self.objects, &obsolete);
         self.refresh_all_flushed_bases()?;
 
-        if self.overlay.pending_len() > 0 {
-            self.rebase_default_overlay(&BTreeSet::new())?;
-        }
-        self.rebase_named_overlays()?;
+        self.rebase_all_overlays(&mut BTreeSet::new())?;
 
         Ok(Some(meta))
     }

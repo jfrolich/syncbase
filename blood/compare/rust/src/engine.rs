@@ -13,8 +13,9 @@ use syncbase_core::{
 
 // Keep durable state in the caller. A snapshot taken by host_object after a
 // successful put/delete can be handed to either implementation on reopen.
-pub struct HostLog;
-fn encode<T: serde::Serialize>(value: &T) -> Vec<u8> {
+/// The log of an engine, or of the copy of a load, which keeps none.
+pub struct HostLog(pub bool);
+pub fn encode<T: serde::Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
 }
 fn object(key: &str) -> Result<Vec<u8>> {
@@ -25,6 +26,9 @@ fn object(key: &str) -> Result<Vec<u8>> {
 }
 impl WalStore for HostLog {
     fn append(&self, events: &[CommittedEvent]) -> Result<()> {
+        if !self.0 {
+            return Ok(());
+        }
         let mut bytes = object("@wal")?;
         for event in events {
             bytes.extend(encode(event));
@@ -33,6 +37,9 @@ impl WalStore for HostLog {
         JsObjects.put("@wal", bytes)
     }
     fn read_from(&self, after: u64) -> Result<Vec<CommittedEvent>> {
+        if !self.0 {
+            return Ok(vec![]);
+        }
         let mut events = vec![];
         for line in object("@wal")?
             .split(|b| *b == b'\n')
@@ -47,6 +54,9 @@ impl WalStore for HostLog {
         Ok(events)
     }
     fn trim_up_to(&self, seq: u64) -> Result<()> {
+        if !self.0 {
+            return Ok(());
+        }
         let mut bytes = vec![];
         for event in self.read_from(seq)? {
             bytes.extend(encode(&event));
@@ -55,6 +65,9 @@ impl WalStore for HostLog {
         JsObjects.put("@wal", bytes)
     }
     fn load_manifest(&self) -> Result<Manifest> {
+        if !self.0 {
+            return Ok(Manifest::new());
+        }
         let bytes = object("@manifest")?;
         if bytes.is_empty() {
             return Ok(Manifest::new());
@@ -62,10 +75,40 @@ impl WalStore for HostLog {
         serde_json::from_slice(&bytes).map_err(|e| Error::Serialization(e.to_string()))
     }
     fn save_manifest(&self, m: &Manifest) -> Result<()> {
+        if !self.0 {
+            return Ok(());
+        }
         JsObjects.put("@manifest", encode(m))
+    }
+    fn load_pending(&self) -> Result<Vec<PendingMutation>> {
+        let mut out = vec![];
+        if !self.0 {
+            return Ok(out);
+        }
+        for key in JsObjects.list_prefix("@pending/")? {
+            match serde_json::from_slice(&JsObjects.get(&key)?) {
+                Ok(write) => out.push(write),
+                Err(_) => JsObjects.delete(&key)?,
+            }
+        }
+        Ok(out)
+    }
+    fn save_pending(&self, write: &PendingMutation) -> Result<()> {
+        if !self.0 {
+            return Ok(());
+        }
+        JsObjects.put(&format!("@pending/{}", write.local_seq), encode(write))
+    }
+    fn remove_pending(&self, local_seq: u64) -> Result<()> {
+        if !self.0 {
+            return Ok(());
+        }
+        JsObjects.delete(&format!("@pending/{local_seq}"))
     }
 }
 pub type Engine = SyncbaseEngine<JsObjects, HostLog>;
+/// With the copy of a load that runs.
+pub type Handle = (Engine, LiveTable, Option<Engine>);
 fn schema() -> SchemaDescriptor {
     let mut s = SchemaDescriptor::new();
     s.add_model(ModelSchema {
@@ -109,17 +152,17 @@ pub unsafe extern "C" fn sb_engine_open(p: *const u8, n: usize) -> u64 {
     let Ok(mut e) = SyncbaseEngine::open_with_block_transformer(
         schema,
         JsObjects,
-        HostLog,
+        HostLog(true),
         crate::index::transformer(transformer),
     ) else {
         return 0;
     };
     e.register_command("append", Append);
-    Box::into_raw(Box::new((e, LiveTable::new()))) as u64
+    Box::into_raw(Box::new((e, LiveTable::new(), None) as Handle)) as u64
 }
 #[no_mangle]
 pub unsafe extern "C" fn sb_engine_drop(h: u64) {
-    drop(Box::from_raw(h as *mut (Engine, LiveTable)));
+    drop(Box::from_raw(h as *mut Handle));
 }
 
 pub fn local_write(r: &mut BinReader<'_>) -> Result<LocalWrite> {
@@ -132,6 +175,7 @@ pub fn pending(w: &mut BinWriter, list: &[PendingMutation]) {
         w.write_str(&p.client_event_id);
         w.write_bytes(&encode(&p.op));
         w.write_str(p.partition.as_deref().unwrap_or("-"));
+        w.write_str(p.scope_key.as_deref().unwrap_or("-"));
         w.write_u32(p.rows.len() as u32);
         for key in &p.rows {
             key.encode(w);
@@ -165,12 +209,15 @@ fn state(e: &Engine, w: &mut BinWriter) -> Result<()> {
     }
     Ok(())
 }
-fn operation(
-    (e, l): &mut (Engine, LiveTable),
+pub fn operation(
+    (e, l, load): &mut Handle,
     code: u32,
     r: &mut BinReader<'_>,
     w: &mut BinWriter,
 ) -> Result<()> {
+    if code >= 200 {
+        return crate::load::operation(e, l, load, code, r, w);
+    }
     if code >= 60 {
         return crate::extra::operation(e, code, r, w);
     }
@@ -266,10 +313,8 @@ fn operation(
             affected(w, e.evict_rows(&keys)?);
         }
         25 => {
-            w.write_u32(e.mark_partial_loaded("m", "title", &r.read_str()?));
-            for h in e.loaded_subscription_hashes() {
-                w.write_u32(h);
-            }
+            e.cover_slice(("m".into(), "title".into(), r.read_str()?))?;
+            w.write_raw(&encode(&e.manifest().coverage));
         }
         26 => {
             let ir: SchemaIR = json(r)?;
@@ -299,7 +344,7 @@ pub unsafe extern "C" fn sb_engine_step(
 ) -> i64 {
     let mut w = BinWriter::new();
     match operation(
-        &mut *(h as *mut (Engine, LiveTable)),
+        &mut *(h as *mut Handle),
         code,
         &mut BinReader::new(slice(p, n)),
         &mut w,
@@ -307,6 +352,7 @@ pub unsafe extern "C" fn sb_engine_step(
         Ok(()) => write(w.as_slice(), out, cap),
         // The store failed: the call may succeed later.
         Err(Error::Storage(_) | Error::NotFound(_)) => -2,
+        Err(Error::Stale) => -5,
         Err(_) => -1,
     }
 }

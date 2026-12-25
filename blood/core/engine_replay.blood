@@ -106,6 +106,8 @@ pub fn SyncbaseEngine.register_command(mut e: SyncbaseEngine, name: str, id: u32
     e.commands.register(name,id)
     // The next write reports what is still missing.
     let _: Option<bool> = try replay_ready(mut e)
+    // Saved writes are put back before the app registers its commands.
+    if !e.overlay.pending.is_empty() { let _: Option<Vec<RowKey>> = try rebase_default(mut e,std.BTreeSet.new<str>()) }
 }
 
 /// An event as the log keeps it: with its commands replaced by the ops they came down to, so that

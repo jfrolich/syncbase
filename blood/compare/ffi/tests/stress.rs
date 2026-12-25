@@ -92,14 +92,14 @@ fn threads_share_a_replica() {
     let list = |t: usize| ReplicaSlice { model: "Issue".into(), index: "teamId".into(), key: format!("team{t}") };
     let row = |t: usize, i: usize| json!([[{ "model": "Issue", "id": rid(&format!("t{t}-{i}")) }, { "updated_seq": 1, "sync_groups": ["g"], "deleted_at": null,
         "fields": { "teamId": { "seq": 1, "value": { "kind": "Scalar", "data": { "t": "String", "v": format!("team{t}") } } } } }]]).to_string();
-    e.replace_replica("[]".into(), 0, "{}".into(), vec!["g".into()], vec![]).unwrap();
+    e.try_replace("[]".into(), 0, "{}".into(), vec!["g".into()], vec![]).unwrap();
     let (seq, n) = (Mutex::new(0u64), rounds(20));
     thread::scope(|s| for t in 0..THREADS {
         let (e, seq, list, row) = (&e, &seq, &list, &row);
         s.spawn(move || {
             let mut last = 0;
             for i in 0..n {
-                assert!(e.hydrate_slice(list(t), row(t, i)).unwrap().contains("deleted"));
+                assert!(e.hydrate_slice(Some(list(t)), row(t, i), e.read_token().unwrap()).unwrap().contains("deleted"));
                 if t % 2 == 0 {
                     let mut seq = seq.lock().unwrap();
                     *seq += 1;

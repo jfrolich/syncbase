@@ -7,7 +7,7 @@ const ENGINE_KEY: std.hot.BoxKey<EngineCell> = std.hot.box_key<EngineCell>()
 pub struct EngineCell { one: Vec<NativeEngine> }
 
 pub enum Stores {
-    /// The `std.hot` boxes of the objects and of the log.
+    /// The objects (`SharedObjects`), and the `std.hot` box of the log.
     Memory(u64, u64),
     /// The directory of the files.
     Files(str),
@@ -22,13 +22,16 @@ pub struct NativeEngine {
     note: u64
     /// The caches of `core`, which has them itself only while it changes: a read borrows both.
     caches: syncbase.core.ReadCaches
+    /// Of a load, the engine that it is for, which owns the stores and the handler of both.
+    parent: Option<u64> = .None
 }
 
 priv fn Stores.dir(root: str, name: str) -> str { if root.is_empty() || root.ends_with("/") { "$root$name" } else { "$root/$name" } }
 
-priv fn Stores.drop_boxes(s: Stores) {
+priv fn Stores.drop_boxes(s: Stores) needs { State } {
     if s is .Memory(objects, wal) {
-        let _ = std.hot.try_box_drop<syncbase.core.MemoryObjects>(objects)
+        let _ = std.hot.try_box_drop<syncbase.core.MemoryObjects>(State.object_value(objects))
+        State.object_end(objects)
         let _ = std.hot.try_box_drop<syncbase.core.MemoryWal>(wal)
     }
 }
@@ -41,8 +44,9 @@ priv fn free_handler(handler: Option<u64>) needs { State, Host, std.Unsafe } {
 fn drop_engine(raw: u64) needs { State, Host, std.Unsafe } {
     let .Some(cell) = std.hot.try_box_into_inner<EngineCell>(raw) else { return }
     let .Some(e) = cell.one.try_pop() else { return }
-    e.stores.drop_boxes()
     let _ = std.hot.try_box_drop<Note>(e.note)
+    if e.parent is .Some(p) { State.engine_free(p); return }
+    e.stores.drop_boxes()
     free_handler(e.handler)
 }
 
@@ -53,7 +57,7 @@ priv struct Numbers { head: u64, version: u64, pending: u64, last_write: u64, ma
 priv fn Numbers.of(e: syncbase.core.SyncbaseEngine) -> Numbers {
     let writes = e.pending_mutations()
     let last: u64 = if writes.is_empty() { 0 } else { writes[writes.len() - 1].local_seq }
-    let marks: i32 = if e.manifest.coverage.groups.is_some() { MARK_COMPLETE } else { 0 }
+    let marks: i32 = if e.is_complete() { MARK_COMPLETE } else { 0 }
     if !e.clashes.found.is_empty() { marks += MARK_CLASHES }
     if !e.dropped.is_empty() { marks += MARK_DROPPED }
     Numbers { head: e.head_seq(), version: e.schema_version().to_u64(), pending: writes.len(), last_write: last, marks }
@@ -67,7 +71,7 @@ fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host
     let raw = enter(this, true)?
     let (lease, cell) = take(raw, ENGINE_KEY)?
     let note = cell.one[0].note
-    let result = try with_stores(mut cell.one[0], op, x, move request)
+    let result = if op == OP_BEGIN_LOAD { try begin_load(mut cell.one[0], this) } else { try with_stores(mut cell.one[0], op, x, move request) }
     // Only commands and files write the note.
     let noted = result.is_err() || cell.one[0].commands.len() > 0 || cell.one[0].stores is .Files(_)
     let panic: Option<Failure> = if noted { finish_note(note) } else { .None }
@@ -79,18 +83,55 @@ fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host
     match move result { .Ok(a) => a, .Err(f) => fail f }
 }
 
+/// The engine of a load, over the stores of `e`, which is `this`.
+priv fn begin_load(mut e: NativeEngine, this: u64) -> Answer needs { State } fails { Failure } {
+    let core = e.core.begin_load() catch { _ => fail left(e.note) }
+    let caches = std.mem.replace(mut core.caches, syncbase.core.ReadCaches.new(0))
+    let load = NativeEngine { core, stores: e.stores.clone(), commands: e.commands.clone(), handler: .None, note: new_note()?, caches, parent: .Some(State.object_keep(this)) }
+    let (numbers, seqs) = (Numbers.of(load.core), load.core.manifest.partition_seqs.clone())
+    let made = give(EngineCell { one: [move load] }, ENGINE_KEY)?
+    if made is .Number(p) { numbers.note(p); note_partitions(p, seqs) }
+    made
+}
+
+/// What the load `this` has filled, for `finish_load`; an empty one takes its place.
+priv fn take_load(this: u64) -> syncbase.core.SyncbaseEngine needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
+    let raw = enter(this, true)?
+    let (lease, cell) = take(raw, ENGINE_KEY)?
+    let note = cell.one[0].note
+    // The slow part, while the other engine still answers.
+    let flushed = try with_stores(mut cell.one[0], OP_FLUSH_L0, Given { n: [], a: [], b: [], c: [], d: [], e: [] }, .Plain)
+    let panic = finish_note(note)
+    let copy: Option<syncbase.core.SyncbaseEngine> = .None
+    if flushed.is_ok() && (try cell.one[0].core.begin_load()) is .Ok(empty) {
+        let full = std.mem.replace(mut cell.one[0].core, move empty)
+        // The load goes on with the caches of the new one.
+        std.mem.swap(mut full.caches, mut cell.one[0].caches)
+        std.mem.swap(mut cell.one[0].core.caches, mut cell.one[0].caches)
+        copy = .Some(move full)
+    }
+    Numbers.of(cell.one[0].core).note(this)
+    note_partitions(this, cell.one[0].core.manifest.partition_seqs)
+    std.hot.box_restore(move lease, move cell)
+    State.object_unlock(this, if panic.is_some() { 1 } else { 0 })
+    if panic is .Some(f) { fail f }
+    if flushed is .Err(f) { fail f }
+    let .Some(full) = move copy else { fail left(note) }
+    full
+}
+
 priv fn with_stores(mut e: NativeEngine, op: u32, x: Given, move request: Request) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
     let (commands, note) = (std.mem.take(mut e.commands), e.note)
     defer { e.commands = move commands }
     provide { AppCommands(commands, note, op == OP_APPLY_LOCAL || op == OP_APPLY_LOCAL_TO_OVERLAY || op == OP_PROMOTE_OVERLAY) } {
         match e.stores {
             .Memory(objects, wal) => {
-                provide { syncbase.core.ObjectStore.Memory(objects), syncbase.core.WalStore.Memory(wal) } { serve_engine(mut e.core, mut e.caches, note, op, x, move request)? }
+                provide { SharedObjects(objects), syncbase.core.WalStore.Memory(wal) } { provide { Log(e.parent.is_some()) } { serve_engine(mut e.core, mut e.caches, note, op, x, move request)? } }
             }
             .Files(root) => {
                 let (objects, wal) = (Stores.dir(root, "objects"), Stores.dir(root, "wal"))
                 provide { NotedFs(note) } { provide { syncbase.native_store.FsObjectStore(objects), syncbase.native_store.FsWalStore(wal) } {
-                    provide { NotedObjects(note) } { serve_engine(mut e.core, mut e.caches, note, op, x, move request)? }
+                    provide { NotedObjects(note), Log(e.parent.is_some()) } { serve_engine(mut e.core, mut e.caches, note, op, x, move request)? }
                 } }
             }
         }
@@ -126,7 +167,7 @@ priv fn new_engine(x: Given, lock: Option<[u8]>, handled: Vec<str>, handler: Opt
     let dir = maybe_owned(x.b)?
     let note = new_note()?
     let stores: Stores = if dir is .Some(root) { .Files(root) } else {
-        .Memory(std.hot.box_new_shared<syncbase.core.MemoryObjects>(syncbase.core.MemoryObjects.new()), std.hot.box_new_shared<syncbase.core.MemoryWal>(syncbase.core.MemoryWal.new()))
+        .Memory(State.object_new(std.hot.box_new_shared<syncbase.core.MemoryObjects>(syncbase.core.MemoryObjects.new())), std.hot.box_new_shared<syncbase.core.MemoryWal>(syncbase.core.MemoryWal.new()))
     }
     let result = try open_core(move schema, stores, named, note)
     let core = match move result {
@@ -146,14 +187,14 @@ priv fn open_core(move schema: syncbase.core.SchemaDescriptor, stores: Stores, c
     provide { AppCommands(commands, note, false) } {
         match stores {
             .Memory(objects, wal) => {
-                provide { syncbase.core.ObjectStore.Memory(objects), syncbase.core.WalStore.Memory(wal) } {
+                provide { SharedObjects(objects), syncbase.core.WalStore.Memory(wal) } {
                     open_with(move schema, commands, note)?
                 }
             }
             .Files(root) => {
                 provide { NotedFs(note) } {
                     let objects = syncbase.native_store.open(Stores.dir(root, "objects")) catch { _ => fail left(note) }
-                    let wal = syncbase.native_store.open(Stores.dir(root, "wal")) catch { _ => fail left(note) }
+                    let wal = syncbase.native_store.open_log(Stores.dir(root, "wal")) catch { _ => fail left(note) }
                     provide { syncbase.native_store.FsObjectStore(objects), syncbase.native_store.FsWalStore(wal) } { provide { NotedObjects(note) } {
                         open_with(move schema, commands, note)?
                     } }
@@ -166,6 +207,9 @@ priv fn open_core(move schema: syncbase.core.SchemaDescriptor, stores: Stores, c
 /// Lists, and rows in none of them, that stay in the replica when the app starts.
 priv const LISTS_KEPT: u64 = 200
 priv const ROWS_KEPT: u64 = 1000
+
+/// Rows of one step of `loadSnapshot`.
+priv const LOAD_ROWS: u64 = 500
 
 /// A log of an earlier version can hold a command: it is replayed once its handler is registered,
 /// and before anything looks at the rows.
@@ -194,16 +238,18 @@ priv enum Request {
     Rows(Vec<(syncbase.core.RowKey, syncbase.core.RowState)>),
     Replica(Vec<(syncbase.core.RowKey, syncbase.core.RowState)>, std.BTreeMap<str, u64>),
     Keys(Vec<syncbase.core.RowKey>),
+    Load(Box<syncbase.core.SyncbaseEngine>),
 }
 
-priv fn Request.read(op: u32, x: Given) -> Request fails { Failure } {
+priv fn Request.read(op: u32, x: Given) -> Request needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
     match op {
         OP_APPLY_LOCAL => .Write(write_in(x.b)?)
         OP_APPLY_LOCAL_TO_OVERLAY => .Write(write_in(x.c)?)
         OP_APPLY_SERVER_BATCH => .Batch(batch_in(x.a)?)
         OP_HYDRATE_ROWS => .Rows(rows_in(x.a)?)
         OP_HYDRATE_SLICE => .Rows(rows_in(x.b)?)
-        OP_REPLACE_REPLICA => .Replica(rows_in(x.a)?, partitions_in(x.b)?)
+        OP_LOAD_SNAPSHOT => .Replica(rows_in(x.a)?, partitions_in(x.b)?)
+        OP_FINISH_LOAD => .Load(Box.new(take_load(x.n[0])?))
         OP_EVICT_ROWS => .Keys(keys_in(x.a)?)
         _ => .Plain
     }
@@ -231,18 +277,33 @@ priv fn write_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x:
             affected_json(e.apply_server_batch(b) catch { _ => fail left(note, batch_refusal(b, e)) })
         }
         .Rows(rows) => {
-            if op == OP_HYDRATE_SLICE { return affected_json(e.hydrate_slice(slice_in(x.a)?, move rows) catch { _ => fail left(note, rows_refusal(x.b, e)) }) }
+            if op == OP_HYDRATE_SLICE {
+                if !e.check_read(x.n[0]) { fail .Stale }
+                let affected = e.hydrate_partial_rows(move rows) catch { _ => fail left(note, rows_refusal(x.b, e)) }
+                // `id` names a row, no list.
+                if slice_in(x.a)? is .Some(slice) && slice.1 != "id" { e.cover_slice(slice) catch { _ => fail left(note) } }
+                return affected_json(affected)
+            }
             let head = maybe_u64(x.b)
             if head.is_none() { return affected_json(e.hydrate_partial_rows(move rows) catch { _ => fail left(note, rows_refusal(x.a, e)) }) }
             affected_json(e.hydrate_rows(move rows, head) catch { _ => fail left(note, rows_refusal(x.a, e)) })
         }
         .Replica(rows, partitions) => {
-            let groups = std.BTreeSet.new<str>()
-            for g in names_in(x.c)? { let _ = groups.insert(g.clone()) }
-            let coverage = syncbase.core.Coverage { groups: .Some(move groups), slices: slices_in(x.d)? }
-            affected_json(e.replace_replica(move rows, x.n[0], move partitions, move coverage) catch { _ =>
-                fail left(note, if e.must_reopen() { .Some(log_ahead()) } else { rows_refusal(x.a, e) })
-            })
+            // First, so that the segments written on the way are as of this head. Nobody reads a load.
+            e.complete(names_in(x.c)?, x.n[0], move partitions) catch { _ => fail left(note) }
+            let step: Vec<(syncbase.core.RowKey, syncbase.core.RowState)> = []
+            let left_over = rows.len()
+            for row in move rows {
+                step.push(move row)
+                left_over -= 1
+                if step.len() < LOAD_ROWS && left_over > 0 { continue }
+                let _ = e.hydrate_partial_rows(std.mem.take(mut step)) catch { _ => fail left(note, rows_refusal(x.a, e)) }
+            }
+            .Nothing
+        }
+        .Load(copy) => {
+            let _ = e.finish_load(copy.take()) catch { syncbase.core.Stale {} => fail .Stale, _ => fail left(note) }
+            .Nothing
         }
         .Keys(keys) => affected_json(e.evict_rows(move keys) catch { _ => fail left(note) })
     }
@@ -276,7 +337,7 @@ priv fn rows_refusal(data: [u8], e: syncbase.core.SyncbaseEngine) -> Option<Fail
 priv fn no_overlay(name: str) -> Failure { .Engine("overlay not found: $name") }
 
 priv fn apply_write(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x: Given, w: syncbase.core.LocalWrite) -> Answer
-    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.CrdtHost } fails { Failure } {
+    needs { syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.CrdtHost } fails { Failure } {
     if op == OP_APPLY_LOCAL {
         let id = text(x.a)?
         let done = e.apply_local(move id, w.clone()) catch { _ => fail left(note, local_refusal(w, .Optimistic, mut e, note)) }
@@ -317,13 +378,20 @@ priv fn change_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x
         OP_NEXT_WRITES => next_writes(e.pending_mutations().view_of(), e.schema, x.n[0])?
         OP_PARTITION_SEQS => partitions_json(e.manifest.partition_seqs)
         OP_TAKE_ID_CLASHES => clashes_json(e.take_id_clashes())
-        OP_TAKE_DROPPED_WRITES => pending_json(e.take_dropped_writes().view_of())
+        OP_TAKE_DROPPED_WRITES => dropped_json(e.take_dropped_writes())
         OP_CONFIRM_GROUPS => {
             let groups = names_in(x.a)?
             groups.sort()
             groups.dedup()
             let done = e.confirm_groups(move groups) catch { _ => fail left(note) }
             confirmed_json(done.0, done.1)
+        }
+        OP_COVERS_GROUPS => .Number(if e.covers_groups(names_in(x.a)?) { 1 } else { 0 })
+        OP_INSTANT_MODELS => .Names(e.instant_models())
+        OP_READ_TOKEN => .Number(e.read_token())
+        OP_CLEAR => {
+            let _ = e.clear() catch { _ => fail left(note) }
+            .Nothing
         }
         OP_FLUSH_L0 => segment_json(e.flush_l0() catch { _ => fail left(note) })
         OP_COMPACT_ALL => segment_json(e.compact_all(x.n[0]) catch { _ => fail left(note) })
@@ -391,35 +459,6 @@ priv fn note_partitions(p: u64, seqs: std.BTreeMap<str, u64>) needs { State } {
     State.object_partitions(p, to[..if t.fits { t.n } else { 0 }])
 }
 
-/// Whether the replica covers just the groups `a`, so that `confirm_groups` has nothing to do.
-@inline(always)
-fn covers_groups(this: u64, a: [u8]) -> bool {
-    let .Claimed(ticket) = std.hot.try_box_ticket<EngineCell>(this, ENGINE_KEY) else { return false }
-    let (lease, cell) = std.hot.box_open<EngineCell>(move ticket)
-    let same = same_groups(cell.one[0].core, a)
-    std.hot.box_restore(move lease, move cell)
-    same
-}
-
-/// Whether the groups `a` are just those of the replica. Many take the long way.
-priv fn same_groups(e: syncbase.core.SyncbaseEngine, a: [u8]) -> bool {
-    let .Some(held) = e.manifest.coverage.groups else { return false }
-    let n = length(a, 0)
-    if n != held.len() || n > 32 { return false }
-    // As many names, and each of the replica's is among them.
-    let same = true
-    held.for_each { name =>
-        let (at, found): (u64, bool) = (4, false)
-        for _ in 0..n {
-            let b = blob_in(a[at..])
-            if b.len() == name.len() && std.bytes.cmp(b, name) == .Equal { found = true; break }
-            at += 4 + b.len()
-        }
-        if !found { same = false }
-    }
-    same
-}
-
 /// `get`, straight into `out`, whose status this sets unless it fails. Many a small value is made
 /// where it stays: to move one that was just written makes the processor wait.
 @inline(always)
@@ -460,7 +499,7 @@ priv fn find_row(mut e: NativeEngine, key: syncbase.core.RowKey, mut out: [u64])
 
 priv fn get_stored(mut e: NativeEngine, key: syncbase.core.RowKey) -> Option<syncbase.core.Packed> needs { C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
     match e.stores {
-        .Memory(objects, wal) => provide { syncbase.core.ObjectStore.Memory(objects) } { e.core.get_confirmed(key, mut e.caches) catch { _ => fail left(e.note) } }
+        .Memory(objects, wal) => provide { SharedObjects(objects) } { e.core.get_confirmed(key, mut e.caches) catch { _ => fail left(e.note) } }
         .Files(root) => {
             let result: Result<Option<syncbase.core.Packed>, Failure> = provide { NotedFs(e.note) } { provide { syncbase.native_store.FsObjectStore(Stores.dir(root, "objects")) } { provide { NotedObjects(e.note) } {
                 try { e.core.get_confirmed(key, mut e.caches) catch { _ => fail left(e.note) } }

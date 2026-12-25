@@ -95,7 +95,7 @@ differs is a bug.
   of that is damaged or cannot be read, the read can fail in Rust and not in Blood.
 - A store of files writes the new manifest beside the old one before it syncs the log, and puts it
   in place after. Rust writes it after the sync. A crash in between leaves a `manifest.json%t` file,
-  which nothing reads.
+  which nothing reads. An unsent write (`wal/pending`) goes in place the same way.
 
 **Error texts**
 

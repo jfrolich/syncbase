@@ -33,7 +33,7 @@ priv fn due_name(e: syncbase.core.SyncbaseEngine) -> str {
 // Calls that hosts make less often, for histories with faults, crashes and damage.
 priv fn extra_operation(mut h: EngineHandle, code: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes)
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.WalStore, syncbase.core.CommandHost }
-    fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
     match code {
         60 => h.engine.set_rows_only(r.flag()?)?
         61 => h.engine.set_unlogged(r.flag()?)
@@ -79,13 +79,12 @@ priv fn extra_operation(mut h: EngineHandle, code: u32, mut r: syncbase.core.Inp
         }
         68 => syncbase.core.write_blob(mut w,due_name(h.engine))
         69 => write_affected(provide { syncbase.core.CrdtHost.None } { h.engine.hydrate_rows_frame(r.blob()?,.None)? },mut w)
-        74 => write_affected(provide { syncbase.core.CrdtHost.None } { h.engine.hydrate_partial_rows(syncbase.core.decode_rows(r.blob()?)?)? },mut w)
         75 => {
             let models: Vec<str> = []
             for _ in 0..r.byte()? { models.push(r.text()?) }
             let slices: Vec<(str,str,str)> = []
             for _ in 0..r.byte()? { slices.push((r.text()?,r.text()?,r.text()?)) }
-            let keys = h.engine.uncovered_rows(models,slices,mut h.caches) catch { syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail syncbase.core.Error.Corrupt, e => fail e }
+            let keys = h.engine.uncovered_rows(models,slices,mut h.caches)?
             for k in keys { k.encode(mut w) }
         }
         // Why a write is refused, and whether it is.
@@ -94,24 +93,6 @@ priv fn extra_operation(mut h: EngineHandle, code: u32, mut r: syncbase.core.Inp
             syncbase.core.write_blob(mut w,provide { syncbase.core.CrdtHost.None } { h.engine.write_refusal(write,.Optimistic,mut h.caches) } ?? "")
             let done: Option<(syncbase.core.PendingMutation,Vec<syncbase.core.AffectedRow>)> = provide { syncbase.core.CrdtHost.None } { try h.engine.apply_local("refused",move write) }
             w.push_byte(if done.is_some() { 1 } else { 0 })
-        }
-        77 => {
-            let rows = syncbase.core.decode_rows(r.blob()?)?
-            let head = r.long()?
-            let partitions = std.BTreeMap.new<str,u64>()
-            for _ in 0..r.byte()? { let pid = r.text()?; partitions.insert(move pid,r.long()?) }
-            let coverage = syncbase.core.Coverage {}
-            if r.flag()? {
-                let groups = std.BTreeSet.new<str>()
-                for _ in 0..r.byte()? { let _ = groups.insert(r.text()?) }
-                coverage.groups = .Some(move groups)
-            }
-            for _ in 0..r.byte()? { coverage.slices.push((r.text()?,r.text()?,r.text()?)) }
-            write_affected(provide { syncbase.core.CrdtHost.None } { h.engine.replace_replica(move rows,head,move partitions,move coverage)? },mut w)
-        }
-        78 => {
-            let slice = (r.text()?,r.text()?,r.text()?)
-            write_affected(provide { syncbase.core.CrdtHost.None } { h.engine.hydrate_slice(move slice,syncbase.core.decode_rows(r.blob()?)?)? },mut w)
         }
         79 => {
             let groups: Vec<str> = []
@@ -122,14 +103,15 @@ priv fn extra_operation(mut h: EngineHandle, code: u32, mut r: syncbase.core.Inp
         }
         81 => {
             let lists = r.byte()?.to_u64()
-            provide { syncbase.core.CrdtHost.None } { h.engine.trim_replica(lists,r.byte()?.to_u64()) catch { syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail syncbase.core.Error.Corrupt, e => fail e } }
+            provide { syncbase.core.CrdtHost.None } { h.engine.trim_replica(lists,r.byte()?.to_u64())? }
         }
         82 => {
-            let slices = h.engine.held_slices(mut h.caches) catch { syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail syncbase.core.Error.Corrupt, e => fail e }
+            let slices = h.engine.held_slices(mut h.caches)?
             for s in slices { syncbase.core.write_blob(mut w,s.0); syncbase.core.write_blob(mut w,s.1); syncbase.core.write_blob(mut w,s.2) }
         }
         83 => {
-            write_pending(h.engine.take_dropped_writes(),mut w)
+            for d in h.engine.take_dropped_writes() { write_pending([d.write.clone()],mut w); syncbase.core.write_blob(mut w,d.error) }
+            w.push_u32_le(0)
             for x in h.engine.take_id_clashes() { x.key.encode(mut w); syncbase.core.write_blob(mut w,x.shown); syncbase.core.write_blob(mut w,x.hidden) }
         }
         84 => {
