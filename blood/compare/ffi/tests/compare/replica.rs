@@ -311,6 +311,29 @@ fn odd_evictions_of_a_partition_do_not_end_the_app() {
     finish();
 }
 
+/// Why a write to a draft is refused depends on the row there, not on the row in the main view.
+#[test]
+fn refusals_in_a_draft_speak_of_its_rows() {
+    let Some(l) = libs() else { return };
+    let e = l.map(|l| with_lib(l, || SyncbaseNativeEngine::open(schema(), None).unwrap()));
+    let on = |what: &str, f: &dyn Fn(&SyncbaseNativeEngine) -> String| same(what, f(&e[0]), f(&e[1]));
+    let put = |id: &str, partition: Option<&str>| json!({ "op": "put", "model": "Card", "id": rid(id), "fields": {}, "sync_groups": [], "route": { "partition": partition, "dataPartition": null } }).to_string();
+    let main = |id: &str, w: String| on(&format!("main {id} {w}"), &|e| shown(&e.try_apply_local(format!("m{id}{}", w.len()), w.clone())));
+    let draft = |id: &str, w: String| on(&format!("draft {id} {w}"), &|e| shown(&e.try_apply_local_to_overlay("draft".into(), format!("d{id}{}", w.len()), w.clone())));
+    on("draft", &|e| shown(&e.try_create_overlay("draft".into(), false)));
+    draft("a", put("a", Some("p1")));
+    main("b", put("b", Some("p1")));
+    for id in ["a", "b", "c"] {
+        for partition in [Some("p2"), None] {
+            draft(id, put(id, partition));
+            main(id, put(id, partition));
+        }
+    }
+    finish();
+    let refused = e[1].try_apply_local_to_overlay("draft".into(), "again".into(), put("a", Some("p3")));
+    assert!(shown(&refused).contains("already exists in partition 'p1'"), "{}", shown(&refused));
+}
+
 /// Blood keeps the answer of `partitionSeqs` ready where it is short and simple.
 #[test]
 fn positions_of_odd_partitions_are_the_same() {
