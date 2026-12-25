@@ -1,6 +1,6 @@
 namespace syncbase.native_store
 
-fn encode(key: [u8]) -> str {
+pub fn encode(key: [u8]) -> str {
     if key.len() == 0 { return "%" }
     let out = ""
     for b in key {

@@ -55,7 +55,7 @@ priv fn step_merge(mut e: SyncbaseEngine, mut j: MergeJob, mut budget: StepBudge
         models.sort()
         models.dedup()
         j.deleted = .Some(load_delete_sets(runs,models,e.transformer)?)
-        if !budget.check() { return .None }
+        if !budget.alone() { return .None }
     }
     let next = e.manifest.clone()
     next.generation += 1

@@ -845,6 +845,18 @@ mod fs {
         fn path(&self, key: &str) -> PathBuf {
             self.root.join(encode_key(key))
         }
+
+        /// Write a new object that nothing names yet. It is durable once the
+        /// caller has synced the file and the directory.
+        pub fn put_unsynced(&self, key: &str, data: &[u8]) -> Result<File> {
+            let path = self.path(key);
+            File::create(&path)
+                .and_then(|mut f| f.write_all(data).map(|()| f))
+                .map_err(|e| {
+                    let _ = fs::remove_file(&path);
+                    io_err(key, e)
+                })
+        }
     }
 
     impl ObjectStore for FsObjectStore {

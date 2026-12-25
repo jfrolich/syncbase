@@ -14,6 +14,7 @@ pub mod emit;
 pub mod http;
 mod ids;
 mod net;
+mod objects;
 pub mod schema;
 pub mod value;
 pub mod wal;

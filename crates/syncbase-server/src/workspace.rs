@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use syncbase_core::{
-    subscription_hash, AggregateResult, CommittedEvent, Error, FieldValue, FsObjectStore,
+    subscription_hash, AggregateResult, CommittedEvent, Error, FieldValue,
     IndexExplain, JobRequest, JobStep, ModelSchema, MutationOp, QueryResult,
     QuerySpec, RejectedEvent, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, StepBudget,
     SyncFilter, SyncbaseEngine, Value,
@@ -45,9 +45,10 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::auth::Auth;
 use crate::ids::MOST_IDS;
+use crate::objects::ServerObjects;
 use crate::wal::{sync_dir, Audience, EventGroups, Route, ServerWal};
 
-pub type Engine = SyncbaseEngine<FsObjectStore, ServerWal>;
+pub type Engine = SyncbaseEngine<ServerObjects, ServerWal>;
 
 /// Commit groups a live connection may fall behind before it is told to catch up.
 const LIVE_BACKLOG: usize = 1024;
@@ -335,6 +336,7 @@ struct History {
 pub struct Workspace {
     engine: RwLock<Engine>,
     wal: ServerWal,
+    objects: ServerObjects,
     schema: SchemaDescriptor,
     opts: Options,
     commits: Mutex<Option<mpsc::Sender<(CommitRequest, Reply)>>>,
@@ -359,13 +361,13 @@ impl Workspace {
     /// and job threads.
     pub fn open(dir: &Path, schema: SchemaDescriptor, opts: Options) -> Result<Arc<Self>> {
         let wal = ServerWal::open(dir, opts.wal_fsync)?;
-        let objects = FsObjectStore::open(dir.join("objects"))?;
+        let objects = ServerObjects::open(dir, wal.clone())?;
         // Whoever made these may have died before it synced them.
         sync_dir(dir)?;
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             sync_dir(parent)?;
         }
-        let mut engine = SyncbaseEngine::open(schema.clone(), objects, wal.clone())?;
+        let mut engine = SyncbaseEngine::open(schema.clone(), objects.clone(), wal.clone())?;
         engine.set_defer_jobs(true);
         engine.set_block_cache_bytes(opts.cache_bytes);
         // Client retries stay idempotent across a restart, and `/sync/delta`
@@ -398,6 +400,7 @@ impl Workspace {
         let ws = Arc::new(Self {
             engine: RwLock::new(engine),
             wal,
+            objects,
             schema,
             opts,
             commits: Mutex::new(Some(tx)),
@@ -1106,6 +1109,19 @@ impl Workspace {
         false
     }
 
+    /// Do what the last step of a job left to do on the disk, while commits and
+    /// reads go on. A job whose objects cannot be synced is given up.
+    fn finish_step(&self) -> Result<()> {
+        let synced = self.wal.sync_objects();
+        if synced.is_err() {
+            let mut engine = self.engine.write();
+            self.wal.set_step(true);
+            engine.abandon_job();
+            self.wal.set_step(false);
+        }
+        synced.and(self.objects.finish_step())
+    }
+
     fn job_loop(&self) {
         loop {
             let force_flush = {
@@ -1131,11 +1147,21 @@ impl Workspace {
                     self.jobs.lock().error = Some(e.to_string());
                     break;
                 }
+                if let Err(e) = self.finish_step() {
+                    self.jobs.lock().error = Some(e.to_string());
+                    break;
+                }
                 let waited_out = self.yield_to_writer();
                 let mut engine = self.engine.write();
                 if engine.job_kind().is_none() {
                     let Some(req) = self.next_job(&engine, force) else {
+                        self.wal.set_step(true);
                         engine.reclaim_step(usize::MAX);
+                        self.wal.set_step(false);
+                        drop(engine);
+                        if let Err(e) = self.finish_step() {
+                            self.jobs.lock().error = Some(e.to_string());
+                        }
                         break;
                     };
                     if req == JobRequest::Flush {
@@ -1161,8 +1187,10 @@ impl Workspace {
                     now >= deadline
                         || (now >= preempt_from && self.writer_wants_engine.load(Ordering::Acquire))
                 };
+                self.wal.set_step(true);
                 let step = engine.step_job(&mut StepBudget::timed(&expired));
                 engine.reclaim_step(256);
+                self.wal.set_step(false);
                 // Hand the lock to whoever waits (readers, the writer) rather than take it again.
                 RwLockWriteGuard::unlock_fair(engine);
                 if let Err(e) = step {
@@ -1550,6 +1578,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The disk takes as long as it wants over a flush: that is no wait for others.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commits_and_reads_go_on_while_a_job_syncs() {
+        let root = temp("slow-job");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        ws.commit(put("1")).await.unwrap();
+        let held = ws.wal.faults().hold_jobs.lock();
+        let flush = {
+            let ws = ws.clone();
+            std::thread::spawn(move || ws.flush())
+        };
+        while ws.engine.read().job_kind().is_none() {
+            std::thread::yield_now();
+        }
+        for id in ["2", "3", "4"] {
+            let commit = ws.commit(put(id));
+            let done = tokio::time::timeout(Duration::from_secs(5), commit).await;
+            done.expect("not held up").unwrap();
+            assert_eq!(rows(&ws).unwrap().to_string(), id);
+        }
+        assert!(!flush.is_finished());
+        drop(held);
+        flush.join().unwrap().unwrap();
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_flush_loses_nothing_whichever_of_its_syncs_fails() {
+        let root = temp("job-sync");
+        let mut failed = 0;
+        for at in 1..8 {
+            let _ = std::fs::remove_dir_all(&root);
+            let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+            ws.commit(put("1")).await.unwrap();
+            ws.flush().unwrap();
+            ws.commit(put("2")).await.unwrap();
+            ws.wal.faults().job_sync.store(at, Ordering::SeqCst);
+            failed += usize::from(ws.flush().is_err());
+            ws.wal.faults().job_sync.store(0, Ordering::SeqCst);
+            // Its objects may not be on the disk: no later step may publish it.
+            assert!(ws.engine.read().job_kind().is_none(), "{at}");
+            ws.settle().unwrap();
+            // As a crash finds it: what the log lost, a manifest has.
+            let copy = temp("job-sync-copy");
+            let run = std::process::Command::new("cp").arg("-r").args([&root, &copy]).status();
+            assert!(run.unwrap().success());
+            let after = Workspace::open(&copy, schema(), Options::default()).unwrap();
+            assert_eq!(rows(&after).unwrap(), 2, "{at}");
+            after.close();
+            ws.commit(put("3")).await.unwrap();
+            ws.flush().unwrap();
+            ws.close();
+            let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+            assert_eq!(rows(&ws).unwrap(), 3, "{at}");
+            ws.close();
+            let _ = std::fs::remove_dir_all(&copy);
+        }
+        assert!(failed >= 3, "{failed}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn reads_wait_for_the_sync_of_what_they_saw() {
         use crate::http;
@@ -1817,6 +1907,20 @@ mod tests {
         let ws = open();
         known(&ws, &["1", "2", "3", "4"]).await;
         assert_eq!(ws.head_seq(), 4);
+
+        // The ids that could not be saved go with those of the next flush.
+        let (ids, away) = (root.join("ids"), root.join("away"));
+        std::fs::rename(&ids, &away).unwrap();
+        std::fs::write(&ids, "").unwrap();
+        ws.commit(put("5")).await.unwrap();
+        ws.flush().unwrap_err();
+        std::fs::remove_file(&ids).unwrap();
+        std::fs::rename(&away, &ids).unwrap();
+        ws.commit(put("6")).await.unwrap();
+        ws.flush().unwrap();
+        ws.close();
+        let ws = open();
+        known(&ws, &["1", "2", "3", "4", "5", "6"]).await;
         ws.close();
         let _ = std::fs::remove_dir_all(&root);
     }

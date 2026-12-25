@@ -15,8 +15,6 @@ struct SavedIds {
     priv dir: str
     /// Oldest first; the last takes the next record.
     priv files: Vec<IdFile> = []
-    /// Those of the events in the log, by seq.
-    priv logged: Vec<(u64,str)> = []
 }
 
 /// The ids that a workspace had saved when it opened: the files, and where their records are.
@@ -83,23 +81,16 @@ priv fn check_ids(payload: [u8]) -> (u64,u64,u64) fails { syncbase.core.Error } 
     (seq,count,at)
 }
 
-/// Keep the ids of an event of the log for when it leaves it.
-fn SavedIds.keep(mut s: SavedIds, e: syncbase.core.CommittedEvent) {
-    if e.client_event_id is .Some(id) { s.logged.push((e.seq,id.clone())) }
-}
-
-/// Save the ids of events up to `seq`, which are about to leave the log. After an error the next
-/// call saves them.
-fn SavedIds.save(mut s: SavedIds, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
-    let n: u64 = 0
-    while n < s.logged.len() && s.logged[n].0 <= seq { n += 1 }
+/// Save the ids of the next events, in order. After an error they can be saved again.
+fn SavedIds.save(mut s: SavedIds, ids: Vec<(u64,str)>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let n = ids.len()
     if n == 0 { return }
     let record = std.bytes.Bytes.new()
     record.push_u64_le(0)
     record.push_byte(IDS_VERSION)
-    syncbase.core.write_varint(mut record,s.logged[n-1].0)
+    syncbase.core.write_varint(mut record,ids[n-1].0)
     syncbase.core.write_varint(mut record,n)
-    for i in 0..n { syncbase.core.write_blob(mut record,s.logged[i].1) }
+    for i in 0..n { syncbase.core.write_blob(mut record,ids[i].1) }
     let len = record.len()-8
     if len > 4294967295 { fail .Storage }
     let crc = std.hash.crc32(record.view_of()[8..])
@@ -108,7 +99,7 @@ fn SavedIds.save(mut s: SavedIds, seq: u64) needs { std.sys.Fs } fails { syncbas
     if s.files.is_empty() || s.files[s.files.len()-1].count >= FILE_IDS {
         let _ = syncbase.native_store.open(s.dir)?
         let name = ""
-        name.push_u64_pad_start(s.logged[0].0,20,std.text.Char(48))
+        name.push_u64_pad_start(ids[0].0,20,std.text.Char(48))
         let path = "${s.dir}/$name.ids"
         std.sys.Fs.close_quiet(std.sys.Fs.open(path,.Truncate) catch { _ => fail .Storage })
         syncbase.native_store.sync_dir(s.dir)?
@@ -126,8 +117,6 @@ fn SavedIds.save(mut s: SavedIds, seq: u64) needs { std.sys.Fs } fails { syncbas
     }
     s.files[last].end += record.len()
     s.files[last].count += n
-    let i: u64 = 0
-    s.logged.retain { _ => i += 1; i > n }
     let count: u64 = 0
     for f in s.files { count += f.count }
     while count-s.files[0].count >= MOST_IDS {

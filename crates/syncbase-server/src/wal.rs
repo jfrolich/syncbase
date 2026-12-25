@@ -23,6 +23,12 @@
 //! changed (a flush, a compaction, an index merge): reopen replays the WAL
 //! from `flushed_seq` and recovers the head from the events, so saving every
 //! commit's new head would only cost an fsync and a rename per group.
+//!
+//! A step of a background job runs under the engine's lock and syncs nothing: the
+//! job thread syncs its objects, saves its manifest, and then deletes and trims
+//! what that no longer needs, between two steps ([`Later`]). In memory the job is
+//! published before its manifest is on the disk; a crash in between opens the old
+//! manifest, whose objects and log are still there.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -90,19 +96,41 @@ pub struct ServerWal {
 
 struct Inner {
     dir: PathBuf,
+    objects: PathBuf,
     manifest_path: PathBuf,
     /// `fdatasync` in [`ServerWal::sync`] (`--wal-fsync`).
     fsync: bool,
     /// [`ROTATE_BYTES`].
     rotate: u64,
     files: Mutex<Files>,
+    /// Taken before `ids`, and never by an append: a save syncs.
+    saved_ids: Mutex<SavedIds>,
     ids: Mutex<Ids>,
     /// Groups of events about to be appended, by seq ([`ServerWal::stage_groups`]).
     pending: Mutex<HashMap<u64, EventGroups>>,
-    /// The manifest as last written to disk (`head_seq` aside).
+    /// The manifest as last written to disk, or as [`Later`] has it (`head_seq` aside).
     saved: Mutex<Option<Manifest>>,
+    /// Held while the manifest is written.
+    writing: Mutex<()>,
+    later: Mutex<Later>,
     #[cfg(test)]
     faults: Faults,
+}
+
+/// What a step of a job has yet to do on the disk. It runs under the engine's
+/// lock, where every commit and read would wait for a sync: the job thread does
+/// these when it has let go of the lock, in the order of the fields, and before
+/// the next step.
+#[derive(Default)]
+struct Later {
+    /// A step runs.
+    step: bool,
+    /// Objects written and not synced. No manifest names them.
+    files: Vec<(String, File)>,
+    manifest: Option<Vec<u8>>,
+    /// Objects that the manifest no longer names.
+    deletes: Vec<String>,
+    trim: Option<u64>,
 }
 
 fn broken() -> Error {
@@ -119,6 +147,10 @@ pub(crate) struct Faults {
     pub sync: std::sync::atomic::AtomicBool,
     /// A sync waits while a test holds this.
     pub hold: Mutex<()>,
+    /// The same for the syncs of jobs.
+    pub hold_jobs: Mutex<()>,
+    /// The sync of a job that fails, counted down from here (0: none).
+    pub job_sync: std::sync::atomic::AtomicUsize,
 }
 
 impl Inner {
@@ -151,6 +183,21 @@ impl Inner {
         f.sync_data().map_err(|e| io(&self.dir, e))
     }
 
+    /// `fsync` a file that a job wrote.
+    fn sync_job(&self, f: &File) -> std::io::Result<()> {
+        #[cfg(test)]
+        {
+            let _held = self.faults.hold_jobs.lock();
+            let left = &self.faults.job_sync;
+            let n = left.load(std::sync::atomic::Ordering::SeqCst);
+            left.store(n.saturating_sub(1), std::sync::atomic::Ordering::SeqCst);
+            if n == 1 {
+                return Err(ErrorKind::Other.into());
+            }
+        }
+        f.sync_all()
+    }
+
     /// Zero-fill `f` from `from` to the next [`PREALLOC_BYTES`] boundary at or
     /// past `end`; returns the new end (the next `fdatasync` makes its size durable).
     fn zero_fill(&self, f: &File, from: u64, end: u64) -> std::io::Result<u64> {
@@ -168,7 +215,6 @@ impl Inner {
 
 /// The client event ids of the workspace's commits.
 struct Ids {
-    saved: SavedIds,
     /// What was saved when the log was opened ([`ServerWal::saved_ids`]).
     old: Vec<(u64, String)>,
     /// Those of the events in the WAL, by seq.
@@ -228,6 +274,7 @@ impl ServerWal {
         Ok(Self {
             inner: Arc::new(Inner {
                 dir,
+                objects: root.join("objects"),
                 manifest_path: root.join("manifest.json"),
                 fsync,
                 rotate: ROTATE_BYTES,
@@ -235,13 +282,15 @@ impl ServerWal {
                     list,
                     ..Files::default()
                 }),
+                saved_ids: Mutex::new(saved),
                 ids: Mutex::new(Ids {
-                    saved,
                     old,
                     logged: VecDeque::new(),
                 }),
                 pending: Mutex::new(HashMap::new()),
                 saved: Mutex::new(None),
+                writing: Mutex::new(()),
+                later: Mutex::new(Later::default()),
                 #[cfg(test)]
                 faults: Faults::default(),
             }),
@@ -265,6 +314,62 @@ impl ServerWal {
             return Err(broken());
         }
         Ok(())
+    }
+
+    /// Whether a step of a job runs, which leaves its work on the disk for
+    /// [`Self::sync_objects`] and [`Self::finish_step`].
+    pub(crate) fn set_step(&self, runs: bool) {
+        self.inner.later.lock().step = runs;
+    }
+
+    /// Whether an object is to be deleted later.
+    pub(crate) fn delete_later(&self, key: &str) -> bool {
+        let mut later = self.inner.later.lock();
+        later.files.retain(|(k, _)| k != key);
+        if later.step {
+            later.deletes.push(key.to_string());
+        }
+        later.step
+    }
+
+    pub(crate) fn sync_later(&self, key: &str, f: File) {
+        let mut later = self.inner.later.lock();
+        // A new object may take the name of one that is still to go.
+        later.deletes.retain(|k| k != key);
+        later.files.push((key.to_string(), f));
+    }
+
+    /// Make the objects written so far durable. After an error they may not be.
+    pub(crate) fn sync_objects(&self) -> Result<()> {
+        let files = std::mem::take(&mut self.inner.later.lock().files);
+        if files.is_empty() {
+            return Ok(());
+        }
+        let dir = &self.inner.objects;
+        for (_, f) in &files {
+            self.inner.sync_job(f).map_err(|e| io(dir, e))?;
+        }
+        sync_dir(dir)
+    }
+
+    /// Do what the last step left, once its objects are durable. A manifest that
+    /// cannot be saved stays for the next call: until then the one on the disk
+    /// has its objects, and the log every event since.
+    pub(crate) fn finish_step(&self, delete: impl Fn(&str)) -> Result<()> {
+        {
+            let _writing = self.inner.writing.lock();
+            let bytes = self.inner.later.lock().manifest.clone();
+            if let Some(bytes) = bytes {
+                self.inner.write_manifest(&bytes)?;
+                self.inner.later.lock().manifest = None;
+            }
+        }
+        let (deletes, trim) = {
+            let mut later = self.inner.later.lock();
+            (std::mem::take(&mut later.deletes), later.trim.take())
+        };
+        deletes.iter().for_each(|key| delete(key));
+        trim.map_or(Ok(()), |seq| self.inner.trim(seq))
     }
 
     /// The newest event the log holds.
@@ -345,13 +450,65 @@ impl Ids {
             self.logged.push_back((ev.seq, id.clone()));
         }
     }
+}
 
+impl Inner {
     /// Save the ids of events up to `seq`, which are about to leave the WAL.
-    fn save(&mut self, seq: u64) -> Result<()> {
-        let n = self.logged.partition_point(|(s, _)| *s <= seq);
-        self.saved.save(&self.logged.make_contiguous()[..n])?;
-        self.logged.drain(..n);
+    fn save_ids(&self, seq: u64) -> Result<()> {
+        let mut saved = self.saved_ids.lock();
+        let leaving: Vec<_> = {
+            let logged = &mut self.ids.lock().logged;
+            let n = logged.partition_point(|(s, _)| *s <= seq);
+            logged.drain(..n).collect()
+        };
+        let result = saved.save(&leaving);
+        if result.is_err() {
+            let logged = &mut self.ids.lock().logged;
+            leaving.into_iter().rev().for_each(|id| logged.push_front(id));
+        }
+        result
+    }
+
+    /// Delete the files that hold only events up to `seq`. Appends and syncs go
+    /// on meanwhile.
+    fn trim(&self, seq: u64) -> Result<()> {
+        let (n, last) = self.files.lock().covered(seq);
+        if n == 0 {
+            return Ok(());
+        }
+        self.save_ids(last)?;
+        let mut files = self.files.lock();
+        // The open file may have got a newer event since.
+        let (n, _) = files.covered(seq);
+        for _ in 0..n {
+            let path = &files.list[0].1;
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(io(path, e)),
+            }
+            files.list.remove(0);
+            if files.list.is_empty() {
+                files.current = None;
+                files.current_len = 0;
+                files.allocated = 0;
+                files.torn = false;
+            }
+        }
         Ok(())
+    }
+
+    fn write_manifest(&self, bytes: &[u8]) -> Result<()> {
+        let path = &self.manifest_path;
+        let tmp = path.with_extension("json.tmp");
+        (|| -> std::io::Result<()> {
+            let mut f = File::create(&tmp)?;
+            f.write_all(bytes)?;
+            self.sync_job(&f)?;
+            fs::rename(&tmp, path)
+        })()
+        .map_err(|e| io(path, e))?;
+        path.parent().map_or(Ok(()), sync_dir)
     }
 }
 
@@ -870,29 +1027,13 @@ impl WalStore for ServerWal {
     }
 
     fn trim_up_to(&self, seq: u64) -> Result<()> {
-        let (n, last) = self.inner.files.lock().covered(seq);
-        if n == 0 {
+        let mut later = self.inner.later.lock();
+        if later.step {
+            later.trim = Some(seq);
             return Ok(());
         }
-        // Nothing appends meanwhile (the engine does either), and syncs go on.
-        self.inner.ids.lock().save(last)?;
-        let mut files = self.inner.files.lock();
-        for _ in 0..n {
-            let path = &files.list[0].1;
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(io(path, e)),
-            }
-            files.list.remove(0);
-            if files.list.is_empty() {
-                files.current = None;
-                files.current_len = 0;
-                files.allocated = 0;
-                files.torn = false;
-            }
-        }
-        Ok(())
+        drop(later);
+        self.inner.trim(seq)
     }
 
     fn load_manifest(&self) -> Result<Manifest> {
@@ -917,19 +1058,18 @@ impl WalStore for ServerWal {
         if saved.as_ref() == Some(manifest) {
             return Ok(());
         }
-        let path = &self.inner.manifest_path;
-        let tmp = path.with_extension("json.tmp");
         let bytes =
             serde_json::to_vec(manifest).map_err(|e| Error::Serialization(e.to_string()))?;
-        (|| -> std::io::Result<()> {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            fs::rename(&tmp, path)
-        })()
-        .map_err(|e| io(path, e))?;
-        if let Some(parent) = path.parent() {
-            sync_dir(parent)?;
+        // It may name them.
+        self.sync_objects()?;
+        let mut later = self.inner.later.lock();
+        if later.step {
+            later.manifest = Some(bytes);
+        } else {
+            drop(later);
+            let _writing = self.inner.writing.lock();
+            self.inner.write_manifest(&bytes)?;
+            self.inner.later.lock().manifest = None;
         }
         *saved = Some(manifest.clone());
         Ok(())

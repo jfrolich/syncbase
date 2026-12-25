@@ -1231,10 +1231,15 @@ async fn concurrent_writers_are_not_stalled_by_flushes_and_compactions() {
         Options {
             flush_rows: 100,
             compact_l0: 2,
+            // The syncs of the log are the disk's time, not the jobs'.
+            wal_fsync: false,
             ..Options::default()
         },
     )
     .unwrap();
+    // The first commit begins the log, which syncs its directory.
+    let first = json!({"op": "put", "model": "Issue", "id": "first", "fields": {"title": "", "teamId": "a", "status": "open", "priority": 0}, "syncGroups": ["a"]});
+    ws.commit(commit_req(&["a"], vec![("c-first", first)])).await.unwrap();
     let words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu ".repeat(4);
     let clients = 8;
     let each = 60;
@@ -1266,12 +1271,13 @@ async fn concurrent_writers_are_not_stalled_by_flushes_and_compactions() {
     let elapsed = started.elapsed();
     waits.sort();
     let p99 = waits[waits.len() * 99 / 100];
-    assert_eq!(ws.head_seq(), (clients * each) as u64);
+    assert_eq!(ws.head_seq(), (clients * each) as u64 + 1);
     ws.settle().unwrap();
     let state = ws.describe();
     assert!(state.contains("L1"), "flushes and a compaction ran during the writes: {state}");
     // A commit waits for at most a slice of a job, never for a whole flush or
-    // compaction (seconds here); the bound leaves room for a slow debug build.
+    // compaction (seconds here), nor for a sync of one; the bound leaves room
+    // for a slow debug build.
     assert!(p99 < Duration::from_millis(250), "p99 {p99:?}, max {:?}", waits.last());
     eprintln!(
         "{} commits in {elapsed:?}: {:.0}/s, p50 {:?}, p99 {p99:?}, max {:?}",
