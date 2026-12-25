@@ -90,7 +90,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
       execute: ({ model, id, userId }) => ({ mutations: [{ op: "put", model, id, fields: { title: userId }, syncGroups: [] }] }) }] },
     { DurableObject: class {}, wasm: await loadSyncbaseWasm(),
       authenticate: async () => ({ workspaceId: "w", userId: "alice", syncGroups: [] }) });
-    expect(Object.keys(host).sort()).toEqual(["FanoutDO", "ScopedRoomDO", "SequencerDO", "fetch", "scheduled"]);
+    expect(Object.keys(host).sort()).toEqual(["FanoutDO", "ScopedRoomDO", "SequencerDO", "fetch", "revokeAccess", "scheduled"]);
     function state() {
       const sql = createBunSqliteStorage();
       return { id: { name: "w" }, storage: { sql, transactionSync: sql.transactionSync! }, waitUntil() {} };
@@ -107,6 +107,34 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     owner = new host.SequencerDO({ ...ctx, id: {} }, env);
     expect(await submit()).toMatchObject({ ackedClientEventIds: ["x"], events: [], headSeq: 0 });
     expect(await owner.getHeadSeq!([])).toEqual({ headSeq: 1 });
+  });
+
+  test("revokeAccess ends a user's connections to the workspace and its rooms, or takes groups from them", async () => {
+    const host = createCloudflareSyncbase({ schema }, { DurableObject: class {}, wasm: await loadSyncbaseWasm(), authenticate: async () => null });
+    const room = { revoked: [] as unknown[], revokeUser: async (...args: unknown[]) => { room.revoked.push(args); } };
+    const sockets: MockHibernatableSocket[] = [];
+    const sql = createBunSqliteStorage();
+    const env = { SEQUENCER: {}, FANOUT: { getByName: () => fanout }, SCOPED_ROOM: { getByName: (name: string) => { room.revoked.push(name); return room; } } } as unknown as CloudflareBindings;
+    const fanout = new host.FanoutDO({ id: { name: "w" }, storage: { sql, transactionSync: sql.transactionSync! }, waitUntil() {}, getWebSockets: () => sockets.filter((s) => !s.closed) }, env);
+    const open = (userId: string) => {
+      const ws = new MockHibernatableSocket();
+      ws.serializeAttachment({ clientId: userId, userId, syncGroups: ["team:a", "team:b"], subscriptions: [] });
+      sockets.push(ws);
+      return ws;
+    };
+    const alice = open("alice"), bob = open("bob");
+    await fanout.noteRoom("alice", "session:1");
+    await fanout.noteRoom("alice", "session:old", Date.now() - 1);
+    await fanout.noteRoom("bob", "session:2");
+    await host.revokeAccess(env, { workspaceId: "w", userId: "alice", syncGroups: ["team:a"] });
+    expect(alice.closed).toBe(false);
+    expect(alice.attachment).toMatchObject({ syncGroups: ["team:b"] });
+    expect(room.revoked).toEqual([JSON.stringify(["w", "session:1"]), ["alice", ["team:a"]]]);
+    room.revoked = [];
+    await host.revokeAccess(env, { workspaceId: "w", userId: "alice" });
+    expect([alice.closed, bob.closed]).toEqual([true, false]);
+    expect(JSON.parse(alice.sent.at(-1)!)).toEqual({ type: "revoke", removedGroups: ["team:b"] });
+    expect(room.revoked).toEqual([JSON.stringify(["w", "session:1"]), ["alice", undefined]]);
   });
 
   function fileWorker(r2: MemoryR2Bucket, maxFileBytes?: number, secret?: string) {

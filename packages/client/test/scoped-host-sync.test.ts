@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { autorun } from "@syncbase/reactive";
-import { setup, Session, Message, key, row } from "./scoped-helpers.ts";
-import { memoryOpfs } from "./scripted-server.ts";
+import { setup, Session, Message, key, row, schema, wasm } from "./scoped-helpers.ts";
+import { ScriptedServer, memoryOpfs } from "./scripted-server.ts";
 import { decodeRow, encodeRows } from "../src/row-codec.ts";
 import type { SyncTransport } from "../src/transport.ts";
 import { rid } from "./rid.ts";
@@ -21,6 +21,38 @@ test("a cold room repairs after both its first snapshot and a trimmed delta", as
   await wait("live");
   expect(cursors).toEqual([1, 2]);
   expect(host.host.opfsHost!.scopeSeqs[key]).toBe(3);
+  host.host.dispose();
+});
+
+test.each([["the room", false], ["the room and its workspace", true]])("a server that started over: %s", async (_, both) => {
+  const { store, wait, host, socket, transport } = await setup();
+  const texts = () => store.query(Message).all().map((m) => m.text).sort();
+  store.attachScope(key);
+  await wait("live");
+  const m = (await store.load(Message, row.id))!;
+  texts();
+  store.disconnect();
+  await wait("detached");
+  m.text = "unsent";
+  await m.save();
+  await store.create(Message, { sessionId: "a", text: "unsent too" }, { id: rid("own") }).save();
+  // Its log is shorter than what the replica followed, and has none of its rows.
+  const next = await setup(undefined, 2, 1, new ScriptedServer(wasm, schema), 2);
+  next.scope.commit([{ op: { op: "put", model: "Message", id: rid("new"), fields: { sessionId: "a", text: "new" }, syncGroups: [] } }]);
+  Object.assign(socket, { server: next.scope, fetchBootstrap: next.socket.fetchBootstrap });
+  next.scope.transports.add(socket);
+  if (both) {
+    Object.assign(transport, { server: next.workspace });
+    next.workspace.transports.add(transport);
+  }
+  await store.connect();
+  await wait("live");
+  expect(texts()).toEqual(["new", "unsent too"]);
+  expect(next.scope.inbox.map((w) => w.op.id)).toEqual([row.id, rid("own")]);
+  next.scope.commit([{ op: { op: "patch", model: "Message", id: rid("new"), fields: { text: "newer" } } }]);
+  await wait("live");
+  expect(texts()).toEqual(["newer", "unsent too"]);
+  next.host.host.dispose();
   host.host.dispose();
 });
 

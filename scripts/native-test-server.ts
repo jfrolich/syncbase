@@ -8,6 +8,11 @@
  * again), `/:id/revoke?user=&group=` takes a group away, `/:id/groups?user=&groups=` sets the
  * groups a user has from the next request on, without telling the ones connected; with `&once=`
  * only for the next request whose path ends so.
+ *
+ * A standalone workspace has a room for each `Chat`, with its `Line` rows. The command `ask`
+ * on a line starts a job that streams `He`, `Hell` and commits `Hello` once `/:id/finish` is
+ * called. `/:id/close?user=&room=` ends a user's access to a room. The token `until:<ms>` is
+ * valid until then. `/:id/reset` starts the server again with an empty workspace.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -15,7 +20,7 @@ import path from "node:path";
 import { Model, buildSchemaDescriptor, defineCommand, field, model } from "@syncbase/client";
 import {
   type AuthenticatedUser, type BeforeWriteHook, type HibernatableWebSocket, MemoryObjectStore, type PartitionResolver, PartitionedWorkspaceSequencer,
-  WorkspaceFanout, WorkspaceSequencer, createSyncbaseWorker, objectStoreAsR2Bucket,
+  WorkspaceFanout, WorkspaceSequencer, createSyncbaseWorker, defineOutboxHandler, defineServerCommand, objectStoreAsR2Bucket,
 } from "@syncbase/runtime";
 import { createStandaloneSyncbaseServer, openDiskSqlite } from "@syncbase/node";
 
@@ -33,7 +38,19 @@ class Card extends Model {
   @field({ indexed: true }) accessor list = "";
 }
 
-const schema = buildSchemaDescriptor([Task, Card]);
+@model({ name: "Chat", loadStrategy: "instant" })
+class Chat extends Model {
+  @field() accessor title = "";
+}
+
+@model({ name: "Line", scope: { kind: "chat", parent: "Chat", foreignKey: "chatId" } })
+class Line extends Model {
+  @field({ indexed: true }) accessor chatId = "";
+  @field() accessor text = "";
+}
+
+const models = [Task, Card, Chat, Line];
+const schema = buildSchemaDescriptor(models);
 const GROUPS = ["team:a", "team:b"];
 const commands = [defineCommand<number>({
   name: "vote", model: "Task",
@@ -53,22 +70,55 @@ const resolver: PartitionResolver = {
 type Members = Map<string, string[]> & { once?: { user: string; path: string; groups: string[] } };
 /** `outsider` is unknown. */
 const authenticator = (members: Members) => (req: Request): AuthenticatedUser | null => {
-  const userId = new URL(req.url).searchParams.get("user") ?? req.headers.get("x-user");
-  if (!userId || userId === "outsider") return null;
+  const query = new URL(req.url).searchParams;
+  const userId = query.get("user") ?? req.headers.get("x-user");
+  const until = (query.get("token") ?? req.headers.get("authorization") ?? "").split("until:")[1];
+  const expiresAt = until ? Number(until) : undefined;
+  if (!userId || userId === "outsider" || (expiresAt && expiresAt <= Date.now())) return null;
   const once = members.once?.user === userId && new URL(req.url).pathname.endsWith(members.once.path) ? members.once.groups : undefined;
   if (once) members.once = undefined;
-  return { workspaceId: "ws", userId, syncGroups: once ?? members.get(userId) ?? GROUPS };
+  return { workspaceId: "ws", userId, syncGroups: once ?? members.get(userId) ?? GROUPS, expiresAt };
 };
 
-interface Workspace { url: string; members: Members; fanout(): WorkspaceFanout; flush(): Promise<unknown>; close(): void }
+interface Workspace { url: string; members: Members; fanout(): WorkspaceFanout; flush(): Promise<unknown>; close(): void;
+  finish?(): void; reset?(): Promise<void>; closeRoom?(user: string, room: string): void }
 
 async function standalone(): Promise<Workspace> {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-native-"));
   const members: Members = new Map();
-  const server = await createStandaloneSyncbaseServer({ workspaceId: "ws", models: [Task, Card], commands, beforeWrite, dataDir,
+  const { promise: finished, resolve: finish } = Promise.withResolvers<void>();
+  const ask = defineServerCommand<Record<string, never>>({
+    name: "ask", model: "Line",
+    execute: ({ model, id, current }) => ({
+      mutations: [{ op: "patch", model, id, fields: { text: "" } }],
+      outbox: [{ id: `${id}:${current!.updatedSeq}`, topic: "answer", payload: { id } }],
+    }),
+  });
+  const answer = defineOutboxHandler<{ id: string }>({
+    topic: "answer",
+    async run(job, ctx) {
+      const { id } = job.payload;
+      for (const text of ["He", "Hell"]) await ctx.stream("Line", id, "text", text);
+      await finished;
+      await ctx.commitAndAck({ mutations: [{ op: "patch", model: "Line", id, fields: { text: "Hello" } }] });
+    },
+  });
+  const closed = new Set<string>();
+  const open = (port = 0) => createStandaloneSyncbaseServer({ workspaceId: "ws", models, commands, serverCommands: [ask], outbox: { handlers: [answer] }, beforeWrite, dataDir, port,
+    authorizeScope: (auth, key) => closed.has(`${auth.userId} ${key}`) ? { allowed: false } : { allowed: true, acl: { aclSeq: 1, syncGroups: ["team:a"] } },
     authenticate: authenticator(members), schemaVersion: 2, minClientSchemaVersion: 2, flushThresholdEvents: 1_000_000 });
-  return { url: server.url, members, fanout: () => server.fanout, flush: () => server.sequencer.flushL0ToR2(),
-    close() { server.close(); rmSync(dataDir, { recursive: true, force: true }); } };
+  let server = await open();
+  const close = () => { server.close(); rmSync(dataDir, { recursive: true, force: true }); };
+  return { url: server.url, members, fanout: () => server.fanout, flush: () => server.sequencer.flushL0ToR2(), finish, close,
+    async reset() {
+      const { port } = server;
+      close();
+      server = await open(port);
+    },
+    closeRoom(user, room) {
+      closed.add(`${user} ${room}`);
+      server.scopeRoom(room, { aclSeq: 1, syncGroups: ["team:a"] }).fanout.disconnectUser(user);
+    } };
 }
 
 async function partitioned(): Promise<Workspace> {
@@ -131,6 +181,9 @@ const control = Bun.serve({
       if (path) workspace.members.once = { user, path, groups };
       else workspace.members.set(user, groups);
     }
+    else if (action === "finish") workspace.finish!();
+    else if (action === "reset") await workspace.reset!();
+    else if (action === "close") workspace.closeRoom!(url.searchParams.get("user")!, url.searchParams.get("room")!);
     else return new Response(null, { status: 404 });
     return Response.json({});
   },

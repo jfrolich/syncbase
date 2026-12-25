@@ -1,7 +1,7 @@
 ---
 title: syncbase API reference
 description: Complete reference for the syncbase sync engine — models, store, queries, mutations, commands, CRDT fields, overlays, presence, React bindings, authorization, the Cloudflare server and the self-hosted multi-node cluster.
-version: 0.0.2
+version: 0.0.3
 ---
 
 # syncbase API reference
@@ -10,7 +10,7 @@ version: 0.0.2
 
 syncbase is a local-first sync engine. Your app reads and writes a local replica of the data it is allowed to see; one sequencer per workspace orders every write; fan-out servers push the result to every connected client — browser tabs, phones and agents — in milliseconds.
 
-**Status:** `0.0.2`, pre-release. APIs below match the source in `packages/*` at this version. Breaking changes are possible before `1.0`.
+**Status:** `0.0.3`, pre-release. APIs below match the source in `packages/*` at this version. Breaking changes are possible before `1.0`.
 
 ## Packages
 
@@ -232,7 +232,7 @@ A browser replica is saved with a hash of its schema. One saved under another sc
 | `loadStrategy` | `"instant" \| "partial" \| "placeholder" \| "explicit" \| "local"` | `"instant"` | When rows are loaded. See below. |
 | `indexes` | `{ name: string; fields: string[] }[]` | `[]` | Extra indexes over one or more fields. `store.where(Model, name, encodeCompositeIndexKey([…]))` and `GET /sync/partial` read one of its slices by key, a value per field, and live updates follow that slice like one of an indexed field. |
 | `syncGroups` | `(row) => string[]` | — | Computes the sync groups a row belongs to. Authorization and routing derive from this. |
-| `syncGroupTemplates` | `string[]` | `[]` | Declarative form, e.g. `["team:{teamId}"]`. Used by schema extraction and diffing. |
+| `syncGroupTemplates` | `string[]` | `[]` | Declarative form of `syncGroups`, e.g. `["team:{teamId}"]`: each `{field}` is replaced by the row's value. Schema extraction and diffing read it too. `syncGroups` wins when both are set. |
 | `allowedSyncGroupPrefixes` | `string[]` | `[]` | Restrict which group prefixes a row may carry. |
 
 **Load strategies**
@@ -343,7 +343,7 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | `models` | `ModelClass[]` | All model classes. Required. |
 | `worker` | `(kind, name) => Worker \| SharedWorker` | Constructs the worker entry, a module that calls `serveSyncbaseHost`. Required. See the [Quickstart](#4-create-a-store-and-connect). |
 | `baseUrl` | `string` | The sync server. Required. |
-| `token` | `string` | The client's JWT. See [Authorization](#authorization). |
+| `token` | `string \| (() => string \| Promise<string>)` | The client's JWT, or a function that gets one from your backend. See [Token renewal](#token-renewal). |
 | `userId` | `string` | Acting user id. |
 | `syncGroups` | `string[] \| "all"` | Groups this client subscribes to. Must be a subset of what its token grants. Without any, the client gets public rows only. `"all"` asks for every group the user has. For a Syncbase Cloud admin that includes groups that appear later. A tab that asks for `"all"` keeps every row, whatever groups the other tabs name. A user who gets a group while connected gets its rows on the next connection; `setSyncGroups("all")` makes one now. |
 | `lockfile` | `syncbase.lock.json` | The schema lockfile. The store takes its schema and `schemaVersion` from it; give the worker entry the same one. |
@@ -1056,6 +1056,32 @@ Or from the CLI: `syncbase token --secret $JWT_SECRET --user alice --workspace a
 
 The token is sent as `Authorization: Bearer <jwt>` or `?token=<jwt>` on the WebSocket URL.
 
+### Token renewal
+
+A connection ends when its token's `exp` passes: the server closes the WebSocket with code 4401, and writes sent after that are not committed. Give the TypeScript client a function to go on with a new token:
+
+```ts
+token: async () => (await fetch("/api/sync-token")).text(),
+```
+
+The client calls it when a connection opens and when the server answers 401. An answer may take 10 seconds. With `createBrowserSyncbase` all tabs share one connection, and the first tab that answers gives the token. After `clearPersistence()` only tabs that called `connect()` since are asked, because another tab may still have the session of the user who signed out. Writes made in between wait and are sent on the new connection. With a fixed `token` string, the client keeps its rows and unsent writes but cannot connect again.
+
+The Swift client takes the function as `tokenProvider`. The Kotlin client takes a fixed `token` only.
+
+A custom `authenticate` sets the end of a connection with `expiresAt`, in milliseconds since 1970. `createJwtAuthenticator` does this for you. On Cloudflare the server checks the time before each message in or out, so an idle connection can stay open past it but carries nothing.
+
+### Removing access
+
+A token is valid until its `exp`, so keep tokens short. To end access sooner on Cloudflare, make `authenticate` refuse the user (or stop giving the groups), then end their open connections:
+
+```ts
+const syncbase = createCloudflareSyncbase(app, options);
+await syncbase.revokeAccess(env, { workspaceId: "acme", userId: "alice" });
+await syncbase.revokeAccess(env, { workspaceId: "acme", userId: "bob", syncGroups: ["team:eng"] });
+```
+
+The first call ends all of Alice's connections to the workspace and its rooms. The second takes one group from Bob's. The clients delete the rows they may no longer see. If `authenticate` still accepts the user, their client connects again.
+
 ### Syncbase Cloud project updates
 
 When the dashboard says **Live**, each open tab follows project changes from other tabs, API clients and coding agents. Schema and policy editors keep unsaved drafts. Use **Reset** or **Discard changes** to return to the latest published version. While connecting or offline, **Refresh project** reads from the HTTP API.
@@ -1114,7 +1140,7 @@ Client patches use the ordinary FIFO commit path over HTTP and WebSockets. The o
 
 Only a scoped outbox handler with a live lease can send `streamRelay` previews. Authorized room subscribers opt in with `capabilities: ["stream_relay"]` in `hello`. A preview carries `{ scopeKey, model, id, field, value, baseSeq, attempt, streamSeq }`. The wire field `attempt` carries `job.leaseEpoch`. The TypeScript client requires `baseSeq` to match the confirmed row's room sequence. For each field at that version it accepts only increasing `(attempt, streamSeq)` pairs. The first preview on lease 2 supersedes the seventh on lease 1 even if `job.attempts` is still zero. Use one job per field and row version because lease epochs are local to each job.
 
-Any durable change to that row clears all its previews, including a delete or a change inside a multi-row command. Older previews cannot override the new row, even after restart. Previews and their ordering history live only in memory and disappear on detach. Clients without the capability, including Swift, receive durable changes only.
+Any durable change to that row clears all its previews, including a delete or a change inside a multi-row command. Older previews cannot override the new row, even after restart. Previews and their ordering history live only in memory and disappear on detach. The Swift client shows them in a room opened with `openRoom` (see `packages/swift/README.md`). Clients without the capability, including Kotlin, receive durable changes only.
 
 For search, supply `searchProjection.projector` to turn changed rows into `{ upserts, deletes }`, with stable unique document IDs (each a [UUID](#row-ids)), and `searchProjection.sink.emit` to durably enqueue events. The default debounce is 2 seconds. Route a scope consistently to one search partition and deliver events to `SearchProjectionIngestor.applyBatch`. Configure `projectionTargets` as a map from kind to `{ model, scopeIdField }[]` on Node. The cluster's `ingestSearchProjection(workspaceId, partition, events)` routes to the partition owner. Standalone servers take `(partition, events)`. Set `resolveQueryOnlyPartitions` to the authorized partition IDs, such as `["_search"]`, for workspace query, aggregate and explain requests. An empty array returns no results; omitting the resolver returns HTTP 400. Never include search partitions in ordinary workspace sync.
 
@@ -1193,7 +1219,7 @@ wrangler deploy
 | Option | Description |
 | --- | --- |
 | `schema` | `SchemaDescriptor` from `buildSchemaDescriptor(models)`. |
-| `authenticate(request, env)` | Returns `{ workspaceId, userId, syncGroups }` or `null`. |
+| `authenticate(request, env)` | Returns `{ workspaceId, userId, syncGroups, expiresAt? }` or `null`. |
 | `getR2(env)` | The segment bucket. |
 | `maxFileBytes?` | Enable [Files](#files) on that bucket with a per-upload byte limit. |
 | `getFileSigningSecret?(env)` | Return the server-side secret for signed file links. |
@@ -1326,7 +1352,7 @@ process.once("SIGTERM", async () => {
 | `models` / `schema`, `commands` | — | The app's `@model` classes or a schema descriptor, and its command definitions. |
 | `objectStore` | — | Shared by every replica. Required. |
 | `dataDir` | — | Local scratch space of this replica. Required. |
-| `authenticate(req)` | — | Returns `{ workspaceId, userId, syncGroups }` or `null`. Required. |
+| `authenticate(req)` | — | Returns `{ workspaceId, userId, syncGroups, expiresAt? }` or `null`. Required. |
 | `port`, `hostname`, `advertiseUrl`, `nodeName`, `clusterPeers`, `clusterSecret` | — | As the `syncbase serve` flags. |
 | `walMode`, `followerQuorum`, `bundleFlushIntervalMs` | `"follower"`, `1`, `100` | See [WAL modes](#wal-modes). |
 | `speculativeRelay` | `false` | Relay before durability, with `durableSeq`. |

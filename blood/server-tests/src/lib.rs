@@ -43,6 +43,7 @@ pub mod auth {
             user_id: user["userId"].as_str().unwrap().into(),
             workspace_id: user["workspaceId"].as_str().unwrap().into(),
             sync_groups: serde_json::from_value(user["syncGroups"].clone()).unwrap(),
+            expires_at: user["expiresAt"].as_u64(),
         })
     }
 }

@@ -1,7 +1,8 @@
 namespace syncbase.server
 
 pub enum Auth { Dev, Jwt(str) }
-pub struct User { user_id: str, workspace_id: str, sync_groups: Vec<str> }
+/// `expires_at`: the last second in which the token is valid (`exp`); `None`: always.
+pub struct User { user_id: str, workspace_id: str, sync_groups: Vec<str>, expires_at: Option<u64> = .None }
 
 /// Whether a sync group may have this name: lists of them are joined with commas.
 fn valid_group(name: str) -> bool { name != "" && !name.contains(",") }
@@ -36,14 +37,16 @@ priv fn checked(token: str, secret: str, now: f64) -> User fails { std.Malformed
     if !sync_groups.all({ g => valid_group(g) }) { fail syncbase.core.Error.Corrupt }
     let roles = claims.get("roles")
     if !(roles is .Missing) { let _ = roles.strings()? }
+    let expires_at: Option<u64> = .None
     let exp = claims.get("exp")
     if !(exp is .Missing) {
         let seconds = match exp.value() {
             .I64(n) => n.to_f64(), .F64(n) => n, _ => fail syncbase.core.Error.Corrupt
         }
         if seconds < now { fail syncbase.core.Error.Corrupt }
+        expires_at = .Some(count_of(seconds))
     }
-    User { user_id, workspace_id, sync_groups }
+    User { user_id, workspace_id, sync_groups, expires_at }
 }
 
 pub fn verify_token(token: str, secret: str, now: f64) -> Option<User> {

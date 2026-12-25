@@ -33,7 +33,8 @@ priv fn schema_json(x: syncbase.server.LoadedSchema) -> str {
 priv fn check(q: syncbase.core.Json) -> str fails { syncbase.core.Error } {
     let now = match q.get("now").value() { .I64(n) => n.to_f64(), .F64(n) => n, _ => 0.0 }
     let .Some(u) = syncbase.server.verify_token(q.string_field("token")?,q.string_field("secret")?,now) else { return "null" }
-    let out: syncbase.core.Json = .Object([("userId",.String(u.user_id)),("workspaceId",.String(u.workspace_id)),("syncGroups",texts(u.sync_groups))])
+    let out: syncbase.core.Json = .Object([("userId",.String(u.user_id)),("workspaceId",.String(u.workspace_id)),("syncGroups",texts(u.sync_groups)),
+        ("expiresAt",if u.expires_at is .Some(n) { count(n) } else { .Null })])
     out.encode()
 }
 

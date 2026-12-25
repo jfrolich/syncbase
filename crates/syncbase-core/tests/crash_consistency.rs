@@ -640,6 +640,71 @@ fn an_edit_that_a_failed_clear_dropped_does_not_stay_on_the_screen() {
     assert!(dropped > 0);
 }
 
+/// A server that started over has a lower head: the replica takes it, and the events after it. A
+/// crash leaves the old replica or the new one, and what the old one remembers (its log, evictions,
+/// tokens) keeps no new row out. Unsent edits stay.
+#[test]
+fn a_replica_follows_a_server_that_started_over() {
+    const NEW: &str = "00000000-0000-4000-8000-000000000001";
+    const NEXT: &str = "00000000-0000-4000-8000-000000000002";
+    const OLD: &str = "00000000-0000-4000-8000-000000000003";
+    const LATE: &str = "00000000-0000-4000-8000-000000000004";
+    const MINE: &str = "00000000-0000-4000-8000-000000000005";
+    let load = |e: &mut Engine, rows, head| {
+        let wal = FaultyWalStore { inner: Default::default(), pending: Default::default(), faults: Default::default() };
+        let mut copy = e.begin_load(wal);
+        if let Err(err) = copy.complete(["g:eng".to_string()].into(), head, BTreeMap::new()).and_then(|()| copy.hydrate_partial_rows(rows)) {
+            copy.discard_load();
+            return Err(err);
+        }
+        e.finish_load(copy)
+    };
+    let prepare = |disk: &Disk| {
+        let (mut e, _) = disk.open(None);
+        e.set_replica(true).unwrap();
+        load(&mut e, vec![seed(OLD, 4, "g:eng"), seed(NEW, 4, "g:eng")], 5).unwrap();
+        e.flush_l0().unwrap();
+        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(6, None, put(LATE, "wal", "g:eng"))], head_seq: 6, ..Default::default() }).unwrap();
+        e.apply_local("mine", put(MINE, "mine", "g:eng")).unwrap();
+    };
+    let replace = |e: &mut Engine| load(e, vec![seed(NEW, 1, "g:eng")], 1);
+    let ids = |e: &Engine| state(e).rows.into_iter().map(|(k, _)| k.id).collect::<Vec<_>>();
+    let probe = Disk::default();
+    prepare(&probe);
+    let (mut e, faults) = probe.open(None);
+    replace(&mut e).unwrap();
+    for k in 0..=faults.writes.load(Ordering::SeqCst) {
+        let disk = Disk::default();
+        prepare(&disk);
+        let (mut e, _) = disk.open(Some(k));
+        let done = replace(&mut e).is_ok();
+        drop(e);
+        let (mut e, _) = disk.open(None);
+        assert!(e.is_complete());
+        match e.head_seq() {
+            1 => assert_eq!(ids(&e), [NEW], "crash at write {k}"),
+            head => assert!(!done && head == 6 && ids(&e) == [NEW, OLD, LATE], "crash at write {k}: head {head}"),
+        }
+        // The old server took the new row away, late in its life.
+        let gone = syncbase_core::protocol::Eviction { key: RowKey::new("Todo", NEW), partition_id: None, seq: 90 };
+        e.apply_server_batch(&ServerBatch { evicted_keys: vec![gone], head_seq: 100, ..Default::default() }).unwrap();
+        let token = e.read_token();
+        replace(&mut e).unwrap();
+        assert!(e.check_read(token).is_err(), "rows of the old server are on their way");
+        e.hydrate_partial_rows(vec![seed(NEW, 1, "g:eng")]).unwrap();
+        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(2, None, put(NEXT, "wal", "g:eng"))], head_seq: 2, ..Default::default() }).unwrap();
+        for again in [false, true] {
+            if again {
+                drop(e);
+                e = disk.open(None).0;
+            }
+            assert_eq!((e.head_seq(), ids(&e)), (2, vec![NEW.to_string(), NEXT.to_string()]), "crash at write {k}");
+            assert_eq!(e.pending_mutations().iter().map(|p| p.client_event_id.as_str()).collect::<Vec<_>>(), ["mine"]);
+            assert!(e.get("Todo", MINE).unwrap().is_some());
+        }
+    }
+}
+
 /// `reset_confirmed_state` interrupted at any write leaves either the full
 /// previous rows or no rows at all, never a torn mix (e.g. segments without
 /// the WAL tail, or the WAL tail resurrected on top of an empty manifest).

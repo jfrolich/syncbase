@@ -175,6 +175,13 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     return this.fanout.onWebSocketMessage(ws, raw);
   }
   onWebSocketClose(ws: HibernatableWebSocket) { this.fanout.onWebSocketClose(ws); }
+  /** Take groups from a user's sockets here, or end all of them (no `removedGroups`). */
+  async revokeUser(userId: string, removedGroups?: string[]) {
+    if (!removedGroups) { this.fanout.disconnectUser(userId); return; }
+    await this.ensureInitialized();
+    await this.fanout.revokeSyncGroups(userId, removedGroups);
+    this.fanout.kickUnauthorizedSockets(this.acl);
+  }
   async submitMutations(entry: CommitBatchEntry) {
     await this.active();
     return this.fanout.submitMutations(entry);

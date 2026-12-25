@@ -675,16 +675,17 @@ pub fn schema_from_lockfile(lock: &Value) -> Result<Value> {
             .flatten()
             .map(|i| json!({ "name": i["name"], "fields": i["fields"] }))
             .collect();
-        models.insert(
-            name.to_string(),
-            json!({
-                "name": name,
-                "loadStrategy": m["loadStrategy"],
-                "fields": fields,
-                "indexes": indexes,
-                "allowedSyncGroupPrefixes": m.get("allowedSyncGroupPrefixes").cloned().unwrap_or_else(|| json!([])),
-            }),
-        );
+        let mut model = json!({
+            "name": name,
+            "loadStrategy": m["loadStrategy"],
+            "fields": fields,
+            "indexes": indexes,
+            "allowedSyncGroupPrefixes": m.get("allowedSyncGroupPrefixes").cloned().unwrap_or_else(|| json!([])),
+        });
+        if let Some(scope) = m.get("scope") {
+            model["scope"] = scope.clone();
+        }
+        models.insert(name.to_string(), model);
     }
     Ok(json!({ "models": models }))
 }

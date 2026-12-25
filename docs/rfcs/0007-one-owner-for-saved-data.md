@@ -46,6 +46,8 @@ The swap must be a separate copy, because one replacing call is too slow. With 5
 
 A reload holds both copies until the swap. It did not cost more memory in the measured case, because the old clear grew the WebAssembly memory too: 65 MB for the copy, against 95 to 103 MB.
 
+A server that started over, with an empty log after it lost its data, is one more reason for a reload. The new rows take the place of the old ones in the same way, though their events have lower numbers, and the unsent edits stay. A crash leaves the old copy or the new one. A room does the same with its own rows. On a split workspace the client does not notice it.
+
 ## A late answer cannot bring rows back
 
 A client takes a token before it fetches a list and passes it back with the rows. The engine refuses the rows as `Stale` when a purge, a reload, a clear or an eviction by the app (`evictRows`) happened in between, and the client fetches again. The same rule decides whether a load may finish. This replaces the epoch checks in `host-sync.ts` and gives Swift the check it lacks.
@@ -63,6 +65,8 @@ The engine writes its pending edits through its storage, on every platform. The 
 `clear` drops the edits and the drafts in the engine and removes the file in the same save queue, so a save that is already running cannot bring the file back. Swift and Kotlin edits survive a killed app, so both clients have `clear()` too: an app calls it when the user signs out, or the next user of the same folder would send the edits.
 
 In the browser another tab may still show the user who signed out. Every clear has an ID. It is saved beside the replica, so a new host knows it too, and each tab sends the one its screen is as of with every write. The host refuses a write with another ID, and reports it as rejected, until that tab connects again. The tab that cleared may write at once, because the app decided whose tab it is. A host that found nothing on disk has no ID and refuses nothing, so a new host without a clear still gets the writes a tab made before it.
+
+The same goes for the token. The tabs share one connection, and the first tab that answers gives its token. After a clear the host forgets the token it has and asks only the tabs that connected since, or the next user's connection would open with the token of the last one. Swift asks its `tokenProvider` again after `clear()`, and clears the open rooms too.
 
 An edit belongs to the schema version it was made under. The browser migrates saved edits, or drops them when it cannot. The native clients have no migrations, so the engine drops them when the version changes. It gives a reason with every edit it drops, which all clients report.
 
@@ -107,4 +111,4 @@ The simulations before this missed these bugs because they never made the combin
 
 A later review found that the test server ignored subscriptions, which hid the missed changes of a list. It now sends only what a client subscribed to, through the filter of the real server. A sixth action hands the device to its next user: a clear with drafts and unsent writes around it, a tab that never connected, and a new host.
 
-The kill test (`opfs-kill.fuzz.ts`) also stops the client at every storage write during a clear and an app update.
+The kill test (`opfs-kill.fuzz.ts`) also stops the client at every storage write during a clear, an app update and the reload from a server that started over.

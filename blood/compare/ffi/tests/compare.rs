@@ -452,6 +452,7 @@ fn functions_answer_the_same_text() {
         }
         both(&format!("merge {codec} junk"), || result(merge_builtin_crdt(codec.into(), vec![vec![1, 2, 3]])));
     }
+    both("lock with rooms", || result(schema_json_from_lockfile(r#"{"lockfileVersion":1,"ir":{"models":[{"name":"M","scope":{"kind":"s","parent":"P","foreignKey":"f"}},{"name":"P","scope":null}]}}"#.into())));
     for lock in ["canvas", "spreadsheet", "docs"] {
         let text = std::fs::read_to_string(format!("{}/../../../examples/{lock}/syncbase.lock.json", env!("CARGO_MANIFEST_DIR"))).unwrap_or_default();
         both(lock, || result(schema_json_from_lockfile(text.clone())));
