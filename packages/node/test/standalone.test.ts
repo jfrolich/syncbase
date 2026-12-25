@@ -187,7 +187,7 @@ describe("@syncbase/node standalone self-hosted server", () => {
     }
   });
 
-  test("a connection ends with its token, and a client with a token function goes on with a new one", async () => {
+  test.concurrent("a connection ends with its token, and a client with a token function goes on with a new one", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-expiry-"));
     const srv = await createStandaloneSyncbaseServer({ workspaceId: "org", models: [Memo], dataDir: dir, port: 0, authenticate: byToken });
     const soon = Date.now() + 300, later = soon + 3_600_000;
@@ -230,7 +230,7 @@ describe("@syncbase/node standalone self-hosted server", () => {
     }
   });
 
-  test("tabs that share a host renew its token, also after the tab that opened the connection closed", async () => {
+  test.concurrent("tabs that share a host renew its token, also after the tab that opened the connection closed", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-tabs-"));
     const srv = await createStandaloneSyncbaseServer({ workspaceId: "org", models: [Memo], dataDir: dir, port: 0, authenticate: byToken });
     const soon = Date.now() + 300;
