@@ -476,6 +476,85 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(todo.total, 38)
     }
 
+    @MainActor
+    private func linearClient(_ answers: [String: [String: Any]] = [:]) throws -> SyncbaseClient {
+        let lockfile = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/linear/syncbase.lock.json")
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FixedServer.self]
+        FixedServer.answers = answers
+        return try SyncbaseClient(
+            config: SyncbaseClientConfig(
+                baseURL: URL(string: "http://fixed.test/")!, lockfile: try Data(contentsOf: lockfile),
+                userId: "me", syncGroups: ["team:eng"]
+            ),
+            session: URLSession(configuration: config)
+        )
+    }
+
+    private func serverRow(_ model: String, _ id: String, _ fields: [String: Any], seq: Int) -> [String: Any] {
+        ["key": ["model": model, "id": id], "row": [
+            "fields": fields.mapValues { ["seq": seq, "kind": "scalar", "value": $0] as [String: Any] },
+            "deletedAt": NSNull(), "recreatedSeq": seq, "syncGroupsSeq": seq, "syncGroups": ["team:eng"], "updatedSeq": seq,
+        ] as [String: Any]]
+    }
+
+    @MainActor
+    func testANewBootstrapDropsRowsTheServerNoLongerSends() async throws {
+        let team = { self.serverRow("Team", $0, ["name": $1, "color": "red"], seq: $2) }
+        let issue = { self.serverRow("Issue", $0, ["teamId": "eng", "title": $1], seq: $2) }
+        let client = try linearClient(["/sync/partial": ["rows": [issue("i1", "one", 3), issue("i2", "two", 4)], "firstSeq": 5]])
+        let old: [String: Any] = ["rows": [team("t1", "old", 1), team("t2", "old", 2)], "headSeq": 5]
+        _ = try await client.hydrate(body: try JSONSerialization.data(withJSONObject: old), setHead: true)
+        try await client.loadSlice(SyncbaseSlice(model: "Issue", field: "teamId", value: "eng"))
+        // Offline: an edit of a row, then a new row, then an edit of it.
+        try client.update("Team", id: "t1", fields: ["color": "blue"])
+        try client.create("Team", id: "t3", fields: ["name": "mine"], syncGroups: ["team:eng"])
+        try client.update("Team", id: "t3", fields: ["name": "mine too"])
+        let teams = client.liveQuery(SyncbaseQuery("Team"))
+        XCTAssertEqual(Set(teams.rows.map(\.id)), ["t1", "t2", "t3"])
+
+        // Away for longer than the server's log goes back; `t2` and `i2` are gone meanwhile.
+        FixedServer.answers = [
+            "/sync/delta": ["events": [], "rejected": [], "headSeq": 50, "rebootstrapRequired": true, "hasMore": false],
+            "/sync/bootstrap": ["rows": [team("t1", "new", 40)], "headSeq": 50],
+            "/sync/partial": ["rows": [issue("i1", "changed", 45)], "firstSeq": 50],
+        ]
+        try await client.catchUp()
+        XCTAssertEqual(client.headSeq, 50)
+        XCTAssertEqual(Set(teams.rows.map(\.id)), ["t1", "t3"])
+        XCTAssertEqual(client.row("Team", "t1")?["name"]?.stringValue, "new")
+        XCTAssertEqual(client.row("Team", "t1")?["color"]?.stringValue, "blue")
+        XCTAssertEqual(client.row("Team", "t3")?["name"]?.stringValue, "mine too")
+        XCTAssertEqual(try client.rows(SyncbaseQuery("Issue")).map(\.id), ["i1"])
+        XCTAssertEqual(client.row("Issue", "i1")?["title"]?.stringValue, "changed")
+        XCTAssertEqual(client.pendingCount, 3)
+        XCTAssertTrue(client.rejections.isEmpty)
+    }
+
+    @MainActor
+    func testALateEvictionLeavesARowThatCameBack() async throws {
+        let client = try linearClient()
+        func evict(head: Int) async throws {
+            let frame: [String: Any] = ["type": "evict", "keys": [["model": "Team", "id": "t"]], "seq": head, "headSeq": head]
+            await client.receive(.string(String(decoding: try JSONSerialization.data(withJSONObject: frame), as: UTF8.self)))
+        }
+        // The row left with 4 and came back with 5. A catch-up brought both; the frames follow.
+        try client.applyBatch([
+            "events": [["seq": 5, "clientEventId": "peer:5", "syncGroups": ["team:eng"],
+                        "op": ["op": "put", "model": "Team", "id": "t", "fields": ["name": "back"], "syncGroups": ["team:eng"]]]],
+            "rejected": [], "headSeq": 5, "hasMore": false,
+        ])
+        try await evict(head: 4)
+        XCTAssertNotNil(client.row("Team", "t"))
+        try client.applyBatch(["events": [], "rejected": [], "headSeq": 4, "prevSeq": 3, "evictedKeys": [["model": "Team", "id": "t"]]])
+        XCTAssertNotNil(client.row("Team", "t"))
+
+        try await evict(head: 6)
+        XCTAssertNil(client.row("Team", "t"))
+    }
+
     /// A board's layer order: two people restack different items at once and both moves apply.
     /// The spreadsheet's `adjustQuarter`, as the server's JS expands it.
     private static let adjustQuarter = SyncbaseCommand("adjustQuarter") { ctx in
@@ -676,6 +755,24 @@ private final class StubServer: URLProtocol {
         let data = try! JSONSerialization.data(withJSONObject: answer)
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// Answers each path with a fixed JSON object.
+private final class FixedServer: URLProtocol {
+    nonisolated(unsafe) static var answers: [String: [String: Any]] = [:]
+
+    override class func canInit(with _: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let answer = Self.answers[request.url!.path]
+        let response = HTTPURLResponse(url: request.url!, statusCode: answer == nil ? 404 : 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: answer ?? [:]))
         client?.urlProtocolDidFinishLoading(self)
     }
 

@@ -171,6 +171,8 @@ protocol LiveQueryRefreshing: AnyObject {
     var model: String { get }
     /// `loaded`: the replica gained rows the server already had (a load), not writes.
     func refresh(loaded: Bool)
+    /// Ask the server again for the rows of a partial model.
+    func retry()
 }
 
 /// The result of a query, kept current as synced data changes: what

@@ -361,11 +361,66 @@ public final class SyncbaseClient {
 
     private func bootstrap() async throws {
         let body = try await fetch("sync/bootstrap", query: [groupsParam])
-        _ = try await hydrate(body: body, setHead: true)
+        guard engine.headSeq() > 0 else {
+            _ = try await hydrate(body: body, setHead: true)
+            return
+        }
+        // The replica is too old to catch up. A bootstrap carries no rows of partial models: the
+        // loaded slices are fetched with it, before anything is dropped.
+        var rows = try Self.serverRows(body)
+        for slice in slices { rows += try Self.serverRows(try await fetchSlice(slice)) }
+        let head = (try JSONSerialization.jsonObject(with: body) as? [String: Any])?["headSeq"] as? NSNumber
+        try replaceRows(with: rows, headSeq: head?.uint64Value)
+    }
+
+    private nonisolated static func serverRows(_ body: Data) throws -> [[String: Any]] {
+        (try JSONSerialization.jsonObject(with: body) as? [String: Any])?["rows"] as? [[String: Any]] ?? []
+    }
+
+    /// Replace what the replica holds with the server's `rows`. A row that is not among them was
+    /// deleted, or this user may not see it any more, and nothing else will say so.
+    /// It does not suspend: a write made meanwhile would be lost.
+    private func replaceRows(with rows: [[String: Any]], headSeq: UInt64?) throws {
+        struct Key: Hashable { let model, id: String }
+        func key(_ o: Any?) -> Key? {
+            guard let o = o as? [String: Any], let model = o["model"] as? String, let id = o["id"] as? String else { return nil }
+            return Key(model: model, id: id)
+        }
+        let engineRows = try engineRowsFromServer(rowsJson: try jsonString(rows))
+        let pending = try parseJSON(try engine.pendingMutationsJson()) as? [[String: Any]] ?? []
+        let models = instantModels + partialModels
+        var gone: Set<Key> = []
+        for model in models {
+            let stored = try parseJSON(try engine.scanModel(model: model)) as? [[Any]] ?? []
+            gone.formUnion(stored.compactMap { key($0.first) })
+        }
+        gone.subtract(rows.compactMap { key($0["key"]) })
+        // Every pending write goes with its row, so that all of them apply again in their order.
+        gone.formUnion(pending.compactMap { key($0["op"]) })
+        if !gone.isEmpty {
+            _ = try engine.evictRows(keysJson: try jsonString(gone.map { ["model": $0.model, "id": $0.id] }))
+        }
+        _ = try engine.hydrateRows(rowsJson: engineRows, headSeq: headSeq)
+        for m in pending {
+            guard let id = m["clientEventId"] as? String, let op = m["op"] else { continue }
+            do {
+                _ = try engine.applyLocal(clientEventId: id, opJson: try jsonString(op))
+            } catch {
+                rejections.append(SyncbaseRejection(clientEventId: id, reason: String(describing: error)))
+            }
+        }
+        // The answers to those sent before may be among what the replica skipped.
+        sentOnSocket = []
+        changed(Set(models), loaded: true)
+        // The rows that live queries had loaded went too.
+        for live in liveQueries {
+            if let q = live.query, partialModels.contains(q.model) { q.retry() }
+        }
+        Task { await sendPending() }
     }
 
     /// Fetch the changes since the replica's head, page by page.
-    private func catchUp() async throws {
+    func catchUp() async throws {
         while true {
             let body = try await fetch("sync/delta", query: [
                 URLQueryItem(name: "lastSeq", value: String(engine.headSeq())),
@@ -384,11 +439,12 @@ public final class SyncbaseClient {
 
     /// Apply a server batch (a `delta` frame or a `/sync/delta` page).
     func applyBatch(_ batch: [String: Any]) throws {
+        let late = isPast(batch)
         var models: Set<String> = []
         if let json = try engineBatchFromServer(batchJson: try jsonString(batch), headSeq: engine.headSeq()) {
             models = Self.affectedModels(try engine.applyServerBatch(batchJson: json))
         }
-        if let keys = batch["evictedKeys"] as? [Any], !keys.isEmpty {
+        if !late, let keys = batch["evictedKeys"] as? [Any], !keys.isEmpty {
             models.formUnion(Self.affectedModels(try engine.evictRows(keysJson: try jsonString(keys))))
         }
         for r in batch["rejected"] as? [[String: Any]] ?? [] {
@@ -398,6 +454,12 @@ public final class SyncbaseClient {
             }
         }
         changed(models)
+    }
+
+    /// Whether a catch-up has already gone past `message`: it brought the evictions too, and a
+    /// row that `message` says is lost may have come back since.
+    private func isPast(_ message: [String: Any]) -> Bool {
+        ((message["headSeq"] as? NSNumber)?.uint64Value).map { $0 < engine.headSeq() } ?? false
     }
 
     // MARK: - WebSocket
@@ -494,7 +556,7 @@ public final class SyncbaseClient {
         try? await socket.send(.data(frame))
     }
 
-    private func receive(_ message: URLSessionWebSocketTask.Message) async {
+    func receive(_ message: URLSessionWebSocketTask.Message) async {
         let text: String
         switch message {
         case let .data(bytes): text = (try? decodeWireJson(bytes: bytes)) ?? String(decoding: bytes, as: UTF8.self)
@@ -518,7 +580,9 @@ public final class SyncbaseClient {
             case "awareness":
                 if let frame = msg["frame"] as? [String: Any] { receiveAwareness(frame) }
             case "evict":
-                if let keys = msg["keys"] as? [Any] {
+                guard let keys = msg["keys"] as? [Any] else { return }
+                try await serial { [self] in
+                    if isPast(msg) { return }
                     changed(Self.affectedModels(try engine.evictRows(keysJson: try jsonString(keys))), loaded: true)
                 }
             case "revoke":
@@ -567,17 +631,21 @@ public final class SyncbaseClient {
         // Subscribed first: an event committed after the rows were read arrives live.
         await syncSubscriptions()
         do {
-            let body = try await fetch("sync/partial", query: [
-                URLQueryItem(name: "model", value: slice.model),
-                URLQueryItem(name: "index", value: slice.field),
-                URLQueryItem(name: "value", value: slice.value),
-                groupsParam,
-            ])
+            let body = try await fetchSlice(slice)
             _ = try await serial { [self] in try await hydrate(body: body, setHead: false) }
         } catch {
             slices.remove(slice)
             throw error
         }
+    }
+
+    private func fetchSlice(_ slice: SyncbaseSlice) async throws -> Data {
+        try await fetch("sync/partial", query: [
+            URLQueryItem(name: "model", value: slice.model),
+            URLQueryItem(name: "index", value: slice.field),
+            URLQueryItem(name: "value", value: slice.value),
+            groupsParam,
+        ])
     }
 
     /// Whether a query reads rows the replica may not hold: a partial model
