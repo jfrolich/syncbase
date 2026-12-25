@@ -387,6 +387,8 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
     });
     }
 
+    // The epoch mode's own part of a graceful stop is in `cluster-s3.test.ts` and in "runGc after a graceful stop".
+    if (walMode === "follower") {
     test("graceful rolling restart: a surviving replica takes over a handed-back workspace with no lost mutation", async () => {
       const c = trackCluster(await startCluster(walMode));
       const ws = "rolling";
@@ -433,6 +435,7 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       await until(() => settled(a) && texts(b).length === 10, "the last replica to serve both clients");
       expect(c.ownerOf(ws)).toBe(c.live()[0]);
     }, 30_000);
+    }
 
     test("hard crash failover: the survivor fences and recovers the dead owner's WAL, with zero lost acknowledged writes", async () => {
       // Nothing is consolidated or uploaded in the background: the acknowledged

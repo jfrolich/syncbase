@@ -331,6 +331,8 @@ for (const walMode of ["follower", "epoch"] as const) {
     }, 30_000);
     }
 
+    // In epoch mode the next test covers this: its second owner crashes with writes only in its WAL.
+    if (walMode === "follower") {
     test("hard crash failover: a survivor recovers the dead owner's WAL through S3 with zero lost acknowledged writes", async () => {
       // Nothing is consolidated or uploaded in the background: at the crash the
       // acknowledged writes live only in the hot WAL (follower disks, or wal/e1/ in the bucket).
@@ -352,7 +354,7 @@ for (const walMode of ["follower", "epoch"] as const) {
       }
       await until(() => settled(a) && settled(b) && texts(a).length === 6 && texts(b).length === 6, "six acknowledged writes");
       expect((await c.store.get(`${workspaceStoragePrefix(ws)}/manifest.json`)) === null || (await c.manifest(ws)).flushedSeq === 0).toBe(true);
-      if (walMode === "follower") expect(await c.keys(nodeBundleKeyPrefix(owner.nodeId))).toEqual([]);
+      expect(await c.keys(nodeBundleKeyPrefix(owner.nodeId))).toEqual([]);
 
       await c.crash(owner);
       await until(() => c.ownerOf(ws) !== undefined, "a survivor to take over", 15_000);
@@ -363,13 +365,11 @@ for (const walMode of ["follower", "epoch"] as const) {
       const root = await c.manifest(ws);
       expect(root.epoch).toBe(2);
       expect(root.flushedSeq).toBe(6);
-      if (walMode === "follower") {
-        // Sealed with `If-None-Match: *` at slot 1, and the tail from the followers stored once.
-        expect(await c.keys(nodeBundleKeyPrefix(owner.nodeId))).toEqual([
-          { key: `${nodeBundleKeyPrefix(owner.nodeId)}0000000001.sbwal`, size: 0 },
-        ]);
-        expect(await c.keys(`nodes/${owner.nodeId}/recovered/`)).toHaveLength(1);
-      }
+      // Sealed with `If-None-Match: *` at slot 1, and the tail from the followers stored once.
+      expect(await c.keys(nodeBundleKeyPrefix(owner.nodeId))).toEqual([
+        { key: `${nodeBundleKeyPrefix(owner.nodeId)}0000000001.sbwal`, size: 0 },
+      ]);
+      expect(await c.keys(`nodes/${owner.nodeId}/recovered/`)).toHaveLength(1);
       const conditionalCreates = c.mock.requests.filter((r) => r.method === "PUT" && r.headers["if-none-match"] === "*");
       const conditionalSwaps = c.mock.requests.filter((r) => r.method === "PUT" && r.headers["if-match"]);
       expect(conditionalCreates.length).toBeGreaterThan(0);
@@ -388,6 +388,7 @@ for (const walMode of ["follower", "epoch"] as const) {
       expect(texts(fresh)).toEqual(expected);
       expect(next.sequencer(ws)!.manifest.headSeq).toBe(7); // no duplicate, no hole
     }, 40_000);
+    }
 
     test("graceful rolling restart, a crash, then runGc: bundles and expired leases go by HTTP DELETE, seals stay, state stays readable", async () => {
       const c = await startManagedS3Cluster(walMode);

@@ -7,6 +7,7 @@
  * - `QuotaExceededError` / tab kill immediately after `truncate(0)` on `pending.sbw1`
  * - `QuotaExceededError` during `.bak` pre-write (primary stays intact)
  * - Crash between writing a new `.sbseg` object and updating `manifest.json` (orphan sweep)
+ * - A kill at every storage operation of a load, a reload or a group change: `opfs-kill.fuzz.ts`
  * - Bit-rot inside a persisted `.sbseg` segment (clean wipe of confirmed state while preserving offline pending writes)
  */
 
@@ -25,7 +26,7 @@ import {
   type PendingMutation,
   type RustWasmModule,
 } from "../src/index.ts";
-import { createSyncAccessOpfs, killSweep } from "./opfs-kill.ts";
+import { createSyncAccessOpfs } from "./opfs-kill.ts";
 import { rid } from "./rid.ts";
 
 @model({ name: "Note", loadStrategy: "instant" })
@@ -199,10 +200,6 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     expect(await host2.orphansSwept()).toBeGreaterThanOrEqual(1);
     const rows = decodeRows(host2.engine!.exportConfirmedRows!(false));
     expect(rows.map((r) => r.key.id)).toEqual(["n-1"]);
-  });
-
-  test.each(["group lost", "group gained"] as const)("a host killed during a %s reopens as it was before or after", async (scenario) => {
-    expect((await killSweep({ scenario, partitions: true, scoped: true }, { every: 29 })).problems).toEqual([]);
   });
 
   test("a host killed after a compaction or eviction keeps the rows that changed since the last flush", async () => {
