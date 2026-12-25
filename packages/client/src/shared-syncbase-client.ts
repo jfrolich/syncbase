@@ -31,7 +31,7 @@ import { HOST_PROTOCOL } from "./shared-syncbase-host.ts";
 import type { HostAddress } from "./opfs-worker.ts";
 import { SyncedStore, type SyncedStoreOptions } from "./store.ts";
 import { ATTACH_PORT_MESSAGE } from "./host.ts";
-import { type ConnectionState, RemoteQueryError, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
+import { type AuthToken, type ConnectionState, RemoteQueryError, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
 import type { AwarenessFrame, CrdtRelayFrame, QuerySpec, SchemaDescriptor } from "./types.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
 
@@ -41,7 +41,7 @@ export interface SharedPortClientOptions {
   port: SharedPortLike;
   /** The upstream the host opens when it has none yet (sent once, as `configure`). */
   baseUrl?: string;
-  token?: string;
+  token?: AuthToken;
   userId?: string;
   binary?: boolean;
   autoReconnect?: boolean;
@@ -58,7 +58,7 @@ export class SharedPortClient {
   private _port: SharedPortLike;
   private readonly _config?: {
     baseUrl: string;
-    token?: string;
+    token?: AuthToken;
     userId?: string;
     binary?: boolean;
     autoReconnect?: boolean;
@@ -217,7 +217,7 @@ export class SharedPortClient {
         type: "configure",
         rpcId: 0,
         baseUrl: cfg.baseUrl,
-        token: cfg.token,
+        ...(typeof cfg.token === "function" ? { renewsToken: true } : { token: cfg.token }),
         userId: cfg.userId,
         binary: cfg.binary,
         autoReconnect: cfg.autoReconnect,
@@ -273,6 +273,14 @@ export class SharedPortClient {
       case "upgradeRequired":
         for (const l of this._upgradeListeners) l(msg.info);
         break;
+      case "tokenRequest": {
+        const ask = this._config?.token;
+        if (typeof ask !== "function") return;
+        const answer = (reply: { token: string } | { error: string }) =>
+          this.post(encodeWire({ type: "token", ...reply } satisfies SharedTabMessage));
+        void Promise.resolve().then(ask).then((token) => answer({ token }), (err: unknown) => answer({ error: String(err) }));
+        break;
+      }
     }
   }
 }
@@ -574,7 +582,7 @@ export interface BrowserSyncbaseOptions {
   worker: (kind: "shared" | "dedicated", name: string) => SyncbaseWorkerLike;
   baseUrl: string;
   userId?: string;
-  token?: string;
+  token?: AuthToken;
   syncGroups?: string[];
   /** Database & SharedWorker/lock namespace (default: `syncbase-<userId>`). */
   dbName?: string;

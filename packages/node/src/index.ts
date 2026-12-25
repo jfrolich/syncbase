@@ -378,6 +378,7 @@ export interface StandaloneWsData {
   adapter?: HibernatableWebSocket;
   userId: string;
   syncGroups: string[];
+  expiresAt?: number;
   clientId: string;
 }
 
@@ -542,7 +543,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     upgradeToFanout: async () => new Response(null, { status: 400 }),
     upgradeToScope: async (req, env, auth, key, acl, readOnly) => {
       const clientId = new URL(req.url).searchParams.get("clientId") ?? crypto.randomUUID();
-      env.upgraded = env.upgrade({ room: scopeRoom(key, acl), readOnly, userId: auth.userId, syncGroups: auth.syncGroups, clientId });
+      env.upgraded = env.upgrade({ room: scopeRoom(key, acl), readOnly, userId: auth.userId, syncGroups: auth.syncGroups, expiresAt: auth.expiresAt, clientId });
       return new Response(null, { status: env.upgraded ? 200 : 400 });
     },
   });
@@ -609,7 +610,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         const syncGroups = resolveEffectiveGroups(auth.syncGroups, requested);
         if (url.pathname === "/sync/ws") {
           const clientId = url.searchParams.get("clientId") ?? crypto.randomUUID();
-          if (srv.upgrade(req, { data: { userId: auth.userId, syncGroups, clientId } })) {
+          if (srv.upgrade(req, { data: { userId: auth.userId, syncGroups, expiresAt: auth.expiresAt, clientId } })) {
             return undefined;
           }
           return new Response("Upgrade failed", { status: 400 });
@@ -678,6 +679,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
           clientId: ws.data.clientId,
           userId: ws.data.userId,
           syncGroups: ws.data.syncGroups,
+          expiresAt: ws.data.expiresAt,
           subscriptions: [],
         });
       },

@@ -140,6 +140,7 @@ fn jwt_tokens_are_checked_as_verify_syncbase_token_checks_them() {
         user_id: "u1".into(),
         workspace_id: "w1".into(),
         sync_groups: vec!["a".into(), "b".into()],
+        expires_at: Some(100),
     };
     assert_eq!(verify_token(&token, secret, 100.0), Some(user.clone()));
     // `exp` is the last valid second.
@@ -299,6 +300,41 @@ async fn jwt_auth_guards_http_and_websocket_and_picks_the_workspace() {
         let pong = next(&mut ws).await;
         assert_eq!(s(pong.get("type")), "pong");
         assert_eq!(num(pong.get("id")), 9.0);
+
+        // The connection ends with its token, also when nobody says anything.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let short = sign_token(
+            &json!({"sub": "u2", "workspaceId": "w1", "syncGroups": ["a"], "exp": now + 1}),
+            secret,
+        );
+        let (mut brief, _) = connect_async(format!("ws://{addr}/sync/ws?token={short}&clientId=d"))
+            .await
+            .unwrap();
+        send_json(&mut brief, json!({"type": "ping", "id": 1})).await;
+        assert_eq!(s(next(&mut brief).await.get("type")), "pong");
+        let end = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                match brief.next().await {
+                    Some(Ok(Message::Close(Some(frame)))) => break u16::from(frame.code),
+                    Some(Ok(_)) => {}
+                    other => panic!("closed without a code: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the connection outlived its token");
+        assert_eq!(end, 4401);
+        let ended = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(ended >= now + 2, "closed before the token expired");
+        // The other connection goes on; it also hears that `u2` left.
+        send_json(&mut ws, json!({"type": "ping", "id": 10})).await;
+        while s(next(&mut ws).await.get("type")) != "pong" {}
 
         // The driver's commands ask for no token, so they are not here.
         for (method, path) in [

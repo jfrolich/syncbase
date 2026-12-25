@@ -456,6 +456,7 @@ export interface ClusterWsData {
   workspaceKey: string;
   userId: string;
   syncGroups: string[];
+  expiresAt?: number;
   clientId: string;
   adapter?: HibernatableWebSocket;
 }
@@ -746,6 +747,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           clientId: ws.data.clientId,
           userId: ws.data.userId,
           syncGroups: ws.data.syncGroups,
+          expiresAt: ws.data.expiresAt,
           subscriptions: [],
         });
         // Become the owner, or get on the owner's fan-out bus, before deltas are missed.
@@ -1993,6 +1995,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         workspaceKey,
         userId: auth.userId,
         syncGroups,
+        expiresAt: auth.expiresAt,
         clientId,
       };
       if (srv.upgrade(req, { data })) return undefined;

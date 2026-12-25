@@ -13,6 +13,7 @@ import type { AwarenessFrame, CrdtRelayFrame, MutationOp, PendingMutation, RowKe
 import type { StreamRelayFrame } from "./types.ts";
 import type { WebSocketSyncTransportOptions } from "./transport.ts";
 import {
+  type AuthToken,
   type ConnectionState,
   type SyncTransport,
   RemoteQueryError,
@@ -108,10 +109,13 @@ export type SharedTabMessage =
       rpcId: number;
       baseUrl: string;
       token?: string;
+      /** The tab answers `tokenRequest`: the app gave it a function instead of a token. */
+      renewsToken?: boolean;
       userId?: string;
       binary?: boolean;
       autoReconnect?: boolean;
     }
+  | ({ type: "token" } & ({ token: string } | { error: string }))
   | { type: "engine"; rpcId: number; req: HostEngineRequest }
   /** The partial slices a tab watches (subscription hashes). */
   | { type: "subscribe"; rpcId: number; subscriptions: number[] }
@@ -147,7 +151,9 @@ export type SharedHostMessage =
   | { type: "clearStream"; scopeKey: string; rows?: RowKey[]; seq?: number }
   /** Local to a tab: the host it talks to was replaced by a new one (leader failover). */
   | { type: "hostReplaced" }
-  | { type: "upgradeRequired"; info: UpgradeRequiredInfo };
+  | { type: "upgradeRequired"; info: UpgradeRequiredInfo }
+  /** Sent only to tabs that said `renewsToken`. */
+  | { type: "tokenRequest" };
 
 export interface SharedSyncbaseHostOptions {
   /** Lazy or eager Rust `syncbase-wasm` module loader (loaded once across all tabs!). */
@@ -162,7 +168,7 @@ export interface SharedSyncbaseHostOptions {
   /** Factory creating the single upstream transport once configured by the first tab. */
   createTransport?: (config: {
     baseUrl: string;
-    token?: string;
+    token?: AuthToken;
     userId?: string;
     binary?: boolean;
     autoReconnect?: boolean;
@@ -299,6 +305,8 @@ interface TabSession {
   ackedSeq?: number;
   /** Live subscriptions the engine runs for this tab. */
   readonly liveSubs: Map<number, LiveSubscribeRequest>;
+  /** The tab gets new tokens from the app (`configure`). */
+  renewsToken?: boolean;
   /** The tab asked to connect (`sync connect`) and not to go offline since. */
   online?: boolean;
   /** Subscriptions and reads of models a first bootstrap is still loading (`HostSync.holdModels`). */
@@ -321,7 +329,7 @@ export class SharedSyncbaseHost {
   private readonly _opfsOptions?: OpfsWorkerHostOptions;
   private readonly _createTransport: (config: {
     baseUrl: string;
-    token?: string;
+    token?: AuthToken;
     userId?: string;
     binary?: boolean;
     autoReconnect?: boolean;
@@ -359,6 +367,9 @@ export class SharedSyncbaseHost {
   readonly trace = new HostTrace();
 
   private config: WebSocketSyncTransportOptions = { baseUrl: "" };
+  /** The last token a tab was configured with, for when no open tab can get a new one. */
+  private _givenToken?: string;
+  private _tokenRequest: { left: number; answer: Promise<string>; resolve(token: string): void; reject(err: Error): void } | null = null;
 
   constructor(options: SharedSyncbaseHostOptions) {
     this._loadWasm = options.loadWasm;
@@ -436,6 +447,21 @@ export class SharedSyncbaseHost {
     }
     this._sync.onConnectionState(state);
     this.broadcast({ type: "connectionState", state });
+  }
+
+  /** A token from the first tab that answers: a tab in the background can be frozen. */
+  private askToken(): string | Promise<string> {
+    // The workspace's connection and the rooms' can ask at the same time.
+    if (this._tokenRequest) return this._tokenRequest.answer;
+    const tabs = [...this._tabs.values()].filter((t) => t.renewsToken);
+    if (tabs.length === 0) return this._givenToken ?? Promise.reject(new Error("no open tab can get a token"));
+    const { promise, resolve, reject } = Promise.withResolvers<string>();
+    // Every tab can be frozen or closed: the next connection asks again.
+    const timer = setTimeout(() => reject(new Error("no tab answered with a token")), 9_000);
+    const answer = promise.finally(() => { clearTimeout(timer); this._tokenRequest = null; });
+    this._tokenRequest = { left: tabs.length, answer, resolve, reject };
+    for (const tab of tabs) this.sendToTab(tab, { type: "tokenRequest" });
+    return answer;
   }
 
   /** The host's sync loop (tests, tools). */
@@ -737,13 +763,24 @@ export class SharedSyncbaseHost {
       return;
     }
 
+    if (msg.type === "token") {
+      const request = this._tokenRequest;
+      if (!request) return;
+      if ("token" in msg) request.resolve(msg.token);
+      else if (--request.left === 0) request.reject(new Error(msg.error));
+      return;
+    }
+
     if (msg.type === "configure") {
       try {
-        this.config = { baseUrl: msg.baseUrl, token: msg.token, userId: msg.userId, binary: msg.binary };
+        tab.renewsToken = msg.renewsToken;
+        if (msg.token) this._givenToken = msg.token;
+        const token = msg.token || msg.renewsToken ? () => this.askToken() : undefined;
+        this.config = { baseUrl: msg.baseUrl, token, userId: msg.userId, binary: msg.binary };
         if (!this._transport) {
           this._transport = this._createTransport({
             baseUrl: msg.baseUrl,
-            token: msg.token,
+            token,
             userId: msg.userId,
             binary: msg.binary,
             autoReconnect: msg.autoReconnect,

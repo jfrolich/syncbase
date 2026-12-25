@@ -2,9 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
   Model,
+  type RustWasmModule,
+  SyncedStore,
   WebSocketSyncTransport,
+  createInProcessHost,
   field,
   model,
 } from "@syncbase/client";
@@ -163,6 +167,85 @@ describe("@syncbase/node standalone self-hosted server", () => {
       expect(await ids("sales")).toEqual([]);
     } finally {
       store.dispose();
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a connection ends with its token, and a client with a token function goes on with a new one", async () => {
+    const secret = "s";
+    const auth = createJwtAuthenticator<undefined>({ getSecret: () => secret });
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-expiry-"));
+    const srv = await createStandaloneSyncbaseServer({ workspaceId: "org", models: [Memo], dataDir: dir, port: 0, authenticate: (req) => auth(req, undefined) });
+    const sign = (sub: string, exp: number) => signSyncbaseToken({ sub, workspaceId: "org", syncGroups: ["g"], exp }, secret);
+    const now = Math.floor(Date.now() / 1000);
+    let asked = 0;
+    const store = transportStore({
+      models: [Memo], userId: "alice", syncGroups: ["g"],
+      transport: new WebSocketSyncTransport({
+        baseUrl: srv.url, reconnectBaseDelayMs: 5,
+        token: async () => sign("alice", ++asked === 1 ? now : now + 3600),
+      }),
+    });
+    const raw = new WebSocket(`${srv.url.replace("http", "ws")}/sync/ws?clientId=raw&token=${await sign("bob", now)}`);
+    const closed = new Promise<number>((resolve) => { raw.onclose = (ev) => resolve(ev.code); });
+    const heard: string[] = [];
+    raw.onmessage = (ev) => heard.push(String(ev.data));
+    try {
+      await new Promise((resolve) => { raw.onopen = resolve; });
+      raw.send(JSON.stringify({ type: "hello", syncGroups: ["g"], subscriptions: [], lastSeq: 0 }));
+      await store.connect();
+      await until(() => heard.length > 0, "hello", 500);
+      expect(asked).toBe(1);
+      await until(() => Date.now() >= (now + 1) * 1000, "expiry", 1500);
+
+      const put = (id: string) => ({ op: "put", model: "Memo", id: rid(id), fields: { text: "x" }, syncGroups: ["g"] });
+      heard.length = 0;
+      raw.send(JSON.stringify({ type: "mutate", mutations: [{ localSeq: 1, clientEventId: "late", op: put("late") }] }));
+      expect(await closed).toBe(4401);
+
+      await store.create(Memo, { text: "kept" }, { id: rid("kept"), syncGroups: ["g"] }).save();
+      await until(() => store.pendingCount === 0, "commit after renewal", 2000);
+      expect(asked).toBe(2);
+      const rows = (await new WebSocketSyncTransport({ baseUrl: srv.url, token: await sign("carol", now + 3600) }).fetchBootstrap(["g"])).rows;
+      expect(rows.map((r) => r.key.id)).toEqual([rid("kept")]);
+      expect(heard).toEqual([]);
+    } finally {
+      raw.close();
+      store.dispose();
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("tabs that share a host renew its token, also after the tab that opened the connection closed", async () => {
+    const secret = "s";
+    const auth = createJwtAuthenticator<undefined>({ getSecret: () => secret });
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-tabs-"));
+    const srv = await createStandaloneSyncbaseServer({ workspaceId: "org", models: [Memo], dataDir: dir, port: 0, authenticate: (req) => auth(req, undefined) });
+    const now = Math.floor(Date.now() / 1000);
+    const shared = createInProcessHost({ models: [Memo], wasm: await loadSyncbaseWasm() as unknown as RustWasmModule, opfsOptions: { getOpfsRoot: async () => null } });
+    const asked: string[] = [];
+    const tab = (name: string, exp: number) => new SyncedStore({
+      models: [Memo], userId: "alice", syncGroups: ["g"],
+      host: { connect: shared.connect, dbName: shared.dbName, upstream: true, transport: { baseUrl: srv.url, userId: "alice", token: async () => {
+        asked.push(name);
+        return signSyncbaseToken({ sub: "alice", workspaceId: "org", syncGroups: ["g"], exp }, secret);
+      } } },
+    });
+    const first = tab("first", now), second = tab("second", now + 3600);
+    try {
+      await first.connect();
+      await second.connect();
+      expect(asked).toEqual(["first"]);
+      first.dispose();
+      await until(() => Date.now() >= (now + 1) * 1000, "expiry", 1500);
+      await second.create(Memo, { text: "x" }, { id: rid("tab"), syncGroups: ["g"] }).save();
+      await until(() => second.pendingCount === 0, "commit after renewal", 3000);
+      expect(asked).toEqual(["first", "second"]);
+    } finally {
+      second.dispose();
+      shared.host.dispose();
       srv.close();
       rmSync(dir, { recursive: true, force: true });
     }

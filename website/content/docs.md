@@ -343,7 +343,7 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | `models` | `ModelClass[]` | All model classes. Required. |
 | `worker` | `(kind, name) => Worker \| SharedWorker` | Constructs the worker entry, a module that calls `serveSyncbaseHost`. Required. See the [Quickstart](#4-create-a-store-and-connect). |
 | `baseUrl` | `string` | The sync server. Required. |
-| `token` | `string` | The client's JWT. See [Authorization](#authorization). |
+| `token` | `string \| (() => string \| Promise<string>)` | The client's JWT, or a function that gets one from your backend. See [Token renewal](#token-renewal). |
 | `userId` | `string` | Acting user id. |
 | `syncGroups` | `string[]` | Groups this client subscribes to. Must be a subset of what its token grants. |
 | `lockfile` | `syncbase.lock.json` | The schema lockfile. The store takes its schema and `schemaVersion` from it; give the worker entry the same one. |
@@ -1054,6 +1054,30 @@ Or from the CLI: `syncbase token --secret $JWT_SECRET --user alice --workspace a
 
 The token is sent as `Authorization: Bearer <jwt>` or `?token=<jwt>` on the WebSocket URL.
 
+### Token renewal
+
+A connection ends when its token's `exp` passes: the server closes the WebSocket with code 4401, and writes sent after that are not committed. Give the TypeScript client a function to go on with a new token:
+
+```ts
+token: async () => (await fetch("/api/sync-token")).text(),
+```
+
+The client calls it when a connection opens and when the server answers 401. An answer may take 10 seconds. With `createBrowserSyncbase` all tabs share one connection, and the first tab that answers gives the token. Writes made in between wait and are sent on the new connection. With a fixed `token` string, the client keeps its rows and unsent writes but cannot connect again.
+
+A custom `authenticate` sets the end of a connection with `expiresAt`, in milliseconds since 1970. `createJwtAuthenticator` does this for you. On Cloudflare the server checks the time before each message in or out, so an idle connection can stay open past it but carries nothing.
+
+### Removing access
+
+A token is valid until its `exp`, so keep tokens short. To end access sooner on Cloudflare, make `authenticate` refuse the user (or stop giving the groups), then end their open connections:
+
+```ts
+const syncbase = createCloudflareSyncbase(app, options);
+await syncbase.revokeAccess(env, { workspaceId: "acme", userId: "alice" });
+await syncbase.revokeAccess(env, { workspaceId: "acme", userId: "bob", syncGroups: ["team:eng"] });
+```
+
+The first call ends all of Alice's connections to the workspace and its rooms. The second takes one group from Bob's. The clients delete the rows they may no longer see. If `authenticate` still accepts the user, their client connects again.
+
 ### Syncbase Cloud project updates
 
 When the dashboard says **Live**, each open tab follows project changes from other tabs, API clients and coding agents. Schema and policy editors keep unsaved drafts. Use **Reset** or **Discard changes** to return to the latest published version. While connecting or offline, **Refresh project** reads from the HTTP API.
@@ -1191,7 +1215,7 @@ wrangler deploy
 | Option | Description |
 | --- | --- |
 | `schema` | `SchemaDescriptor` from `buildSchemaDescriptor(models)`. |
-| `authenticate(request, env)` | Returns `{ workspaceId, userId, syncGroups }` or `null`. |
+| `authenticate(request, env)` | Returns `{ workspaceId, userId, syncGroups, expiresAt? }` or `null`. |
 | `getR2(env)` | The segment bucket. |
 | `maxFileBytes?` | Enable [Files](#files) on that bucket with a per-upload byte limit. |
 | `getFileSigningSecret?(env)` | Return the server-side secret for signed file links. |
@@ -1324,7 +1348,7 @@ process.once("SIGTERM", async () => {
 | `models` / `schema`, `commands` | — | The app's `@model` classes or a schema descriptor, and its command definitions. |
 | `objectStore` | — | Shared by every replica. Required. |
 | `dataDir` | — | Local scratch space of this replica. Required. |
-| `authenticate(req)` | — | Returns `{ workspaceId, userId, syncGroups }` or `null`. Required. |
+| `authenticate(req)` | — | Returns `{ workspaceId, userId, syncGroups, expiresAt? }` or `null`. Required. |
 | `port`, `hostname`, `advertiseUrl`, `nodeName`, `clusterPeers`, `clusterSecret` | — | As the `syncbase serve` flags. |
 | `walMode`, `followerQuorum`, `bundleFlushIntervalMs` | `"follower"`, `1`, `100` | See [WAL modes](#wal-modes). |
 | `speculativeRelay` | `false` | Relay before durability, with `durableSeq`. |
