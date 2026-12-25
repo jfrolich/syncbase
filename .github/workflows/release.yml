@@ -72,13 +72,19 @@ jobs:
     name: npm packages
     needs: verify-packages
     runs-on: ubuntu-latest
-    env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    # npm trusts this repository and this file name (`npm trust github`), so there is no npm token.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.0
+      # Trusted publishing needs npm 11.5.1 or later, which comes with Node 24.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
       - run: bun install --frozen-lockfile
       # The packages are published compiled: `dist` is not committed.
       - run: bun run build
@@ -97,20 +103,10 @@ jobs:
             fi
           done
           exit "$status"
-      # Publishes on a tag push when the NPM_TOKEN secret is set, and is a dry run otherwise.
-      # `bun publish` replaces the `workspace:*` ranges with the published versions.
-      - name: Publish (or dry-run) every public package
+      # `bun pm pack` replaces the `workspace:*` ranges with the published versions, which npm does not.
+      # npm publishes the tarball, because `bun publish` does not support trusted publishing.
+      - name: Pack every public package, and publish on a tag push
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ -n "$NPM_TOKEN" ]; then
-            export NPM_CONFIG_TOKEN="$NPM_TOKEN"
-            dry_run=""
-            echo "Publishing to npm"
-          else
-            # A dry run uploads nothing, but bun still wants a token to be configured.
-            export NPM_CONFIG_TOKEN="dry-run"
-            dry_run="--dry-run"
-            echo "::notice::Dry run: not a tag push, or the NPM_TOKEN secret is not set"
-          fi
           for manifest in packages/*/package.json; do
             dir="$(dirname "$manifest")"
             private="$(bun -e 'console.log(require(process.argv[1]).private === true)' "$PWD/$manifest")"
@@ -119,6 +115,10 @@ jobs:
               continue
             fi
             echo "::group::$dir"
-            (cd "$dir" && bun publish --access public $dry_run)
+            tarball="$(cd "$dir" && bun pm pack --quiet --destination "$RUNNER_TEMP")"
+            tar -tzf "$tarball"
+            if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+              npm publish "$tarball" --access public
+            fi
             echo "::endgroup::"
           done
