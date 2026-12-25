@@ -84,3 +84,20 @@ test "a log that is kept from the first reading ends with a change" {
         assert log.read_history(0)?.is_empty()
     } }
 }
+test "a damaged count of events, groups or routes is an error, not a trap" {
+    let w = std.bytes.Bytes.new()
+    let e = event_of(1)
+    e.op.groups = .Some(["g"])
+    encode_events(mut w,[e],std.BTreeMap.new<u64,EventGroups>())?
+    let good = w.view_of().to_vec()
+    let refused: u64 = 0
+    for at in 4..good.len() {
+        // The largest number of ten bytes in the place of each byte.
+        let bad = good.view_of()[..at].to_vec()
+        for _ in 0..9 { bad.push(255) }
+        bad.push(1)
+        bad.append_cloned(good.view_of()[at+1..].to_vec())
+        if (try decode_payload(bad)).is_err() { refused += 1 }
+    }
+    assert refused > 20
+}

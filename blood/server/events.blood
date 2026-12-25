@@ -141,10 +141,7 @@ fn encode_event(mut w: std.bytes.Bytes, e: syncbase.core.CommittedEvent, g: Even
 }
 
 priv fn read_strings(mut r: syncbase.core.Input) -> Vec<str> fails { syncbase.core.Error } {
-    let out: Vec<str> = []
-    let n = r.varint()?
-    for _ in 0..n { out.push(r.text()?) }
-    out
+    [r.text()? for _ in 0..r.varint()?]
 }
 priv fn maybe_strings(mut r: syncbase.core.Input) -> Option<Vec<str>> fails { syncbase.core.Error } {
     if r.flag()? { return .Some(read_strings(mut r)?) }
@@ -183,12 +180,7 @@ priv fn read_op(mut r: syncbase.core.Input, depth: u64) -> syncbase.core.Mutatio
         3 => .CrdtUpdate(r.text()?,syncbase.core.copy_bytes(r.blob()?))
         4 => .CrdtCheckpoint(r.text()?,syncbase.core.copy_bytes(r.blob()?),r.varint()?)
         5 => .Command(r.text()?,r.value()?)
-        6 => {
-            let ops: Vec<syncbase.core.MutationOp> = []
-            let n = r.varint()?
-            for _ in 0..n { ops.push(read_op(mut r,depth+1)?) }
-            .Batch(ops)
-        }
+        6 => .Batch([read_op(mut r,depth+1)? for _ in 0..r.varint()?])
         _ => fail .InvalidTag
     }
     let groups: Option<Vec<str>> = if tag == 0 { .Some(read_strings(mut r)?) } else { maybe_strings(mut r)? }
@@ -196,10 +188,7 @@ priv fn read_op(mut r: syncbase.core.Input, depth: u64) -> syncbase.core.Mutatio
 }
 
 priv fn read_audience(mut r: syncbase.core.Input) -> Audience fails { syncbase.core.Error } {
-    let a = Audience { groups: read_strings(mut r)? }
-    let n = r.varint()?
-    for _ in 0..n { a.hashes.push(r.word()?) }
-    a
+    Audience { groups: read_strings(mut r)?, hashes: [r.word()? for _ in 0..r.varint()?] }
 }
 priv fn read_route(mut r: syncbase.core.Input) -> Route fails { syncbase.core.Error } {
     let key = r.key()?
@@ -214,10 +203,7 @@ fn decode_event(mut r: syncbase.core.Input) -> History fails { syncbase.core.Err
     let event = syncbase.core.CommittedEvent.new(seq, move id, read_op(mut r,0)?)
     event.sync_groups = maybe_strings(mut r)?
     event.partition_id = maybe_text(mut r)?
-    let groups = EventGroups { after: read_strings(mut r)? }
-    let routes = r.varint()?
-    for _ in 0..routes { groups.routes.push(read_route(mut r)?) }
-    History { event, groups: .Some(groups) }
+    History { event, groups: .Some(EventGroups { after: read_strings(mut r)?, routes: [read_route(mut r)? for _ in 0..r.varint()?] }) }
 }
 pub fn decode_payload(data: [u8]) -> Vec<History> fails { syncbase.core.Error } {
     let out: Vec<History> = []

@@ -97,7 +97,7 @@ priv fn send_gap(mut s: Socket, head: u64) {
 }
 
 fn kind_of(msg: syncbase.core.WireValue) -> str { if msg.get("type") is .Some(.String(kind)) { kind.clone() } else { "" } }
-fn needs_engine(kind: str) -> bool { kind == "mutate" || kind == "query" || kind == "aggregate" || kind == "explain" || kind == "delta" }
+fn needs_engine(kind: str) -> bool { match kind { "mutate" | "query" | "aggregate" | "explain" | "delta" => true, _ => false } }
 
 /// The frames that answer a call other than a commit, or a commit that failed.
 fn answer_frames(kind: str, ask: Ask, a: Answer) -> Vec<u8> {
@@ -172,18 +172,21 @@ priv fn end(mut s: Socket, code: u16, reason: str) {
 /// A message that needs neither the engine nor much time.
 priv fn on_light(mut c: Crowd, i: u64, rt: Runtime, msg: syncbase.core.WireValue) {
     let kind = kind_of(msg)
-    if kind == "ping" {
-        let entries: Vec<(str,syncbase.core.WireValue)> = [("type",.String("pong"))]
-        if msg.get("id") is .Some(id) { entries.push(("id",id.to_owned())) }
-        send(mut c.list[i],.Object(entries))
-    } else if kind == "awareness" {
-        if msg.get("frame") is .Some(v) && awareness(c.list[i].user.user_id,c.list[i].client_id,v.to_owned()) is .Some(frame) { broadcast(mut c,i,frame) }
-    } else if kind == "hello" { on_hello(mut c.list[i],rt,msg) }
-    else if kind == "subscribe" || kind == "unsubscribe" {
-        subscribe(mut c.list[i],kind != "unsubscribe",msg)
-        if msg.get("ackId") is .Some(ack) && ack.as_f64() is .Some(n) {
-            send(mut c.list[i],.Object([("type",.String("subscribed")),("ackId",syncbase.core.WireValue.number(n))]))
+    match kind {
+        "ping" => {
+            let entries: Vec<(str,syncbase.core.WireValue)> = [("type",.String("pong"))]
+            if msg.get("id") is .Some(id) { entries.push(("id",id.to_owned())) }
+            send(mut c.list[i],.Object(entries))
         }
+        "awareness" => if msg.get("frame") is .Some(v) && awareness(c.list[i].user.user_id,c.list[i].client_id,v.to_owned()) is .Some(frame) { broadcast(mut c,i,frame) }
+        "hello" => on_hello(mut c.list[i],rt,msg)
+        "subscribe" | "unsubscribe" => {
+            subscribe(mut c.list[i],kind == "subscribe",msg)
+            if msg.get("ackId") is .Some(ack) && ack.as_f64() is .Some(n) {
+                send(mut c.list[i],.Object([("type",.String("subscribed")),("ackId",syncbase.core.WireValue.number(n))]))
+            }
+        }
+        _ => {}
     }
 }
 /// Take the subscriptions of a message as the whole set, or out of it.
@@ -355,7 +358,7 @@ priv fn awareness(user: str, client: str, v: syncbase.core.WireValue) -> Option<
     let bytes: Vec<u8> = []
     if payload is .Bytes(b) { bytes = b.clone() }
     else if payload is .Array(items) {
-        for item in items { bytes.push(std.num.min(255u64,count_of(item.as_f64() ?? 0.0)).to_u8()) }
+        bytes = [std.num.min(255u64,count_of(item.as_f64() ?? 0.0)).to_u8() for item in items]
     } else { return .None }
     out.push(("payload",.Bytes(bytes)))
     out.push(("userId",.String(user.clone())))
@@ -449,7 +452,7 @@ fn attend(rt: Runtime, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll,
         for _ in 0..std.num.min(rt.post.notes.len(),1024u64) {
             let .Ok(n) = rt.post.notes.try_recv() else { break }
             // Send what is for many before there is more of it.
-            let much = n is .Published(p) && p.records.len()*c.list.len() >= 4096
+            let much = n is .Published(news) && news.records.len()*c.list.len() >= 4096
             on_note(mut c,rt,n)
             if much { break }
         }

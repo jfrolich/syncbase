@@ -111,7 +111,7 @@ priv fn sorted_fields(move entries: Vec<(str,syncbase.core.WireValue)>) -> Vec<(
     let fields = std.BTreeMap.new<str,syncbase.core.Value>()
     for (k,x) in move pairs { fields.insert(k,x) }
     let out: Vec<(str,syncbase.core.Value)> = []
-    fields.for_each { k,x => out.push((k.clone(),x.clone())) }
+    while fields.pop_first() is .Some(pair) { out.push(move pair) }
     out
 }
 /// The names in a `syncGroups` that a client sent.

@@ -81,16 +81,41 @@ priv fn check_ids(payload: [u8]) -> (u64,u64,u64) fails { syncbase.core.Error } 
     (seq,count,at)
 }
 
+/// Ids of events, oldest first, as a record has them. One text for all: a string for each would
+/// take several times as much.
+struct EventIds { priv seqs: Vec<u64> = [], priv ends: Vec<u64> = [], priv data: std.bytes.Bytes = std.bytes.Bytes.new() }
+fn EventIds.add(mut x: EventIds, seq: u64, id: str) {
+    syncbase.core.write_blob(mut x.data,id)
+    x.seqs.push(seq)
+    x.ends.push(x.data.len())
+}
+fn EventIds.append(mut x: EventIds, more: EventIds) { x.add_range(more,0,more.seqs.len()) }
+priv fn EventIds.add_range(mut x: EventIds, other: EventIds, from: u64, to: u64) {
+    if from == to { return }
+    let start = if from == 0 { 0 } else { other.ends[from-1] }
+    let shift = x.data.len()
+    x.data.push_bytes(other.data.view_range(start,other.ends[to-1]))
+    for i in from..to { x.seqs.push(other.seqs[i]); x.ends.push(other.ends[i]-start+shift) }
+}
+/// Those of the events up to `seq`, and the others.
+fn EventIds.split(x: EventIds, seq: u64) -> (EventIds,EventIds) {
+    let n = x.seqs.view_of().partition_point { s => s <= seq }
+    let (old,new) = (EventIds {},EventIds {})
+    old.add_range(x,0,n)
+    new.add_range(x,n,x.seqs.len())
+    (old,new)
+}
+
 /// Save the ids of the next events, in order. After an error they can be saved again.
-fn SavedIds.save(mut s: SavedIds, ids: Vec<(u64,str)>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
-    let n = ids.len()
+fn SavedIds.save(mut s: SavedIds, ids: EventIds) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let n = ids.seqs.len()
     if n == 0 { return }
     let record = std.bytes.Bytes.new()
     record.push_u64_le(0)
     record.push_byte(IDS_VERSION)
-    syncbase.core.write_varint(mut record,ids[n-1].0)
+    syncbase.core.write_varint(mut record,ids.seqs[n-1])
     syncbase.core.write_varint(mut record,n)
-    for i in 0..n { syncbase.core.write_blob(mut record,ids[i].1) }
+    record.push_bytes(ids.data.view_of())
     let len = record.len()-8
     if len > 4294967295 { fail .Storage }
     let crc = std.hash.crc32(record.view_of()[8..])
@@ -99,7 +124,7 @@ fn SavedIds.save(mut s: SavedIds, ids: Vec<(u64,str)>) needs { std.sys.Fs } fail
     if s.files.is_empty() || s.files[s.files.len()-1].count >= FILE_IDS {
         let _ = syncbase.native_store.open(s.dir)?
         let name = ""
-        name.push_u64_pad_start(ids[0].0,20,std.text.Char(48))
+        name.push_u64_pad_start(ids.seqs[0],20,std.text.Char(48))
         let path = "${s.dir}/$name.ids"
         std.sys.Fs.close_quiet(std.sys.Fs.open(path,.Truncate) catch { _ => fail .Storage })
         syncbase.native_store.sync_dir(s.dir)?

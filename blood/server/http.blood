@@ -165,7 +165,7 @@ fn query_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { st
     let body: Option<syncbase.core.WireValue> = try parse_body(req.body_bytes(),(req.header("content-type") ?? "").contains(BINARY_MIME))
     answer_here(rt,req,query_pairs(req.query()),{ s,user,binary =>
         match query_of(rt.opts,user,"query",body?) {
-            .Ok(pair) => s.read_now("query",pair.1,pair.0.sync_groups,rt.opts.schema_version,binary)
+            .Ok(pair) => s.read_now(pair.1.spec,pair.0.sync_groups,rt.opts.schema_version,binary)
             .Err(_) => .None
         }
     })

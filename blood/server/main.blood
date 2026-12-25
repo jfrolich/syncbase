@@ -83,7 +83,7 @@ priv fn front(rt: Runtime, servers: std.sync.Channel<http.BoundServer>, i: u64, 
 }
 
 /// Start the request threads as they are needed, and wait until they end.
-priv fn run_workers(rt: Runtime) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
+priv fn run_workers(rt: Runtime) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     scope {
         let tasks: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         tasks.push_linear(fork { worker(rt,0) })

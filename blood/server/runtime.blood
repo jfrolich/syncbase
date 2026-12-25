@@ -15,7 +15,7 @@ fn Registry.find(r: Registry, id: str) -> Option<std.sync.Shared<Space>> {
 }
 /// All of them, or the one of a name.
 fn Registry.all(r: Registry, id: Option<str>) -> Vec<std.sync.Shared<Space>> {
-    r.list.with { mut v => { let out: Vec<std.sync.Shared<Space>> = []; for s in v { if s.with({ x => id is .None || x.id == (id ?? "") }) { out.push(s.share()) } }; move out } }
+    r.list.with { mut v => [s.share() for s in v if s.with({ x => x.id == (id ?? x.id) })] }
 }
 
 /// What every thread shares.
@@ -31,8 +31,7 @@ struct Runtime {
     stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 }
 fn Runtime.new(root: str, opts: Options) -> Runtime {
-    let lanes: Vec<Lane> = []
-    for _ in 0..std.num.max(opts.lanes,1) { lanes.push(Lane {}) }
+    let lanes = [Lane {} for _ in 0..std.num.max(opts.lanes,1)]
     Runtime { opts: opts.clone(), spaces: Registry { root: root.clone(), list: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<Space>>()) }, lanes, calls: Calls.new(std.num.max(opts.workers,1),std.num.max(opts.reactors,1)) }
 }
 fn Runtime.close(move rt: Runtime) needs { std.sys.Fs, std.sys.Net } {
@@ -150,8 +149,7 @@ fn read_call(s: Space, user: User, call: Call, binary: bool, opts: Options) -> A
             }
             if found is .Some(pair) { point_value(s,pair,model,id,user.sync_groups,opts.schema_version,binary,mut head) } else { .None }
         }
-        .Partial(spec) => return s.read("partial",spec,user.sync_groups,false,opts.schema_version,binary)
-        .Read(kind,body) => return s.read(kind,body.spec,user.sync_groups,body.analyze,opts.schema_version,binary)
+        .Read(kind,spec) => return s.read(kind,spec,user.sync_groups,opts.schema_version,binary)
     }
     if !s.durable(head) { return error_answer() }
     if move value is .Some(o) { Answer.of(o) } else { error_answer() }
