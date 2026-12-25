@@ -14,6 +14,7 @@ fn handshake(req: http.Request, id: u64) -> http.Outcome {
     let .Ok(nonce) = try std.enc.base64_decode_vec(key,.Standard) else { return plain(400,"Upgrade failed") }
     if nonce.len() != 16 { return plain(400,"Upgrade failed") }
     if std.text.ascii_lower_str(req.header("upgrade") ?? "") != "websocket" { return plain(400,"Upgrade failed") }
+    if (req.header("sec-websocket-version") ?? "") != "13" { return other_version() }
     let accept = std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"),.Standard)
     let head = http.ResponseHead.new(101)
     let .Ok(h) = try head.with_header("upgrade","websocket") else { return plain(400,"Upgrade failed") }

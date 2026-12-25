@@ -58,6 +58,12 @@ pub fn query_pairs(data: [u8]) -> Vec<(str,str)> {
 priv fn response(status: u16, move bytes: Vec<u8>, mime: str) -> http.Outcome {
     .Reply(http.Response.bytes(status,move bytes).with_content_type(mime).with_header("access-control-allow-origin","*"))
 }
+/// RFC 9110 (section 15.5.22): a 426 names the protocol to upgrade to.
+fn other_version() -> http.Outcome {
+    .Reply(http.Response.bytes(426,syncbase.core.copy_bytes("Unsupported WebSocket version")).with_content_type("text/plain")
+        .with_header("access-control-allow-origin","*").with_header("sec-websocket-version","13")
+        .with_header("upgrade","websocket").with_header("connection","Upgrade"))
+}
 fn plain(status: u16, text: str) -> http.Outcome { response(status,syncbase.core.copy_bytes(text),"text/plain") }
 fn send_body(status: u16, move body: Vec<u8>, binary: bool) -> http.Outcome { response(status,move body,if binary { BINARY_MIME } else { "application/json" }) }
 fn reply(status: u16, v: syncbase.core.WireValue, binary: bool) -> http.Outcome { send_body(status,emit(v,binary),binary) }

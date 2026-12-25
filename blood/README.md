@@ -123,7 +123,6 @@ Both follow Yjs in what an update does, and `yrs` in where an edit made here goe
 - `limit` and `offset` of 2^32 and more are taken. Rust answers 400.
 - The texts of errors have no details. Rust also hides those of a 500 from clients, but writes them
   to standard error.
-- A WebSocket handshake of any version is accepted. Rust answers 426 unless it is version 13.
 - `--host` takes an IPv4 address only.
 - `--lanes` groups of threads share the workspaces. In Rust each workspace has its own threads.
 - As many threads as there are cores, at most 8, read the requests and answer the short ones.

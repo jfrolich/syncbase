@@ -415,6 +415,25 @@ def a_handshake_needs_a_key_of_16_bytes(exe, d, probe):
 
 
 @case
+def a_handshake_of_another_version_is_told_the_version_there_is(exe, d, probe):
+    answers = []
+    with Server(exe, d) as s:
+        for version in ['8', '14', None, '13']:
+            with socket.create_connection(('127.0.0.1', s.port), timeout=5) as c:
+                line = '' if version is None else f'Sec-WebSocket-Version: {version}\r\n'
+                c.sendall(('GET /sync/ws?user=u HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n'
+                           f'{line}Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n').encode())
+                head = b''
+                while b'\r\n\r\n' not in head:
+                    more = c.recv(1000)
+                    if not more: break
+                    head += more
+                lines = head.lower().split(b'\r\n')
+                answers.append((int(head.split()[1]), all(h in lines for h in [b'sec-websocket-version: 13', b'upgrade: websocket', b'connection: upgrade'])))
+    return expect(answers == [(426, True)]*3 + [(101, False)], answers)
+
+
+@case
 def the_drivers_commands_need_dev_auth(exe, d, probe):
     """They ask for no token. On standard input they are always there."""
     with Server(exe, d, auth=('--jwt-secret', 's')) as s:
