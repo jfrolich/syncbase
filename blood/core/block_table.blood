@@ -13,6 +13,14 @@ pub fn KeyRef.compare(a: KeyRef, b: KeyRef) -> Ordering {
     if order == .Equal { text_order(a.id, b.id) } else { order }
 }
 
+/// The order of two different words of text, which their first different byte decides. Wasm swaps
+/// bytes with some twenty instructions.
+@inline(always)
+priv fn word_order(x: u64, y: u64) -> Ordering {
+    let shift = (x ^ y).trailing_zeros() & 56
+    ((x >> shift) & 255).cmp((y >> shift) & 255)
+}
+
 /// `std.bytes.cmp` without a call for the short texts that keys are made of.
 @inline(always)
 fn text_order(a: [u8], b: [u8]) -> Ordering {
@@ -20,18 +28,18 @@ fn text_order(a: [u8], b: [u8]) -> Ordering {
     let i: u64 = 0
     while i + 8 <= n {
         let (x, y) = (std.bytes.load_u64_le(a, i), std.bytes.load_u64_le(b, i))
-        if x != y { return x.swap_bytes().cmp(y.swap_bytes()) }
+        if x != y { return word_order(x, y) }
         i += 8
     }
     if n >= 8 {
         // The last eight, of which the first are known to be equal.
         let (x, y) = (std.bytes.load_u64_le(a, n - 8), std.bytes.load_u64_le(b, n - 8))
-        if x != y { return x.swap_bytes().cmp(y.swap_bytes()) }
+        if x != y { return word_order(x, y) }
     } else if n >= 4 {
         // The same with two times four.
-        let x = (std.bytes.load_u32_le(a, 0).swap_bytes().to_u64() << 32) | std.bytes.load_u32_le(a, n - 4).swap_bytes().to_u64()
-        let y = (std.bytes.load_u32_le(b, 0).swap_bytes().to_u64() << 32) | std.bytes.load_u32_le(b, n - 4).swap_bytes().to_u64()
-        if x != y { return x.cmp(y) }
+        let x = std.bytes.load_u32_le(a, 0).to_u64() | (std.bytes.load_u32_le(a, n - 4).to_u64() << 32)
+        let y = std.bytes.load_u32_le(b, 0).to_u64() | (std.bytes.load_u32_le(b, n - 4).to_u64() << 32)
+        if x != y { return word_order(x, y) }
     } else {
         while i < n {
             if a[i] != b[i] { return a[i].cmp(b[i]) }
