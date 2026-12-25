@@ -104,7 +104,7 @@ fn op(r: &mut Rng, depth: usize) -> Json {
         0..=2 => json!({ "op": "put", "fields": values(r), "sync_groups": r.some(&GROUPS) }),
         3 | 4 => json!({ "op": "patch", "fields": values(r) }),
         5 => json!({ "op": "delete" }),
-        6 => json!({ "op": "crdtUpdate", "field": r.pick(&["body", "body", "title"]), "update": r.pick(&[vec![0u8, 0], vec![1, 1, 128, 128, 128, 128, 16, 0, 4, 1, 1, 97, 1, 33, 0]]) }),
+        6 => json!({ "op": "crdtUpdate", "field": r.pick(&["body", "body", "title"]), "update": r.pick(&[vec![0u8, 0], vec![1, 2, 3], vec![1, 1, 128, 128, 128, 128, 16, 0, 4, 1, 1, 97, 1, 33, 0]]) }),
         7 => json!({ "op": "batch", "ops": (0..r.below(4)).map(|_| op(r, depth + 1)).collect::<Vec<_>>(), "sync_groups": if r.one_in(3) { json!(r.some(&GROUPS)) } else { Json::Null } }),
         _ => json!({ "op": "command", "name": r.pick(&["later", "up", "make", "make", "none"]),
             "payload": { "t": "Json", "v": json!({ "by": 2, "other": if r.one_in(8) { "short".into() } else { rid(&format!("m{}", r.below(4))) }, "fail": if r.one_in(9) { json!("no") } else { Json::Null } }).to_string() } }),
@@ -296,18 +296,11 @@ fn malformed_calls_of_a_replica_are_refused_with_the_same_text() {
     finish();
 }
 
-/// Rust panics here, which would end an app with a release library; Blood says what is wrong.
 #[test]
 fn odd_evictions_of_a_partition_do_not_end_the_app() {
-    let Some(l) = libs() else { return };
     let page = |odd: &str| format!("{{\"partitionId\":\"p1\",\"events\":[],\"headSeq\":3,\"evictedKeys\":[{odd}]}}");
-    for odd in ["3", "\"x\"", "[]", "true"] {
-        let ask = |l| with_lib(l, || std::panic::catch_unwind(|| engine_batch_from_server(page(odd), 1)));
-        assert!(ask(l[0]).is_err(), "{odd}: Rust no longer panics, so compare the answers");
-        assert_eq!(ask(l[1]).unwrap(), Err(FfiError::InvalidJson { msg: "evicted key must be an object".into() }), "{odd}");
-    }
     let key = json!({ "model": "Card", "id": rid("a") }).to_string();
-    for fine in ["null", "{}", &key] { both(fine, || result(engine_batch_from_server(page(fine), 1))) }
+    for one in ["3", "\"x\"", "[]", "true", "null", "{}", &key] { both(one, || result(engine_batch_from_server(page(one), 1))) }
     finish();
 }
 

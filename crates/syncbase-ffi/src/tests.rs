@@ -1208,6 +1208,10 @@ fn server_batches_settle_acked_held_and_rejected_writes() {
         None
     );
 
+    // An eviction that is no object is refused: a panic would end the app.
+    let odd = json!({ "partitionId": "p", "events": [], "headSeq": 1, "evictedKeys": [3] });
+    assert!(matches!(engine_batch_from_server(odd.to_string(), 0), Err(FfiError::InvalidJson { .. })));
+
     // A put without groups takes the event's groups (a replica without the row would make an ungrouped one).
     apply_server(
         &e,

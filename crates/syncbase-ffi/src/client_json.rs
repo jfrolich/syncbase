@@ -503,6 +503,9 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
     if let Some(mut keys) = batch.get("evictedKeys").cloned() {
         if let (Some(pid), Some(entries)) = (partition, keys.as_array_mut()) {
             for entry in entries {
+                if !(entry.is_object() || entry.is_null()) {
+                    return Err(invalid("evicted key must be an object"));
+                }
                 if entry.get("partitionId").is_none() {
                     entry["partitionId"] = json!(pid);
                 }
