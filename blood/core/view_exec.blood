@@ -419,6 +419,19 @@ priv fn ReadView.derived_scan(v: ReadView, s: ScanSpec, sources: Vec<Vec<str>>, 
     [(x.1.clone(), x.2.clone()) for x in found]
 }
 
+/// The live rows of `model` that none of `lists` (`(index, key)`) holds. The index tells which they
+/// are, so rows of a list are not read. A key that only an inexact filter covers counts as held.
+pub fn ReadView.outside(v: ReadView, model: str, lists: Vec<(str, str)>, mut caches: ReadCaches) -> Vec<(RowKey, Packed)> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let .Some(m) = v.schema.get_model(model) else { return [] }
+    let clauses: Vec<FilterExpr> = []
+    for l in lists { for fields in m.equality_sources(l.0) { clauses.push(equality_filter(fields, l.1) ?? .All) } }
+    let q = QuerySpec { model: model.clone(), filter: .Some(.Not { clause: .Or { clauses } }) }
+    let r = v.query(q, .None, mut caches, QueryLimits { max_clauses: std.u64.MAX, max_membership_values: std.u64.MAX })?
+    let out: Vec<(RowKey, Packed)> = []
+    for h in move r.hits { if move h.row is .Some(row) { out.push((RowKey { model: model.clone(), id: h.id.clone() }, row)) } }
+    out
+}
+
 /// A query of a manifest's files and the rows above them, without a view and with no caches.
 pub fn execute_index_query(schema: SchemaDescriptor, manifest: Manifest, spec: QuerySpec, filter: Option<SyncFilter>, rows: Vec<TailRow>, limits: QueryLimits) -> QueryResult needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
     let .Query { result } = execute_index(.Query, schema, manifest, spec, filter, rows, limits)? else { fail QueryError.Invalid }

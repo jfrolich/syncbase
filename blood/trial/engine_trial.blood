@@ -42,7 +42,7 @@ priv fn overlay_step(mut ov: syncbase.core.OptimisticOverlay, schema: syncbase.c
 }
 priv fn overlays(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.CommandHost } fails { syncbase.core.Error } {
     let ov = syncbase.core.OptimisticOverlay.new()
-    let schema = syncbase.core.SchemaDescriptor.new()
+    let schema = engine_schema()
     let commands = syncbase.core.CommandRegistry.new()
     commands.register("append",7)
     let base = r.row()?

@@ -13,7 +13,7 @@ priv fn stage_one(op: MutationOp, seq: u64, schema: SchemaDescriptor, commands: 
     }) catch { _ => { if read_failed { fail .Read }; fail .Invalid } }
     let staged = std.BTreeMap.new<RowKey,RowState>()
     for prim in expanded {
-        if !CrdtHost.accepts_op(schema,prim) { fail .Invalid }
+        if write_error(schema,prim).is_some() || !CrdtHost.accepts_op(schema,prim) { fail .Invalid }
         let row = staged.remove(prim.key)
         if row.is_none() {
             let .Ok(base) = resolve(prim.key) else { fail .Read }

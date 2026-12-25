@@ -68,13 +68,13 @@ priv fn merge_hydrated(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>,
     }
 }
 
-priv fn log_hydration(mut e: SyncbaseEngine, rows: Vec<(RowKey,RowState)>, frame: Option<[u8]>, head: Option<u64>) -> Vec<RowKey>
+priv fn log_hydration(mut e: SyncbaseEngine, rows: Vec<(RowKey,RowState)>, frame: Option<[u8]>, head: Option<u64>, advance: bool) -> Vec<RowKey>
     needs { ObjectStore, WalStore } fails { Error, ObjectError } {
     let touched: Vec<RowKey> = []
     let target = std.num.max(e.manifest.head_seq,head ?? 0)
     for pair in rows {
         touched.push(pair.0.clone())
-        target = std.num.max(target,pair.1.updated)
+        if advance { target = std.num.max(target,pair.1.updated) }
     }
     if !rows.is_empty() || target > e.manifest.head_seq {
         let next = e.manifest.clone()

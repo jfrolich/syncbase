@@ -16,17 +16,52 @@ pub struct CommittedEvent {
     client_event_id: Option<str> = .None
     op: MutationOp
     sync_groups: Option<Vec<str>> = .None
-    coalesced_client_event_ids: Option<Vec<str>> = .None
     partition_id: Option<str> = .None
 }
 pub fn CommittedEvent.new(seq: u64, move client_event_id: Option<str>, move op: MutationOp) -> CommittedEvent {
     CommittedEvent { seq, client_event_id, op }
 }
-pub fn CommittedEvent.confirmed_client_ids(e: CommittedEvent) -> Vec<str> {
-    let ids: Vec<str> = []
-    if e.client_event_id is .Some(id) { ids.push(id.clone()) }
-    if e.coalesced_client_event_ids is .Some(more) { for id in more { ids.push(id.clone()) } }
-    ids
+
+priv fn valid_row_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0u64..36 {
+        let b = id.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (b == '-') || (!dash && !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+/// Why no row may take `op`, a new write, if it may not. Events of the log are not new.
+pub fn write_error(schema: SchemaDescriptor, op: MutationOp) -> Option<str> {
+    if !valid_row_id(op.key.id) {
+        // One spelling only, or one UUID could name two rows.
+        let end: u64 = 0
+        for _ in 0..64 { if end < op.key.id.len() { end += std.text.scalar_len(op.key.id.byte(end)) } }
+        return .Some("invalid row ID '${op.key.id[..end]}': it must be a UUID, lowercase and with dashes")
+    }
+    let name = op.key.model
+    match op.action {
+        .Batch(ops) => {
+            for inner in ops { if write_error(schema,inner) is .Some(why) { return .Some(why) } }
+            .None
+        }
+        // The engine replaces the value of a field that holds no CRDT state, whatever it is for.
+        .CrdtUpdate(field, _) | .CrdtCheckpoint(field, _, _) => {
+            if schema.get_model(name) is .Some(m) && m.fields.any({ f => f.field_type == .Crdt && f.name == field }) { return .None }
+            .Some("invalid CRDT field: '$name.$field' is not one")
+        }
+        // A plain value would replace the document, with every edit in it.
+        .Put(fields) | .Patch(fields) => {
+            let .Some(m) = schema.get_model(name) else { return .None }
+            for f in m.fields {
+                if f.field_type == .Crdt && fields.any({ x => x.0 == f.name }) {
+                    return .Some("invalid write: '$name.${f.name}' is a CRDT field, which takes only CRDT updates")
+                }
+            }
+            .None
+        }
+        .Delete | .Command(_, _) => .None
+    }
 }
 pub struct PendingMutation { local_seq: u64, client_event_id: str, op: MutationOp }
 

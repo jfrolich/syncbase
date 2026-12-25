@@ -35,6 +35,8 @@ priv fn CommandRegistry.expand_into(r: CommandRegistry, mut e: Expansion, op: Mu
     match op.action {
         .Command(name, payload) => {
             let current = e.lookup(op.key,resolve)?
+            // A command must not take the fields of a row it does not have whole for all of them.
+            if current is .Some(row) && row.incomplete { current = .None }
             let ops = r.execute(name, op.key, current, payload)?
             for inner in ops {
                 if inner.action is .Command(_, _) { fail .Corrupt }

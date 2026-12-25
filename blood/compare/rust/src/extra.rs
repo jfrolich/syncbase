@@ -122,6 +122,20 @@ pub fn operation(
             Some(JobRequest::Evict { .. }) => "evict",
         }),
         69 => affected(w, e.hydrate_rows_frame(r.read_bytes()?, None)?),
+        74 => affected(w, e.hydrate_partial_rows(decode_rows(&r.read_bytes()?)?)?),
+        75 => {
+            let mut models = vec![];
+            for _ in 0..r.read_u8()? {
+                models.push(r.read_str()?);
+            }
+            let mut slices = vec![];
+            for _ in 0..r.read_u8()? {
+                slices.push((r.read_str()?, r.read_str()?, r.read_str()?));
+            }
+            for k in e.uncovered_rows(&models, &slices)? {
+                k.encode(w);
+            }
+        }
         72 => {
             for k in e.objects_pending_release() {
                 w.write_str(&k);

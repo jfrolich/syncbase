@@ -117,10 +117,8 @@ pub fn LiveTable.apply_server_batch(mut l: LiveTable, mut e: SyncbaseEngine, bat
     let rows = write_batch(mut e,batch,mut c)?
     observe_keys(mut l,e,move p,rows,.Server,mut c,live_affected)
     for ev in batch.events {
-        for cid in move ev.confirmed_client_ids() {
-            if l.origin.remove(cid) is .Some(pair) && l.tabs.remove(pair.0) is .Some(t) {
-                t.confirmed.push(pair.1); let _ = l.tabs.insert(pair.0,move t)
-            }
+        if ev.client_event_id is .Some(cid) && l.origin.remove(cid) is .Some(pair) && l.tabs.remove(pair.0) is .Some(t) {
+            t.confirmed.push(pair.1); let _ = l.tabs.insert(pair.0,move t)
         }
     }
     for rej in batch.rejected {

@@ -28,9 +28,8 @@ priv struct EvictJob {
     warm: Vec<RowKey> = [], warm_blocks: Vec<(u64,u64)> = []
 }
 
-priv fn start_evict(e: SyncbaseEngine, move keys: Vec<RowKey>, move allowed: Option<Vec<str>>) -> Option<EvictJob>
+priv fn start_evict(e: SyncbaseEngine, move keys: Vec<RowKey>, move allowed: Option<Vec<str>>) -> EvictJob
     needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
-    if keys.is_empty() { return .None }
     if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
     let j = EvictJob { keys: std.BTreeSet.new<RowKey>(), allowed, generation: e.manifest.generation+1,
         changes: DocChanges.new(e.manifest.index.next_doc_id,e.manifest.index.stats) }
@@ -47,7 +46,7 @@ priv fn start_evict(e: SyncbaseEngine, move keys: Vec<RowKey>, move allowed: Opt
     keys.sort()
     if !j.todo.is_empty() { j.order = keys.clone() }
     for key in move keys { let _ = j.keys.insert(move key) }
-    .Some(move j)
+    j
 }
 
 priv fn evict_scan(mut j: EvictJob, mut num: u64, mut budget: StepBudget) -> bool

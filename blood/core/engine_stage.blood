@@ -87,7 +87,7 @@ pub struct StagedBatch {
     log: Option<Vec<CommittedEvent>> = .None
 }
 
-// Even a duplicate event acknowledges the client IDs it carries. Advance
+// Even a duplicate event acknowledges the client ID it carries. Advance
 // the watermark as each event is staged, not just at the end of the batch.
 pub fn stage_batch(batch: ServerBatch, manifest: Manifest, unlogged: bool, schema: SchemaDescriptor, commands: CommandRegistry,
     lookup: |RowKey| -> Result<ResolvedRow,Error>) -> StagedBatch needs { CommandHost, CrdtHost } fails { Error } {
@@ -96,7 +96,7 @@ pub fn stage_batch(batch: ServerBatch, manifest: Manifest, unlogged: bool, schem
     for rejected in batch.rejected { let _ = out.settled.insert(rejected.client_event_id.clone()) }
     for i in 0..batch.events.len() {
         let event = batch.events[i]
-        for id in move event.confirmed_client_ids() { let _ = out.settled.insert(move id) }
+        if event.client_event_id is .Some(id) { let _ = out.settled.insert(id.clone()) }
         if event.seq <= out.head {
             if !unlogged && out.log.is_none() { out.log = .Some(batch.events.slice(0,i)) }
             continue

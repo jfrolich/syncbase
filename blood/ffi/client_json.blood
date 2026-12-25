@@ -530,8 +530,7 @@ priv fn settle(mut w: std.json.Writer, id: view syncbase.core.Json, reason: str)
 
 /// The engine's batch for a server's (`delta` frame or `/sync/delta` page) over a replica at
 /// `head`, or none if it changes nothing. Writes the server answered as already committed
-/// (`ackedClientEventIds`), folded into another event (`coalescedClientEventIds`), or carried by
-/// an event the replica already holds settle like rejected ones, so the engine drops them from
+/// (`ackedClientEventIds`) or carried by an event the replica already holds settle like rejected ones, so the engine drops them from
 /// the pending queue.
 fn batch_from_server(j: syncbase.core.Json, head: u64) -> Option<str> fails { Failure } {
     let (events, settled, max): (std.json.Writer, std.json.Writer, u64) = (std.json.Writer.new(), std.json.Writer.new(), head)
@@ -543,11 +542,6 @@ fn batch_from_server(j: syncbase.core.Json, head: u64) -> Option<str> fails { Fa
     let nothing: syncbase.core.Json = .Null
     for ev in list_of(member(j, "events")) ?? none.view_of() {
         let primary = member(ev, "clientEventId") ?? nothing
-        let coalesced = member(ev, "coalescedClientEventIds")
-        for id in list_of(coalesced) ?? none.view_of() {
-            let same = if id is .String(a) { primary is .String(b) && a == b } else { true }
-            if !same { settle(mut settled, id, "coalesced") }
-        }
         let .Some(seq) = count_of(member(ev, "seq")) else { fail invalid("event without seq") }
         if seq <= head { settle(mut settled, primary, "already_committed"); continue }
         max = std.num.max(max, seq)
@@ -558,7 +552,6 @@ fn batch_from_server(j: syncbase.core.Json, head: u64) -> Option<str> fails { Fa
         if text_of(member(op, "op")) is .Some(k) && k == "put" && (list_of(member(op, "syncGroups")) ?? none.view_of()).is_empty() && !(list_of(member(ev, "syncGroups")) ?? none.view_of()).is_empty() { groups = member(ev, "syncGroups") }
         events.begin_object()
         put_or(mut events, "clientEventId", .Some(primary))
-        if list_of(coalesced).is_some() { put_or(mut events, "coalescedClientEventIds", coalesced) }
         events.key("op")
         put_engine_op(mut events, op, groups)?
         events.field_u64("seq", seq)

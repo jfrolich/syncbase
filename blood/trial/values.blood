@@ -13,6 +13,7 @@ priv fn values(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.cor
                 syncbase.core.write_blob(mut w, s)
             } else { w.push_byte(0) }
             syncbase.core.write_blob(mut w, a.to_json())
+            if a is .F64(x) { syncbase.core.write_blob(mut w, syncbase.core.number_text(x)) }
         }
         1 => syncbase.core.Value.from_json(data)?.encode(mut w)
         2 => {

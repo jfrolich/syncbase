@@ -36,13 +36,12 @@ fn Out.op(mut o: Out, op: syncbase.core.MutationOp) {
 fn Out.record(mut o: Out, r: History) {
     let after = r.groups is .Some(g) && !g.after.is_empty()
     let removed = r.groups is .Some(g) && !g.removed.is_empty()
-    o.object(3 + (if after { 1 } else { 0 }) + (if removed { 1 } else { 0 }) + (if r.event.coalesced_client_event_ids.is_some() { 1 } else { 0 }))
+    o.object(3 + (if after { 1 } else { 0 }) + (if removed { 1 } else { 0 }))
     o.key("seq"); o.seq(r.event.seq)
     o.key("clientEventId")
     if r.event.client_event_id is .Some(s) { o.text(s) } else { o.null() }
     o.key("op"); o.op(r.event.op)
     if after && r.groups is .Some(g) { o.key("syncGroups"); o.texts(g.after) }
-    if r.event.coalesced_client_event_ids is .Some(ids) { o.key("coalescedClientEventIds"); o.texts(ids) }
     if removed && r.groups is .Some(g) { o.key("removedSyncGroups"); o.texts(g.removed) }
     o.end()
 }

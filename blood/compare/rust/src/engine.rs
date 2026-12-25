@@ -78,6 +78,13 @@ fn schema() -> SchemaDescriptor {
             lazy: false,
             crdt_codec: None,
             full_text: true,
+        }, FieldSchema {
+            name: "body".into(),
+            field_type: FieldType::Crdt,
+            indexed: false,
+            lazy: false,
+            crdt_codec: None,
+            full_text: false,
         }],
         indexes: vec![],
         allowed_sync_group_prefixes: vec![],
@@ -420,7 +427,7 @@ fn live_operation(
 
 fn overlay(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     let mut ov = OptimisticOverlay::new();
-    let schema = SchemaDescriptor::new();
+    let schema = schema();
     let mut commands = CommandRegistry::new();
     commands.register("append", Append);
     let base = RowState::decode(r)?;

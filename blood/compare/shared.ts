@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 
-export { arg, Engine, EMPTY, files, frame, IDS, issueId, In, issueRow, type Json, jsonText, keyed, MODELS, rng, type Rng, row, same, transforms, utf8, W, value };
+export { arg, Engine, EMPTY, files, frame, IDS, issueId, In, issueRow, rid, type Json, jsonText, keyed, MODELS, rng, type Rng, row, same, transforms, utf8, W, value };
 
 const arg = (name: string, fallback?: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -322,14 +322,21 @@ function value(w: W, r: Rng) {
   else if (k === 6) w.str('{"a":[1,2]}');
 }
 
+/** A row id that local writes accept, from a short name; such ids sort as their names do. */
+function rid(name: string): string {
+  const hex = Buffer.from(name).toString("hex").padEnd(32, "0");
+  if (hex.length > 32) throw new Error(`long name ${name}`);
+  return hex.replace(/^(.{8})(.{4})(.{4})(.{4})/, "$1-$2-$3-$4-");
+}
+
 /** One row; small sequence numbers, so ties and stale writes are common. */
-function row(r: Rng): Uint8Array {
+function row(r: Rng, partitions: readonly string[] = ["p0", "p1"]): Uint8Array {
   const seq = () => r.int(6);
   const w = new W().u64(seq());
-  const deleted = r.next() < 0.25, partition = r.next() < 0.2;
+  const deleted = r.next() < 0.25, partition = r.next() < 0.2 && partitions.length > 0;
   w.u8(Number(deleted) | (Number(r.next() < 0.15) << 1) | (Number(partition) << 2));
   if (deleted) w.u64(seq());
-  if (partition) w.str(r.pick(["p0", "p1"]));
+  if (partition) w.str(r.pick(partitions));
   w.u64(seq()).u64(seq());
   const groups = ["g:1", "g:2", "u:é"].filter(() => r.next() < 0.4);
   w.u32(groups.length);

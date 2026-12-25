@@ -1,6 +1,6 @@
 /** Histories of whole engines that `engine.ts` runs beside its own: calls that hosts make less
  * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
-import { type Engine, files, frame, keyed, rng, type Rng, row, same, utf8, W } from "./shared";
+import { type Engine, files, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 
 export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, refusedSave, reusedImport };
 
@@ -35,7 +35,8 @@ function mutation(r: Rng, id: string, ids: string[], depth = 0): object {
   const v = r.pick([{ t: "String", v: r.pick(["", "word two", "x", "😀"]) }, { t: "I64", v: r.int(5) }, { t: "Null" }, { t: "F64", v: 1.5 },
     { t: "Bool", v: true }, { t: "Json", v: '{"a":1}' }, { t: "Bytes", v: [1, 2] }]);
   const sync_groups = r.pick([undefined, ["g"], ["h"], ["g", "h"], []]);
-  const fields = r.pick([{ title: v }, { n: v }, { title: v, n: { t: "I64", v: 3 } }, {}]);
+  const fields = r.pick([{ title: v }, { n: v }, { title: v, n: { t: "I64", v: 3 } }, {}, r.int(4) ? { title: v } : { c: v }]);
+  if (!r.int(60)) base.id = r.pick([id.toUpperCase(), `${id} `, "x", ""]);
   return r.pick([
     { ...base, op: "put", fields, sync_groups }, { ...base, op: "put", fields, sync_groups },
     { ...base, op: "patch", fields, sync_groups }, { ...base, op: "patch", fields }, { ...base, op: "delete" },
@@ -63,13 +64,13 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
   const r = rng(seed ^ 0x3c6ef372), kind = KINDS[seed % KINDS.length]!, [rust] = engines;
   // Late in a history: opening is also tried with another key, and with one that cannot write.
   const transformer = r.int(4) ? 0 : r.pick([5, 5, 9]);
-  const ids = kind === "wide" ? Array.from({ length: 400 }, (_, i) => `k${String((i * 7919) % 1000).padStart(4, "0")}`) : ["a", "b", "c", "d", "e", "😀"];
+  const ids = kind === "wide" ? Array.from({ length: 400 }, (_, i) => rid(`k${String((i * 7919) % 1000).padStart(4, "0")}`)) : ["a", "b", "c", "d", "e", "😀"].map(rid);
   const log: string[] = [];
   for (const e of engines) e.objects.clear();
   let instances = engines.map((e) => e.instance(opened(transformer))!), head = 0, n = 0;
   const pending: string[] = [], unlike = (what: string) => `history ${seed} (${kind}) ${what} after ${log.slice(-12).join(" ")}`;
   const rows = () => frame(Array.from({ length: kind === "wide" ? 1 + r.int(300) : r.int(6) }, () => {
-    if (!r.int(3)) return keyed("m", r.pick(ids), row(r));
+    if (!r.int(3)) return keyed("m", r.pick(ids), row(r, []));
     const seq = 1 + r.int(head + 4), w = new W().u64(seq).u8(0).u64(seq).u64(0), groups = r.pick([[], ["g"], ["h"]]), crdt = r.int(4) === 0;
     w.u32(groups.length);
     for (const g of groups) w.str(g);
@@ -123,6 +124,9 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
   const load = (e: Engine, image: Map<string, Uint8Array>) => { e.objects.clear(); for (const [k, v] of image) e.objects.set(k, v); };
   const key = () => new W().str(r.int(5) ? "m" : "p").str(r.pick(ids));
   const view = () => new W().u8(r.int(3)).str("d");
+  /** Models, and lists of theirs by a field, by an index of two, and by id. */
+  const slice = (w: W) => { const [index, key] = r.pick([["title", r.pick(["word", "scope", "x", "+"])], ["n", "3"], ["both", "word two\u001f3"], ["id", r.pick(ids)], ["gone", "x"]]) as [string, string]; return w.str(r.int(3) ? "p" : "m").str(index).str(key); };
+  const uncovered = () => { const w = new W().u8(3).str("p").str("m").str("gone"), k = r.int(5); w.u8(k); for (let i = 0; i < k; i++) slice(w); return w; };
   const budget = () => new W().u64(r.pick([0, 1, 2, 7, 50, 150, 100000]));
   /** Close and open again: as it is, or only what a host that keeps no log stores, or damaged. */
   function reopen() {
@@ -177,12 +181,12 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       case 0: case 1: pending.push(`e${n}`); return run("local", 1, new W().str(`e${n}`).str(JSON.stringify(mutation(r, id, ids))));
       case 2: case 3: case 4: case 5: { // gaps, repeats, disorder, and a head above or below the events
         const events = Array.from({ length: r.int(5) }, (_, i) => ({ seq: Math.max(0, head + 1 + i + r.pick([0, 0, 0, 1, 5, -1, -3])), clientEventId: r.pick([...pending.slice(-3), null, "zz"]), op: event(),
-          partitionId: r.pick([undefined, "a"]), syncGroups: r.pick([undefined, ["g"], ["q"]]), coalescedClientEventIds: r.pick([undefined, pending.slice(-2)]) }));
+          partitionId: undefined, syncGroups: r.pick([undefined, ["g"], ["q"]]) }));
         if (r.int(4) === 0) events.reverse();
         return run("server", 2, json({ events, headSeq: Math.max(0, head + events.length + r.pick([0, 0, 0, 3, -2])), rejected: r.int(3) ? [] : pending.slice(-1).map((clientEventId) => ({ clientEventId, reason: "no" })) }));
       }
       case 6: case 7: return run("hydrate", 3, new W().bytes(rows()).u64(Math.max(0, head + r.pick([0, 1, -1]))));
-      case 8: return run("hydrateAsIs", 69, new W().bytes(rows()));
+      case 8: return r.int(2) ? run("hydrateAsIs", 69, new W().bytes(rows())) : run("hydratePart", 74, new W().bytes(rows()));
       case 9: case 10: return run("commit", 4, new W().str(`c${n}`).str(JSON.stringify(mutation(r, id, ids))));
       case 11: case 12: return run("flush", 11);
       case 13: return run("evict", 13, key());
@@ -205,8 +209,9 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       case 29:
         run("tailRows", 63, view(), true);
         run("opKeys", 64, view().str(JSON.stringify(event())), true);
-        run("overBase", 65, view().raw(key().done()).raw(row(r)), true);
+        run("overBase", 65, view().raw(key().done()).raw(row(r, [])), true);
         run("due", 68, new W(), true);
+        run("uncovered", 75, uncovered(), true);
         return run("garbage", 72, new W(), true);
       case 30: // Rust finishes a running compaction with its own mergers, Blood with those of the engine.
         run("finish", 19, new W(), true);
@@ -303,7 +308,7 @@ function refusedSave(engines: [Engine, Engine], count: Count) {
 /** A commit whose events may be in the log although it failed. If they are, writes fail until the store is
  * opened again, which replays them once; if not, the commit can be made again. */
 function failedCommits(engines: [Engine, Engine], count: Count) {
-  const put = (id: string) => JSON.stringify({ model: "m", id, op: "put", fields: { title: { t: "String", v: id } } });
+  const put = (id: string) => JSON.stringify({ model: "m", id: rid(id), op: "put", fields: { title: { t: "String", v: id } } });
   const commit = (id: string) => ["commit", 4, new W().str(id).str(put(id)).done()] as const;
   const server = (id: string, seq: number) => ["server", 2, json({ events: [{ seq, op: JSON.parse(put(id)) }], headSeq: seq, rejected: [] }).done()] as const;
   for (const failing of ["@wal", "@manifest"]) for (const how of ["late", "refuse"] as const) for (const kind of ["commit", "server"]) {
@@ -334,7 +339,7 @@ function failedCommits(engines: [Engine, Engine], count: Count) {
 /** A log of an earlier version holds commands. Opening replays up to the first without a handler, and the
  * handler, registered after that, goes on. While one is missing every write fails. */
 function loggedCommands(engines: [Engine, Engine], count: Count) {
-  const op = (id: string, more: object) => ({ model: "m", id, ...more }), title = (v: string) => ({ op: "put", fields: { title: { t: "String", v } } });
+  const op = (id: string, more: object) => ({ model: "m", id: rid(id), ...more }), title = (v: string) => ({ op: "put", fields: { title: { t: "String", v } } });
   const command = (name: string) => op("a", { op: "command", name, payload: { t: "String", v: " two" } });
   for (const name of ["append", "gone"]) for (const nested of [false, true]) {
     const events = [op("a", title("one")), nested ? op("b", { op: "batch", ops: [op("b", title("three")), command(name)] }) : command(name), op("c", title("four"))];
@@ -392,15 +397,15 @@ function rowsOf(x: NonNullable<ReturnType<Engine["instance"]>>) {
 function cachedReads(engines: [Engine, Engine], count: Count) {
   const calls: [string, number, W][] = [
     ["evict", 13, new W().str("m").str("zz")], ["fork", 5, new W().str("d").u8(0)],
-    ["local", 1, new W().str("w").str(JSON.stringify({ model: "m", id: "a1", op: "patch", fields: { title: { t: "String", v: "y" } } }))],
-    ["draft", 6, new W().str("d").str("v").str(JSON.stringify({ model: "m", id: "a2", op: "patch", fields: { title: { t: "String", v: "y" } } }))],
+    ["local", 1, new W().str("w").str(JSON.stringify({ model: "m", id: rid("a1"), op: "patch", fields: { title: { t: "String", v: "y" } } }))],
+    ["draft", 6, new W().str("d").str("v").str(JSON.stringify({ model: "m", id: rid("a2"), op: "patch", fields: { title: { t: "String", v: "y" } } }))],
     ["reject", 2, json({ events: [], headSeq: 2, rejected: [{ clientEventId: "w", reason: "no" }] })],
     ["promote", 7, new W().str("d")], ["compact", 16, new W().u8(2).u64(0)],
   ];
   const reads = engines.map((e) => {
     e.objects.clear();
     const x = e.instance()!;
-    for (let i = 1; i < 3; i++) { x.step(3, new W().bytes(frame([titled(i, `a${i}`, "x")])).u64(i).done()); x.step(11); }
+    for (let i = 1; i < 3; i++) { x.step(3, new W().bytes(frame([titled(i, rid(`a${i}`), "x")])).u64(i).done()); x.step(11); }
     const counted = calls.map(([name, code, data]) => {
       let n = 0;
       e.fault = (op) => { if (op === 1) n++; return undefined; };
