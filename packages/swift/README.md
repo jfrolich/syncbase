@@ -90,7 +90,7 @@ Bundle the example's `syncbase.lock.json` with the app: the config reads the sch
 
 The conversions between the server's JSON (`{seq, kind: "scalar", value}` fields, `{"__u8": [...]}` bytes, client ops) and the engine's live in Rust, in `crates/syncbase-ffi/src/client_json.rs` (`engine_rows_from_server`, `engine_batch_from_server`, `client_mutations_from_engine`, `schema_json_from_lockfile`, ...), following `engine-binding.ts` and `host-sync.ts`.
 
-Not supported yet: partitioned workspaces (`partitionSeqs`), the speculative relay's rollbacks (`durableSeq`), relayed CRDT updates before they commit (`crdtRelay`), running app commands' JS (port them to Swift; see Commands), changing sync groups on a connected client, and aggregates or explicit cursors in `SyncbaseQuery` (use the engine JSON methods; a live query pages with the server's cursors itself). A `rebootstrapRequired` catch-up hydrates the bootstrap over the replica, so rows deleted while it was away can stay. `syncbase codegen --targets swift` emits models for an older API that this package does not have; write models as `SyncbaseModel` structs.
+Not supported yet: partitioned workspaces (`partitionSeqs`), the speculative relay's rollbacks (`durableSeq`), relayed CRDT updates before they commit (`crdtRelay`), running app commands' JS (port them to Swift; see Commands), changing sync groups on a connected client, and aggregates or explicit cursors in `SyncbaseQuery` (use the engine JSON methods; a live query pages with the server's cursors itself). `syncbase codegen --targets swift` emits models for an older API that this package does not have; write models as `SyncbaseModel` structs.
 
 ## Build, test, probe
 
