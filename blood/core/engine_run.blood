@@ -126,5 +126,6 @@ pub fn SyncbaseEngine.replace_scope_confirmed(mut e: SyncbaseEngine, fields: Vec
     for pair in move e.export_confirmed_rows(true)? {
         if belongs_to_scope(pair.0,pair.1,fields,scope_id)? { keys.push(move pair.0) }
     }
-    publish_rows(mut e,move keys,move rows,.None,.None)?
+    let cursors = cursors_with(e.manifest,rows)
+    publish_rows(mut e,move keys,move rows,.Some(move cursors),.None)?
 }

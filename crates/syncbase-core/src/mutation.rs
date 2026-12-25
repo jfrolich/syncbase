@@ -239,7 +239,8 @@ impl From<PendingMutation> for LocalWrite {
 
 /// Pluggable CRDT compaction hook. The default keeps updates appended cleanly;
 /// apps using Yjs/Loro/Automerge can supply a merger to collapse update logs
-/// into a single checkpoint during compaction.
+/// into a single checkpoint during compaction. An error fails the compaction, now
+/// and each time it is tried: for updates that cannot be merged, leave `state` as it is.
 pub trait CrdtMerger: Send + Sync {
     fn compact(&self, model: &str, field: &str, state: &mut CrdtFieldState) -> Result<()>;
 }
@@ -290,10 +291,35 @@ impl<'a> BuiltInCrdtMerger<'a> {
     }
 }
 
-/// Refuse what a field of Yjs updates would keep forever but nothing can merge:
-/// an update with a client id over 32 bits. `yrs` before 0.25 cut such an id
-/// off, and so could change the text of another client. Damaged updates go in,
-/// as the engine does not know of them in builds that do not merge updates.
+/// Whether a new write may store the CRDT bytes that `op` holds: bytes that the
+/// field's codec cannot read would stay in the row for good, and no reader could
+/// use them. Any bytes may go in for a codec that is not built in. `yjs`: also
+/// look at Yjs updates. What a command writes is not known yet.
+pub fn check_crdt_op(schema: &SchemaDescriptor, op: &MutationOp, yjs: bool) -> Result<()> {
+    let (model, field, bytes, what) = match op {
+        MutationOp::CrdtUpdate { model, field, update, .. } => (model, field, update, "update"),
+        MutationOp::CrdtCheckpoint { model, field, checkpoint, .. } => (model, field, checkpoint, "checkpoint"),
+        MutationOp::Batch { ops, .. } => return ops.iter().try_for_each(|op| check_crdt_op(schema, op, yjs)),
+        _ => return Ok(()),
+    };
+    let Some(codec) = BuiltInCrdtMerger::new(schema).codec_for(model, field) else { return Ok(()) };
+    let fine = match codec.as_str() {
+        "pn_counter" | "lww_set" | "fractional_order" => crate::crdt::is_builtin_update(&codec, bytes),
+        "yrs" if yjs && !bytes.is_empty() => match crate::yjs::check_update(bytes) {
+            Err(e @ crate::yjs::YjsError::ClientId) => return Err(e.into()),
+            read => read.is_ok(),
+        },
+        _ => true,
+    };
+    if fine {
+        return Ok(());
+    }
+    Err(Error::Validation(format!("invalid CRDT {what}: the bytes for '{model}.{field}' are not of codec '{codec}'")))
+}
+
+/// Refuse an update with a client id over 32 bits, also from a server: `yrs`
+/// before 0.25 cut such an id off, and so could change the text of another
+/// client. Damaged updates go in, as not every server looks at them.
 fn check_yjs<'u>(schema: &SchemaDescriptor, model: &str, field: &str, mut updates: impl Iterator<Item = &'u [u8]>) -> Result<()> {
     if BuiltInCrdtMerger::new(schema).codec_for(model, field).as_deref() == Some("yrs")
         && updates.any(crate::yjs::has_large_client_id)
@@ -303,13 +329,11 @@ fn check_yjs<'u>(schema: &SchemaDescriptor, model: &str, field: &str, mut update
     Ok(())
 }
 
-/// Whether the Yjs updates that `op` writes may be stored. What a command
-/// writes is not known yet.
-pub fn check_yjs_op(schema: &SchemaDescriptor, op: &MutationOp) -> Result<()> {
+/// Whether the Yjs updates of a primitive op from a server may be stored.
+pub(crate) fn check_yjs_op(schema: &SchemaDescriptor, op: &MutationOp) -> Result<()> {
     match op {
         MutationOp::CrdtUpdate { model, field, update, .. } => check_yjs(schema, model, field, std::iter::once(&update[..])),
         MutationOp::CrdtCheckpoint { model, field, checkpoint, .. } => check_yjs(schema, model, field, std::iter::once(&checkpoint[..])),
-        MutationOp::Batch { ops, .. } => ops.iter().try_for_each(|op| check_yjs_op(schema, op)),
         _ => Ok(()),
     }
 }
@@ -326,47 +350,41 @@ pub(crate) fn check_yjs_row(schema: &SchemaDescriptor, model: &str, row: &RowSta
     })
 }
 
-/// Non-empty checkpoint followed by every update in seq order.
+/// The checkpoint and every update in seq order, without empty ones, which say nothing.
 fn fold_inputs(state: &mut CrdtFieldState) -> Vec<Vec<u8>> {
     state.updates.sort();
     state.updates.dedup();
     let mut inputs = Vec::with_capacity(state.updates.len() + 1);
-    if !state.checkpoint.is_empty() {
-        inputs.push(state.checkpoint.clone());
-    }
+    inputs.push(state.checkpoint.clone());
     inputs.extend(state.updates.iter().map(|(_, u)| u.clone()));
+    inputs.retain(|u| !u.is_empty());
     inputs
 }
 
 impl CrdtMerger for BuiltInCrdtMerger<'_> {
     fn compact(&self, model: &str, field: &str, state: &mut CrdtFieldState) -> Result<()> {
-        let codec = self.codec_for(model, field);
-        match codec.as_deref() {
-            Some(c @ ("pn_counter" | "lww_set" | "fractional_order")) => {
-                if state.updates.is_empty() {
-                    return Ok(());
-                }
-                let inputs = fold_inputs(state);
-                state.checkpoint = crate::crdt::merge_builtin_crdt(c, &inputs)?;
-                state.updates.clear();
-                Ok(())
-            }
-            #[cfg(feature = "yrs")]
-            Some("yrs") => {
-                if state.updates.is_empty() {
-                    return Ok(());
-                }
-                let inputs = fold_inputs(state);
-                state.checkpoint = match crate::yjs::merge_updates(&inputs) {
-                    // Stored before such updates were refused. The field keeps its updates.
-                    Err(crate::yjs::YjsError::ClientId) => return Ok(()),
-                    merged => merged.map_err(|e| Error::Validation(format!("yrs merge failed: {e}")))?,
-                };
-                state.updates.clear();
-                Ok(())
-            }
-            _ => AppendOnlyCrdtMerger.compact(model, field, state),
+        let codec = self.codec_for(model, field).unwrap_or_default();
+        let yjs = cfg!(feature = "yrs") && codec == "yrs";
+        if !yjs && !matches!(codec.as_str(), "pn_counter" | "lww_set" | "fractional_order") {
+            return AppendOnlyCrdtMerger.compact(model, field, state);
         }
+        if state.updates.is_empty() {
+            return Ok(());
+        }
+        let inputs = fold_inputs(state);
+        let merged = if yjs {
+            crate::yjs::merge_updates(&inputs).ok()
+        } else {
+            crate::crdt::merge_builtin_crdt(&codec, &inputs).ok()
+        };
+        // A store can hold bytes that nothing can merge, from before they were
+        // refused or from a server that takes them. The field keeps all of it
+        // then: a checkpoint without them would say that it has them.
+        if let Some(checkpoint) = merged {
+            state.checkpoint = checkpoint;
+            state.updates.clear();
+        }
+        Ok(())
     }
 }
 

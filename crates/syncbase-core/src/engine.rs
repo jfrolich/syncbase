@@ -973,7 +973,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         if !replacing.is_empty() {
             self.finish_jobs()?;
             let keys = replacing.iter().map(|(k, _)| k.clone()).collect();
-            touched.extend(self.publish_rows(keys, replacing, None, None)?.into_iter().map(|r| r.key));
+            let cursors = advance_from_rows.then(|| self.cursors_with(&replacing));
+            touched.extend(self.publish_rows(keys, replacing, cursors, None)?.into_iter().map(|r| r.key));
         }
         self.clashes.report(clashes);
         let bases = self.read_hydration_bases(&rows)?;
@@ -2494,7 +2495,9 @@ fn stage_event<O: ObjectStore>(
     // state that already holds them. See the join below.
     let mut tied: BTreeMap<RowKey, RowState> = BTreeMap::new();
     for prim in &expanded {
-        crate::overlay::check_incoming(incoming, prim)?;
+        if let Some(schema) = incoming.filter(|_| cfg!(feature = "yrs")) {
+            crate::mutation::check_yjs_op(schema, prim)?;
+        }
         let key = prim.row_key();
         if !local.contains_key(&key) {
             let base = if staged.contains_key(&key) || layer.contains_key(&key) {
@@ -4117,6 +4120,43 @@ mod tests {
         e.apply_server_batch(&batch_of(6, vec![event])).unwrap();
         assert!(e.get("Todo", &rid("other")).unwrap().is_some());
         assert_eq!(e.get("Todo", &rid("slice")).unwrap().unwrap().updated_seq, 7);
+    }
+
+    /// The head says that every event up to it is here, which a newer row does not.
+    #[test]
+    fn only_a_load_of_everything_moves_the_head_to_its_newest_row() {
+        let key = RowKey::new("Todo", rid("x"));
+        let next = |e: &mut MemEngine, seq| {
+            assert_eq!(e.head_seq(), seq - 1);
+            e.apply_server_batch(&batch_of(seq, vec![CommittedEvent::new(seq, None, put("y", "next", &[]))])).unwrap();
+            let e = reopen(std::mem::replace(e, new_engine()));
+            assert_eq!(e.head_seq(), seq);
+            assert!(e.get("Todo", &rid("y")).unwrap().is_some());
+        };
+        for flushed in [false, true] {
+            // A slice whose row takes the ID from another partition's.
+            let mut e = replica_engine();
+            e.hydrate_partial_rows(vec![(key.clone(), row_in("B", 3, "b"))]).unwrap();
+            if flushed { e.flush_l0().unwrap(); }
+            e.hydrate_partial_rows(vec![(key.clone(), row_in("A", 70, "a"))]).unwrap();
+            assert_eq!(e.get("Todo", &rid("x")).unwrap().unwrap(), row_in("A", 70, "a"));
+            next(&mut e, 1);
+            // A page with an eviction and an event for a row that a slice gave.
+            let mut e = replica_engine();
+            let mut row = row_in("A", 70, "slice");
+            row.partition = None;
+            e.hydrate_partial_rows(vec![(key.clone(), row)]).unwrap();
+            if flushed { e.flush_l0().unwrap(); }
+            let mut page = batch_of(1, vec![CommittedEvent::new(1, None, votes("x", 1))]);
+            page.evicted_keys = vec![serde_json::from_value(serde_json::json!({ "model": "Todo", "id": rid("gone") })).unwrap()];
+            e.apply_server_batch(&page).unwrap();
+            assert_eq!(e.get("Todo", &rid("x")).unwrap().unwrap().updated_seq, 70);
+            next(&mut e, 2);
+        }
+        let mut e = replica_engine();
+        e.hydrate_rows(&[(key.clone(), row_in("B", 3, "b"))], None).unwrap();
+        e.hydrate_rows(&[(key, row_in("A", 70, "a"))], None).unwrap();
+        assert_eq!(reopen(e).head_seq(), 70);
     }
 
     #[test]

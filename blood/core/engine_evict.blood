@@ -212,7 +212,6 @@ priv fn evict_manifest(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKe
             ObjectStore.put(object,encode_rows(rows))?
             next.replay.push(ReplayRecord { seq: next.head_seq, kind: .Rows, object, count: rows.len() })
         }
-        if j.coverage.is_none() { for pair in rows { next.head_seq = std.num.max(next.head_seq,pair.1.updated) } }
     }
     if j.cursors.take() is .Some(cursors) {
         next.head_seq = std.num.max(next.head_seq,cursors.0)

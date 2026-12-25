@@ -7,7 +7,7 @@ use syncbase_core::{
     compact_segments, decode_wire, encode_wire, tokenize_full_text, BuiltInCrdtMerger, FieldSchema,
     FieldType, FieldValue, FractionalOrder, IndexSchema, LoadStrategy, LwwSet, MemoryObjectStore,
     MemoryWalStore, ModelSchema, MutationOp, ObjectStore, PnCounter, RowKey, SchemaDescriptor,
-    FilterExpr, QuerySpec, SegmentReader, SyncFilter, SyncbaseEngine, Value,
+    FilterExpr, QuerySpec, SegmentReader, SyncFilter, SyncbaseEngine, Value, WireValue,
 };
 
 #[path = "common/ids.rs"]
@@ -261,6 +261,94 @@ fn compaction_folds_builtin_crdt_updates_into_one_checkpoint() {
     got.merge_state(&decode_wire(&votes.checkpoint).unwrap())
         .unwrap();
     assert_eq!(got.value(), 15.0); // a: max(1, 10) + b: 2 + c: 3
+}
+
+/// States that decode but lack what the codec needs, and bytes that are no state.
+fn damaged() -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let state = |json: &[(&str, WireValue)]| encode_wire(&WireValue::Object(json.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()));
+    let one = |k: &str, v| WireValue::Object(vec![(k.to_string(), v)]);
+    let none = || WireValue::Object(vec![]);
+    vec![
+        ("votes", "pn_counter", vec![1, 2, 3]),
+        ("votes", "pn_counter", state(&[("p", none())])),
+        ("votes", "pn_counter", state(&[("p", none()), ("n", one("a", WireValue::Null))])),
+        ("labels", "lww_set", state(&[("adds", none()), ("removes", WireValue::Int(1))])),
+        ("order", "fractional_order", state(&[("positions", one("a", one("key", WireValue::String("a0".into()))))])),
+    ]
+}
+
+#[test]
+fn a_local_write_with_bytes_that_are_not_of_the_codec_is_refused() {
+    let mut e = engine();
+    for (field, codec, bytes) in damaged() {
+        let why = format!("the bytes for 'Doc.{field}' are not of codec '{codec}'");
+        let checkpoint = MutationOp::CrdtCheckpoint { model: "Doc".into(), id: rid("d1"), field: field.into(), checkpoint: bytes.clone(), covered_seq: 0, sync_groups: None };
+        let batch = MutationOp::Batch { model: "Doc".into(), id: rid("d1"), ops: vec![crdt("d1", field, bytes.clone())], sync_groups: None };
+        for (op, what) in [(crdt("d1", field, bytes), "update"), (checkpoint, "checkpoint"), (batch, "update")] {
+            assert_eq!(e.apply_local("x", op).unwrap_err().to_string(), format!("validation error: invalid CRDT {what}: {why}"));
+        }
+    }
+    assert!(e.pending_mutations().is_empty());
+    // Empty updates say nothing, and nobody here knows the other codecs.
+    for (field, bytes) in [("votes", vec![]), ("body", vec![1, 2, 3]), ("notes", vec![255])] {
+        e.apply_local(field, crdt("d1", field, bytes)).unwrap();
+    }
+}
+
+/// Objects that can stop to be readable.
+struct Unread(MemoryObjectStore, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Unread {
+    fn check(&self) -> syncbase_core::Result<()> {
+        let fails = self.1.load(std::sync::atomic::Ordering::SeqCst);
+        if fails { Err(syncbase_core::Error::Storage("unread".into())) } else { Ok(()) }
+    }
+}
+
+impl ObjectStore for Unread {
+    fn put(&self, key: &str, data: Vec<u8>) -> syncbase_core::Result<()> { self.0.put(key, data) }
+    fn get(&self, key: &str) -> syncbase_core::Result<Vec<u8>> { self.check()?; self.0.get(key) }
+    fn get_range(&self, key: &str, at: u64, len: usize) -> syncbase_core::Result<Vec<u8>> { self.check()?; self.0.get_range(key, at, len) }
+    fn len(&self, key: &str) -> syncbase_core::Result<u64> { self.0.len(key) }
+    fn delete(&self, key: &str) -> syncbase_core::Result<()> { self.0.delete(key) }
+    fn list_prefix(&self, prefix: &str) -> syncbase_core::Result<Vec<String>> { self.0.list_prefix(prefix) }
+}
+
+/// Every flush of such a store failed once the row was due for compaction.
+#[test]
+fn a_store_with_bytes_that_are_not_of_the_codec_compacts_and_keeps_them() {
+    let good = encode_wire(&PnCounter::default().to_state());
+    let unread = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut e = SyncbaseEngine::open(schema(), Unread(MemoryObjectStore::new(), unread.clone()), MemoryWalStore::new()).unwrap();
+    let mut held: BTreeMap<&str, Vec<(u64, Vec<u8>)>> = BTreeMap::new();
+    for (field, _, bytes) in damaged() {
+        for (id, bytes) in [("d1", bytes), ("d2", good.clone())] {
+            let field = if id == "d2" { "votes" } else { field };
+            let seq = e.commit_authoritative(None, crdt(id, field, bytes.clone())).unwrap().seq;
+            if id == "d1" { held.entry(field).or_default().push((seq, bytes)); }
+            e.flush_l0().unwrap();
+        }
+    }
+    let states = |e: &SyncbaseEngine<Unread, MemoryWalStore>, id: &str| -> BTreeMap<String, syncbase_core::CrdtFieldState> {
+        let row = e.get_raw_confirmed("Doc", &rid(id)).unwrap().unwrap();
+        row.fields.into_iter().filter_map(|(f, x)| match x.value { FieldValue::Crdt(s) => Some((f, s)), _ => None }).collect()
+    };
+    for _ in 0..2 {
+        // A read that fails is no damaged update: the job fails, and can be tried again.
+        e.commit_authoritative(None, put("d3", "x", 1, "eng", "")).unwrap();
+        e.flush_l0().unwrap();
+        unread.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(e.compact_all(0, None), Err(syncbase_core::Error::Storage(_))));
+        unread.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(e.compact_all(0, None).unwrap().is_some());
+        for (field, state) in states(&e, "d1") {
+            assert_eq!((state.checkpoint, &state.updates), (vec![], &held[field.as_str()]), "{field}");
+        }
+        let fine = &states(&e, "d2")["votes"];
+        assert_eq!((&fine.checkpoint, fine.updates.len()), (&good, 0));
+        let (o, w) = e.into_stores();
+        e = SyncbaseEngine::open(schema(), o, w).unwrap();
+    }
 }
 
 #[test]

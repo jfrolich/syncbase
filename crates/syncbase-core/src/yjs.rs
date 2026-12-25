@@ -912,6 +912,11 @@ pub fn read_state_vector(data: &[u8]) -> Result<Vec<Id>> {
     (0..r.count(2)?).map(|_| r.id()).collect()
 }
 
+/// Whether [`merge_updates`] takes an update.
+pub fn check_update(update: &[u8]) -> Result<()> {
+    YjsUpdate::read(update)?.check_json()
+}
+
 /// Whether an update has a client id over 32 bits. Bytes that are no update
 /// have none.
 pub fn has_large_client_id(update: &[u8]) -> bool {

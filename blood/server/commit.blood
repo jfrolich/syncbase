@@ -168,8 +168,7 @@ priv fn unfit(schema: syncbase.core.SchemaDescriptor, op: syncbase.core.Mutation
         if ops.is_empty() || ops.any({ x => x.action is .Batch(_) }) { return .Some("expected primitive batch operations") }
     } else if op.action is .Command(_,_) { return .Some("unsupported_command_host") }
     if syncbase.core.write_error(schema,op) is .Some(reason) { return .Some(reason) }
-    let fine = provide { syncbase.core.CrdtHost.Yjs } { syncbase.core.CrdtHost.accepts_op(schema,op) }
-    if fine { .None } else { .Some("invalid mutation: a client id in the Yjs update has more than 32 bits") }
+    provide { syncbase.core.CrdtHost.Yjs } { syncbase.core.crdt_error(schema,op) }
 }
 priv fn is_reserved(op: syncbase.core.MutationOp) -> bool {
     op.key.model.starts_with("__sb_") || (op.action is .Batch(ops) && ops.any({ x => x.key.model.starts_with("__sb_") }))

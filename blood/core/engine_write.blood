@@ -135,7 +135,7 @@ priv fn push_engine(mut e: SyncbaseEngine, mut ov: OptimisticOverlay, move id: s
 /// Why `apply_local` of `write` fails, or in an overlay `apply_local_to_overlay`, if a check of new writes
 /// refuses it: the text that Rust gives for it. `None` for every other reason.
 pub fn SyncbaseEngine.write_refusal(e: SyncbaseEngine, write: LocalWrite, which: LiveView, mut caches: ReadCaches) -> Option<str>
-    needs { ObjectStore, BlockHost, CommandHost } {
+    needs { ObjectStore, BlockHost, CommandHost, CrdtHost } {
     if write_error(e.schema,write.op) is .Some(why) { return .Some(why) }
     let .Ok(v) = try e.tail_view(which) else { return .None }
     if write.route.is_some() {
@@ -145,7 +145,10 @@ pub fn SyncbaseEngine.write_refusal(e: SyncbaseEngine, write: LocalWrite, which:
         if write.find_partition(shown) is .Err(why) { return .Some(why) }
     }
     let .Ok(ops) = try e.commands.expand_with(write.op,e.head_seq().saturating_add(1),{ key => raw_lookup(v,mut caches,key) }) else { return .None }
-    for op in ops { if write_error(e.schema,op) is .Some(why) { return .Some(why) } }
+    for op in ops {
+        if write_error(e.schema,op) is .Some(why) { return .Some(why) }
+        if crdt_error(e.schema,op) is .Some(why) { return .Some(why) }
+    }
     .None
 }
 
@@ -213,7 +216,8 @@ priv fn hydrate_decoded(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>
     let extra: Vec<RowKey> = []
     if !replacing.is_empty() {
         e.finish_jobs()?
-        for row in move publish_rows(mut e,[],move replacing,.None,.None)? { extra.push(move row.key) }
+        let cursors: Option<(u64,std.BTreeMap<str,u64>)> = if advance { .Some(cursors_with(e.manifest,replacing)) } else { .None }
+        for row in move publish_rows(mut e,[],move replacing,move cursors,.None)? { extra.push(move row.key) }
     }
     e.clashes.report(move clashes)
     let broken: Option<ObjectError> = .None

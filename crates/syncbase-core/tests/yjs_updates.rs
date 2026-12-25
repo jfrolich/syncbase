@@ -75,6 +75,33 @@ fn compaction_leaves_a_field_that_holds_a_large_client_id() {
     assert_eq!((state.updates, state.checkpoint), (before, vec![]));
 }
 
+/// Another server may take what is no update. The replica must not stop at it.
+#[test]
+fn damaged_updates_are_refused_on_a_local_write_and_kept_from_a_server() {
+    let damaged = |field: &str| MutationOp::CrdtUpdate { model: "m".into(), id: rid("1"), field: field.into(), update: vec![1, 2, 3], sync_groups: None };
+    let mut e = SyncbaseEngine::open(schema(), MemoryObjectStore::default(), MemoryWalStore::default()).unwrap();
+    let why = e.apply_local("x", damaged("doc")).unwrap_err().to_string();
+    assert_eq!(why, "validation error: invalid CRDT update: the bytes for 'm.doc' are not of codec 'yrs'");
+    e.apply_local("y", damaged("own")).unwrap();
+    // An empty update says nothing.
+    let empty = MutationOp::CrdtUpdate { model: "m".into(), id: rid("2"), field: "doc".into(), update: vec![], sync_groups: None };
+    e.apply_local("z", empty.clone()).unwrap();
+    let events = [write("doc", false), damaged("doc"), empty].into_iter().zip(1..).map(|(op, seq)| CommittedEvent::new(seq, None, op)).collect();
+    e.apply_server_batch(&ServerBatch { head_seq: 3, events, ..Default::default() }).unwrap();
+    let held = e.get_raw_confirmed("m", &rid("1")).unwrap();
+    e.flush_l0().unwrap();
+    e.commit_authoritative(None, write("doc", false)).unwrap();
+    e.flush_l0().unwrap();
+    e.compact_all(0, None).unwrap();
+    let state = |e: &SyncbaseEngine<_, _>, id| match e.get_raw_confirmed("m", &rid(id)).unwrap().unwrap().fields["doc"].value.clone() {
+        FieldValue::Crdt(state) => state,
+        other => panic!("{other:?}"),
+    };
+    assert!(held.is_some());
+    assert_eq!((state(&e, "1").checkpoint, state(&e, "1").updates), (vec![], vec![(1, update(false)), (2, vec![1, 2, 3]), (4, update(false))]));
+    assert_eq!((state(&e, "2").checkpoint, state(&e, "2").updates), (vec![0, 0], vec![]));
+}
+
 /// What a document with nothing in it can do with `update`, while `waiting` waits.
 fn plan(update: &[u8], waiting: &[u8]) -> yjs::Plan {
     let read = |u| yjs::YjsUpdate::read(u).unwrap();

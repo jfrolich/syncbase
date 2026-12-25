@@ -1,19 +1,21 @@
 namespace syncbase.trial
 
 // A host merger, for a codec that is not built in: the inputs one after another, and their
-// number. It refuses an input that starts with 255.
+// number. It fails for an input that starts with 255, and cannot merge one that starts with 254.
 layer JoinedText: syncbase.core.CrdtHost {
     fn accepts(update: [u8]) -> bool { true }
     fn accepts_op(schema: syncbase.core.SchemaDescriptor, op: syncbase.core.MutationOp) -> bool { true }
     fn accepts_row(schema: syncbase.core.SchemaDescriptor, model: str, row: syncbase.core.RowState) -> bool { true }
-    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, syncbase.core.Error> {
+    fn reads(update: [u8]) -> bool { true }
+    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Option<Vec<u8>>, syncbase.core.Error> {
         let out: Vec<u8> = []
         for x in inputs {
             if !x.is_empty() && x[0] == 255 { return .Err(.Corrupt) }
+            if !x.is_empty() && x[0] == 254 { return .Ok(.None) }
             out.append_copy(x)
         }
         out.push((inputs.len() & 255).to_u8())
-        .Ok(move out)
+        .Ok(.Some(move out))
     }
 }
 
@@ -89,7 +91,7 @@ priv fn extra_operation(mut h: EngineHandle, code: u32, mut r: syncbase.core.Inp
         // Why a write is refused, and whether it is.
         76 => {
             let write = local_write(mut r)?
-            syncbase.core.write_blob(mut w,h.engine.write_refusal(write,.Optimistic,mut h.caches) ?? "")
+            syncbase.core.write_blob(mut w,provide { syncbase.core.CrdtHost.None } { h.engine.write_refusal(write,.Optimistic,mut h.caches) } ?? "")
             let done: Option<(syncbase.core.PendingMutation,Vec<syncbase.core.AffectedRow>)> = provide { syncbase.core.CrdtHost.None } { try h.engine.apply_local("refused",move write) }
             w.push_byte(if done.is_some() { 1 } else { 0 })
         }
