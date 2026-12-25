@@ -4,20 +4,33 @@ namespace syncbase.core
 // abort it. Keep the two failures separate even during command expansion.
 @derive(Copy, Eq)
 pub enum OverlayError { Read, Invalid }
-priv fn stage_one(op: MutationOp, seq: u64, schema: SchemaDescriptor, commands: CommandRegistry, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost, CrdtHost } fails { OverlayError } {
+/// The rows that a pending write gives over those of `resolve`. A row that now belongs to another
+/// partition (two rows with one id) keeps the write out: their fields never mix.
+priv fn stage_one(p: PendingMutation, seq: u64, schema: SchemaDescriptor, commands: CommandRegistry, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost, CrdtHost } fails { OverlayError } {
     let read_failed = false
+    let op = p.op
+    let staged = std.BTreeMap.new<RowKey,RowState>()
+    if p.partition.is_some() {
+        let .Ok(own) = resolve(op.key) else { fail .Read }
+        if own is .Some(row) && row.visible() && row.is_foreign(p.partition) { return staged }
+    }
     let expanded = commands.expand_with(op,seq,{ key =>
         let result = resolve(key)
         if result.is_err() { read_failed = true }
         result
     }) catch { _ => { if read_failed { fail .Read }; fail .Invalid } }
-    let staged = std.BTreeMap.new<RowKey,RowState>()
     for prim in expanded {
         if write_error(schema,prim).is_some() || !CrdtHost.accepts_op(schema,prim) { fail .Invalid }
         let row = staged.remove(prim.key)
         if row.is_none() {
-            let .Ok(base) = resolve(prim.key) else { fail .Read }
-            row = move base
+            let .Ok(found) = resolve(prim.key) else { fail .Read }
+            let base = move found ?? RowState {}
+            if base.is_foreign(p.partition) {
+                if base.visible() { continue }
+                base = RowState {}
+            }
+            if p.partition is .Some(name) { base.partitioned = true; base.partition = name.clone() }
+            row = .Some(move base)
         }
         let value = row ?? RowState {}
         write_primitive_op(mut value,seq,prim) catch { _ => fail .Invalid }

@@ -73,6 +73,8 @@ differs is a bug.
 - JSON that serde accepts by position is refused: an array for an object, or a number for the name
   of a variant. No client of ours writes these.
 - Some damaged segments that Rust still reads are refused: those that contradict themselves.
+- The rows that no loaded list holds (`uncovered_rows`, `held_slices`, `trim_replica`) are found
+  without decoding all of each row. With a damaged segment Rust can fail there and Blood not.
 - Integers at the end of the 64-bit range are checked more strictly.
 
 **Storage**

@@ -365,7 +365,55 @@ impl ToJson for ReplayRecord {
     }
 }
 
-priv const MANIFEST_FIELDS: [str; 9] = ["generation", "headSeq", "flushedSeq", "tombstoneWatermark", "segments", "schemaVersion", "index", "replay", "replica"]
+priv const COVERAGE_FIELDS: [str; 2] = ["groups", "slices"]
+
+/// Three strings: a model, an index and a key.
+priv fn json_slice(mut p: JsonReader) -> (str, str, str) fails { std.json.Bad } {
+    let parts = json_strs(mut p)?
+    if parts.len() != 3 { fail refuse(p, "three strings") }
+    (parts[0].clone(), parts[1].clone(), parts[2].clone())
+}
+
+priv fn json_coverage(mut p: JsonReader) -> Coverage fails { std.json.Bad } {
+    let out = Coverage {}
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, COVERAGE_FIELDS, mut seen)? is .Some(i) {
+        if i == 0 {
+            if json_null(mut p)? { continue }
+            let groups = std.BTreeSet.new<str>()
+            for g in move json_strs(mut p)? { let _ = groups.insert(move g) }
+            out.groups = .Some(move groups)
+        } else {
+            let inside = false
+            while json_item(mut p, mut inside)? { out.slices.push(json_slice(mut p)?) }
+        }
+    }
+    json_require_all(p, seen, 0b10)?
+    out
+}
+
+impl ToJson for Coverage {
+    fn write_json(x: Coverage, mut w: JsonWriter) {
+        w.begin_object()
+        w.key("groups")
+        if x.groups is .Some(g) { ToJson.write_json(g.to_vec_cloned(), mut w) } else { w.null() }
+        w.key("slices")
+        w.begin_array()
+        for s in x.slices {
+            w.begin_array()
+            w.str(s.0)
+            w.str(s.1)
+            w.str(s.2)
+            w.end_array()
+        }
+        w.end_array()
+        w.end_object()
+    }
+}
+
+// In the order in which they are written, as is best for `json_field`.
+priv const MANIFEST_FIELDS: [str; 11] = ["generation", "headSeq", "partitionSeqs", "flushedSeq", "tombstoneWatermark", "schemaVersion", "segments", "index", "replay", "replica", "coverage"]
 
 pub fn json_manifest(mut p: JsonReader) -> Manifest fails { std.json.Bad } {
     let out = Manifest.new()
@@ -375,16 +423,19 @@ pub fn json_manifest(mut p: JsonReader) -> Manifest fails { std.json.Bad } {
         match i {
             0 => { out.generation = p.read_u64()? }
             1 => { out.head_seq = p.read_u64()? }
-            2 => { out.flushed_seq = p.read_u64()? }
-            3 => { out.tombstone_watermark = p.read_u64()? }
-            4 => { out.segments = json_segment_metas(mut p)? }
+            2 => { out.partition_seqs = json_counts(mut p)? }
+            3 => { out.flushed_seq = p.read_u64()? }
+            4 => { out.tombstone_watermark = p.read_u64()? }
             5 => { out.schema_version = json_u32(mut p)? }
-            6 => { out.index = json_index_manifest(mut p)? }
-            7 => { out.replay = json_replay_records(mut p)? }
-            _ => { out.replica = p.read_bool()? }
+            6 => { out.segments = json_segment_metas(mut p)? }
+            7 => { out.index = json_index_manifest(mut p)? }
+            8 => { out.replay = json_replay_records(mut p)? }
+            9 => { out.replica = p.read_bool()? }
+            _ => { out.coverage = json_coverage(mut p)? }
         }
     }
-    json_require(p, seen, 5)?
+    // The first two, the other two numbers and the segments.
+    json_require_all(p, seen, 0b101_1011)?
     out
 }
 
@@ -393,6 +444,7 @@ impl ToJson for Manifest {
         w.begin_object()
         put_field(mut w, "generation", x.generation)
         put_field(mut w, "headSeq", x.head_seq)
+        if !x.partition_seqs.is_empty() { put_field(mut w, "partitionSeqs", x.partition_seqs) }
         put_field(mut w, "flushedSeq", x.flushed_seq)
         put_field(mut w, "tombstoneWatermark", x.tombstone_watermark)
         put_field(mut w, "schemaVersion", x.schema_version)
@@ -400,6 +452,7 @@ impl ToJson for Manifest {
         put_field(mut w, "index", x.index)
         if !x.replay.is_empty() { put_field(mut w, "replay", x.replay) }
         if x.replica { put_field(mut w, "replica", x.replica) }
+        if x.coverage.groups.is_some() || !x.coverage.slices.is_empty() { put_field(mut w, "coverage", x.coverage) }
         w.end_object()
     }
 }

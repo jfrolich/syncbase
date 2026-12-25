@@ -126,9 +126,5 @@ pub fn SyncbaseEngine.replace_scope_confirmed(mut e: SyncbaseEngine, fields: Vec
     for pair in move e.export_confirmed_rows(true)? {
         if belongs_to_scope(pair.0,pair.1,fields,scope_id)? { keys.push(move pair.0) }
     }
-    let j = start_evict(e,move keys,.None)?
-    j.replacement = .Some(move rows)
-    e.job = .Some(.Evict(Box.new(move j)))
-    let done = complete_job(mut e)?
-    move done.affected
+    publish_rows(mut e,move keys,move rows,.None,.None)?
 }

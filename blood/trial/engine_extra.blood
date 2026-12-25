@@ -86,6 +86,60 @@ priv fn extra_operation(mut h: EngineHandle, code: u32, mut r: syncbase.core.Inp
             let keys = h.engine.uncovered_rows(models,slices,mut h.caches) catch { syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail syncbase.core.Error.Corrupt, e => fail e }
             for k in keys { k.encode(mut w) }
         }
+        // Why a write is refused, and whether it is.
+        76 => {
+            let write = local_write(mut r)?
+            syncbase.core.write_blob(mut w,h.engine.write_refusal(write,.Optimistic,mut h.caches) ?? "")
+            let done: Option<(syncbase.core.PendingMutation,Vec<syncbase.core.AffectedRow>)> = provide { syncbase.core.CrdtHost.None } { try h.engine.apply_local("refused",move write) }
+            w.push_byte(if done.is_some() { 1 } else { 0 })
+        }
+        77 => {
+            let rows = syncbase.core.decode_rows(r.blob()?)?
+            let head = r.long()?
+            let partitions = std.BTreeMap.new<str,u64>()
+            for _ in 0..r.byte()? { let pid = r.text()?; partitions.insert(move pid,r.long()?) }
+            let coverage = syncbase.core.Coverage {}
+            if r.flag()? {
+                let groups = std.BTreeSet.new<str>()
+                for _ in 0..r.byte()? { let _ = groups.insert(r.text()?) }
+                coverage.groups = .Some(move groups)
+            }
+            for _ in 0..r.byte()? { coverage.slices.push((r.text()?,r.text()?,r.text()?)) }
+            write_affected(provide { syncbase.core.CrdtHost.None } { h.engine.replace_replica(move rows,head,move partitions,move coverage)? },mut w)
+        }
+        78 => {
+            let slice = (r.text()?,r.text()?,r.text()?)
+            write_affected(provide { syncbase.core.CrdtHost.None } { h.engine.hydrate_slice(move slice,syncbase.core.decode_rows(r.blob()?)?)? },mut w)
+        }
+        79 => {
+            let groups: Vec<str> = []
+            for _ in 0..r.byte()? { groups.push(r.text()?) }
+            let (rows,lacks) = provide { syncbase.core.CrdtHost.None } { h.engine.confirm_groups(move groups)? }
+            write_affected(rows,mut w)
+            w.push_byte(if lacks { 1 } else { 0 })
+        }
+        81 => {
+            let lists = r.byte()?.to_u64()
+            provide { syncbase.core.CrdtHost.None } { h.engine.trim_replica(lists,r.byte()?.to_u64()) catch { syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail syncbase.core.Error.Corrupt, e => fail e } }
+        }
+        82 => {
+            let slices = h.engine.held_slices(mut h.caches) catch { syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail syncbase.core.Error.Corrupt, e => fail e }
+            for s in slices { syncbase.core.write_blob(mut w,s.0); syncbase.core.write_blob(mut w,s.1); syncbase.core.write_blob(mut w,s.2) }
+        }
+        83 => {
+            write_pending(h.engine.take_dropped_writes(),mut w)
+            for x in h.engine.take_id_clashes() { x.key.encode(mut w); syncbase.core.write_blob(mut w,x.shown); syncbase.core.write_blob(mut w,x.hidden) }
+        }
+        84 => {
+            let batch = server_batch(r.blob()?)?
+            write_affected(provide { syncbase.core.CrdtHost.None } { h.engine.apply_server_page(batch,syncbase.core.decode_rows(r.blob()?)?)? },mut w)
+        }
+        85 => {
+            let batch = server_batch(r.blob()?)?
+            let why = h.engine.page_refusal(batch) ?? ""
+            let done: Option<Vec<syncbase.core.AffectedRow>> = provide { syncbase.core.CrdtHost.None } { try h.engine.apply_server_batch(batch) }
+            w.push_bytes(if done.is_some() && why != "" { "applied: $why" } else { why })
+        }
         72 => for k in h.engine.objects_pending_release() { syncbase.core.write_blob(mut w,k) }
         73 => {
             let watermark = r.long()?

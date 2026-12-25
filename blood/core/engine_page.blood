@@ -1,0 +1,197 @@
+namespace syncbase.core
+
+priv fn confirmed_row(mut e: SyncbaseEngine, key: RowKey) -> Option<RowState> needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
+    let broken: Option<ObjectError> = .None
+    let .Ok(row) = confirmed_base(mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,key,mut broken) else { store_failure(broken)?; fail Error.Corrupt }
+    row
+}
+
+/// One row for each id out of `rows` and the rows held, for ids that several partitions use: the
+/// rows to merge as usual, and those that replace a held row of another partition.
+priv fn settle_clashes(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>, mut clashes: Clashes) -> (Vec<(RowKey,RowState)>,Vec<(RowKey,RowState)>)
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
+    if !rows.any({ r => r.1.partitioned }) { return (move rows,[]) }
+    let merging: Vec<(RowKey,RowState)> = []
+    let replacing: Vec<(RowKey,RowState)> = []
+    for pair in move clashes.one_per_id(move rows)? {
+        if pair.1.partitioned && confirmed_row(mut e,pair.0)? is .Some(held) && held.clashes_with(pair.1) {
+            if clashes.prefers(pair.0,held,pair.1) { replacing.push(move pair) }
+        } else { merging.push(move pair) }
+    }
+    (move merging,move replacing)
+}
+
+/// Take `keys` out and put `rows` in, in one save of the manifest: what the server says. Pending
+/// writes stay, also on a row that goes, until the server answers them. No job may run.
+priv fn publish_rows(mut e: SyncbaseEngine, move keys: Vec<RowKey>, move rows: Vec<(RowKey,RowState)>,
+    move cursors: Option<(u64,std.BTreeMap<str,u64>)>, move coverage: Option<Coverage>) -> Vec<AffectedRow>
+    needs { ObjectStore, WalStore, BlockHost, CrdtHost, CommandHost } fails { Error, StoreError, ObjectError } {
+    for pair in rows { keys.push(pair.0.clone()) }
+    let j = start_evict(e,move keys,.None)?
+    j.replacement = .Some(move rows)
+    j.cursors = move cursors
+    j.coverage = move coverage
+    e.job = .Some(.Evict(Box.new(move j)))
+    let done = complete_job(mut e)?
+    move done.affected
+}
+
+priv fn advanced_partitions(vector: std.BTreeMap<str,u64>, m: Manifest) -> Vec<str> {
+    let out: Vec<str> = []
+    vector.for_each { pid, seq => if seq > (m.partition_seqs.get_cloned(pid) ?? 0) { out.push(pid.clone()) } }
+    out
+}
+/// The partition, if it is known, and the position of an eviction that the replica did not pass yet,
+/// or why it may not be in the page. An eviction without a partition is of the only one that advanced.
+priv fn eviction_at(x: Eviction, batch: ServerBatch, m: Manifest, filtered: bool, advanced: Vec<str>) -> Result<Option<(Option<str>,u64)>,str> {
+    let owner = x.partition_id.clone()
+    let after: u64 = 0
+    let through = batch.head_seq
+    // The host of a filtered page keeps the cursors itself and looked at them.
+    if filtered { through = x.seq ?? batch.head_seq }
+    else if batch.partition_seqs is .Some(vector) {
+        if owner.is_none() {
+            if advanced.is_empty() { return .Ok(.None) }
+            if advanced.len() > 1 { return .Err("ambiguous eviction partition") }
+            owner = .Some(advanced[0].clone())
+        }
+        let pid = owner ?? ""
+        let .Some(end) = vector.get_cloned(pid) else { return .Err("missing eviction partition") }
+        through = end
+        after = m.partition_seqs.get_cloned(pid) ?? 0
+    } else { owner = .None; after = m.head_seq }
+    let seq = x.seq ?? through
+    if seq > through { return .Err("eviction outside covered prefix") }
+    if seq <= after { return .Ok(.None) }
+    .Ok(.Some((move owner,seq)))
+}
+
+/// Why `apply_server_page` refuses the page for its cursors: the text that Rust gives for it. `None` for
+/// every other reason.
+pub fn SyncbaseEngine.page_refusal(e: SyncbaseEngine, batch: ServerBatch) -> Option<str> {
+    let advanced: Vec<str> = []
+    if batch.partition_seqs is .Some(vector) {
+        for ev in batch.events { if uncovered_event(vector,ev) is .Some(why) { return .Some(why) } }
+        advanced = advanced_partitions(vector,e.manifest)
+    }
+    for x in batch.evicted_keys {
+        if eviction_at(x,batch,e.manifest,e.unlogged && batch.source_filtered,advanced) is .Err(why) { return .Some(why) }
+    }
+    .None
+}
+
+/// Join rows that were read on their own, and may be ahead of the page, to its rows.
+priv fn complete_rows(mut e: SyncbaseEngine, mut staged: StagedBatch, move completions: Vec<(RowKey,RowState)>)
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
+    for pair in move completions {
+        let row = staged.changes.rows.remove(pair.0)
+        if row.is_none() {
+            // Only for a row of the page, or one that lost to another partition's.
+            if !staged.clashes.skipped.contains(pair.0) { fail Error.Corrupt }
+            row = .Some(confirmed_row(mut e,pair.0)? ?? RowState.absent())
+        }
+        let .Some(held) = move row else { fail Error.Corrupt }
+        if !held.clashes_with(pair.1) { held.merge_from(pair.1)? }
+        else if staged.clashes.prefers(pair.0,held,pair.1) { held = move pair.1 }
+        staged.changes.rows.insert(move pair.0,move held)
+    }
+}
+
+/// The keys that the page takes out, which leave its rows too.
+priv fn page_evictions(mut e: SyncbaseEngine, batch: ServerBatch, mut staged: StagedBatch) -> Vec<RowKey>
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
+    let keys: Vec<RowKey> = []
+    let advanced = if batch.partition_seqs is .Some(vector) { advanced_partitions(vector,e.manifest) } else { [] }
+    for x in batch.evicted_keys {
+        let .Ok(place) = eviction_at(x,batch,e.manifest,e.unlogged && batch.source_filtered,advanced) else { fail Error.Corrupt }
+        let .Some(at) = place else { continue }
+        // The row may have come back, or be another partition's.
+        let stays = false
+        if staged.changes.rows.get_view(x.key) is .Some(r) { stays = r.updated > at.1 || r.is_foreign(at.0) }
+        else if confirmed_row(mut e,x.key)? is .Some(r) { stays = r.updated > at.1 || r.is_foreign(at.0) }
+        if stays { continue }
+        keys.push(x.key.clone())
+        let _ = staged.changes.rows.remove(x.key)
+    }
+    keys
+}
+
+priv fn publish_page(mut e: SyncbaseEngine, batch: ServerBatch, mut staged: StagedBatch, move completions: Vec<(RowKey,RowState)>) -> Vec<RowKey>
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
+    complete_rows(mut e,mut staged,move completions)?
+    let cursors = e.manifest.partition_seqs.clone()
+    if batch.partition_seqs is .Some(vector) {
+        vector.for_each { pid, seq => if seq > (cursors.get_cloned(pid) ?? 0) || !cursors.contains(pid) { cursors.insert(pid.clone(),seq) } }
+    }
+    let keys = page_evictions(mut e,batch,mut staged)?
+    let rows: Vec<(RowKey,RowState)> = []
+    while staged.changes.rows.pop_first() is .Some(pair) { rows.push(move pair) }
+    let touched: Vec<RowKey> = []
+    for row in move publish_rows(mut e,move keys,move rows,.Some((staged.head,move cursors)),.None)? { touched.push(move row.key) }
+    touched
+}
+
+priv fn stage_page(mut e: SyncbaseEngine, batch: ServerBatch, atomic: bool) -> StagedBatch
+    needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
+    let broken: Option<ObjectError> = .None
+    let result = try stage_batch_over(batch,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,e.schema,e.commands,Staging { unlogged: e.unlogged, atomic },mut broken)
+    let .Ok(staged) = move result else { store_failure(broken)?; fail Error.Corrupt }
+    staged
+}
+
+/// Apply a page of the server and `completions`, rows of it that the client read whole because the
+/// page has only a part. With those, with evictions or with cursors of partitions, all of it is
+/// stored in one save of the manifest, and not logged. Rows that replace those of another partition
+/// need that too: the old ones leave the segments with it.
+pub fn SyncbaseEngine.apply_server_page(mut e: SyncbaseEngine, batch: ServerBatch, move completions: Vec<(RowKey,RowState)>) -> Vec<AffectedRow>
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
+    e.finish_replay()?
+    check_log(e)?
+    for (key,row) in completions { if !CrdtHost.accepts_row(e.schema,key.model,row) { fail Error.Corrupt } }
+    let atomic = batch.is_atomic(completions)
+    if atomic { e.finish_jobs()? }
+    let staged = stage_page(mut e,batch,atomic)?
+    if staged.clashes.replaced && !atomic {
+        atomic = true
+        e.finish_jobs()?
+        staged = stage_page(mut e,batch,true)?
+    }
+    let touched: Vec<RowKey> = []
+    if atomic { touched = publish_page(mut e,batch,mut staged,move completions)? }
+    else {
+        if staged.log is .Some(log) { save_head(mut e,staged.head,log)? }
+        else { save_head(mut e,staged.head,batch.events)? }
+        touched = commit_staged(mut e,move staged.changes)?
+    }
+    e.clashes.report(move staged.clashes)
+    rebase_overlays(mut e,mut touched,staged.settled)?
+    affected_rows(mut e,.None,move touched)?
+}
+pub fn SyncbaseEngine.apply_server_batch(mut e: SyncbaseEngine, batch: ServerBatch) -> Vec<AffectedRow>
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
+    e.apply_server_page(batch,[])?
+}
+
+/// Whether a row is held for another partition than the one given with its key.
+pub fn SyncbaseEngine.held_elsewhere(e: SyncbaseEngine, keys: Vec<(RowKey,str)>, mut caches: ReadCaches) -> bool
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
+    let v = e.confirmed_view()
+    for pair in keys {
+        let broken: Option<ObjectError> = .None
+        let .Ok(row) = confirmed_base(v.memtable,v.manifest,v.transformer,mut caches,pair.0,mut broken) else { store_failure(broken)?; fail Error.Corrupt }
+        if row is .Some(r) && r.partitioned && r.partition != pair.1 { return true }
+    }
+    false
+}
+
+/// The rows of partitions other than the one the store holds, each reported once.
+pub fn SyncbaseEngine.take_id_clashes(mut e: SyncbaseEngine) -> Vec<IdClash> {
+    let taken = std.mem.replace(mut e.clashes,Clashes {})
+    let out: Vec<IdClash> = []
+    while taken.found.pop_first() is .Some(pair) { out.push(IdClash { key: move pair.0, shown: move pair.1.0, hidden: move pair.1.1 }) }
+    out
+}
+/// Pending writes of any view that `evict_rows` or a purge dropped with their row, each reported
+/// once. No server will see one that was not sent before. A row that the server takes away keeps
+/// its pending writes: the server answers them.
+pub fn SyncbaseEngine.take_dropped_writes(mut e: SyncbaseEngine) -> Vec<PendingMutation> { std.mem.take(mut e.dropped) }

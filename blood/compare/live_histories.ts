@@ -180,11 +180,11 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
       ...(r.int(4) === 0 ? { scores: [null, 0.1, 1] } : {}), ...(cursors.length && r.int(2) ? { nextCursor: r.pick(cursors) } : {}),
       ...(r.int(4) === 0 ? { aggregate: { groups: [{ columns: { sum: number(r) } }], totalGroups: 1, hasNext: false } } : {}) };
   }
-  const rows = () => frame(ids.filter(() => r.int(2)).map((id) => keyed(r.int(6) ? "m" : "p", id, row(r, []))));
+  const rows = () => frame(ids.filter(() => r.int(2)).map((id) => keyed(r.int(6) ? "m" : "p", id, row(r))));
   function server() {
     const many = r.int(150) === 0 ? 4097 : 0; // more keys than are probed
     const events = many ? [{ seq: ++head, clientEventId: null, op: { op: "batch", model: "m", id: ids[0], ops: Array.from({ length: many }, (_, i) => ({ op: "put", model: "m", id: `k${i}`, fields: {} })) } }]
-      : Array.from({ length: 1 + r.int(3) }, () => ({ seq: ++head, clientEventId: r.pick([...pending.slice(-3), null]), op: op(), partitionId: undefined, syncGroups: r.pick([undefined, undefined, ["g"]]) }));
+      : Array.from({ length: 1 + r.int(3) }, () => ({ seq: ++head, clientEventId: r.pick([...pending.slice(-3), null]), op: op(), partitionId: r.pick([undefined, "p0", "p1"]), syncGroups: r.pick([undefined, undefined, ["g"]]) }));
     if (many) count("live:many");
     run("server", 37, new W().u32(1).str(json({ events, headSeq: head + r.pick([0, 0, 1]), rejected: r.int(3) ? [] : pending.slice(-1).map((clientEventId) => ({ clientEventId, reason: "no: denied" })) })));
     head = Number(new DataView((pair[0]!.step(0) as Uint8Array).buffer).getBigUint64(0, true));

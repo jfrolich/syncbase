@@ -1,8 +1,9 @@
 /** Histories of whole engines that `engine.ts` runs beside its own: calls that hosts make less
  * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
+import { misshapen, routed } from "./programs";
 import { type Engine, files, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, refusedSave, reusedImport };
+export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, oddPages, refusedSave, reusedImport };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -67,17 +68,22 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
   const ids = kind === "wide" ? Array.from({ length: 400 }, (_, i) => rid(`k${String((i * 7919) % 1000).padStart(4, "0")}`)) : ["a", "b", "c", "d", "e", "😀"].map(rid);
   const log: string[] = [];
   for (const e of engines) e.objects.clear();
-  let instances = engines.map((e) => e.instance(opened(transformer))!), head = 0, n = 0;
+  let instances = engines.map((e) => e.instance(opened(transformer))!), head = 0, n = 0, cursors: Record<string, number> = {};
   const pending: string[] = [], unlike = (what: string) => `history ${seed} (${kind}) ${what} after ${log.slice(-12).join(" ")}`;
-  const rows = () => frame(Array.from({ length: kind === "wide" ? 1 + r.int(300) : r.int(6) }, () => {
-    if (!r.int(3)) return keyed("m", r.pick(ids), row(r, []));
-    const seq = 1 + r.int(head + 4), w = new W().u64(seq).u8(0).u64(seq).u64(0), groups = r.pick([[], ["g"], ["h"]]), crdt = r.int(4) === 0;
+  /** Some histories have no partitions, some have them in every row and event. */
+  const parted = r.int(3), partitions = parted ? ["p0", "p1", "p2"] : [], place = () => (parted === 0 || (parted === 1 && r.int(2)) ? undefined : r.pick(partitions));
+  const rows = () => frame(Array.from({ length: kind === "wide" ? 1 + r.int(300) : r.int(6) }, () => oneRow(r.int(5) ? "m" : "p", r.pick(ids))));
+  function oneRow(model: string, id: string) {
+    if (!r.int(3)) return keyed(model, id, row(r, partitions));
+    const own = place(), seq = 1 + r.int(head + 4), w = new W().u64(seq).u8(own ? 4 : 0), groups = r.pick([[], ["g"], ["h"]]), crdt = r.int(4) === 0;
+    if (own) w.str(own);
+    w.u64(seq).u64(0);
     w.u32(groups.length);
     for (const g of groups) w.str(g);
     w.u32(crdt ? 2 : 1);
     if (crdt) w.str("c").u64(seq).u8(1).u64(r.int(seq)).bytes(r.int(2) ? counter(r) : new Uint8Array()).u32(1).u64(seq).bytes(counter(r));
-    return keyed(r.int(5) ? "m" : "p", r.pick(ids), w.str("title").u64(seq).u8(0).u8(4).str(r.pick(["scope", "word", "x y"])).done());
-  }));
+    return keyed(model, id, w.str("title").u64(seq).u8(0).u8(4).str(r.pick(["scope", "word", "x y"])).done());
+  }
   const images: Map<string, Uint8Array>[][] = [[], []];
   /** One call in both engines, perhaps with a failing store. */
   function run(name: string, code: number, input: Input = new W(), quiet = false) {
@@ -109,6 +115,8 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     // A timed step tells in its answer that it failed.
     const failedStep = name === "timed!read" && got.every((x) => x instanceof Uint8Array) && (got[0] as Uint8Array)[0] === 1 && (got[1] as Uint8Array)[0] === 0;
     if (failedStep || name.endsWith("!read") && got[1] === -2 && (got[0] !== -2 || writes[0]!.length > writes[1]!.length)) { count("wide:uncached"); return null; }
+    // And of a damaged segment that opened, Blood finds these rows without decoding all of each.
+    if (kind === "damage" && /^(uncovered|heldSlices|trim)/.test(name) && got[0] === -1 && got[1] instanceof Uint8Array && log.some((x) => /~(seg|imp)/.test(x))) { count("wide:laxer"); return null; }
     same(unlike("answer"), got[0], got[1]);
     // After a failed read the counters in the names of files can differ: the engines had come as far, but not by the same reads.
     const names = writes.map((w) => (kind === "reads" ? JSON.stringify(w).replace(/-\d{6}-/g, "-") : JSON.stringify(w)));
@@ -118,8 +126,14 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
   }
   function state(what: string) {
     const s = instances.map((x) => x.step(0));
+    // Blood also refuses such a segment only when it reads the rows.
+    if (kind === "damage" && log.some((x) => /^(reopen|stored)~(seg|imp)/.test(x)) && s[0] instanceof Uint8Array && s[1] === -1) { count("wide:stricter"); return false; }
     same(unlike(`state ${what}`), s[0], s[1]);
+    const held = instances.map(coverageOf);
+    same(unlike(`cursors ${what}`), held[0], held[1]);
+    cursors = JSON.parse(held[0]!)[0] ?? {};
     if (s[0] instanceof Uint8Array) head = Math.min(1e9, Number(new DataView(s[0].buffer).getBigUint64(0, true)));
+    return true;
   }
   const load = (e: Engine, image: Map<string, Uint8Array>) => { e.objects.clear(); for (const [k, v] of image) e.objects.set(k, v); };
   const key = () => new W().str(r.int(5) ? "m" : "p").str(r.pick(ids));
@@ -165,6 +179,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     const at = r.int(images[0]!.length), now = engines.map((e) => new Map(e.objects));
     const next = engines.map((e, i) => { load(e, images[i]![at]!); return e.instance(opened(transformer)); });
     same(unlike(`crash after write ${at + 1}`), next[0]?.step(0) ?? -1, next[1]?.step(0) ?? -1);
+    if (next[0] && next[1]) same(unlike(`cursors after write ${at + 1}`), coverageOf(next[0]), coverageOf(next[1]));
     count(`wide:crash${next[0] ? "" : ":error"}`);
     if (next[0] && r.int(4) === 0) {
       for (const x of instances) x.drop();
@@ -175,15 +190,51 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       engines.forEach((e, i) => load(e, now[i]!));
     }
   }
+  /** A page of the server, perhaps with evictions, cursors of partitions, or rows read whole. */
+  function page(events: { seq: number; op: { model?: string; id?: string }; partitionId?: string }[], headSeq: number, rejected: object[]) {
+    const evictions = r.int(3) ? 0 : 1 + r.int(3), whole = r.int(5) === 0;
+    let partitionSeqs: Record<string, number> | undefined;
+    if (parted && r.int(2)) {
+      partitionSeqs = {};
+      for (const e of events) if (e.partitionId || r.int(15)) {
+        const pid = (e.partitionId ??= r.pick(partitions));
+        e.seq = Math.max(0, (partitionSeqs[pid] ?? cursors[pid] ?? 0) + r.pick([1, 1, 1, 2, 0, -1]));
+        partitionSeqs[pid] = Math.max(partitionSeqs[pid] ?? 0, e.seq);
+      }
+      for (const pid of partitions) if (!r.int(3)) partitionSeqs[pid] = Math.max(0, (partitionSeqs[pid] ?? cursors[pid] ?? 0) + r.pick([0, 1, 5, r.int(8) ? 0 : -1]));
+    }
+    const evictedKeys = evictions ? Array.from({ length: evictions }, () => {
+      const pid = partitionSeqs && r.int(8) ? r.pick(Object.keys(partitionSeqs)) : place(), end = (partitionSeqs ? (pid ? partitionSeqs[pid] : Object.values(partitionSeqs)[0]) : headSeq) ?? 1;
+      return { model: r.int(5) ? "m" : "p", id: r.pick(ids), partitionId: pid, seq: r.int(3) ? undefined : Math.max(0, end - r.pick([0, 0, 1, 2, r.int(4) ? 0 : -1])) };
+    }) : undefined;
+    const batch = new W().str(JSON.stringify({ events, headSeq, rejected, partitionSeqs, evictedKeys, sourceFiltered: r.int(4) ? undefined : true }));
+    const read = (r.int(8) ? events : [...events, { op: { model: "m", id: r.pick(ids) } }]).filter(() => r.int(2));
+    const answer = whole && read.length ? run("page", 84, new W().raw(batch.done()).bytes(frame(read.map((e) => oneRow(e.op.model!, e.op.id!))))) : run("server", 2, batch);
+    if (answer !== -1 || kind === "damage") return answer;
+    const why = instances.map((x) => new TextDecoder().decode(x.step(85, batch.done()) as Uint8Array));
+    if (why[0]) { same(unlike("page refusal"), why[0], why[1]); count("wide:pageRefusal"); }
+    return answer;
+  }
+  /** The writes that went with their row, and the rows of other partitions. */
+  function taken() {
+    const list = run("taken", 83, new W(), true) as Uint8Array;
+    if (list[0]) count("wide:someDropped");
+    else if (list.length > 4) count("wide:someClashes");
+    return list;
+  }
   function step() {
     const id = r.pick(ids), event = () => mutation(r, r.pick(ids), ids);
-    switch (r.int(32)) {
-      case 0: case 1: pending.push(`e${n}`); return run("local", 1, new W().str(`e${n}`).str(JSON.stringify(mutation(r, id, ids))));
+    switch (r.int(38)) {
+      case 0: case 1: pending.push(`e${n}`); {
+        const write = new W().str(JSON.stringify(r.int(2) ? mutation(r, id, ids) : routed(r, mutation(r, id, ids), n + 2)));
+        const answer = run("local", 1, new W().str(`e${n}`).raw(write.done()));
+        return answer === -1 && kind !== "damage" ? run("refusal", 76, write, true) : answer;
+      }
       case 2: case 3: case 4: case 5: { // gaps, repeats, disorder, and a head above or below the events
         const events = Array.from({ length: r.int(5) }, (_, i) => ({ seq: Math.max(0, head + 1 + i + r.pick([0, 0, 0, 1, 5, -1, -3])), clientEventId: r.pick([...pending.slice(-3), null, "zz"]), op: event(),
-          partitionId: undefined, syncGroups: r.pick([undefined, ["g"], ["q"]]) }));
+          partitionId: place(), syncGroups: r.pick([undefined, ["g"], ["q"]]) }));
         if (r.int(4) === 0) events.reverse();
-        return run("server", 2, json({ events, headSeq: Math.max(0, head + events.length + r.pick([0, 0, 0, 3, -2])), rejected: r.int(3) ? [] : pending.slice(-1).map((clientEventId) => ({ clientEventId, reason: "no" })) }));
+        return page(events, Math.max(0, head + events.length + r.pick([0, 0, 0, 3, -2])), r.int(3) ? [] : pending.slice(-1).map((clientEventId) => ({ clientEventId, reason: "no" })));
       }
       case 6: case 7: return run("hydrate", 3, new W().bytes(rows()).u64(Math.max(0, head + r.pick([0, 1, -1]))));
       case 8: return r.int(2) ? run("hydrateAsIs", 69, new W().bytes(rows())) : run("hydratePart", 74, new W().bytes(rows()));
@@ -205,28 +256,73 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       case 25: return run(...r.pick<[string, number, W?]>([["abandon", 18], ["finish", 19], ["reclaim", 21, new W().u32(r.pick(kind === "wide" ? [0, 10000000] : [0, 1, 100, 100000])) /* what one unit frees of a layer differs */], ["defer", 20, new W().u8(r.int(2))]]));
       case 26: return r.int(3) ? run("purge", 22, new W().str("g")) : run("reset", 14);
       case 27: return run(...r.pick<[string, number, W]>([["replica", 9, new W().u8(r.int(2))], ["unlogged", 61, new W().u8(Number(r.int(4) === 0))]]));
-      case 28: return run(...r.pick<[string, number, W]>([["fork", 5, new W().str("d").u8(r.int(2))], ["draft", 6, new W().str("d").str(`d${n}`).str(JSON.stringify(event()))], ["promote", 7, new W().str("d")]]));
+      case 28: return run(...r.pick<[string, number, W]>([["fork", 5, new W().str("d").u8(r.int(2))], ["draft", 6, new W().str("d").str(`d${n}`).str(JSON.stringify(r.int(2) ? event() : routed(r, event(), n + 2)))], ["promote", 7, new W().str("d")]]));
       case 29:
         run("tailRows", 63, view(), true);
         run("opKeys", 64, view().str(JSON.stringify(event())), true);
-        run("overBase", 65, view().raw(key().done()).raw(row(r, [])), true);
+        run("overBase", 65, view().raw(key().done()).raw(row(r, partitions)), true);
         run("due", 68, new W(), true);
         run("uncovered", 75, uncovered(), true);
         return run("garbage", 72, new W(), true);
       case 30: // Rust finishes a running compaction with its own mergers, Blood with those of the engine.
         run("finish", 19, new W(), true);
         return run("compactHost", 73, r.int(2) ? new W().u64(r.int(head + 2)).u8(0) : new W().u64(0).u8(1).str(JSON.stringify(migrations(r))));
+      case 31: case 32: { // a bootstrap
+        const w = new W().bytes(rows()).u64(Math.max(0, head + r.pick([0, 0, 1, 5, -2]))), some = partitions.filter(() => r.int(2)), k = r.int(4);
+        w.u8(some.length);
+        for (const pid of some) w.str(pid).u64(r.int(head + 3));
+        const groups = r.pick([undefined, ["g"], ["h", "g"], [], ["g", "g"]]);
+        w.u8(Number(!!groups));
+        if (groups) { w.u8(groups.length); for (const g of groups) w.str(g); }
+        w.u8(k);
+        for (let i = 0; i < k; i++) slice(w);
+        return run("bootstrap", 77, w);
+      }
+      case 33: return run("hydrateSlice", 78, slice(new W()).bytes(rows()));
+      case 34: { const groups = r.pick([["g"], ["g", "h"], [], ["q", "g"]]), w = new W().u8(groups.length); for (const g of groups) w.str(g); return run("confirmGroups", 79, w); }
+      case 35: return run("trim", 81, new W().u8(r.int(3)).u8(r.int(4)));
+      case 36: {
+        run("heldSlices", 82, new W(), true);
+        return taken();
+      }
       default: return reopen() ? 0 : null;
     }
   }
-  for (const steps = 14 + r.int(26); n < steps; n++) {
+  const steps = 14 + r.int(26);
+  for (; n < steps; n++) {
     images[0] = []; images[1] = [];
     if (step() === null) break;
-    state("");
+    if (!state("")) break;
     if (images[0].length) { crash(); state("crash"); }
     if (n % 6 === 5 && kind !== "damage" && kind !== "reads" && kind !== "faults") run("check", 28, new W(), true);
   }
+  if (n === steps) taken();
   for (const x of instances) x.drop();
+}
+
+/** The cursors of partitions and what the replica is complete for, as the manifest holds them. */
+function coverageOf(x: NonNullable<ReturnType<Engine["instance"]>>): string {
+  const m = JSON.parse(new TextDecoder().decode(x.step(24) as Uint8Array));
+  return JSON.stringify([m.partitionSeqs, m.coverage]);
+}
+
+/** Pages with a member of the wrong shape, on a store that has some rows. */
+function oddPages(engines: [Engine, Engine], count: Count, seed: number) {
+  const r = rng(seed ^ 0x19f3c1), put = (id: string, partitionId?: string) => ({ op: { model: "m", id: rid(id), op: "put", fields: { title: { t: "String", v: id } } }, partitionId });
+  const page = { events: [{ seq: 3, ...put("a", "p0") }, { seq: 4, ...put("b", "p1") }], headSeq: 4, sourceFiltered: seed % 2 === 0, partitionSeqs: { p0: 3, p1: 4 },
+    evictedKeys: [{ model: "m", id: rid("c"), partitionId: "p1", seq: 4 }, { model: "m", id: rid("d"), partitionId: "p0" }], rejected: [] };
+  const odd = new W().str(misshapen(page, r)).done();
+  const answers = engines.map((e) => {
+    e.objects.clear();
+    const x = e.instance()!;
+    if (seed % 3 === 0) x.step(61, Uint8Array.of(1));
+    x.step(2, json({ events: [{ seq: 1, ...put("a", "p1") }, { seq: 2, ...put("c", "p1") }], headSeq: 2, rejected: [] }).done());
+    const out = [x.step(2, odd), x.step(0), new TextEncoder().encode(coverageOf(x))];
+    x.drop();
+    return out;
+  });
+  for (let i = 0; i < 3; i++) same(`odd page ${seed} ${new TextDecoder().decode(odd.slice(4))} ${["answer", "state", "cursors"][i]}`, answers[0]![i], answers[1]![i]);
+  count(typeof answers[0]![0] === "number" ? "oddPage:error" : "oddPage");
 }
 
 /** A flush stopped at any row while the frozen layer is rebuilt: ascending ids split its chunks
@@ -322,6 +418,8 @@ function failedCommits(engines: [Engine, Engine], count: Count) {
       e.fault = (op, key) => (op === 0 && key === failing ? how : undefined);
       if (step(write("b", 2))) fail("the failure was not reported");
       delete e.fault;
+      // An empty bootstrap, which would leave the logged event to replay over it.
+      if (logged && step(["bootstrap", 77, new W().bytes(frame([])).u64(9).u8(0).u8(0).u8(0).done()])) fail("a bootstrap did not see the logged event");
       if (step(write("c", 2)) === logged) fail(logged ? "a second event took the number of the logged one" : "the write could not be made again");
       if (!step(["local", 1, new W().str("l").str(put("d")).done()]) || !step(["reject", 2, json({ events: [], headSeq: 0, rejected: [{ clientEventId: "l", reason: "no" }] }).done()]) !== logged) fail("local writes");
       x.drop();

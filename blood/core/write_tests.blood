@@ -45,13 +45,13 @@ test "the log of a batch has the events that are new" {
     let events = [CommittedEvent.new(n, .Some("c$n"), put("$n", "a", "b", "c")) for n in 2u64..5]
     let commands = CommandRegistry.new()
     provide { NoCommands, CrdtHost.None } {
-        let some = stage_batch(ServerBatch { events: events.clone() }, m, false, issues(), commands, { _ => .Ok(ResolvedRow { row: .None }) })?
+        let some = stage_batch(ServerBatch { events: events.clone() }, m, Staging {}, issues(), commands, { _ => .Ok(ResolvedRow { row: .None }) })?
         assert some.head == 4 && some.settled.len() == 3 && some.changes.rows.len() == 2
         assert some.log is .Some(log) && [e.seq for e in log] == [3, 4]
         // Nothing to copy if all of them are.
-        let all = stage_batch(ServerBatch { events: events.slice(1, 3) }, m, false, issues(), commands, { _ => .Ok(ResolvedRow { row: .None }) })?
+        let all = stage_batch(ServerBatch { events: events.slice(1, 3) }, m, Staging {}, issues(), commands, { _ => .Ok(ResolvedRow { row: .None }) })?
         assert all.log.is_none() && all.head == 4
-        let none = stage_batch(ServerBatch { events }, m, true, issues(), commands, { _ => .Ok(ResolvedRow { row: .None }) })?
+        let none = stage_batch(ServerBatch { events }, m, Staging { unlogged: true }, issues(), commands, { _ => .Ok(ResolvedRow { row: .None }) })?
         assert none.log is .Some(log) && log.is_empty()
     }
 }
@@ -97,7 +97,7 @@ test "a count in memory is that of an execution" {
             // Then with a layer above that hides a row, and with a deleted one.
             if round > 0 {
                 let op = if round == 1 { put(row_id(4), "a2", "b9", "c1") } else { MutationOp { key: RowKey { model: "m", id: row_id(7) }, action: .Delete } }
-                let _ = e.apply_local("w$round", op)?
+                let _ = e.apply_local("w$round", LocalWrite { op })?
             }
             for f in filters {
                 let q = QuerySpec { model: "m", filter: f.clone() }
