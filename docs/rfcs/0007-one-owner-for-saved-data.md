@@ -75,7 +75,7 @@ Every other answer is only compared with that hello:
 | all groups of the hello, or more | uses the rows |
 | fewer groups | throws the answer away and reconnects, with the usual backoff |
 
-So one wrong answer costs a reconnect and removes nothing, and access that really ended is handled by the next hello. The reconnect also stops the open socket from sending rows of a lost group. `setSyncGroups` reconnects when the copy lacks a requested group, so a group granted later loads at once. A tab that connects does not: one that asks for a group the user lacks would drop the connection of every tab.
+So one wrong answer costs a reconnect and removes nothing, and access that really ended is handled by the next hello. The app does not see it: a load that got such an answer waits for the new connection and asks again. The reconnect also stops the open socket from sending rows of a lost group. `setSyncGroups` reconnects when the copy lacks a requested group, so a group granted later loads at once. A tab that connects does not: one that asks for a group the user lacks would drop the connection of every tab.
 
 A client that names no group asks for all the user may read. It keeps asking that way, and does not fill in the groups it holds, so it also gets the first row of a new group. It loads again when the hello names a group its copy lacks.
 

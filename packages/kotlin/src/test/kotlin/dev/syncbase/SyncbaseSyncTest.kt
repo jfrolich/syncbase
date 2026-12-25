@@ -51,6 +51,8 @@ class SyncbaseSyncTest {
             storageDir: String? = null,
             version: UInt = this.version,
             paths: MutableList<String> = mutableListOf(),
+            /** Runs with the path of each answer before the client gets it. */
+            answered: (String) -> Unit = {},
         ): SyncbaseClient = SyncbaseClient(
             SyncbaseClientConfig(
                 baseUrl = made.getString("url"),
@@ -64,7 +66,7 @@ class SyncbaseSyncTest {
             ),
             OkHttpClient.Builder().addInterceptor {
                 paths.add(it.request().url.encodedPath)
-                it.proceed(it.request())
+                it.proceed(it.request()).also { answer -> answered(answer.request.url.encodedPath) }
             }.build(),
         ).also { clients.add(it) }
     }
@@ -249,7 +251,8 @@ class SyncbaseSyncTest {
     fun `clear and a new schema version drop unsent edits and report them`() = sync {
         val dir = Files.createTempDirectory("syncbase-kotlin-cleared-").toFile()
         try {
-            val bob = client("bob", storageDir = dir.path)
+            var answered: (String) -> Unit = {}
+            val bob = client("bob", storageDir = dir.path, answered = { answered(it) })
             val task = bob.task("saved")
             val card = bob.card("saved", "todo")
             bob.connect()
@@ -257,8 +260,11 @@ class SyncbaseSyncTest {
             bob.loadSlice("Card", "list", "todo")
             bob.disconnect()
             val unsent = bob.update("Task", task, mapOf("title" to "unsent"))
-            bob.clear()
-            assertFailsWith<IOException> { bob.loadSlice("Card", "list", "todo") }
+            // The clear comes while the rows of a list are on their way.
+            answered = { runBlocking { bob.clear() } }
+            assertContains(assertFailsWith<IOException> { bob.loadSlice("Card", "list", "done") }.message!!, "connect before")
+            answered = {}
+            assertContains(assertFailsWith<IOException> { bob.loadSlice("Card", "list", "todo") }.message!!, "connect before")
             assertEquals(listOf(unsent), bob.rejections.value.map { it.clientEventId })
             assertNull(bob.row("Task", task))
 
@@ -288,8 +294,6 @@ class SyncbaseSyncTest {
         val hidden = id().also { ann.create("Card", it, mapOf("title" to "hidden", "list" to "todo", "home" to "p2"), listOf("team:b")) }
         until("confirmed") { ann.pendingCount.value == 0 }
         control("groups?user=bob&groups=team:a&once=partial-batch")
-        assertFailsWith<SyncbaseHttpException> { bob.loadSlice("Card", "list", "todo") }
-        until("reconnected") { bob.connectionState.value == SyncbaseConnectionState.CONNECTED && bob.lastError.value == null }
         bob.loadSlice("Card", "list", "todo")
         assertNotNull(bob.row("Card", hidden))
 
@@ -297,7 +301,6 @@ class SyncbaseSyncTest {
         val missed = ann.task("missed", group = "team:b", home = "p2")
         until("confirmed") { ann.pendingCount.value == 0 }
         control("groups?user=bob&groups=team:a&once=delta")
-        assertFailsWith<SyncbaseHttpException> { bob.connect() }
         bob.connect()
         assertNotNull(bob.row("Task", missed))
     }

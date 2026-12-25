@@ -230,6 +230,13 @@ public enum SyncbaseError: Error, CustomStringConvertible {
     }
 }
 
+/// The server answered for fewer sync groups than the replica holds, so the answer is not used and
+/// the client connects again: the hello tells whether the user lost one.
+private struct ShortAnswer: Error, CustomStringConvertible {
+    let path: String
+    var description: String { "\(path) covers fewer sync groups than the replica" }
+}
+
 /// The engine is a Rust object behind a mutex: safe to use from any thread.
 private final class EngineBox: @unchecked Sendable {
     let engine: SyncbaseNativeEngine
@@ -285,6 +292,8 @@ public final class SyncbaseClient {
     /// Covers connecting, the acknowledgement and repair, except while a snapshot loads.
     @ObservationIgnored private var handshakeDeadline: Deadline?
     @ObservationIgnored private var receiveTask: Task<Void, Never>?
+    /// Resumed when the client is connected or offline (`connected()`).
+    @ObservationIgnored private var waiting: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var reconnectAttempt = 0
     @ObservationIgnored private var isDisposed = false
     @ObservationIgnored private var tail: Task<Void, Never> = Task {}
@@ -352,7 +361,7 @@ public final class SyncbaseClient {
         cleared = false
         let attempt = generation
         isDisposed = false
-        connectionState = .connecting
+        setState(.connecting)
         let load = Task {
             try await serial { [self] in
                 if try !engine.isComplete() { try await bootstrap() }
@@ -369,11 +378,8 @@ public final class SyncbaseClient {
             lastError = nil
         } catch {
             guard generation == attempt else { return }
-            if let task = socket, !isDisposed {
-                Task { await self.socketClosed(task, error: error) }
-                return
-            }
-            connectionState = .disconnected
+            if let task = socket, !isDisposed { return socketClosed(task, error: error) }
+            setState(.disconnected)
             lastError = String(describing: error)
             throw error
         }
@@ -385,7 +391,23 @@ public final class SyncbaseClient {
         initialLoad = nil
         isDisposed = true
         closeSocket()
-        connectionState = .disconnected
+        setState(.disconnected)
+    }
+
+    private func setState(_ state: SyncbaseConnectionState) {
+        connectionState = state
+        guard state == .connected || state == .disconnected else { return }
+        let done = waiting
+        waiting = []
+        for next in done { next.resume() }
+    }
+
+    /// Wait for the connection that is being made, if any. `false`: the client is offline.
+    private func connected() async -> Bool {
+        while connectionState == .connecting || connectionState == .reconnecting {
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        return connectionState == .connected
     }
 
     /// Forget everything saved, for example when the user signs out: the rows and the unsent
@@ -495,16 +517,11 @@ public final class SyncbaseClient {
         return (affectedModels(try jsonString(confirmed["affected"] ?? [])), confirmed["lacks"] as? Bool == true)
     }
 
-    private static func coversLess(_ path: String) -> SyncbaseError {
-        .http(status: 403, path: path, body: "the answer covers fewer sync groups than the connection")
-    }
-
-    /// Refuse an answer that covers fewer sync groups than `target` holds, and connect again: the
-    /// hello tells whether the user lost one.
+    /// Refuse an answer that covers fewer sync groups than `target` holds, and connect again.
     private func check(_ answer: [String: Any], path: String, for target: SyncbaseNativeEngine) throws {
         guard let given = answer["syncGroups"] as? [String], try !target.coversGroups(given: given) else { return }
-        let error = Self.coversLess(path)
-        if let task = socket, handshake == nil { Task { await socketClosed(task, error: error) } }
+        let error = ShortAnswer(path: path)
+        if let task = socket, handshake == nil { socketClosed(task, error: error) }
         throw error
     }
 
@@ -559,7 +576,7 @@ public final class SyncbaseClient {
         // The connection sends no event of a group its hello did not name, so its rows stay out too.
         // A client that asks for no group gets the events of all it may read.
         if let granted, !config.syncGroups.isEmpty, try Self.confirm(load, asked: granted, given: granted).lacks {
-            throw Self.coversLess("sync/bootstrap")
+            throw ShortAnswer(path: "sync/bootstrap")
         }
         // Bootstrap carries instant models only: fetch the rows of partial ones held here too.
         let held = Array(slices.union(followed).union(try engine.heldSlices().map(SyncbaseSlice.init)))
@@ -745,8 +762,7 @@ public final class SyncbaseClient {
                     handshake.cancel()
                     return
                 }
-                // Closing the socket cancels receiveTask. Keep the retry delay on a separate task.
-                Task { await self.socketClosed(task, error: error) }
+                self.socketClosed(task, error: error)
             }
         }
         try await serial { [self, target, partitions, groups] in
@@ -769,7 +785,7 @@ public final class SyncbaseClient {
         try Task.checkCancellation()
         // Switch the receiver to live delivery without yielding after the empty check.
         handshake = nil
-        connectionState = .connected
+        setState(.connected)
         reconnectAttempt = 0
     }
 
@@ -790,26 +806,29 @@ public final class SyncbaseClient {
         for done in acks.values { done.resume() }
     }
 
-    private func socketClosed(_ task: any SyncSocket, error: any Error) async {
+    /// The connection is lost: make another until the client goes offline.
+    private func socketClosed(_ task: any SyncSocket, error: any Error) {
         guard socket === task, !isDisposed else { return }
         let attempt = generation
         closeSocket()
         awarenessPeers = awarenessPeers.mapValues { $0.filter { $0.value.connectionId == nil } }
-        connectionState = .reconnecting
+        setState(.reconnecting)
         lastError = String(describing: error)
-        while !isDisposed {
-            reconnectAttempt = min(reconnectAttempt + 1, 6)
-            try? await Task.sleep(nanoseconds: UInt64(250 << reconnectAttempt) * 1_000_000)
-            guard generation == attempt, !isDisposed, socket == nil else { return }
-            do {
-                try await openSocket()
-                guard generation == attempt else { return }
-                lastError = nil
-                return
-            } catch {
-                guard generation == attempt else { return }
-                closeSocket()
-                lastError = String(describing: error)
+        Task {
+            while !isDisposed {
+                reconnectAttempt = min(reconnectAttempt + 1, 6)
+                try? await Task.sleep(nanoseconds: UInt64(250 << reconnectAttempt) * 1_000_000)
+                guard generation == attempt, !isDisposed, socket == nil else { return }
+                do {
+                    try await openSocket()
+                    guard generation == attempt else { return }
+                    lastError = nil
+                    return
+                } catch {
+                    guard generation == attempt else { return }
+                    closeSocket()
+                    lastError = String(describing: error)
+                }
             }
         }
     }
@@ -916,11 +935,16 @@ public final class SyncbaseClient {
         return results
     }
 
-    /// Fetch rows and take them in, again when rows left the replica meanwhile: an answer from before
-    /// could bring one back.
+    /// Fetch rows and take them in. Again when the replica was replaced or lost a group meanwhile, and
+    /// on the next connection when the answer lacked a group.
     private func fresh<T: Sendable>(_ load: (UInt64) async throws -> T) async throws -> T {
         while !cleared {
-            do { return try await load(try engine.readToken()) } catch FfiError.Stale {}
+            do {
+                return try await load(try engine.readToken())
+            } catch FfiError.Stale {
+            } catch let error as ShortAnswer {
+                guard await connected() || cleared else { throw error }
+            }
         }
         throw SyncbaseError.invalidArgument("the replica was cleared: connect before loading rows")
     }
@@ -933,9 +957,11 @@ public final class SyncbaseClient {
         let load = Task { [self] in
             defer { loading[slice] = nil }
             do {
-                // Subscribed first: an event committed after the rows were read arrives live.
-                await syncSubscriptions()
                 try await fresh { [self] token in
+                    // Subscribed first: an event committed after the rows were read arrives live.
+                    // Again each time, for the case that `clear()` emptied the set.
+                    slices.insert(slice)
+                    await syncSubscriptions()
                     for body in try await fetchSlices([slice], for: engine) {
                         try await serial { [self] in try await hydrate(body: body, setHead: false, slice: slice, token: token) }
                     }

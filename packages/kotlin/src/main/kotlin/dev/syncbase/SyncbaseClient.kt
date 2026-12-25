@@ -19,6 +19,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -42,6 +43,7 @@ import okio.ByteString.Companion.encodeUtf8
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import uniffi.syncbase_ffi.FfiException
 import uniffi.syncbase_ffi.ReplicaSlice
 import uniffi.syncbase_ffi.SyncbaseNativeEngine
 import uniffi.syncbase_ffi.YrsDocument
@@ -139,6 +141,12 @@ data class SyncbaseIdClash(val model: String, val id: String, val shown: String,
 
 class SyncbaseHttpException(val status: Int, path: String, body: String) :
     IOException("$path failed ($status): ${body.take(300)}")
+
+/**
+ * The server answered for fewer sync groups than the replica holds, so the answer is not used and the
+ * client connects again: the hello tells whether the user lost one.
+ */
+internal class ShortAnswerException(path: String) : IOException("$path covers fewer sync groups than the replica")
 
 /** The server no longer speaks to this version of the app's schema. */
 class SyncbaseUpgradeRequiredException(reason: String) : IOException("upgrade required: $reason")
@@ -418,7 +426,7 @@ class SyncbaseClient(
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 _lastError.value = e
-                if (!opened.isCompleted || e is SyncbaseUpgradeRequiredException) {
+                if (e is SyncbaseUpgradeRequiredException || !opened.isCompleted && e !is ShortAnswerException) {
                     setState(self, SyncbaseConnectionState.DISCONNECTED)
                     opened.completeExceptionally(e)
                     return
@@ -563,17 +571,15 @@ class SyncbaseClient(
     /** Which of the groups asked for the user has, as the server says in an answer. */
     private fun JSONObject.givenGroups() = optJSONArray("syncGroups")?.strings() ?: config.syncGroups
 
-    /**
-     * Refuse an answer that covers fewer sync groups than `target` holds, and connect again: the
-     * hello tells whether the user lost one.
-     */
+    /** Refuse an answer that covers fewer sync groups than `target` holds, and connect again. */
     private fun JSONObject.checked(path: String, target: SyncbaseNativeEngine): JSONObject {
         if (target.coversGroups(givenGroups())) return this
-        link?.socket?.cancel()
-        throw coversLess(path)
+        link?.let {
+            synchronized(this@SyncbaseClient) { if (connection != null) _connectionState.value = SyncbaseConnectionState.RECONNECTING }
+            it.socket.cancel()
+        }
+        throw ShortAnswerException(path)
     }
-
-    private fun coversLess(path: String) = SyncbaseHttpException(403, path, "the answer covers fewer sync groups than the connection")
 
     private val groupsParam get() = mapOf("syncGroups" to config.syncGroups.joinToString(","))
 
@@ -595,7 +601,7 @@ class SyncbaseClient(
         // A client that asks for no group gets the events of all it may read.
         val granted = granted
         if (granted != null && config.syncGroups.isNotEmpty() && JSONObject(load.confirmGroups(granted, granted)).getBoolean("lacks")) {
-            throw coversLess("sync/bootstrap")
+            throw ShortAnswerException("sync/bootstrap")
         }
         val slices = synchronized(followed) { (followed + engine.heldSlices()).toList() }
         fetchSlices(slices, load)
@@ -759,12 +765,23 @@ class SyncbaseClient(
 
     private suspend fun load(slice: ReplicaSlice) {
         try {
-            // Subscribed first: an event committed after the rows were read arrives live, and waits
-            // for them (`replica`).
-            syncSubscriptions()
-            replica.withLock {
-                fetchSlices(listOf(slice), engine)
-                changed()
+            while (true) {
+                try {
+                    // Subscribed first: an event committed after the rows were read arrives live, and
+                    // waits for them (`replica`). Again each time, for the case that `clear` emptied the set.
+                    synchronized(followed) { followed.add(slice) }
+                    syncSubscriptions()
+                    replica.withLock {
+                        fetchSlices(listOf(slice), engine)
+                        changed()
+                    }
+                    return
+                } catch (_: FfiException.Stale) {
+                    // Cleared meanwhile: again if it connected since.
+                } catch (e: ShortAnswerException) {
+                    val state = connectionState.first { it == SyncbaseConnectionState.CONNECTED || it == SyncbaseConnectionState.DISCONNECTED }
+                    if (state == SyncbaseConnectionState.DISCONNECTED) throw e
+                }
             }
         } catch (e: Throwable) {
             // Unless a bootstrap brought it meanwhile.

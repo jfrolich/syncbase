@@ -177,13 +177,11 @@ final class LiveServerTests: XCTestCase {
         }
         let todo = SyncbaseSlice(model: "Card", field: "list", value: "todo")
         try await answerLess("partial-batch")
-        do {
-            try await bob.loadSlice(todo)
-            XCTFail("the short answer was used")
-        } catch SyncbaseError.http(status: 403, _, _) {}
-        try await until("reconnected") { bob.connectionState == .connected && bob.lastError == nil }
         try await bob.loadSlice(todo)
         XCTAssertNotNil(bob.row("Card", hidden))
+        try await answerLess("query")
+        let total = try await bob.loadQuery(SyncbaseQuery("Card").where("title", "c").limit(5).withTotal())
+        XCTAssertEqual(total, 1)
 
         bob.disconnect()
         try ann.create("Task", id: missed, fields: ["title": "t"], syncGroups: ["team:b"])
