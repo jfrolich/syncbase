@@ -69,6 +69,8 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
   const log: string[] = [];
   for (const e of engines) e.objects.clear();
   let instances = engines.map((e) => e.instance(opened(transformer))!), head = 0, n = 0, cursors: Record<string, number> = {};
+  /** The highest head that the last call may leave: events after it would be skipped. */
+  let most = Infinity;
   const pending: string[] = [], unlike = (what: string) => `history ${seed} (${kind}) ${what} after ${log.slice(-12).join(" ")}`;
   /** Some histories have no partitions, some have them in every row and event. */
   const parted = r.int(3), partitions = parted ? ["p0", "p1", "p2"] : [], place = () => (parted === 0 || (parted === 1 && r.int(2)) ? undefined : r.pick(partitions));
@@ -133,6 +135,8 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     same(unlike(`cursors ${what}`), held[0], held[1]);
     cursors = JSON.parse(held[0]!)[0] ?? {};
     if (s[0] instanceof Uint8Array) head = Math.min(1e9, Number(new DataView(s[0].buffer).getBigUint64(0, true)));
+    if (head > most) throw Error(unlike(`head ${head}, above ${most},`));
+    most = Infinity;
     return true;
   }
   const load = (e: Engine, image: Map<string, Uint8Array>) => { e.objects.clear(); for (const [k, v] of image) e.objects.set(k, v); };
@@ -209,12 +213,19 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       return { model: r.int(5) ? "m" : "p", id: r.pick(ids), partitionId: pid, seq: r.int(3) ? undefined : Math.max(0, end - r.pick([0, 0, 1, 2, r.int(4) ? 0 : -1])) };
     }) : undefined;
     const batch = new W().str(JSON.stringify({ events, headSeq, rejected, partitionSeqs, evictedKeys, sourceFiltered: r.int(4) ? undefined : true }));
+    // Rows of it can be newer: from a slice, or read whole.
+    if (kind !== "damage") most = Math.max(head, headSeq, ...events.map((e) => e.seq));
     const read = (r.int(8) ? events : [...events, { op: { model: "m", id: r.pick(ids) } }]).filter(() => r.int(2));
     const answer = whole && read.length ? run("page", 84, new W().raw(batch.done()).bytes(frame(read.map((e) => oneRow(e.op.model!, e.op.id!))))) : run("server", 2, batch);
     if (answer !== -1 || kind === "damage") return answer;
     const why = instances.map((x) => new TextDecoder().decode(x.step(85, batch.done()) as Uint8Array));
     if (why[0]) { same(unlike("page refusal"), why[0], why[1]); count("wide:pageRefusal"); }
     return answer;
+  }
+  /** Rows of a slice, perhaps newer than the head. */
+  function part(name: string, code: number, input: W) {
+    if (kind !== "damage") most = head;
+    return run(name, code, input);
   }
   /** The writes that went with their row, and the rows of other partitions. */
   function taken() {
@@ -241,7 +252,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
         return page(events, Math.max(0, head + events.length + r.pick([0, 0, 0, 3, -2])), r.int(3) ? [] : pending.slice(-1).map((clientEventId) => ({ clientEventId, reason: "no" })));
       }
       case 6: case 7: return run("hydrate", 3, new W().bytes(rows()).u64(Math.max(0, head + r.pick([0, 1, -1]))));
-      case 8: return r.int(2) ? run("hydrateAsIs", 69, new W().bytes(rows())) : run("hydratePart", 74, new W().bytes(rows()));
+      case 8: return r.int(2) ? run("hydrateAsIs", 69, new W().bytes(rows())) : part("hydratePart", 74, new W().bytes(rows()));
       case 9: case 10: return run("commit", 4, new W().str(`c${n}`).str(JSON.stringify(mutation(r, id, ids))));
       case 11: case 12: return run("flush", 11);
       case 13: {
@@ -289,7 +300,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
         for (let i = 0; i < k; i++) slice(w);
         return run("bootstrap", 77, w);
       }
-      case 33: return run("hydrateSlice", 78, slice(new W()).bytes(rows()));
+      case 33: return part("hydrateSlice", 78, slice(new W()).bytes(rows()));
       case 34: { const groups = r.pick([["g"], ["g", "h"], [], ["q", "g"]]), w = new W().u8(groups.length); for (const g of groups) w.str(g); return run("confirmGroups", 79, w); }
       case 35: return run("trim", 81, new W().u8(r.int(3)).u8(r.int(4)));
       case 36: {

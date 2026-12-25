@@ -22,7 +22,8 @@ priv fn settle_clashes(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>,
 }
 
 /// Take `keys` out and put `rows` in, in one save of the manifest: what the server says. Pending
-/// writes stay, also on a row that goes, until the server answers them. No job may run.
+/// writes stay, also on a row that goes, until the server answers them. The head moves only to that
+/// of `cursors`: a newer row does not say that the events before it are here. No job may run.
 priv fn publish_rows(mut e: SyncbaseEngine, move keys: Vec<RowKey>, move rows: Vec<(RowKey,RowState)>,
     move cursors: Option<(u64,std.BTreeMap<str,u64>)>, move coverage: Option<Coverage>) -> Vec<AffectedRow>
     needs { ObjectStore, WalStore, BlockHost, CrdtHost, CommandHost } fails { Error, StoreError, ObjectError } {
@@ -34,6 +35,13 @@ priv fn publish_rows(mut e: SyncbaseEngine, move keys: Vec<RowKey>, move rows: V
     e.job = .Some(.Evict(Box.new(move j)))
     let done = complete_job(mut e)?
     move done.affected
+}
+
+/// The cursors once `rows` are all there is up to the newest of them.
+priv fn cursors_with(m: Manifest, rows: Vec<(RowKey,RowState)>) -> (u64,std.BTreeMap<str,u64>) {
+    let newest: u64 = 0
+    for pair in rows { newest = std.num.max(newest,pair.1.updated) }
+    (newest,m.partition_seqs.clone())
 }
 
 priv fn advanced_partitions(vector: std.BTreeMap<str,u64>, m: Manifest) -> Vec<str> {

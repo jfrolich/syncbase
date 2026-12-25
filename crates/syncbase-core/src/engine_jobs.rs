@@ -1552,7 +1552,14 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.finish_jobs()?;
         let keys = self.export_confirmed_rows(true)?.into_iter().filter(belongs)
             .map(|(k, _)| k).chain(rows.iter().map(|(k, _)| k.clone())).collect();
-        self.publish_rows(keys, rows, None, None)
+        let cursors = self.cursors_with(&rows);
+        self.publish_rows(keys, rows, Some(cursors), None)
+    }
+
+    /// The cursors once `rows` are all there is up to the newest of them.
+    pub(super) fn cursors_with(&self, rows: &[(RowKey, RowState)]) -> (u64, BTreeMap<String, u64>) {
+        let newest = rows.iter().map(|(_, row)| row.updated_seq).max().unwrap_or(0);
+        (newest, self.manifest.partition_seqs.clone())
     }
 
     /// Replace every confirmed row and the cursors with a bootstrap's. Pending writes stay, also on
@@ -1576,7 +1583,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     /// Take `keys` out and put `rows` in, in one publication: what the server says. Pending writes
-    /// stay, also on a row that goes, until the server answers them.
+    /// stay, also on a row that goes, until the server answers them. The head moves only to that of
+    /// `cursors`: a newer row does not say that the events before it are here.
     pub(super) fn publish_rows(&mut self, mut keys: BTreeSet<RowKey>, rows: Vec<(RowKey, RowState)>, cursors: Option<(u64, BTreeMap<String, u64>)>, coverage: Option<Coverage>) -> Result<Vec<AffectedRow>> {
         keys.extend(rows.iter().map(|(k, _)| k.clone()));
         let Some(Job::Evict(mut job)) = self.start_evict(keys, None)? else {
@@ -1892,11 +1900,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     next.replay.push(ReplayRecord {
                         seq: next.head_seq, kind: ReplayKind::Rows, object, count: rows.len() as u64,
                     });
-                }
-                if j.coverage.is_none() {
-                    for (_, row) in rows {
-                        next.head_seq = next.head_seq.max(row.updated_seq);
-                    }
                 }
             }
             if let Some((head, partitions)) = &j.cursors {

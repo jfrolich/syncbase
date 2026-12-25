@@ -213,7 +213,8 @@ priv fn hydrate_decoded(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>
     let extra: Vec<RowKey> = []
     if !replacing.is_empty() {
         e.finish_jobs()?
-        for row in move publish_rows(mut e,[],move replacing,.None,.None)? { extra.push(move row.key) }
+        let cursors: Option<(u64,std.BTreeMap<str,u64>)> = if advance { .Some(cursors_with(e.manifest,replacing)) } else { .None }
+        for row in move publish_rows(mut e,[],move replacing,move cursors,.None)? { extra.push(move row.key) }
     }
     e.clashes.report(move clashes)
     let broken: Option<ObjectError> = .None
