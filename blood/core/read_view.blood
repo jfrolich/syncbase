@@ -54,9 +54,31 @@ pub fn StoredRow.merge_from(mut a: StoredRow, b: RowView, doc: Option<u64>) fail
     if doc is .Some(d) { a.doc = .Some(std.num.max(d, a.doc ?? 0)) }
 }
 
+/// `get_flushed_row_with_doc_id` for a host that keeps the blocks.
+priv fn get_shared_row(manifest: Manifest, t: Transformer, mut caches: ReadCaches, key: RowKey) -> Option<StoredRow> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let out: Option<StoredRow> = .None
+    for i in ordered_segments(manifest) {
+        let s = manifest.segments[i]
+        if !s.may_hold(key) { continue }
+        caches.load_segment(s.id, manifest, t)?
+        let .Some(f) = caches.footers.segments.get_view(s.id) else { fail Error.Corrupt }
+        let .Some(index) = f.block_for(key) else { continue }
+        let found = BlockHost.find_row(s.id, index, key)
+        if found is .NoBlock {
+            let e = f.blocks.at(index)
+            let block = f.read_block(index, ObjectStore.get_range(s.id, e.offset, e.size.to_u64())?, s.id, t)?
+            found = block.find(key)
+            BlockHost.keep_block(s.id, index, move block)
+        }
+        if move found is .Row(next) { add_version(mut out, move next)? }
+    }
+    out
+}
+
 /// The flushed state of `key`: its versions in all segments joined, and the largest document
 /// id any of them has. While the row is live, that is its document.
 pub fn get_flushed_row_with_doc_id(manifest: Manifest, t: Transformer, mut caches: ReadCaches, key: RowKey) -> Option<StoredRow> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    if BlockHost.shares_blocks() { return get_shared_row(manifest, t, mut caches, key)? }
     defer caches.blocks.data.drop_spare()
     let out: Option<StoredRow> = .None
     for i in ordered_segments(manifest) {
@@ -75,6 +97,14 @@ pub fn get_flushed_row_with_doc_id(manifest: Manifest, t: Transformer, mut cache
         } else { out = .Some(StoredRow { row: b.row(pos).to_packed(), doc: b.rows[pos].doc }) }
     }
     out
+}
+
+/// Join another version of a row to those before.
+fn add_version(mut out: Option<StoredRow>, move next: StoredRow) fails { Error, StoreError } {
+    if std.mem.take(mut out) is .Some(row) {
+        row.merge_from(next.row.view(), next.doc)?
+        out = .Some(move row)
+    } else { out = .Some(move next) }
 }
 
 /// The row of `key` without overlays, deleted or not.

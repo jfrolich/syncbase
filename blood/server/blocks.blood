@@ -1,0 +1,108 @@
+namespace syncbase.server
+
+/// A decoded block and how it is found.
+priv linear struct Kept { segment: str, index: u64, hash: u64, block: std.sync.Shared<syncbase.core.Block>, used: bool = false }
+/// Blocks that are found by the hash of their names. When there are too many, `hand` goes round and
+/// drops those not used since it last came by.
+priv linear struct Shelf {
+    list: Vec<Kept>
+    places: std.Map<u64,u64> = std.Map.new<u64,u64>()
+    weight: u64 = 0
+    budget: u64
+    hand: u64 = 0
+}
+/// Decoded blocks of segments for all the threads of a workspace: with a set for each reader the
+/// same block would be there several times, and fewer of them. A reader takes a reference to a
+/// block and looks into it without the lock.
+struct Blocks { shelves: Vec<std.sync.Mutex<Shelf>> }
+priv const SHELVES: u64 = 16
+
+fn Blocks.new(bytes: u64) -> Blocks {
+    let shelves = Vec.new_linear<std.sync.Mutex<Shelf>>()
+    for _ in 0..SHELVES { shelves.push(std.sync.Mutex.new(Shelf { list: Vec.new_linear<Kept>(), budget: bytes/SHELVES })) }
+    Blocks { shelves }
+}
+fn Blocks.close(move b: Blocks) {
+    let Blocks { shelves } = move b
+    for m in move shelves {
+        let Shelf { list, .. } = m.into_inner()
+        for k in move list { k.drop() }
+    }
+}
+priv fn Kept.drop(move k: Kept) { let Kept { block, .. } = move k; block.release() }
+priv fn hash_of(segment: str, index: u64) -> u64 { std.hash.wyhash(segment,index) }
+priv fn Blocks.shelf(b: Blocks, hash: u64) -> view std.sync.Mutex<Shelf> { b.shelves[hash % b.shelves.len()] }
+
+/// Where a block is. Another with the same hash counts as not there.
+priv fn Shelf.find(s: Shelf, segment: str, index: u64, hash: u64) -> Option<u64> {
+    let at = s.places.get_cloned(hash)?
+    if s.list[at].index == index && s.list[at].segment == segment { .Some(at) } else { .None }
+}
+priv fn Shelf.remove(mut s: Shelf, at: u64) {
+    let .Ok(k) = try s.list.swap_remove(at) else { return }
+    let _ = s.places.remove(k.hash)
+    s.weight -= k.block.with { b => b.weight }
+    k.drop()
+    if at < s.list.len() { s.places.insert(s.list[at].hash,at) }
+}
+priv fn Shelf.trim(mut s: Shelf, most: u64) {
+    while s.weight > most && s.list.len() > 0 {
+        let at = s.hand % s.list.len()
+        if s.spare(at) { s.remove(at); s.hand = at } else { s.hand = at+1 }
+    }
+}
+/// Whether a block was not used since this was last asked.
+priv fn Shelf.spare(mut s: Shelf, at: u64) -> bool {
+    let used = s.list[at].used
+    s.list[at].used = false
+    !used
+}
+priv fn Blocks.take(b: Blocks, segment: str, index: u64) -> Option<std.sync.Shared<syncbase.core.Block>> {
+    let hash = hash_of(segment,index)
+    b.shelf(hash).with { mut s =>
+        let at = s.find(segment,index,hash)?
+        s.list[at].used = true
+        .Some(s.list[at].block.share())
+    }
+}
+fn Blocks.copy_of(b: Blocks, segment: str, index: u64, most: u64) -> Option<syncbase.core.Block> {
+    let .Some(block) = b.take(segment,index) else { return .None }
+    let out: Option<syncbase.core.Block> = block.with { x => if x.weight <= most { .Some(x.clone()) } else { .None } }
+    block.release()
+    out
+}
+fn Blocks.find(b: Blocks, segment: str, index: u64, key: syncbase.core.RowKey) -> syncbase.core.BlockRow {
+    let .Some(block) = b.take(segment,index) else { return .NoBlock }
+    let row = block.with { x => x.find(key) }
+    block.release()
+    row
+}
+fn Blocks.keep(b: Blocks, segment: str, index: u64, move block: syncbase.core.Block) {
+    let hash = hash_of(segment,index)
+    let weight = block.weight
+    let k = Kept { segment: segment.clone(), index, hash, block: std.sync.Shared.new(move block) }
+    b.shelf(hash).with { mut s =>
+        // Another reader may have been first.
+        if weight > s.budget || s.places.contains(hash) { k.drop(); return }
+        s.trim(s.budget-weight)
+        s.places.insert(hash,s.list.len())
+        s.list.push(move k)
+        s.weight += weight
+    }
+}
+/// Drop the blocks of a segment that left the store.
+fn Blocks.forget(b: Blocks, segment: str) {
+    for i in 0..b.shelves.len() { b.shelves[i].with { mut s =>
+        let at: u64 = 0
+        while at < s.list.len() { if s.list[at].segment == segment { s.remove(at) } else { at += 1 } }
+    } }
+}
+
+/// Reads with the blocks that all threads of a workspace share.
+layer SharedBlocks(blocks: Blocks): syncbase.core.BlockHost {
+    fn transform(id: u32, write: bool, kind: syncbase.core.BlockKind, object: str, offset: u64, data: [u8], mut out: std.bytes.Bytes) -> bool { false }
+    fn shares_blocks() -> bool { true }
+    fn find_row(segment: str, index: u64, key: syncbase.core.RowKey) -> syncbase.core.BlockRow { blocks.find(segment,index,key) }
+    fn copy_block(segment: str, index: u64, most: u64) -> Option<syncbase.core.Block> { blocks.copy_of(segment,index,most) }
+    fn keep_block(segment: str, index: u64, move block: syncbase.core.Block) { blocks.keep(segment,index,move block) }
+}

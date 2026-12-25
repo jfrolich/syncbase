@@ -115,9 +115,9 @@ pub fn ReadCaches.with_budgets(data_bytes: u64, index_block_bytes: u64, list_byt
     }
 }
 
-/// One budget: up to a quarter each for index blocks and lists, and the rest for data blocks.
-pub fn ReadCaches.pooled(bytes: u64) -> ReadCaches {
-    let c = ReadCaches.with_budgets(bytes, bytes / 4, bytes / 4)
+/// One budget: up to one of `parts` each for index blocks and lists, and the rest for data blocks.
+pub fn ReadCaches.pooled(bytes: u64, parts: u64 = 4) -> ReadCaches {
+    let c = ReadCaches.with_budgets(bytes, bytes / parts, bytes / parts)
     c.pool = .Some(bytes)
     c
 }

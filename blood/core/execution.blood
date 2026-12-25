@@ -305,6 +305,7 @@ priv fn begin(
         if s.min_key is .Some(lo) && s.max_key is .Some(hi) && (lo.model > name || name > hi.model) { continue }
         io.segments.push(ExecSegment { id: s.id.clone(), min_key: s.min_key.clone(), max_key: s.max_key.clone(), byte_size: s.byte_size, loc: s.footer })
     }
+    io.mark_segments(name)
     let lowered = if scan is .Some(s) { lower_scan(s) } else { lower(m, spec.filter) }
     let e = IndexExecution {
         mode, model: ModelSchema { name: name.clone(), fields: [f.clone() for f in m.fields if f.full_text] }, sorts_by_index: !spec.sort.is_empty() && is_ordered(m, spec.sort[0].field), scan: scan.clone() ?? ScanSpec { model: "", index: "" }, filter: filter.clone(), limits: limits.clone(), io,
@@ -541,15 +542,32 @@ fn IndexExecution.find_ids(mut e: IndexExecution, s: Supply, t: TailRows, mut c:
     complete
 }
 
-/// Look up the rows of `row_docs`.
+/// Look up the rows of `row_docs`, in the order of their ids: the next one is then mostly in the
+/// same block or in the one after it.
 fn IndexExecution.find_rows(mut e: IndexExecution, s: Supply, mut c: ReadCaches) -> bool needs { BlockHost } fails { Error, StoreError } {
     let complete = true
     let key = RowKey { model: e.spec.model.clone(), id: "" }
     let hints: Vec<u64> = Vec.filled(e.tables.len(), 0)
+    let places: Vec<RowPlace> = []
+    // What all of the ids begin with says nothing of their order.
+    let same: u64 = 0
     for i in 0..e.row_docs.len() {
         if !(e.rows[i] is .Unknown) { continue }
         let .Some((table, pos)) = e.locate(e.row_docs[i], mut hints, c) else { fail Error.Corrupt }
-        key.id = c.doc_id(e.tables[table].slot, pos).to_owned()
+        let slot = e.tables[table].slot
+        let id: [u8] = c.doc_id(slot, pos)
+        same = if places.is_empty() { id.len() } else { same_start(c.doc_id(places[0].slot, places[0].pos), id, same) }
+        places.push(RowPlace { slot, pos, row: i })
+    }
+    for p in mut places {
+        let id: [u8] = c.doc_id(p.slot, p.pos)
+        p.start = id_start(id[same..])
+    }
+    places.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { c.doc_id(a.slot, a.pos).cmp(c.doc_id(b.slot, b.pos)) } }
+    for p in places {
+        let i = p.row
+        key.id.clear()
+        key.id.push(c.doc_id(p.slot, p.pos))
         if (try e.ids.binary_search(key.id)) is .Ok(at) {
             e.rows[i] = e.id_rows[at]
             continue
@@ -559,6 +577,10 @@ fn IndexExecution.find_rows(mut e: IndexExecution, s: Supply, mut c: ReadCaches)
     }
     complete
 }
+
+/// Where the id of row `row` of `row_docs` is, and the first bytes in which it may differ from others.
+@derive(Copy)
+priv struct RowPlace { start: u64 = 0, slot: u64, pos: u64, row: u64 }
 
 fn ReadCaches.doc_id(c: ReadCaches, slot: u64, pos: u64) -> view str { if c.tables.at(slot) is .Some(t) { t.id(pos) } else { "" } }
 

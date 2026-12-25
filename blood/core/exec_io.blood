@@ -77,7 +77,42 @@ fn ExecFile.of(f: IndexFileMeta, model: str, cache: CacheUse) -> ExecFile {
 }
 
 /// `number` is what the cache of data blocks calls the segment, and `near` the block of the last row found.
-struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, byte_size: u64, loc: FooterLoc, footer: u64 = NO_PIN, number: u64 = 0, near: u64 = 0, seen: bool = false }
+/// Ids that have `ExecIo.common`, and then bytes below `lo` or above `hi`, are not in the segment.
+struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, lo: u64 = 0, hi: u64 = std.u64.MAX, byte_size: u64, loc: FooterLoc, footer: u64 = NO_PIN, number: u64 = 0, near: u64 = 0, seen: bool = false }
+
+/// Find what the ids at the ends of the segments begin with, and the bytes that follow. Without many
+/// segments that is not worth it.
+fn ExecIo.mark_segments(mut io: ExecIo, model: str) {
+    if io.segments.len() < 4 { return }
+    let first: Option<Vec<u8>> = .None
+    for s in io.segments {
+        if s.min_key is .Some(k) && k.model == model { keep_same(mut first, k.id) }
+        if s.max_key is .Some(k) && k.model == model { keep_same(mut first, k.id) }
+    }
+    let .Some(f) = first else { return }
+    let same = f.len()
+    io.common = .Some(f)
+    for s in mut io.segments {
+        if s.min_key is .Some(k) && k.model == model { let id: [u8] = k.id; s.lo = id_start(id[same..]) }
+        if s.max_key is .Some(k) && k.model == model { let id: [u8] = k.id; s.hi = id_start(id[same..]) }
+    }
+}
+/// Shorten `first` to what `id` begins with too.
+priv fn keep_same(mut first: Option<Vec<u8>>, id: [u8]) {
+    if first is .Some(f) { first = .Some(copy_bytes(id[..same_start(f, id, f.len())])) } else { first = .Some(copy_bytes(id)) }
+}
+/// The bytes of an id to compare with the ends of the segments, if they tell anything.
+priv fn ExecIo.start_of(io: ExecIo, id: str) -> Option<u64> {
+    let common = io.common?
+    let bytes: [u8] = id
+    if same_start(common, bytes, common.len()) < common.len() { return .None }
+    .Some(id_start(bytes[common.len()..]))
+}
+@inline
+priv fn ExecSegment.may_hold(s: ExecSegment, key: RowKey, start: Option<u64>) -> bool {
+    if start is .Some(x) && (x < s.lo || x > s.hi) { return false }
+    lies_between(s.min_key, s.max_key, key)
+}
 
 /// Where a row is.
 @derive(Copy)
@@ -100,6 +135,8 @@ struct ExecIo {
     files: Vec<ExecFile>
     /// That can hold rows of the model, in read order.
     segments: Vec<ExecSegment>
+    /// What the ids at the ends of the segments begin with, if there are many.
+    common: Option<Vec<u8>> = .None
     /// Pinned slots of decoded blocks, by `file << 32 | block`.
     index_blocks: SortedMap<u64, u64> = SortedMap.new<u64, u64>()
     data_blocks: SortedMap<u64, u64> = SortedMap.new<u64, u64>()
@@ -274,13 +311,82 @@ fn ExecIo.data_block(mut io: ExecIo, i: u64, b: u64, s: Supply, mut c: ReadCache
     .Some(slot)
 }
 
+/// Pin block `b` of segment `i` if this reader has it, or if a host that keeps the blocks does and
+/// there is room: a row in a block at hand need not be copied. Nothing is dropped for that, or a
+/// query of more blocks than fit would copy them each time.
+fn ExecIo.near_block(mut io: ExecIo, i: u64, b: u64, mut c: ReadCaches) -> Option<u64> needs { BlockHost } {
+    let key = (i << 32) | b
+    if io.data_blocks.find(key) is .Some(p) {
+        let slot = io.data_blocks.value(p).to_owned()
+        return if slot == NO_PIN { .None } else { .Some(slot) }
+    }
+    if !io.cache.blocks { return .None }
+    let slot = c.blocks.data.get(.Main, io.segments[i].number, b)
+    if slot is .Some(s) { c.blocks.data.pin(s) } else {
+        let room = c.blocks.data.room()
+        if room < SMALL_ROOM { return .None }
+        let .Some(block) = BlockHost.copy_block(io.segments[i].id, b, room) else { return .None }
+        slot = .Some(c.blocks.data.insert_pinned(io.segments[i].number, b, move block))
+    }
+    io.stats.block_cache_hits += 1
+    let _ = io.data_blocks.insert(key, slot?)
+    slot
+}
+/// With less room than this in its cache a reader takes no more blocks.
+const SMALL_ROOM: u64 = 65_536
+
+/// Look for a row in block `b` of segment `i`, for a host that keeps the blocks. `NoBlock` after asking for it.
+/// A block that had to be read also stays with this execution: the host may drop it, and then the
+/// next row in it would have it read again.
+fn ExecIo.shared_row(mut io: ExecIo, i: u64, b: u64, key: RowKey, s: Supply, mut c: ReadCaches) -> BlockRow needs { BlockHost } fails { Error, StoreError } {
+    let at = (i << 32) | b
+    if io.cache.blocks {
+        let found = BlockHost.find_row(io.segments[i].id, b, key)
+        if !(found is .NoBlock) {
+            if !io.data_blocks.contains(at) { io.stats.block_cache_hits += 1; let _ = io.data_blocks.insert(at, NO_PIN) }
+            return found
+        }
+    }
+    let .Some(footer) = c.footers.segments.at(io.segments[i].footer) else { fail Error.Corrupt }
+    let e = footer.blocks.at(b)
+    let w = Want { kind: .DataBlock, at: i, offset: e.offset, len: e.size.to_u64() }
+    let .Some(bytes) = s.get(w) else {
+        io.want(w)
+        return .NoBlock
+    }
+    let block = footer.read_block(b, bytes, io.segments[i].id, io.transformer)?
+    let found = block.find(key)
+    if io.cache.blocks { BlockHost.keep_block(io.segments[i].id, b, block.clone()) }
+    let slot = if io.cache.blocks && block.weight <= c.blocks.data.room() { c.blocks.data.insert_pinned(io.segments[i].number, b, move block) } else { c.blocks.data.add_pinned(move block) }
+    let _ = io.data_blocks.insert(at, slot)
+    found
+}
+
+/// Ask for all blocks that may have the row: by the next step the host may have dropped those that
+/// it has now, and then this step would be for nothing.
+fn ExecIo.want_row(mut io: ExecIo, key: RowKey, c: ReadCaches) {
+    for i in 0..io.segments.len() {
+        if io.segments[i].footer == NO_PIN || !lies_between(io.segments[i].min_key, io.segments[i].max_key, key) { continue }
+        let .Some(f) = c.footers.segments.at(io.segments[i].footer) else { continue }
+        let .Some(b) = f.block_for(key, io.segments[i].near) else { continue }
+        // Those that this execution holds stay.
+        if io.data_blocks.find((i << 32) | b) is .Some(p) && io.data_blocks.value(p).to_owned() != NO_PIN { continue }
+        let e = f.blocks.at(b)
+        io.want(Want { kind: .DataBlock, at: i, offset: e.offset, len: e.size.to_u64() })
+    }
+}
+
 /// Join the versions of a row in all segments. `Unknown` after asking for some.
 fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) -> Found needs { BlockHost } fails { Error, StoreError } {
     let out: Found = .Missing
     let joined: Option<StoredRow> = .None
     let ready = true
+    // Blocks that may have the row, if the host keeps them.
+    let parts: u64 = 0
+    let shared = BlockHost.shares_blocks()
+    let start = io.start_of(key.id)
     for i in 0..io.segments.len() {
-        if !lies_between(io.segments[i].min_key, io.segments[i].max_key, key) { continue }
+        if !io.segments[i].may_hold(key, start) { continue }
         if !io.segment_footer(i, s, mut c)? {
             ready = false
             continue
@@ -288,26 +394,45 @@ fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) ->
         let at: Option<u64> = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.block_for(key, io.segments[i].near) } else { .None }
         let .Some(b) = at else { continue }
         io.segments[i].near = b
-        let .Some(slot) = io.data_block(i, b, s, mut c)? else {
-            ready = false
-            continue
+        let near: Option<u64> = if shared { io.near_block(i, b, mut c) } else { .None }
+        if shared {
+            parts += 1
+            if near.is_none() {
+                match io.shared_row(i, b, key, s, mut c)? {
+                    .NoBlock => ready = false
+                    .NoRow => {}
+                    .Row(next) => {
+                        if joined.is_none() && out is .Block { slot: first, pos: at } { joined = .Some(c.blocks.data.slots[first].block.stored_row(at)) }
+                        add_version(mut joined, move next)?
+                    }
+                }
+                continue
+            }
+        } else {
+            near = io.data_block(i, b, s, mut c)?
+            if near.is_none() {
+                ready = false
+                continue
+            }
         }
+        let .Some(slot) = near else { continue }
         let block = c.blocks.data.slots[slot].block
         let pos = block.lower(key)
         if pos == block.rows.len() || block.compare(pos, key) != .Equal { continue }
-        if out is .Missing {
+        if out is .Missing && joined.is_none() {
             out = .Block { slot, pos }
             continue
         }
-        if joined.is_none() && out is .Block { slot: first, pos: at } {
-            joined = .Some(StoredRow { row: c.blocks.data.slots[first].block.row(at).to_packed(), doc: c.blocks.data.slots[first].block.rows[at].doc })
-        }
+        if joined.is_none() && out is .Block { slot: first, pos: at } { joined = .Some(c.blocks.data.slots[first].block.stored_row(at)) }
         if std.mem.take(mut joined) is .Some(row) {
             row.merge_from(block.row(pos), block.rows[pos].doc)?
             joined = .Some(move row)
         }
     }
-    if !ready { return .Unknown }
+    if !ready {
+        if parts > 1 { io.want_row(key, c) }
+        return .Unknown
+    }
     io.rows_fetched += 1
     if move joined is .Some(row) {
         io.merged.push(move row)
@@ -346,5 +471,5 @@ fn ExecIo.close(mut io: ExecIo, mut c: ReadCaches) {
         g.footer = NO_PIN
     }
     while io.index_blocks.pop_last() is .Some(e) { c.index_blocks.unpin(e.1) }
-    while io.data_blocks.pop_last() is .Some(e) { c.blocks.data.unpin(e.1) }
+    while io.data_blocks.pop_last() is .Some(e) { if e.1 != NO_PIN { c.blocks.data.unpin(e.1) } }
 }

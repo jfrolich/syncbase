@@ -202,6 +202,16 @@ pub fn Block.key(b: Block, pos: u64) -> RowKey fails { Error } {
 pub fn Block.lower(b: Block, key: RowKey) -> u64 {
     let lo: u64 = 0
     let hi = b.rows.len()
+    // Mostly all rows are of one model, and then the ids alone tell.
+    if b.models.len() == 1 && b.models[0] == key.model {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let rec = b.rows[mid]
+            let order = if rec.shared == 0 { text_order(b.suffix(rec), key.id) } else { text_order(b.long_id(mid), key.id) }
+            if order == .Less { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
     while lo < hi {
         let mid = (lo + hi) / 2
         if b.compare(mid, key) == .Less { lo = mid + 1 } else { hi = mid }

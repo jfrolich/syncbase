@@ -23,3 +23,10 @@ test "lists in a pooled cache take their room from the data blocks, which get ba
     assert c.blocks.data.bytes == 40_000 - 2 * w
     assert c.pinned() == 0
 }
+
+test "the first bytes of ids never order them otherwise than the ids do" {
+    let ids = ["", "\0", "a", "a\0", "a\0b", "ab", "abcdefg", "abcdefg\0", "abcdefgh", "abcdefgh\0", "abcdefghi", "abcdefgi", "é", "ééééé", "\u{10ffff}"]
+    for a in ids { for b in ids {
+        assert a < b || id_start(a) >= id_start(b)
+    } }
+}

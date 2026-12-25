@@ -16,6 +16,10 @@ layer JsBlockHost: syncbase.core.BlockHost needs { Host } {
         out.truncate(at + if n < 0 { 0 } else { n.to_u64() })
         n >= 0
     }
+    fn shares_blocks() -> bool { false }
+    fn find_row(segment: str, index: u64, key: syncbase.core.RowKey) -> syncbase.core.BlockRow { .NoBlock }
+    fn copy_block(segment: str, index: u64, most: u64) -> Option<syncbase.core.Block> { .None }
+    fn keep_block(segment: str, index: u64, move block: syncbase.core.Block) {}
 }
 
 @export("sb_index")

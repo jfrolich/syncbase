@@ -16,7 +16,7 @@ test "the engine recovers grouped server events, persists the flush and remember
         {
             let s = Space.open(tmp.path(),"a/b",opts)?
             defer s.close()
-            let group = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply(mut reqs,opts) }
+            let group = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts) }
             let .Some((group,_)) = group else { assert false; return }
             assert group.answers[0].acked == ["a"] && group.answers[0].count == 1
         }
@@ -53,7 +53,7 @@ test "a row is written from its bytes with every kind of value, the same in JSON
         let list: Vec<Mutation> = []
         for op in ops { list.push(Mutation { client_event_id: "${list.len()}", op: .Ok(op.clone()) }) }
         let reqs: Vec<Commit> = [Commit { user: user.clone(), mutations: list }]
-        assert (provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply(mut reqs,opts) }).is_some()
+        assert (provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts) }).is_some()
         s.settled.store(2,.Release)
         let text = std.text.from_utf8_lossy(read_call(s,user,.Bootstrap(["m"]),false,opts).body)
         let at = "\"kind\":\"scalar\",\"value\":"
@@ -83,7 +83,7 @@ test "a commit with a Yjs client id over 32 bits is rejected with the reason, an
         }
         let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
         let reqs: Vec<Commit> = [Commit { user, mutations: list }]
-        let done = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply(mut reqs,opts) }
+        let done = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts) }
         let .Some((done,_)) = done else { assert false; return }
         assert done.answers[0].count == 2 && done.answers[0].rejected.len() == 1
         assert done.answers[0].rejected[0].0 == "b" && done.answers[0].rejected[0].1.contains("32 bits")

@@ -182,23 +182,24 @@ priv fn plan(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, k
     let staged = Staged {}
     let seen = std.BTreeSet.new<str>()
     for i in 0..requests.len() {
-        answers.push(Told {})
+        let told = Told {}
         let list = std.mem.take(mut requests[i].mutations)
         for m in move list {
             let Mutation { client_event_id: id, op: read } = move m
-            let op = match move read { .Ok(x) => move x, .Err(bad) => { reject(mut answers[i],id,"invalid mutation: ${bad.reason}"); continue } }
-            if is_reserved(op) { reject(mut answers[i],id,"forbidden: reserved system model"); continue }
-            if known.contains(id) || seen.contains(id) { answers[i].acked.push(id); continue }
-            if unfit(e.schema,op) is .Some(reason) { reject(mut answers[i],id,reason); continue }
+            let op = match move read { .Ok(x) => move x, .Err(bad) => { reject(mut told,id,"invalid mutation: ${bad.reason}"); continue } }
+            if is_reserved(op) { reject(mut told,id,"forbidden: reserved system model"); continue }
+            if known.contains(id) || seen.contains(id) { told.acked.push(id); continue }
+            if unfit(e.schema,op) is .Some(reason) { reject(mut told,id,reason); continue }
             if batch.head_seq == std.u64.MAX { fail syncbase.core.Error.Corrupt }
             match staged.write(e,mut c,op,batch.head_seq+1,requests[i].user.sync_groups)? {
-                .Err(reason) => { reject(mut answers[i],id,reason); continue }
+                .Err(reason) => { reject(mut told,id,reason); continue }
                 .Ok(groups) => plans.push(Plan { groups, request: i })
             }
             batch.head_seq += 1
             seen.insert(id.clone())
             batch.events.push(syncbase.core.CommittedEvent.new(batch.head_seq,.Some(id),move op))
         }
+        answers.push(move told)
     }
     batch
 }
