@@ -1204,9 +1204,12 @@ class CacheWorld extends World {
 
   /** Writes in flight, the host's update held: rows the tab holds show the host's rows. */
   checkHeld(si: number): void {
-    cacheStats.heldChecks++;
     const store = this.stores[si]!;
     const cache = store.cache!;
+    // Another tab cleared the saved data since this one connected: the host refused these writes,
+    // and its refusal is held too.
+    if (cache.client.clearId === null) return;
+    cacheStats.heldChecks++;
     const e = this.wasmEngine;
     expect(cache.pendingPatches, "held writes are in the patch layer").toBeGreaterThanOrEqual(0);
     for (const { view, key } of cache.client.heldRows()) {
