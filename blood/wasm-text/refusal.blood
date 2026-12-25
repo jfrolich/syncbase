@@ -24,9 +24,10 @@ priv fn explain_refusal(q: syncbase.core.QuerySpec, kind: syncbase.core.QueryKin
     if q.aggregate is .Some(a) {
         if !q.sort.is_empty() || q.after.is_some() { fail invalid("aggregate queries use aggregate.orderBy, not top-level sort or after") }
         refuse_aggregate(a, limits)?
-        if kind == .Query { fail invalid("use execute_aggregate for queries with an aggregate specification") }
-    } else if kind == .Aggregate { fail invalid("aggregate specification is required") }
+    }
     let .Some(model) = schema.get_model(q.model) else { return "unknown model: ${q.model}" }
+    if kind == .Query && q.aggregate.is_some() { fail invalid("use execute_aggregate for queries with an aggregate specification") }
+    if kind == .Aggregate && q.aggregate.is_none() { fail invalid("aggregate specification is required") }
     if kind == .Query && q.after is .Some(c) {
         if c.model != q.model || c.binding_hash != syncbase.core.query_binding_hash(q) { fail invalid("query cursor does not match query model/filter/sort binding") }
     }
@@ -132,5 +133,6 @@ test "a refused query says why" {
     assert query_refusal(syncbase.core.QuerySpec { model: "m", limit: .Some(0) }, .Query, schema, limits, .Limit) == "query limit exceeded: limit (0) must be between 1 and 100000"
     assert query_refusal(syncbase.core.QuerySpec { model: "m", filter: .Some(.Exists { field: "a\0" }) }, .Count, schema, limits, .Invalid) == "invalid query: invalid field name: \"a\\0\""
     assert query_refusal(syncbase.core.QuerySpec { model: "m" }, .Aggregate, schema, limits, .Invalid) == "invalid query: aggregate specification is required"
+    assert query_refusal(syncbase.core.QuerySpec { model: "x" }, .Aggregate, schema, limits, .UnknownModel) == "unknown model: x"
     assert query_refusal(syncbase.core.QuerySpec { model: "m", distinct_by: .Some("n") }, .Query, schema, limits, .Invalid) == "invalid query: invalid distinctBy field: n"
 }

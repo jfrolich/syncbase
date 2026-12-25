@@ -94,7 +94,7 @@ fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host
     std.hot.box_restore(move lease, move cell)
     State.object_unlock(this, if panic.is_some() { 1 } else { 0 })
     if panic is .Some(f) { fail f }
-    match move result { .Ok(a) => a, .Err(f) => fail f }
+    move result?
 }
 
 priv fn with_stores(mut e: NativeEngine, op: u32, x: Given, move request: Request) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
@@ -237,9 +237,8 @@ priv fn serve_engine(mut e: syncbase.core.SyncbaseEngine, mut caches: syncbase.c
     }
     if op == OP_HELD_SLICES { return slices_out(e.held_slices(mut caches) catch { _ => fail left(note) }) }
     std.mem.swap(mut e.caches, mut caches)
-    let result = try write_engine(mut e, note, op, x, move request)
-    std.mem.swap(mut e.caches, mut caches)
-    match move result { .Ok(a) => a, .Err(f) => fail f }
+    defer std.mem.swap(mut e.caches, mut caches)
+    write_engine(mut e, note, op, x, move request)?
 }
 
 priv fn write_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x: Given, move request: Request) -> Answer
@@ -417,9 +416,8 @@ priv fn note_partitions(p: u64, seqs: std.BTreeMap<str, u64>) needs { State } {
 fn covers_groups(this: u64, a: [u8]) -> bool {
     let .Claimed(ticket) = std.hot.try_box_ticket<EngineCell>(this, ENGINE_KEY) else { return false }
     let (lease, cell) = std.hot.box_open<EngineCell>(move ticket)
-    let same = same_groups(cell.one[0].core, a)
-    std.hot.box_restore(move lease, move cell)
-    same
+    defer std.hot.box_restore(move lease, move cell)
+    same_groups(cell.one[0].core, a)
 }
 
 /// Whether the groups `a` are just those of the replica. Many take the long way.
@@ -430,13 +428,12 @@ priv fn same_groups(e: syncbase.core.SyncbaseEngine, a: [u8]) -> bool {
     // As many names, and each of the replica's is among them.
     let same = true
     held.for_each { name =>
-        let (at, found): (u64, bool) = (4, false)
+        let at: u64 = 4
         for _ in 0..n {
             let b = blob_in(a[at..])
-            if b.len() == name.len() && std.bytes.cmp(b, name) == .Equal { found = true; break }
+            if std.bytes.eq(b, name) { break }
             at += 4 + b.len()
-        }
-        if !found { same = false }
+        } else { same = false }
     }
     same
 }
@@ -444,25 +441,18 @@ priv fn same_groups(e: syncbase.core.SyncbaseEngine, a: [u8]) -> bool {
 /// `get`, straight into `out`, whose status this sets unless it fails. Many a small value is made
 /// where it stays: to move one that was just written makes the processor wait.
 @inline(always)
-fn get_row(raw: u64, model: [u8], id: [u8], mut out: [u64]) needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
+fn get_row(raw: u64, model: [u8], id: [u8], mut out: [u64]) needs { C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
     let .Claimed(ticket) = std.hot.try_box_ticket<EngineCell>(raw, ENGINE_KEY) else { fail .Panic("an object is not in its place") }
     let (lease, cell) = std.hot.box_open<EngineCell>(move ticket)
+    defer std.hot.box_restore(move lease, move cell)
     // Apps often ask for a row that is not there: say so before a key is made. Text that is not
     // UTF-8 is no key of a row either way, and refused below.
-    if cell.one[0].core.lacks(syncbase.core.KeyRef { model, id }, cell.one[0].caches) && is_text(model) && is_text(id) {
-        std.hot.box_restore(move lease, move cell)
-        return
-    }
+    if cell.one[0].core.lacks(syncbase.core.KeyRef { model, id }, cell.one[0].caches) && is_text(model) && is_text(id) { return }
     let key = syncbase.core.RowKey { model: "", id: "" }
-    let read = try { text_into(mut key.model, model)?; text_into(mut key.id, id)? }
-    if move read is .Err(f) {
-        std.hot.box_restore(move lease, move cell)
-        fail f
-    }
-    let result = try find_row(mut cell.one[0], key, mut out)
+    text_into(mut key.model, model)?
+    text_into(mut key.id, id)?
+    find_row(mut cell.one[0], key, mut out)?
     cell.one[0].moved += out[3]
-    std.hot.box_restore(move lease, move cell)
-    if move result is .Err(f) { fail f }
 }
 
 priv fn send_row(row: syncbase.core.Packed, mut out: [u64]) needs { C, std.Unsafe } {
@@ -488,7 +478,7 @@ priv fn get_stored(mut e: NativeEngine, key: syncbase.core.RowKey) -> Option<syn
                 try { e.core.get_confirmed(key, mut e.caches) catch { _ => fail left(e.note) } }
             } } }
             let _ = finish_note(e.note)
-            match move result { .Ok(r) => r, .Err(f) => fail f }
+            move result?
         }
     }
 }
@@ -518,7 +508,8 @@ priv fn scan_engine(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.c
 }
 
 priv fn query_failure(schema: syncbase.core.SchemaDescriptor, q: syncbase.core.QuerySpec, kind: syncbase.core.QueryKind) -> Failure {
-    .Engine(query_refusal(q, kind, schema) ?? runaway_refusal(q))
+    // A query without a fault was given up at a limit.
+    .Engine(syncbase.wasm_text.query_refusal(q, kind, schema, syncbase.core.QueryLimits {}, .Limit))
 }
 
 priv fn query_engine(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.core.ReadCaches, note: u64, op: u32, x: Given) -> Answer

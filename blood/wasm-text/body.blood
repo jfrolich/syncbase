@@ -160,7 +160,7 @@ priv fn Body.bytes(mut b: Body, x: [u8]) {
     b.w.push_str("{\"__u8\":[")
     for i in 0..x.len() {
         if i > 0 { b.w.push_byte(',') }
-        b.w.push_str("${x[i]}")
+        b.w.push_u64(x[i].to_u64())
     }
     b.w.push_str("]}")
 }
@@ -256,7 +256,7 @@ priv fn JsReader.eat(mut r: JsReader, c: u8) -> bool {
     true
 }
 priv fn JsReader.word(mut r: JsReader, w: str) fails { NotJson } {
-    if r.s.len() - r.at < w.len() || std.bytes.cmp(r.s[r.at..r.at + w.len()], w) != .Equal { fail NotJson {} }
+    if !std.bytes.starts_with(r.s[r.at..], w) { fail NotJson {} }
     r.at += w.len()
 }
 priv fn JsReader.digits(mut r: JsReader) fails { NotJson } {
@@ -358,7 +358,7 @@ priv fn JsReader.text(mut r: JsReader) -> Vec<u8> fails { NotJson } {
     loop {
         let from = r.at
         while r.at < r.s.len() && r.s[r.at] >= 0x20 && r.s[r.at] != '"' && r.s[r.at] != '\\' { r.at += 1 }
-        for i in from..r.at { out.push(r.s[i]) }
+        out.push_bytes(r.s[from..r.at])
         if r.eat('"') { return out }
         if !r.eat('\\') { fail NotJson {} }
         let c = r.peek()
@@ -380,8 +380,7 @@ priv fn JsReader.text(mut r: JsReader) -> Vec<u8> fails { NotJson } {
 priv fn JsReader.hex4(mut r: JsReader) -> u32 fails { NotJson } {
     let n: u32 = 0
     for _ in 0..4 {
-        let c = r.peek()
-        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail NotJson {} }
+        let .Some(d) = std.enc.hex_nibble(r.peek()) else { fail NotJson {} }
         n = (n << 4) | d.to_u32()
         r.at += 1
     }
@@ -618,8 +617,7 @@ pub fn aggregate_body(a: syncbase.core.AggregateResult, head_seq: f64, wire: boo
 }
 
 priv fn restringified(text: str) -> Option<str> {
-    let v: Option<JsJson> = try js_parse(text)
-    let .Some(j) = v else { return .None }
+    let j = js_parse(text) catch { NotJson => return .None }
     let b = new_body(false)
     b.js(j)
     try syncbase.core.utf8(b.w)
