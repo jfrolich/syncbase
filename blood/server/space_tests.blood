@@ -237,7 +237,7 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         let (applied,_,_) = write_one(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", op: .Ok(syncbase.core.MutationOp {
             key: syncbase.core.RowKey { model: "m", id: rid(1) }, action: .Put([]) }) }] }],opts)
         // Not before the log has it.
-        assert s.point_here("m",rid(1),[],1,false).is_none() && s.nothing_after(0,false).is_some() && s.head() == 0
+        assert s.point_here("m",rid(1),[],1,false).is_none() && s.no_events_after(0,false).is_some() && s.head() == 0
         let .Some(done) = applied else { assert false; return }
         {
             let post = Post {}
@@ -247,8 +247,8 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         let full = std.text.from_utf8_lossy(read_call(s,user,.Point("m",rid(1)),false,opts).body)
         assert text_of(s.point_here("m",rid(1),[],1,false)) == full
         // Who missed something is for `Space.delta`; the others get what that would say.
-        assert s.nothing_after(0,false).is_none()
-        for after in 1..3u64 { assert text_of(s.nothing_after(after,false)) == std.text.from_utf8_lossy(read_call(s,user,.Delta(after,5,Slices {},std.u64.MAX),false,opts).body) }
+        assert s.no_events_after(0,false).is_none()
+        for after in 1..3u64 { assert text_of(s.no_events_after(after,false)) == std.text.from_utf8_lossy(read_call(s,user,.Delta(after,5,Slices {},std.u64.MAX),false,opts).body) }
         let all = ReadBody { spec: syncbase.core.QuerySpec { model: "m" } }
         let now = text_of(s.read_now("query",all,[],1,false))
         assert now.contains(rid(1)) && now == std.text.from_utf8_lossy(read_call(s,user,.Read("query",all.clone()),false,opts).body)
@@ -265,7 +265,44 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         let _ = read_call(s,user,.Read("query",all.clone()),false,opts)
         assert text_of(s.read_now("query",all,[],1,false)) == now
         s.failed.store(true,.Release)
-        assert s.nothing_after(1,false).is_none() && s.read_now("query",all,[],1,false).is_none()
+        assert s.no_events_after(1,false).is_none() && s.read_now("query",all,[],1,false).is_none()
+    } }
+}
+
+test "a client whose next event is gone hears so without waiting, and just as `Space.delta` says" {
+    let opts = Options { auth: .Dev, wal_fsync: false, delta_retain: 3 }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        let s = Space.open("/d","w",opts)?
+        defer s.close()
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+        let (early,late): (u64,u64) = (0,0)
+        for n in 1..13u64 {
+            // A new file of the log for each commit from here on.
+            if n == 5 { s.log.with { mut w => w.rotate = 1 } }
+            let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: rid(n) }, action: .Put([]) }
+            let (applied,_,_) = write_one(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "$n", op: .Ok(op) }] }],opts)
+            let .Some(done) = applied else { assert false; return }
+            let post = Post {}
+            s.publish(post,mut done.records,done.head,opts)
+            provide { std.sys.Net.Live } { post.close() }
+            if n == 4 || n == 10 {
+                let force = true
+                while s.step(opts,mut force) ?? false {}
+            }
+            let head = s.head()
+            for after in 0..head+2 {
+                let full = std.text.from_utf8_lossy(read_call(s,user,.Delta(after,0,Slices {},std.u64.MAX),false,opts).body)
+                let here = s.no_events_after(after,false)
+                let gone = full.contains("\"rebootstrapRequired\":true")
+                // An event that only the log has is for a thread that may read it.
+                assert here.is_some() == (gone || after >= head)
+                if here.is_some() { assert text_of(here) == full }
+                if gone { early += 1 } else if after+3 < head { late += 1 }
+            }
+        }
+        assert early > 2 && late > 2
+        assert s.log.with { mut _w => s.no_events_after(0,false).is_none() }
     } }
 }
 
