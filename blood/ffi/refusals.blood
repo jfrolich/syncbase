@@ -130,6 +130,8 @@ fn local_refusal(w: syncbase.core.LocalWrite, which: syncbase.core.LiveView, mut
     e.caches = move caches
     if why is .Some(s) { return .Some(refused_for(s)) }
     if write_refusal(w.op, e) is .Some(f) { return .Some(f) }
+    // The core does not get to the updates in a batch that has a command.
+    if syncbase.core.crdt_error(e.schema, w.op) is .Some(s) { return .Some(refused_for(s)) }
     for op in std.hot.with_box<Note, Vec<syncbase.core.MutationOp>>(note, { n => n.answers.clone() }) {
         if syncbase.core.write_error(e.schema, op) is .Some(s) { return .Some(.Engine("validation error: $s")) }
         if syncbase.core.crdt_error(e.schema, op) is .Some(s) { return .Some(refused_for(s)) }
