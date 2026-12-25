@@ -65,8 +65,19 @@ fn main() {
     let on = |name: &str, calls: usize, f: &'static dyn Fn(&SyncbaseNativeEngine, usize)| bench(name, calls, &|| { let e = engine(); Box::new(move |i| f(&e, i)) });
 
     on("headSeq", 20_000, &|e, _| { e.head_seq(); });
-    on("get, a row", 2000, &|e, i| { e.get("Issue".into(), rid(&format!("i{:06}", i * 7919 % ROWS))).unwrap().unwrap(); });
-    on("get, no row", 2000, &|e, _| assert!(e.get("Issue".into(), rid("none")).unwrap().is_none()));
+    // Made beforehand: to make an id takes longer than to find that there is no such row.
+    static IDS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| (0..ROWS).map(|i| rid(&format!("i{:06}", i * 7919 % ROWS))).chain([rid("none"), rid("i000100x")]).chain((0..1000).map(|i| rid(&format!("i{i:06}")))).collect());
+    on("get, a row", 2000, &|e, i| { e.get("Issue".into(), IDS[i % ROWS].clone()).unwrap().unwrap(); });
+    on("get, no row", 2000, &|e, _| assert!(e.get("Issue".into(), IDS[ROWS].clone()).unwrap().is_none()));
+    on("get, no row among others", 2000, &|e, _| assert!(e.get("Issue".into(), IDS[ROWS + 1].clone()).unwrap().is_none()));
+    // The same where the rows are not flushed.
+    let fresh = |name: &str, f: &'static dyn Fn(&SyncbaseNativeEngine, usize)| bench(name, 2000, &|| {
+        let e = SyncbaseNativeEngine::open(schema(), None).unwrap();
+        e.apply_server_batch(batch(0, 1000)).unwrap();
+        Box::new(move |i| f(&e, i))
+    });
+    fresh("get, a row in memory", &|e, i| { e.get("Issue".into(), IDS[ROWS + 2 + i % 1000].clone()).unwrap().unwrap(); });
+    fresh("get, no row in memory", &|e, _| assert!(e.get("Issue".into(), IDS[ROWS + 1].clone()).unwrap().is_none()));
     let eq = |field: &str, v: Json| json!({ "type": "eq", "field": field, "value": v });
     let team = eq("teamId", json!({ "t": "String", "v": "team7" }));
     let page = json!({ "model": "Issue", "filter": team, "sort": [{ "field": "priority", "direction": "desc" }], "limit": 20 }).to_string();
@@ -95,7 +106,7 @@ fn main() {
         let all: Vec<String> = (0..rounds * if n == 1 { 20 } else { 5 }).map(|i| batch(i * n, n)).collect();
         Box::new(move |i| { let _ = &d; e.apply_server_batch(all[i].clone()).unwrap(); })
     };
-    bench("applyServerBatch, 1 event", 20, &batches(false, 1));
+    bench("applyServerBatch, 1 event in memory", 20, &batches(false, 1));
     bench("applyServerBatch, 100 events", 5, &batches(false, 100));
     bench("applyServerBatch, 1 event, files", 10, &batches(true, 1));
     bench("hydrateRows, 1,000 rows", 1, &|| {

@@ -349,6 +349,12 @@ pub fn MemLayer.get(l: MemLayer, key: RowKey) -> Option<view Packed> {
     l.models[m].packed(slot)
 }
 
+/// Whether there is a row of `key`, for which this needs no `RowKey`.
+pub fn MemLayer.holds(l: MemLayer, key: KeyRef) -> bool {
+    let .Some(i) = l.models.find_index({ m => text_order(m.name, key.model) == .Equal }) else { return false }
+    l.models[i].ids.has_text(key.id)
+}
+
 // Lends through one vector at a time, as the checker wants it.
 priv fn ModelPostings.packed(m: ModelPostings, slot: u32) -> Option<view Packed> {
     let s = m.slots.get_view(slot.to_u64())?

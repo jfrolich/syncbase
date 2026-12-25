@@ -311,6 +311,39 @@ fn odd_evictions_of_a_partition_do_not_end_the_app() {
     finish();
 }
 
+/// Blood says that there is no row before it makes the key, from the layers and the filters of files.
+#[test]
+fn rows_that_are_not_there_are_missed_everywhere() {
+    let Some(l) = libs() else { return };
+    let dirs = [room(), room()];
+    // The hash of a key takes another way from 120 bytes on.
+    let ids: Vec<String> = (0..40).map(|i| rid(&format!("r{i:02}"))).chain((90..150).map(|n| "é".repeat(n % 3) + &"y".repeat(n))).chain([String::new()]).collect();
+    let mut e = [0, 1].map(|k| with_lib(l[k], || open(dirs[k].path()).unwrap()));
+    let look = |what: &str, e: &[Arc<SyncbaseNativeEngine>; 2]| for model in ["Card", "Note", "Nope", ""] {
+        for id in &ids { same(&format!("{what}: {model} {id}"), shown(&e[0].try_get(model.into(), id.clone())), shown(&e[1].try_get(model.into(), id.clone()))) }
+    };
+    let page = |from: usize, head: u64| {
+        let ops = ids.iter().skip(from).step_by(4).filter(|id| !id.is_empty()).enumerate().map(|(i, id)| if i % 5 == 4 { json!({ "op": "delete", "model": "Card", "id": id }) }
+            else { json!({ "op": "put", "model": "Card", "id": id, "fields": { "title": text("t") }, "sync_groups": [] }) });
+        json!({ "events": ops.enumerate().map(|(i, op)| json!({ "seq": head + i as u64 + 1, "clientEventId": null, "op": op })).collect::<Vec<_>>(), "headSeq": head + 100 }).to_string()
+    };
+    look("empty", &e);
+    for part in 0..3 {
+        let b = page(part, part as u64 * 100);
+        for e in &e { e.apply_server_batch(b.clone()).unwrap(); }
+        look("in memory", &e);
+        if part < 2 { for e in &e { e.flush_l0().unwrap(); } }
+        look("in files", &e);
+    }
+    let w = json!({ "op": "put", "model": "Note", "id": ids[3], "fields": {}, "sync_groups": [] }).to_string();
+    for e in &e { e.apply_local("w".into(), w.clone()).unwrap(); }
+    look("written here", &e);
+    drop(e);
+    e = [0, 1].map(|k| with_lib(l[k], || open(dirs[k].path()).unwrap()));
+    look("reopened", &e);
+    finish();
+}
+
 /// Why a write to a draft is refused depends on the row there, not on the row in the main view.
 #[test]
 fn refusals_in_a_draft_speak_of_its_rows() {

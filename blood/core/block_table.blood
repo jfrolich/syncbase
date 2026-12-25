@@ -15,7 +15,7 @@ pub fn KeyRef.compare(a: KeyRef, b: KeyRef) -> Ordering {
 
 /// `std.bytes.cmp` without a call for the short texts that keys are made of.
 @inline(always)
-priv fn text_order(a: [u8], b: [u8]) -> Ordering {
+fn text_order(a: [u8], b: [u8]) -> Ordering {
     let n = std.num.min(a.len(), b.len())
     let i: u64 = 0
     while i + 8 <= n {

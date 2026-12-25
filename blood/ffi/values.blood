@@ -31,6 +31,8 @@ fn text_into(mut s: str, data: [u8]) fails { Failure } {
     std.text.push_utf8(mut s, data) catch { _ => fail .Panic("invalid UTF-8 in an argument") }
 }
 
+fn is_text(data: [u8]) -> bool { (try std.bytes.validate_utf8(data)).is_ok() }
+
 /// The contents of `Vec<u8>`.
 fn blob_in(data: [u8]) -> [u8] { data[4..4 + length(data, 0)] }
 
