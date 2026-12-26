@@ -84,7 +84,7 @@ async function workspace(resolver: PartitionResolver) {
     const rejects: StoreReject[] = [];
     const host = createInProcessHost({ models: [Task, Card], wasm: hostWasm, transport, commands, dbName: "split",
       partitions: resolver, ...opts, opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 } });
-    const store = new SyncedStore({ models: [Task, Card], host, syncGroups: groups, onReject: r => void rejects.push(r),
+    const store = new SyncedStore({ userId: "u", models: [Task, Card], host, syncGroups: groups, onReject: r => void rejects.push(r),
       ...(opts.schemaVersion && { schemaVersion: opts.schemaVersion }) });
     return { store, host: host.host, rejects,
       async settled() { await host.settled(); await store.settled(); await host.settled(); },

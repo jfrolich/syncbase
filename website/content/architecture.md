@@ -159,7 +159,7 @@ A screen always shows two things added together: the data the sequencer has conf
 
 Steps 2 and 3 are one operation inside the engine, so Bob's screen goes from 1 straight to 3 and his edit never flickers away. All three edits survive because each touched a different field.
 
-- **Pending edits are saved on the device.** The local copy and the list of pending edits are written to the device's own storage. Close the tab in the tunnel and reopen it later: the edits are still there and are sent when the connection returns.
+- **Pending edits are saved on the device.** The local copy and the list of pending edits are written to the device's own storage. Close the tab in the tunnel and reopen it later: the edits are still there and are sent when the connection returns. They belong to the signed-in user: another user on the same device never sees or sends them.
 - **If the server says no, the screen goes back.** When the sequencer refuses an edit, for example because Bob may not change that issue, the edit is dropped at the next rebase and his screen shows the confirmed value again.
 - **Commands are run again, not copied.** A pending "add one vote" is run again on top of the new data. If the count moved from 7 to 12 while Bob was away, his vote makes it 13, not 8.
 

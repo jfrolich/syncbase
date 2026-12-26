@@ -350,6 +350,7 @@ function jsonWithBytes(payload: unknown): Response {
 /** A sync request as the Worker routes it on: its path below the room, and the room and user in headers only it sets. */
 export function syncRequest(request: Request, path: string, identity: string, userId: string): Request {
   const url = new URL(request.url);
+  url.searchParams.set("user", userId);
   const headers = new Headers(request.headers);
   headers.set(ROOM_HEADER, identity);
   headers.set(USER_HEADER, userId);

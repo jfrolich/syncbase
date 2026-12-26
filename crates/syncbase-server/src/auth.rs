@@ -5,8 +5,9 @@
 //!   as `verifySyncbaseToken` (`packages/runtime/src/auth.ts`) checks it: the
 //!   signature, `exp` when present, a non-empty `sub` (the user) and
 //!   `workspaceId`, `syncGroups` as strings and `roles` as strings when present.
+//!   A request that names another user than the token's is refused.
 //! - [`Auth::Dev`] (`--dev-auth`): whoever the request says it is
-//!   (`createDevAuthenticator`): `?user=` or `x-user`, `?groups=` or
+//!   (`createDevAuthenticator`): `?user=` or `x-user` (percent-encoded), `?groups=` or
 //!   `x-groups` (comma-separated; default `user:<id>`), `?workspace=` or
 //!   `x-workspace` (default `default`). Never for a reachable deployment.
 
@@ -41,7 +42,7 @@ impl Auth {
     /// case) and query parameters, or `None` (HTTP 401).
     pub fn authenticate<'a>(
         &self,
-        header: impl Fn(&str) -> Option<&'a str>,
+        header: impl Fn(&str) -> Option<&'a [u8]>,
         query: &[(String, String)],
     ) -> Option<User> {
         let param = |name: &str| {
@@ -50,9 +51,16 @@ impl Auth {
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.as_str())
         };
+        // Whom the request says it is from, if anyone.
+        let named = match (param("user"), header("x-user")) {
+            (Some(name), _) => Some(name.to_string()),
+            (None, Some(name)) => Some(percent_decode(name)?),
+            (None, None) => None,
+        };
+        let header = |name: &str| header(name).and_then(|v| std::str::from_utf8(v).ok());
         match self {
             Auth::Dev => {
-                let user_id = param("user").or_else(|| header("x-user"))?.to_string();
+                let user_id = named?;
                 let sync_groups = match param("groups").or_else(|| header("x-groups")) {
                     Some("") => Vec::new(),
                     Some(g) => g.split(',').map(|s| s.trim().to_string()).collect(),
@@ -79,9 +87,30 @@ impl Auth {
                     .filter(|t| !t.is_empty());
                 let token = bearer.or_else(|| param("token"))?;
                 verify_token(token, secret, now_seconds())
+                    .filter(|user| named.is_none_or(|name| name == user.user_id))
             }
         }
     }
+}
+
+/// UTF-8 in which every byte outside `!` to `~`, and `%`, is written `%XX`; a
+/// space may stay. `None` for anything else.
+fn percent_decode(text: &[u8]) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let [b, tail @ ..] = rest {
+        rest = tail;
+        out.push(match b {
+            b'%' => {
+                let hex = |i: usize| char::from(*tail.get(i)?).to_digit(16);
+                rest = tail.get(2..)?;
+                (hex(0)? * 16 + hex(1)?) as u8
+            }
+            b' '..=b'~' => *b,
+            _ => return None,
+        });
+    }
+    String::from_utf8(out).ok()
 }
 
 fn now_seconds() -> f64 {

@@ -82,7 +82,7 @@ function hostStore(opts: { transport?: SyncTransport; clientId?: string; userId?
     ...(transport ? { transport } : {}),
     opfsOptions: { getOpfsRoot: async () => null },
   });
-  const store = new SyncedStore({ models: [Team, Todo], host, ...rest });
+  const store = new SyncedStore({ userId: "u", models: [Team, Todo], host, ...rest });
   return store;
 }
 

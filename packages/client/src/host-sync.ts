@@ -24,7 +24,7 @@ import { encodeRows, decodeRow, decodeRows } from "./row-codec.ts";
 import { ScopeSources, type ScopeSyncStatus } from "./scope-sources.ts";
 import type { StreamRelayFrame } from "./types.ts";
 import type { DroppedWrite, HostAddress, OpfsWorkerHost, SavedSlice } from "./opfs-worker.ts";
-import { yieldMacrotask } from "./opfs-worker.ts";
+import { SavedDataError, yieldMacrotask } from "./opfs-worker.ts";
 import {
   type BootstrapResult,
   checkedSyncGroups,
@@ -90,7 +90,8 @@ export interface HostSyncStatus {
   /**
    * The host of another build of the app (an older worker whose tabs are still open) keeps the
    * local database and did not hand it over (`OpfsWorkerHostOptions.onDatabaseUnavailable`):
-   * this host runs without it. It loaded from the server and saves nothing.
+   * this host runs without it. It loaded from the server and saves nothing. Also when the browser
+   * could not read whose data it is or its unsent writes: they stay for a later host, or until a clear.
    */
   localDatabaseUnavailable?: boolean;
   /**
@@ -109,6 +110,8 @@ export interface HostSyncTabParams {
   userId: string;
   syncGroups: SyncGroups;
   schemaVersion: number;
+  /** The last clear this tab knew of when the app called `connect` (`OpfsWorkerHost.clearId`). */
+  clearId?: string;
 }
 
 /** A partial slice (`store.where(Model, index, value)` of a partial model). */
@@ -141,6 +144,8 @@ export interface HostSyncDeps {
   transport(): SyncTransport | null;
   /** The engine host, open (the engine initialized with the app's schema). */
   ready(): Promise<OpfsWorkerHost>;
+  /** The replica is this tab's user's from now on; throws `SavedDataError` when it is not theirs to take. */
+  claim(tabId: string, params: HostSyncTabParams): void;
   /** Run a task on the host's queue (RFC 0004 section 10.3). */
   run<T>(priority: 0 | 1 | 2, task: () => Promise<T>): Promise<T>;
   /** Something changed the engine: tabs get their live updates. */
@@ -218,8 +223,6 @@ interface SyncTab {
   params: HostSyncTabParams | null;
   /** The tab wants the host online (`connect` without a later `offline` or `clear`). */
   online: boolean;
-  /** `connect` calls that wait for their load: a clear makes them start over. */
-  connecting: number;
 }
 
 /**
@@ -276,8 +279,6 @@ export class HostSync {
   private _syncing: HostSyncStatus["syncing"] = null;
   private _error: string | null = null;
   private _upgradeRequired: UpgradeRequiredInfo | null = null;
-  /** No tab connected since the last `clear`. */
-  private _cleared = false;
   /** The lists and rows of partial models the server is asked to follow, by `sliceKey`, used longest ago first. Which lists the replica holds whole, the engine says. */
   private readonly _kept = new Map<string, Kept>();
   /** `followWrite` added rows since the connection was last given the set. */
@@ -336,7 +337,7 @@ export class HostSync {
   preparePending(host: OpfsWorkerHost | null): void {
     if (!this._connectRequested || !host?.engine) return;
     this._connectRequested = false;
-    if (!this._deps.transport() || this._upstream.status !== "idle") return;
+    if (!this.wantsOnline() || !this._deps.transport() || this._upstream.status !== "idle") return;
     this.hold(new Set(JSON.parse(host.engine.missingModels()) as string[]));
   }
 
@@ -384,41 +385,44 @@ export class HostSync {
   async connect(tabId: string, params: HostSyncTabParams): Promise<void> {
     const tab = this.tab(tabId);
     tab.online = true;
-    this._cleared = false;
     const host = await this._deps.ready();
     // A tab of another version of the app than the host's (RFC 0004 section 8.9): its queries
     // and writes name another schema, so it does not sync through this host. An older tab
     // reloads; a newer one waits for the old host to go (the app's other tabs reload).
     const tabVersion = params.schemaVersion ?? 1;
-    if (tabVersion !== host.schemaVersion) {
+    try {
+      if (tabVersion !== host.schemaVersion) {
+        throw new UpgradeRequiredError({
+          serverSchemaVersion: host.schemaVersion,
+          minClientSchemaVersion: host.schemaVersion,
+          reason: tabVersion < host.schemaVersion ? "the engine host runs a newer schema: reload this tab" : "the engine host runs an older schema: reload the app's other tabs",
+        });
+      }
+      this._deps.claim(tabId, params);
+    } catch (err) {
       tab.online = false;
-      throw new UpgradeRequiredError({
-        serverSchemaVersion: host.schemaVersion,
-        minClientSchemaVersion: host.schemaVersion,
-        reason: tabVersion < host.schemaVersion ? "the engine host runs a newer schema: reload this tab" : "the engine host runs an older schema: reload the app's other tabs",
-      });
+      if (!this.wantsOnline()) this.releaseAll();
+      throw err;
     }
     this._active = true;
     tab.params = { ...params, syncGroups: checkedSyncGroups(params.syncGroups) };
     this.restoreSlices(host);
-    tab.connecting++;
+    const { clearId } = host;
+    // A restored replica is usable at once; the catch-up follows.
+    if (host.syncGroups) this._bootstrapped = true;
+    const cleared = () => clearId !== host.clearId;
     try {
-      for (let clearId: string | undefined; clearId !== host.clearId && tab.online;) {
-        clearId = host.clearId;
-        // A restored replica is usable at once; the catch-up follows.
-        if (host.syncGroups) this._bootstrapped = true;
-        await this.applyGroups();
-        try {
-          await this.renew();
-        } catch (err) {
-          // An upgrade block is final; any other error leaves the host usable offline from a restored
-          // replica (a retry follows), so only a host with nothing to show reports it to the tab.
-          if (clearId === host.clearId && (err instanceof UpgradeRequiredError || !this._bootstrapped)) throw err;
-        }
-      }
-    } finally {
-      tab.connecting--;
+      await this.applyGroups();
+      if (!cleared()) await this.renew().catch((err: unknown) => {
+        // An upgrade block is final; any other error leaves the host usable offline from a restored
+        // replica (a retry follows), so only a host with nothing to show reports it to the tab.
+        if (err instanceof UpgradeRequiredError || !this._bootstrapped) throw err;
+      });
+    } catch (err) {
+      if (!cleared()) throw err;
     }
+    // The app says who connects now.
+    if (cleared()) throw new SavedDataError("cleared");
   }
 
   /**
@@ -439,15 +443,18 @@ export class HostSync {
   }
 
   /**
-   * Forget everything saved: the rows, the drafts and the unsent writes. No tab is online after it,
-   * so nothing loads until the app connects; a `connect` that waits for its load starts over. The
-   * other tabs may still show the user who signed out, so their writes are refused until they
-   * connect again (`OpfsWorkerHost.clearId`, which becomes `clearId`): the next user would send them.
+   * Forget everything saved: the rows, the drafts, the unsent writes and whose they were. No tab is
+   * online after it, so nothing loads until the app connects one; a `connect` that waits for its load
+   * fails. The other tabs may still show the user who signed out, so they take the data for them
+   * only once the app connects them again (`OpfsWorkerHost.clearId`, which becomes `clearId`).
    */
   async clear(clearId: string): Promise<void> {
     // In the turn the request arrived in, before any later message of its tab.
     const host = this._host ?? await this._deps.ready();
-    for (const t of this._tabs.values()) t.online = t.connecting > 0;
+    for (const t of this._tabs.values()) {
+      t.online = false;
+      t.params = null;
+    }
     this._auth.abort();
     this._auth = new AbortController();
     this.scopes.stop();
@@ -462,7 +469,6 @@ export class HostSync {
     this._requestedGroups = null;
     this.purgePending = false;
     this._bootstrapped = false;
-    this._cleared = !this.wantsOnline();
     // The names of the rooms are the last user's too.
     this.scopes.left = {};
     const cleared = host.clear(clearId);
@@ -472,14 +478,14 @@ export class HostSync {
     this.pushStatus();
   }
 
-  /** Whether the host may use a tab's token. After a clear a tab that did not connect since may still give the last user's. */
+  /** Whether the host may use a tab's token: with tabs online only theirs. */
   mayGiveToken(tabId: string): boolean {
-    return this._tabs.get(tabId)?.online || (!this.wantsOnline() && !this._cleared);
+    return this._tabs.get(tabId)?.online || !this.wantsOnline();
   }
 
-  /** Nothing loads after a clear until a tab connects: the app may be signed out. */
-  private checkCleared(): void {
-    if (this._cleared) throw new Error("the saved data was cleared: connect before loading rows");
+  /** Rows belong to a user: nothing loads until a tab connects, as after a clear. */
+  private checkOwned(): void {
+    if (this._host?.userId == null) throw new Error("the local data is nobody's yet: connect before loading rows");
   }
 
   /** A tab goes offline (`store.disconnect()`); the connection closes once no tab wants it. */
@@ -832,7 +838,7 @@ export class HostSync {
     const signal = this._auth.signal;
     return this.enqueue(async () => {
       signal.throwIfAborted();
-      this.checkCleared();
+      this.checkOwned();
       await this.rebootstrap(signal);
     });
   }
@@ -932,7 +938,7 @@ export class HostSync {
   private tab(tabId: string): SyncTab {
     let t = this._tabs.get(tabId);
     if (!t) {
-      t = { params: null, online: false, connecting: 0 };
+      t = { params: null, online: false };
       this._tabs.set(tabId, t);
     }
     return t;
@@ -942,7 +948,7 @@ export class HostSync {
   private defaultParams(): HostSyncTabParams {
     for (const t of this._tabs.values()) if (t.params && t.online) return t.params;
     for (const t of this._tabs.values()) if (t.params) return t.params;
-    return { clientId: "host", userId: "anonymous", syncGroups: [], schemaVersion: 1 };
+    return { clientId: "host", userId: "", syncGroups: [], schemaVersion: 1 };
   }
 
   private unionGroups(): SyncGroups {
@@ -1819,7 +1825,7 @@ export class HostSync {
       mark();
       return;
     }
-    this.checkCleared();
+    this.checkOwned();
     // Subscribed first: an event of the slice committed after its rows were read reaches this
     // host live (one committed before is in the rows; one that arrives before the rows merges
     // with them field by field, the newer value winning).

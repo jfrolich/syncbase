@@ -59,6 +59,8 @@ import uniffi.syncbase_ffi.evalSyncGroups
 import uniffi.syncbase_ffi.schemaJsonFromLockfile
 import uniffi.syncbase_ffi.subscriptionHash
 import java.io.Closeable
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -150,6 +152,10 @@ class SyncbaseHttpException(val status: Int, path: String, body: String) :
 internal class ShortAnswerException(path: String) :
     IOException("$path: the user's access changed since the last connection: connect to load these rows")
 
+/** The data saved in `storageDir` is another user's: [SyncbaseClient.clear] of the directory first deletes it. */
+class SyncbaseOtherUserException :
+    IOException("the saved data is another user's: delete it with SyncbaseClient.clear(storageDir) before this user opens it")
+
 /** The server no longer speaks to this version of the app's schema. */
 class SyncbaseUpgradeRequiredException(reason: String) : IOException("upgrade required: $reason")
 
@@ -219,6 +225,12 @@ class SyncbaseClient(
 
     init {
         validateGroups(config.syncGroups.orEmpty())
+        require(config.userId.isNotEmpty()) { "a client needs the ID of its user" }
+        config.storageDir?.let {
+            // What was left without a user is nobody's.
+            if (owner(it) == null) clear(it)
+            claim(it, config.userId)
+        }
         engine = SyncbaseNativeEngine.openWithCommands(
             schemaJson = config.schemaJson,
             storageDir = config.storageDir,
@@ -370,6 +382,7 @@ class SyncbaseClient(
         }
         try {
             previous?.cancelAndJoin()
+            if (cleared) config.storageDir?.let { claim(it, config.userId) }
             cleared = false
             next.start()
             next.invokeOnCompletion { opened.completeExceptionally(IOException("disconnected")) }
@@ -392,13 +405,17 @@ class SyncbaseClient(
 
     /**
      * Forget everything saved, for example when the user signs out: the rows and the unsent writes,
-     * which [rejections] reports. The client is offline after it, and nothing loads until [connect].
+     * which [rejections] reports. The client is offline after it, and loads and writes nothing until
+     * [connect]. Another user may open the `storageDir` now.
      */
     suspend fun clear() {
         val open = synchronized(this) { connection.also { disconnect() } }
         open?.join()
         cleared = true
-        withContext(Dispatchers.IO) { engine.clear() }
+        withContext(Dispatchers.IO) {
+            config.storageDir?.let { remove(it, "owner") }
+            engine.clear()
+        }
         synchronized(followed) { followed.clear() }
         changed()
     }
@@ -544,7 +561,7 @@ class SyncbaseClient(
         val request = Request.Builder().url(url)
             .header("Accept", SBW1_MIME)
             .header("x-syncbase-schema-version", config.schemaVersion.toString())
-            .header("x-user", config.userId)
+            .header("x-user", headerValue(config.userId))
             .apply {
                 config.token?.let { header("Authorization", "Bearer $it") }
                 body?.let { post(it.toString().encodeUtf8().toRequestBody("application/json".toMediaType())) }
@@ -842,12 +859,16 @@ class SyncbaseClient(
 
     /** Apply a client `MutationOp` (the web client's shape, plain values) and send it. Returns its `clientEventId`. */
     fun write(op: JSONObject): String {
+        checkWritable()
         val clientEventId = newEventId()
         engine.applyLocal(clientEventId, engineOp(op))
         changed()
         wake.trySend(Unit)
         return clientEventId
     }
+
+    /** After a clear a write would be nobody's. */
+    private fun checkWritable() = check(!cleared) { "the replica was cleared: connect before writing" }
 
     private fun newEventId() = "$clientId:${UUID.randomUUID()}"
 
@@ -961,6 +982,7 @@ class SyncbaseClient(
 
     /** Apply an engine `MutationOp` and send it. Returns `{"pending", "affected"}` JSON. */
     fun mutate(opJson: String): String {
+        checkWritable()
         val res = engine.applyLocal(newEventId(), opJson)
         changed()
         wake.trySend(Unit)
@@ -1002,6 +1024,7 @@ class SyncbaseClient(
      * the overlay, and send them to the server. Returns `{"pending", "affected"}` JSON.
      */
     fun promoteOverlay(name: String): String {
+        checkWritable()
         val res = engine.promoteOverlay(name)
         changed()
         wake.trySend(Unit)
@@ -1015,17 +1038,49 @@ class SyncbaseClient(
         return existed
     }
 
-    private companion object {
-        const val SBW1_MIME = "application/x-syncbase-bin"
+    companion object {
+        private const val SBW1_MIME = "application/x-syncbase-bin"
 
         /** How long the server may take to answer a hello, or a page of `/sync/delta`. */
-        const val ANSWER_MS = 10_000L
-        const val PING_MS = 20_000L
-        const val DELTA_PAGE = 250
-        const val SLICES_PER_REQUEST = 100
-        const val MAX_WAITING_BYTES = 16L shl 20
-        const val MAX_QUEUED_BYTES = 1L shl 20
+        private const val ANSWER_MS = 10_000L
+        private const val PING_MS = 20_000L
+        private const val DELTA_PAGE = 250
+        private const val SLICES_PER_REQUEST = 100
+        private const val MAX_WAITING_BYTES = 16L shl 20
+        private const val MAX_QUEUED_BYTES = 1L shl 20
+
+        /**
+         * Delete everything a client saved in [storageDir], whoever's it is, so that any user may open
+         * it. No client may use the directory.
+         */
+        fun clear(storageDir: String) {
+            // Rows without an owner count as deleted, so the owner goes first.
+            for (name in listOf("owner", "wal", "objects")) remove(storageDir, name)
+        }
+
+        private fun remove(dir: String, name: String) {
+            if (!File(dir, name).deleteRecursively()) throw IOException("cannot delete $dir/$name")
+        }
+
+        /** The user whose data [dir] holds. The file is there before any row or write. */
+        private fun owner(dir: String): String? = File(dir, "owner").takeIf { it.exists() }?.readText()
+
+        private fun claim(dir: String, user: String) {
+            owner(dir)?.let { return if (it == user) Unit else throw SyncbaseOtherUserException() }
+            File(dir).mkdirs()
+            val new = File(dir, "owner.new")
+            FileOutputStream(new).use {
+                it.write(user.encodeToByteArray())
+                it.fd.sync()
+            }
+            if (!new.renameTo(File(dir, "owner"))) throw IOException("cannot write to $dir")
+        }
     }
+}
+
+/** Text as UTF-8 in which every byte outside `!` to `~`, and `%`, is written `%XX`. */
+private fun headerValue(text: String) = text.encodeToByteArray().joinToString("") {
+    if (it in 0x21..0x7e && it != '%'.code.toByte()) it.toInt().toChar().toString() else "%%%02X".format(it)
 }
 
 private fun validateGroups(groups: List<String>) =

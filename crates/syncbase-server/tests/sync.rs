@@ -603,6 +603,8 @@ fn commit_req(groups: &[&str], muts: Vec<(&str, serde_json::Value)>) -> CommitRe
     CommitRequest {
         user_id: "u".into(),
         sync_groups: groups.iter().map(|g| g.to_string()).collect(),
+        failed: None,
+        answered: true,
         mutations: muts
             .into_iter()
             .map(|(cid, op)| Mutation {
@@ -1349,4 +1351,53 @@ async fn concurrent_writers_are_not_stalled_by_flushes_and_compactions() {
     ws.close();
     })
     .await;
+}
+
+#[test]
+fn a_token_is_refused_for_another_user_than_the_request_names() {
+    let same = "z\u{e9} %/";
+    let token = sign_token(&json!({"sub": same, "workspaceId": "w", "syncGroups": []}), "key");
+    let bearer = format!("Bearer {token}");
+    let auth = Auth::Jwt { secret: "key".into() };
+    let ask = |auth: &Auth, head: Option<&[u8]>, param: Option<&str>| {
+        let query: Vec<_> = param.map(|p| ("user".to_string(), p.to_string())).into_iter().collect();
+        let header = |n: &str| match n {
+            "authorization" => Some(bearer.as_bytes()),
+            "x-user" => head,
+            _ => None,
+        };
+        auth.authenticate(header, &query).map(|u| u.user_id)
+    };
+    let accepted: [(Option<&[u8]>, Option<&str>); 6] = [
+        (None, None),
+        (Some(b"z%C3%A9%20%25/"), None),
+        (Some(b"z%c3%a9 %25%2f"), None),
+        (None, Some(same)),
+        // The query counts, and the header is not read beside it.
+        (Some(b"other"), Some(same)),
+        (Some(b"%"), Some(same)),
+    ];
+    for (head, param) in accepted {
+        assert_eq!(ask(&auth, head, param).as_deref(), Some(same), "{head:?} {param:?}");
+    }
+    let refused: [(Option<&[u8]>, Option<&str>); 11] = [
+        (Some(b"other"), None),
+        (Some(b""), None),
+        (Some(b"z%C3%A9%20%25/ "), None),
+        (Some(b"z%C3%20%25/"), None),
+        (Some(b"z%C3%A9%20%/"), None),
+        (Some(b"z%C3%A9%20%2"), None),
+        (Some("z\u{e9}%20%25/".as_bytes()), None),
+        (Some(b"\xff"), None),
+        (None, Some("other")),
+        (None, Some("")),
+        (Some(b"z%C3%A9%20%25/"), Some("other")),
+    ];
+    for (head, param) in refused {
+        assert_eq!(ask(&auth, head, param), None, "{head:?} {param:?}");
+    }
+    assert_eq!(ask(&Auth::Dev, Some(b"z%C3%A9%20%25/"), None).as_deref(), Some(same));
+    for head in [&b"%"[..], b"%C3", b"a%zz", b"a%+1", b"\xff"] {
+        assert_eq!(ask(&Auth::Dev, Some(head), None), None);
+    }
 }

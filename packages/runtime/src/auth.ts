@@ -141,6 +141,33 @@ export async function verifySyncbaseToken(
 }
 
 /**
+ * Whom a request says it is from: the `user` parameter, or else the header `x-user`, UTF-8 in which
+ * every byte outside `!` to `~`, and `%`, is written `%XX`. `undefined`: it names nobody; `null`: the
+ * header cannot be read.
+ */
+export function namedUser(request: Request): string | null | undefined {
+  const param = new URL(request.url).searchParams.get("user");
+  if (param !== null) return param;
+  const header = request.headers.get("x-user");
+  if (header === null) return undefined;
+  if (!/^[ -~]*$/.test(header)) return null;
+  try {
+    return decodeURIComponent(header);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The authenticated user, or `null` when a sync request names another one: the browser then holds the
+ * data of someone else, and would show this user's rows to them or send their writes as this user's.
+ */
+export function asNamed(request: Request, user: AuthenticatedUser | null): AuthenticatedUser | null {
+  const name = namedUser(request);
+  return !user || user.allSyncGroups || name === undefined || name === user.userId ? user : null;
+}
+
+/**
  * Create a production `authenticate(request, env)` callback for `createSyncbaseWorker`
  * reading a Bearer token from `Authorization: Bearer <jwt>` or `?token=<jwt>` (for WebSockets).
  */

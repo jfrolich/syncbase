@@ -19,6 +19,7 @@ import {
   answerDeclarativeRead,
   compactWorkspaceR2,
   createWasmSegmentCodec,
+  namedUser,
 } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
@@ -851,7 +852,7 @@ const server = Bun.serve<WsData>({
   async fetch(req, srv) {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors() });
     const url = new URL(req.url);
-    const userId = url.searchParams.get("user") ?? req.headers.get("x-user") ?? "jaap";
+    const userId = namedUser(req) ?? "jaap";
     const syncGroups = [PROJECT_GROUP];
 
     if (url.pathname === "/sync/ws") {

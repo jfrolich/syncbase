@@ -40,7 +40,7 @@ describe("@syncbase/react-native persistence & lifecycle + built-in CRDT merges"
       const open = () => {
         const root = createKeyValueOpfsRoot(backend, "rn-demo");
         const host = createInProcessHost({ models: [Item], wasm, dbName: "rn-demo", opfsOptions: { getOpfsRoot: async () => root, idleFlushMs: 0 } });
-        return { host, store: new SyncedStore({ models: [Item], host }) };
+        return { host, store: new SyncedStore({ userId: "u", models: [Item], host }) };
       };
       const s1 = open();
       const item = s1.store.create(Item, { name: "Saved on mobile" }, { id: rid("m1") });

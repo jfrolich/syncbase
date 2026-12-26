@@ -80,7 +80,7 @@ function setup(opts: { rows?: number; groups?: string[]; onReject?: (r: StoreRej
     opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 },
   });
   const tab = countingPort(host.connect());
-  const store = new SyncedStore({ models: [Issue], host: { connect: () => tab.port, dbName: "host-sync", upstream: true }, syncGroups: opts.groups ?? ["g:1"], ...(opts.onReject ? { onReject: opts.onReject } : {}) });
+  const store = new SyncedStore({ userId: "u", models: [Issue], host: { connect: () => tab.port, dbName: "host-sync", upstream: true }, syncGroups: opts.groups ?? ["g:1"], ...(opts.onReject ? { onReject: opts.onReject } : {}) });
   return { srv, transport, host, store, seen: tab.seen };
 }
 
@@ -253,7 +253,7 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     const host = createInProcessHost({ schema, wasm, dbName: "rollback", transport, commands: [close], opfsOptions: { getOpfsRoot: async () => null } });
     const sync = host.host.sync;
     await sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
-    const client = host.connectClient();
+    const client = host.connectClient("u");
     const writes: MutationOp[] = [
       { op: "command", name: "close", model: "Issue", id: rid("x"), payload: null },
       { op: "put", model: "Issue", id: rid("y"), fields: { title: "y" }, syncGroups: [] },
@@ -287,7 +287,7 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     const host = createInProcessHost({ schema, wasm, dbName: "rollback-order", transport, opfsOptions: { getOpfsRoot: async () => null } });
     const sync = host.host.sync;
     await sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
-    const client = host.connectClient();
+    const client = host.connectClient("u");
     const edit = (title: string) => client.mutate({ op: "patch", model: "Issue", id: rid("x"), fields: { title } }, { clientEventId: title });
     edit("older");
     await host.settled();
@@ -511,7 +511,7 @@ describe("CRDT fields on the host (RFC 0004 section 8.6)", () => {
     const host = createInProcessHost({ schema: noteSchema, wasm, dbName: "crdt", transport: srv.transport(), opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
     const tabs = [countingPort(host.connect()), countingPort(host.connect())];
     const refused: string[] = [];
-    const stores = tabs.map((t) => new SyncedStore({ models: [Note], host: { connect: () => t.port, dbName: "crdt", upstream: true }, onReject: (r) => refused.push(r.error) }));
+    const stores = tabs.map((t) => new SyncedStore({ userId: "u", models: [Note], host: { connect: () => t.port, dbName: "crdt", upstream: true }, onReject: (r) => refused.push(r.error) }));
     const settle = async () => {
       for (let i = 0; i < 3; i++) {
         await host.settled();
@@ -554,7 +554,7 @@ describe("CRDT fields on the host (RFC 0004 section 8.6)", () => {
     expect(applied.every((n) => n < 1_000)).toBe(true);
     // The rows the deltas built equal the whole row a new tab gets.
     const fresh = countingPort(host.connect());
-    const third = new SyncedStore({ models: [Note], host: { connect: () => fresh.port, dbName: "crdt", upstream: true } });
+    const third = new SyncedStore({ userId: "u", models: [Note], host: { connect: () => fresh.port, dbName: "crdt", upstream: true } });
     stores.push(third);
     await third.connect();
     await settle();
@@ -579,9 +579,9 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
   const put = (id: string, group: string): { op: MutationOp } => ({ op: { op: "put", model: "Issue", id, fields: { title: id, status: "todo", prio: 1 }, syncGroups: [group] } as MutationOp });
   const open = (srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>, extra: Record<string, unknown> = {}) =>
     createInProcessHost({ schema, wasm, dbName: "reopen", transport: srv.transport(), opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 }, ...extra });
-  const tab = (host: ReturnType<typeof open>, groups: SyncGroups, schemaVersion = 1, onReject?: (r: StoreReject) => void) => {
+  const tab = (host: ReturnType<typeof open>, groups: SyncGroups, schemaVersion = 1, onReject?: (r: StoreReject) => void, userId = "u") => {
     const port = host.connect();
-    return new SyncedStore({ models: [Issue], host: { connect: () => port, dbName: "reopen", upstream: true }, syncGroups: groups, schemaVersion, onReject });
+    return new SyncedStore({ userId, models: [Issue], host: { connect: () => port, dbName: "reopen", upstream: true }, syncGroups: groups, schemaVersion, onReject });
   };
   const settle = async (host: ReturnType<typeof open>, stores: SyncedStore[]) => {
     for (let i = 0; i < 3; i++) {
@@ -1266,6 +1266,83 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     h.host.dispose();
   });
 
+  test("a clear that was killed before it deleted anything gives the next user no row and no edit", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1", "g:2"] });
+    srv.commit([put(rid("private"), "g:2")]);
+    const opfs = memoryOpfs(), file = (name: string) => (opfs as unknown as { get(k: string): Uint8Array | undefined }).get(`syncbase-reopen/${name}`);
+    const root: typeof opfs = { ...opfs, getDirectoryHandle: async (...args) => ({ ...await opfs.getDirectoryHandle(...args), removeEntry: () => new Promise(() => {}) }) };
+    const h = open(srv, root), alice = tab(h, "all");
+    await alice.connect();
+    alice.disconnect();
+    await alice.create(Issue, { title: "unsent" }, { id: rid("unsent"), syncGroups: ["g:1"] }).save();
+    await alice.flushPersistence();
+    alice.clearPersistence().catch(() => {});
+    while (!new TextDecoder().decode(file("owner.json")).includes('"userId":null')) await Bun.sleep(1);
+    expect([file("pending.sbw1"), file("manifest.json")]).toEqual([expect.any(Uint8Array), expect.any(Uint8Array)]);
+
+    srv.access = new Set(["g:1"]);
+    const next = open(srv, opfs), bob = tab(next, "all", 1, undefined, "v");
+    expect(await bob.restoreLocal()).toBeFalse();
+    expect(next.host.opfsHost!.engine!.get("Issue", rid("private"))).toBeUndefined();
+    await bob.connect();
+    await settle(next, [bob]);
+    await bob.preload(bob.query(Issue));
+    expect([bob.query(Issue).all(), pending(next), srv.inbox, bob.hostSyncStatus?.droppedWrites ?? []]).toEqual([[], [], [], []]);
+    for (const s of [alice, bob]) s.dispose();
+    for (const host of [h, next]) host.host.dispose();
+  });
+
+  test.each(["owner.json", "pending.sbw1"])("while %s cannot be read a host runs without the saved data and keeps it, until a clear", async (file) => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    srv.commit([put(rid("x"), "g:1")]);
+    const opfs = memoryOpfs(), disk = opfs as unknown as { keys(): string[]; get(k: string): Uint8Array };
+    let locked = false;
+    const root: typeof opfs = { ...opfs, getDirectoryHandle: async (...args) => {
+      const dir = await opfs.getDirectoryHandle(...args);
+      return { ...dir, getFileHandle: async (name, options) => {
+        if (locked && name.startsWith(file)) throw new DOMException("in use", "NoModificationAllowedError");
+        return dir.getFileHandle(name, options);
+      } };
+    } };
+    const start = async () => {
+      const h = open(srv, root), a = tab(h, ["g:1"]);
+      await a.connect();
+      await settle(h, [a]);
+      return { h, a, close: () => { a.dispose(); h.host.dispose(); } };
+    };
+    const first = await start();
+    first.a.disconnect();
+    await first.a.create(Issue, { title: "unsent" }, { id: rid("unsent"), syncGroups: ["g:1"] }).save();
+    await first.a.flushPersistence();
+    first.close();
+    const files = () => Object.fromEntries(disk.keys().map((k) => [k, disk.get(k)]));
+    const saved = files();
+
+    locked = true;
+    const second = await start();
+    expect([second.h.host.opfsHost!.engine!.get("Issue", rid("x")) !== undefined, pending(second.h), second.a.hostSyncStatus?.localDatabaseUnavailable]).toEqual([true, [], true]);
+    await second.a.flushPersistence();
+    second.close();
+    expect(files()).toEqual(saved);
+
+    locked = false;
+    const third = await start();
+    expect([srv.inbox.length, third.a.hostSyncStatus?.localDatabaseUnavailable]).toEqual([1, undefined]);
+    third.close();
+
+    locked = true;
+    const fourth = await start();
+    locked = false;
+    await fourth.a.clearPersistence();
+    expect(disk.keys().filter((k) => !k.includes("owner.json"))).toEqual([]);
+    await fourth.a.connect();
+    await settle(fourth.h, [fourth.a]);
+    await fourth.a.flushPersistence();
+    expect(disk.keys().some((k) => k.endsWith("manifest.json"))).toBeTrue();
+    expect(fourth.a.hostSyncStatus?.localDatabaseUnavailable).toBeUndefined();
+    fourth.close();
+  });
+
   test.each<[string, SyncGroups]>([["named", ["g:1", "g:2"]], ["all", "all"]])("a group the server gives later: setSyncGroups asks for it again, and its rows come (%s)", async (_how, groups) => {
     const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
     srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);
@@ -1351,7 +1428,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     srv.commit([card("stays", "g:1"), card("leaves", "g:1")]);
     const transport = srv.transport();
     const h = open(srv, memoryOpfs(), { schema: cards, transport });
-    const a = new SyncedStore({ models: [Issue, Card], host: { connect: () => h.connect(), dbName: "reopen", upstream: true }, syncGroups: ["g:1"] });
+    const a = new SyncedStore({ userId: "u", models: [Issue, Card], host: { connect: () => h.connect(), dbName: "reopen", upstream: true }, syncGroups: ["g:1"] });
     await a.connect();
     await h.host.sync.loadPartial([{ model: "Card", indexName: "list", keyValue: "l" }]);
     const real = transport.fetchPartial.bind(transport);
@@ -1411,6 +1488,157 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
       b.dispose();
       h.host.dispose();
     }
+  });
+
+  test("the saved data is one user's: a store of another is refused, online, offline and after a restart, until a clear", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:alice", "g:team"] });
+    srv.commit([put(rid("private"), "g:alice")]);
+    const opfs = memoryOpfs();
+    const h = open(srv, opfs);
+    const user = (host: ReturnType<typeof open>, userId: string) => tab(host, "all", 1, undefined, userId);
+    const alice = user(h, "alice");
+    await alice.connect();
+    alice.disconnect();
+    void alice.create(Issue, { title: "unsent" }, { id: rid("unsent"), syncGroups: ["g:team"] }).save();
+    await settle(h, [alice]);
+    const refused = { name: "Error", code: "other-user", message: expect.stringContaining("clearPersistence()") };
+    const titles = (s: SyncedStore) => { try { return s.query(Issue).all().map((i) => i.title).sort(); } catch { return "pending"; } };
+    const check = async (host: ReturnType<typeof open>, bob: SyncedStore) => {
+      const stop = autorun(() => void titles(bob));
+      expect(await bob.restoreLocal().catch((e) => e)).toMatchObject(refused);
+      expect(await bob.connect().catch((e) => e)).toMatchObject(refused);
+      expect(await bob.remoteQuery({ model: "Issue" }).catch((e) => e)).toMatchObject(refused);
+      expect(await bob.create(Issue, { title: "by bob" }, { id: rid("b"), syncGroups: ["g:team"] }).save().catch(String)).toContain("clearPersistence()");
+      await settle(host, [bob]);
+      expect([titles(bob), bob.get(Issue, rid("private")), bob.pendingCount, bob.headSeq]).toEqual([[], undefined, 0, 0]);
+      expect(bob.queryStatus(bob.query(Issue))).toBe("pending");
+      stop();
+    };
+    // Beside a tab of alice, then alone after a restart, without a server and with one.
+    const beside = user(h, "bob");
+    await check(h, beside);
+    await alice.flushPersistence();
+    for (const s of [alice, beside]) s.dispose();
+    h.host.dispose();
+    srv.down = true;
+    const next = open(srv, opfs);
+    const bob = user(next, "bob");
+    await check(next, bob);
+    srv.down = false;
+    await check(next, bob);
+    expect(srv.inbox).toEqual([]);
+    // Her own store still opens.
+    const back = user(next, "alice");
+    expect(await back.restoreLocal()).toBeTrue();
+    await back.preload(back.query(Issue));
+    expect(titles(back)).toEqual([rid("private"), "unsent"].sort());
+    // The clear reports the unsent edit to her alone.
+    const reported = () => [back, bob].map((s) => s.hostSyncStatus?.droppedWrites?.map(({ op }) => op.id) ?? []);
+    await bob.clearPersistence();
+    await settle(next, [bob, back]);
+    expect(reported()).toEqual([[rid("unsent")], []]);
+    srv.access = new Set(["g:bob", "g:team"]);
+    srv.commit([put(rid("own"), "g:bob")]);
+    await bob.connect();
+    await settle(next, [bob, back]);
+    expect(reported()[1]).toEqual([]);
+    await bob.preload(bob.query(Issue));
+    expect([titles(bob), titles(back)]).toEqual([[rid("own")], []]);
+    expect(await back.connect().catch((e) => e)).toMatchObject(refused);
+    expect(await back.create(Issue, { title: "late" }, { id: rid("late"), syncGroups: ["g:team"] }).save().catch(String)).toContain("clearPersistence()");
+    await settle(next, [bob, back]);
+    expect([srv.inbox, titles(back)]).toEqual([[], []]);
+    for (const s of [bob, back]) s.dispose();
+    next.host.dispose();
+  });
+
+  test("connect() in the tick of a clear counts, and one from before it fails", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    srv.commit([put(rid("x"), "g:1")]);
+    const h = open(srv, memoryOpfs());
+    // On a host that is not open yet, then on one that is, with a tab online.
+    for (const user of ["u", "w"]) {
+      const [a, b] = [tab(h, ["g:1"], 1, undefined, user), tab(h, ["g:1"], 1, undefined, "v")];
+      const before = b.connect().catch((e) => e);
+      await Promise.all([a.clearPersistence(), a.connect()]);
+      expect(await before).toMatchObject({ code: expect.stringMatching(/cleared|other-user/) });
+      await settle(h, [a, b]);
+      await a.preload(a.query(Issue));
+      expect([h.host.opfsHost!.userId, a.connectionState, a.query(Issue).all().length]).toEqual([user, "connected", 1]);
+      for (const s of [a, b]) s.dispose();
+      await h.settled();
+    }
+    h.host.dispose();
+  });
+
+  test("a tab the last user left open shows no row any more once the next user has the data", async () => {
+    @model({ name: "Card", loadStrategy: "partial" })
+    class Card extends Model { @field({ indexed: true }) accessor list = ""; }
+    const cards = buildSchemaDescriptor([Card]);
+    const srv = new ScriptedServer(wasm, cards, [], { access: ["g:1"] });
+    srv.commit([{ op: { op: "put", model: "Card", id: rid("c"), fields: { list: "l" }, syncGroups: ["g:1"] } }]);
+    const opfs = memoryOpfs();
+    const h = open(srv, opfs, { schema: cards });
+    let frozen = false;
+    const store = (userId: string, port: SharedPortLike) => new SyncedStore({ userId, models: [Card], syncGroups: ["g:1"], host: { connect: () => port, dbName: "reopen", upstream: true } });
+    const port = h.connect();
+    const left = store("u", h.connect()), next = store("v", h.connect());
+    const away = store("u", { ...port, postMessage: (m, t) => port.postMessage(m, t), addEventListener: (type, l) => port.addEventListener(type, (ev) => frozen || l(ev)) });
+    const shown: Array<number | string> = [];
+    const stops = [left, away].map((s, i) => autorun(() => {
+      try { s.query(Card).where("list", "l").all(); } catch { /* pending */ }
+      try { shown[i] = s.query(Card).where("list", "l").count(); } catch { shown[i] = "pending"; }
+    }));
+    await left.connect();
+    await settle(h, [left, away]);
+    expect(shown).toEqual([1, 1]);
+    // The browser froze one of them before the clear: it finds a new host later.
+    frozen = true;
+    await Promise.all([next.clearPersistence(), next.connect()]);
+    await settle(h, [left, next]);
+    expect([shown[0], left.get(Card, rid("c"))]).toEqual([0, undefined]);
+    await next.preload(next.query(Card).where("list", "l"));
+    expect(next.get(Card, rid("c"))).toBeDefined();
+    await settle(h, [left, next]);
+    expect([shown[0], left.get(Card, rid("c"))]).toEqual([0, undefined]);
+    await next.flushPersistence();
+    for (const s of [left, next]) s.dispose();
+    h.host.dispose();
+    const later = open(srv, opfs, { schema: cards });
+    away._rebindHost(later.connect());
+    await settle(later, [away]);
+    expect([later.host.opfsHost!.userId, shown[1], away.get(Card, rid("c"))]).toEqual(["v", 0, undefined]);
+    for (const stop of stops) stop();
+    away.dispose();
+    later.host.dispose();
+  });
+
+  test("a connect that waits for its load does not go on after another tab's clear, as the user it was for", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    srv.commit([put(rid("x"), "g:1")]);
+    const transport = srv.transport();
+    const h = open(srv, memoryOpfs(), { transport });
+    const [first, second] = [tab(h, ["g:1"]), tab(h, ["g:1"], 1, undefined, "v")];
+    const asked = Promise.withResolvers<void>();
+    const users: Array<string | undefined> = [];
+    const real = transport.fetchBootstrap.bind(transport);
+    transport.fetchBootstrap = async (...args) => {
+      if (users.push((transport as SyncTransport).userId) === 1) {
+        asked.resolve();
+        await new Promise(() => {});
+      }
+      return real(...args);
+    };
+    const waiting = first.connect().catch((e) => e);
+    await asked.promise;
+    await second.clearPersistence();
+    expect(await waiting).toMatchObject({ code: "cleared" });
+    await settle(h, [first, second]);
+    expect(users).toEqual(["u"]);
+    await second.connect();
+    expect([users, h.host.opfsHost!.userId]).toEqual([["u", "v"], "v"]);
+    for (const s of [first, second]) s.dispose();
+    h.host.dispose();
   });
 
   test("a clear also ends the drafts, and what a tab that never connected or found a new host writes", async () => {
@@ -1586,7 +1814,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
       const start = async (models: ModelClass[], schemaVersion: number) => {
         const schema = buildSchemaDescriptor(models);
         const h = open(srv, opfs, { schema, transport: srv.transport(schema), schemaVersion, migrations: [{ fromVersion: 1, toVersion: 2, up: (row: never) => row }] });
-        const a = new SyncedStore({ models, host: { connect: () => h.connect(), dbName: "reopen", upstream: true }, syncGroups: ["g:1"], schemaVersion });
+        const a = new SyncedStore({ userId: "u", models, host: { connect: () => h.connect(), dbName: "reopen", upstream: true }, syncGroups: ["g:1"], schemaVersion });
         await a.connect();
         await settle(h, [a]);
         return { h, a };

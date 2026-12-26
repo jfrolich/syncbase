@@ -34,6 +34,7 @@ import {
   deltaOptions,
   requestedSyncGroups,
   resolveEffectiveGroups,
+  asNamed,
   withGroups,
   type HibernatableWebSocket,
   OBJECT_STORE_BRAND,
@@ -593,7 +594,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         return auth ? options.http(req, auth) : new Response("Unauthorized", { status: 401 });
       }
       if (url.pathname.startsWith("/sync/") || url.pathname === "/api/compact") {
-        const auth = await options.authenticate(req);
+        const auth = asNamed(req, await options.authenticate(req));
         if (isFileRequest(url.pathname)) {
           return handleFileRequest(req, url, auth, r2, options);
         }

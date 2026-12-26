@@ -78,7 +78,7 @@ function hostStore(transport?: SyncTransport): SyncedStore {
     ...(transport ? { transport } : {}),
     opfsOptions: { getOpfsRoot: async () => null },
   });
-  return new SyncedStore({ models: [User, Team, Todo], host });
+  return new SyncedStore({ userId: "u", models: [User, Team, Todo], host });
 }
 
 async function renderStreamToString(element: React.ReactElement): Promise<string> {

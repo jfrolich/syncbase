@@ -88,6 +88,7 @@ import {
   createSyncbaseWorker,
   requestedSyncGroups,
   resolveEffectiveGroups,
+  asNamed,
   createWasmSegmentCodec,
   emptyGcReport,
   forwardHttpRequest,
@@ -1947,7 +1948,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     if (!pathname.startsWith("/sync/") && !options.http) return new Response("Not Found", { status: 404 });
     if (state !== "running" || leaseLost) return json({ error: "unavailable" }, 503);
 
-    const auth = await options.authenticate(req);
+    const user = await options.authenticate(req);
+    const auth = pathname.startsWith("/sync/") ? asNamed(req, user) : user;
     if (isFileRequest(pathname)) {
       return handleFileRequest(req, requestUrl, auth, r2, options);
     }

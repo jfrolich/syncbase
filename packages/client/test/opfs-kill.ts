@@ -3,7 +3,8 @@
  * (`SCENARIOS`), copies the storage after every operation, opens each copy as the next session
  * would, and says what is wrong with it: before it reaches the server it holds exactly the rows
  * the server had at the saved cursors for the saved sync groups, then exactly the rows the server
- * has for the user, and an edit made offline arrives once. `opfs-kill.fuzz.ts` runs all of them.
+ * has for the user, and an edit made offline arrives once. After a kill around a clear another user
+ * may come too, who gets no row or edit of the first one. `opfs-kill.fuzz.ts` runs all of them.
  */
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
@@ -33,9 +34,10 @@ export type StorageOp = "truncate" | "write" | "half" | "flush" | "remove";
 
 /**
  * Simulates Chrome/Safari Dedicated Worker OPFS (`createSyncAccessHandle`): `onOp` sees every
- * step, to fail it or to copy `files` (contents are replaced, never changed in place).
+ * step, to fail it or to copy `files` (contents are replaced, never changed in place). With
+ * `slowRemove` other files are written while one is deleted.
  */
-export function createSyncAccessOpfs(files = new Map<string, Uint8Array>()): {
+export function createSyncAccessOpfs(files = new Map<string, Uint8Array>(), slowRemove = false): {
   root: OpfsDirectoryHandleLike;
   files: Map<string, Uint8Array>;
   setFault: (hook: ((fileKey: string, op: StorageOp) => void) | null) => void;
@@ -92,6 +94,7 @@ export function createSyncAccessOpfs(files = new Map<string, Uint8Array>()): {
       },
       async removeEntry(name) {
         const target = `${prefix}${name}`;
+        if (slowRemove) await new Promise((r) => setTimeout(r, 1));
         for (const k of [...files.keys()]) if (k === target || k.startsWith(`${target}/`)) files.delete(k);
         hook?.(target, "remove");
       },
@@ -159,6 +162,7 @@ export interface KillCase {
   partitions?: boolean;
   /** With a model that syncs in a scope of its own. */
   scoped?: boolean;
+  slowRemove?: boolean;
 }
 
 interface World {
@@ -196,7 +200,7 @@ function difference(got: Map<string, string>, want: Map<string, string>): string
 
 const only = (rows: Map<string, string>, keep: (model: string) => boolean) => new Map([...rows].filter(([k]) => keep(k.split(" ")[0]!)));
 
-function open(world: World, root: OpfsDirectoryHandleLike, schemaVersion: number, models: ReturnType<typeof build>) {
+function open(world: World, root: OpfsDirectoryHandleLike, schemaVersion: number, models: ReturnType<typeof build>, userId = "u") {
   const schema = buildSchemaDescriptor(models);
   const offline = new ScriptedServer(wasm, schema);
   offline.down = true;
@@ -210,7 +214,7 @@ function open(world: World, root: OpfsDirectoryHandleLike, schemaVersion: number
     },
     opfsOptions: { getOpfsRoot: async () => root, idleFlushMs: 0, autoFlushThreshold: 2, compactAtSegments: 3 },
   });
-  const store = new SyncedStore({ models, schemaVersion, host: { connect: host.connect, dbName: DB, upstream: true }, syncGroups: ["g:1", "g:2", "g:3"] });
+  const store = new SyncedStore({ userId, models, schemaVersion, host: { connect: host.connect, dbName: DB, upstream: true }, syncGroups: ["g:1", "g:2", "g:3"] });
   const settle = async () => {
     for (let i = 0; i < 3; i++) {
       await host.settled();
@@ -349,8 +353,8 @@ const clone = ({ workspace, scope, old }: World): World => ({ workspace: fork(wo
  * and saves over and over meanwhile. A `clear` scenario clears its data once: with an unsent edit
  * after the sync, or while it loads, `rows` rows in. `cleared` runs once the app was told so.
  */
-async function session(world: World, files: Map<string, Uint8Array>, { scenario }: KillCase, onOp: (key: string, op: StorageOp, files: Map<string, Uint8Array>) => void, cleared = () => {}, rows = 6) {
-  const disk = createSyncAccessOpfs(new Map(files));
+async function session(world: World, files: Map<string, Uint8Array>, { scenario, slowRemove }: KillCase, onOp: (key: string, op: StorageOp, files: Map<string, Uint8Array>) => void, cleared = () => {}, rows = 6) {
+  const disk = createSyncAccessOpfs(new Map(files), slowRemove);
   disk.setFault((key, op) => onOp(key, op, disk.files));
   const app = open(world, disk.root, versionOf(scenario), build(scenario, versionOf(scenario)));
   let ended = false;
@@ -395,15 +399,49 @@ async function session(world: World, files: Map<string, Uint8Array>, { scenario 
 
 const versionOf = (scenario: KillCase["scenario"]) => (scenario === "migration" || scenario === "new models" ? 2 : 1);
 
-/** Open a killed session's storage: offline first, then as the app does, twice. */
-async function reopen(kill: Kill, world: World, scenario: KillCase["scenario"]): Promise<string[]> {
-  const schemaVersion = versionOf(scenario);
-  const models = build(scenario, schemaVersion);
+/** The servers as they were at the kill. */
+function atKill(kill: Kill, world: World): World {
   const cut = (srv: ScriptedServer, n: number) => {
     const log = new Set<CommittedEvent>(srv.log.slice(0, n));
     return fork(srv, (ev) => log.has(ev));
   };
-  const then: World = { ...world, workspace: cut(world.workspace, kill.logs[0]), scope: world.scope && cut(world.scope, kill.logs[1]) };
+  return { ...world, workspace: cut(world.workspace, kill.logs[0]), scope: world.scope && cut(world.scope, kill.logs[1]) };
+}
+
+/** Open a killed session's storage as another user, who is refused or gets nothing of the first one. */
+async function reopenAsNext(kill: Kill, world: World, scenario: KillCase["scenario"]): Promise<string[]> {
+  const then = atKill(kill, world);
+  // Shares a group with the first user, so the server takes that user's edits from this one.
+  then.workspace.access = new Set(["g:1", "g:3"]);
+  const problems: string[] = [];
+  const offline = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => createSyncAccessOpfs(new Map(kill.files)).root, idleFlushMs: 0 });
+  await offline.init(JSON.stringify(schema), DB);
+  if (offline.claim("v")) {
+    problems.push(...difference(shown(decodeRows(offline.engine!.exportConfirmedRows!(false))), new Map()).map((d) => `offline: ${d}`));
+    if (offline.liveWrites().length > 0) problems.push(`offline: ${offline.liveWrites().length} edits of the first user`);
+  }
+  await offline.idle();
+
+  const known = then.workspace.log.length;
+  const app = open(then, createSyncAccessOpfs(new Map(kill.files)).root, 1, build(scenario, 1), "v");
+  await app.store.connect().catch(async (err: unknown) => {
+    if ((err as { code?: string }).code !== "other-user") throw err;
+    await app.store.clearPersistence();
+  });
+  await app.start();
+  await app.process();
+  problems.push(...wrongOnline(then, app.opfs()).map((d) => `online: ${d}`));
+  problems.push(...then.workspace.log.slice(known).map(({ op }) => `sent ${JSON.stringify(op)}`));
+  problems.push(...(app.store.hostSyncStatus?.droppedWrites ?? []).map(({ op }) => `reported ${JSON.stringify(op)}`));
+  app.close();
+  return problems;
+}
+
+/** Open a killed session's storage: offline first, then as the app does, twice. */
+async function reopen(kill: Kill, world: World, scenario: KillCase["scenario"]): Promise<string[]> {
+  const schemaVersion = versionOf(scenario);
+  const models = build(scenario, schemaVersion);
+  const then = atKill(kill, world);
   const problems: string[] = [];
   const offline = async (when: string, files: Map<string, Uint8Array>) => {
     const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => createSyncAccessOpfs(new Map(files)).root, idleFlushMs: 0, schemaVersion, migrations });
@@ -467,7 +505,9 @@ export async function killSweep(kase: KillCase, { every = 1, full = false } = {}
   let reopened = 0;
   for (let i = 0; i < kills.length; i += every) {
     reopened++;
-    note(`killed at ${i} of ${kills.length}, after ${kills[i]!.after}`, await reopen(kills[i]!, first, kase.scenario));
+    const where = `killed at ${i} of ${kills.length}, after ${kills[i]!.after}`;
+    note(where, await reopen(kills[i]!, first, kase.scenario));
+    if (kase.scenario.startsWith("clear")) note(`${where}, then another user`, await reopenAsNext(kills[i]!, first, kase.scenario));
   }
   for (const once of full ? [false, true] : []) {
     for (let n = 1; n <= writes; n++) {

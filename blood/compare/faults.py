@@ -1,7 +1,9 @@
 """Run in blood/: python compare/faults.py BLOOD_SERVER RUST_SERVER [CASE...].
 What hostile, unlucky or slow clients must not be able to do. Each case runs on both servers.
 """
+import base64
 import concurrent.futures
+import hmac
 import http.client
 import json
 import os
@@ -25,6 +27,8 @@ SCHEMA = re.search(r'const SCHEMA: &str = r#"(.*?)"#;', Path('../crates/syncbase
 class Server:
     def __init__(self, exe, directory, *args, descriptor=SCHEMA, env=None, auth=('--dev-auth',)):
         self.exe, self.directory = exe, Path(directory)
+        # Whether it may tell of errors on standard error, as Rust does.
+        self.reports = False
         path = self.directory.parent/(self.directory.name+'.schema.json')
         path.write_text(descriptor)
         self.p = subprocess.Popen([exe, '--schema', path, *auth, '--data-dir', directory, *args],
@@ -46,7 +50,7 @@ class Server:
             self.p.wait()
             raise
         if not failure[0]:
-            assert self.p.returncode in (0, -9) and not err, (self.p.returncode, err[:2000])
+            assert self.p.returncode in (0, -9) and (not err or self.reports), (self.p.returncode, err[:2000])
 
     def kill(self):
         self.p.kill()
@@ -110,6 +114,11 @@ class Peer:
 
     def send(self, **msg):
         self.frame(json.dumps(with_rids(msg)).encode())
+
+    def send_at_once(self, *msgs):
+        """In one write, for a server that may close the connection after the first."""
+        raw = [json.dumps(with_rids(m)).encode() for m in msgs]
+        self.s.sendall(b''.join(b'\x81\xfe'+len(b).to_bytes(2, 'big')+bytes(4)+b for b in raw))
 
     def read(self):
         """The next frame as it is: its opcode, with the bit for a last frame, and its bytes."""
@@ -468,6 +477,68 @@ def a_handshake_of_another_version_is_told_the_version_there_is(exe, d, probe):
                 lines = head.lower().split(b'\r\n')
                 answers.append((int(head.split()[1]), all(h in lines for h in [b'sec-websocket-version: 13', b'upgrade: websocket', b'connection: upgrade'])))
     return expect(answers == [(426, True)]*3 + [(101, False)], answers)
+
+
+@case
+def a_token_is_for_the_user_that_the_request_names(exe, d, probe):
+    """By `user` in the query, or else by `x-user`, which is percent-encoded UTF-8."""
+    def part(raw): return base64.urlsafe_b64encode(raw).rstrip(b'=')
+    name = 'zoë %/'
+    data = part(b'{"alg":"HS256"}')+b'.'+part(json.dumps(dict(sub=name, workspaceId='w', syncGroups=[])).encode())
+    token = (data+b'.'+part(hmac.digest(b's', data, 'sha256'))).decode()
+    quoted = 'zo%C3%AB%20%25/'
+    def status(s, header, query, ws):
+        c = http.client.HTTPConnection('127.0.0.1', s.port, timeout=10)
+        path = '/sync/'+('ws' if ws else 'bootstrap')+'?token='+token+('' if query is None else '&user='+query)
+        c.putrequest('GET', path)
+        if header is not None: c.putheader('x-user', header)
+        if ws:
+            for h in [('connection', 'Upgrade'), ('upgrade', 'websocket'), ('sec-websocket-version', '13'), ('sec-websocket-key', 'AAAAAAAAAAAAAAAAAAAAAA==')]: c.putheader(*h)
+        c.endheaders()
+        got = c.getresponse().status
+        c.close()
+        return got
+    good = [(None, None), (quoted, None), ('zo%c3%ab %25%2f', None), (None, quoted), ('other', quoted), ('%', quoted)]
+    bad = [('other', None), ('', None), ('zo%C3%20%25/', None), ('zo%C3%AB%20%/', None), (name.encode(), None), (name.encode('latin-1'), None),
+           (None, 'other'), (None, ''), (quoted, 'other')]
+    with Server(exe, d, auth=('--jwt-secret', 's')) as s:
+        answers = [[status(s, h, q, ws) for h, q in good+bad] for ws in (False, True)]
+    return expect(answers == [[ok]*len(good)+[401]*len(bad) for ok in (200, 101)], answers)
+
+
+@case
+def after_a_write_that_failed_a_socket_commits_no_later_one(exe, d, probe):
+    """Its client sends the failed one again, and an older value would win. A write with an id is answered instead."""
+    def write(key, n): return [dict(clientEventId=n, op=dict(op='put', model='Team', id=key, fields=dict(name=n), syncGroups=['a']))]
+    with Server(exe, d) as s:
+        for i in range(20): s.put(str(i))
+        assert s.call('/_admin/flush')['result'] == 'ok'
+    # The rows of the segment cannot be read any more, so that a write of one fails and others do not.
+    for f in (d/'ws-default'/'objects').iterdir():
+        if f.name.startswith('seg'):
+            b = bytearray(f.read_bytes())
+            for i in range(8, len(b)//3): b[i] ^= 0x55
+            f.write_bytes(b)
+    out = []
+    with Server(exe, d) as s:
+        s.reports = True
+        for name in ('w', 'x'):
+            with Peer(s, name) as p:
+                p.send(type='hello', lastSeq=20, subscriptions=[])
+                p.until('hello_ack')
+                asks = [dict(type='mutate', mutations=write(key, name+key)) for key in ('1', name+'2', name+'3')]
+                if name == 'w':
+                    # The next writes are there before the first has failed.
+                    p.send_at_once(*asks)
+                    op, raw = p.read()
+                    out.append((op, int.from_bytes(raw[:2], 'big'), raw[2:].decode()))
+                else:
+                    for k, ask in enumerate(asks):
+                        p.send(id=k, **ask)
+                        while (m := p.recv())['type'] not in ('error', 'result'): pass
+                        out.append((m['type'], m['id']))
+        head = s.call('delta?lastSeq=9007199254740991')['headSeq']
+    return expect(head == 22 and out == [(136, 1012, 'commit failed'), ('error', 0), ('result', 1), ('result', 2)], (head, out))
 
 
 @case

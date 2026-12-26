@@ -335,7 +335,7 @@ export class LiveHostClient {
   /** Rows decoded so far (main-thread cost counters, `cache.ts` stats). */
   rowsDecoded = 0;
 
-  constructor(port: SharedPortLike) {
+  constructor(port: SharedPortLike, private readonly userId = "") {
     this._port = port;
     this._onMessage = (ev) => {
       const msg = ev.data as LiveHostMessage | null;
@@ -415,7 +415,7 @@ export class LiveHostClient {
     if (this._outbox.length === 0) return;
     const msgs = this._outbox;
     this._outbox = [];
-    this._port.postMessage({ type: "live", msgs });
+    this._port.postMessage({ type: "live", userId: this.userId, msgs });
   }
 
   subscribe(req: Omit<LiveSubscribeRequest, "subId">): number {
@@ -950,7 +950,7 @@ function hostOptions(opts: SyncbaseHostOptions & { loadWasm: SharedSyncbaseHostO
 export function createInProcessHost(opts: SyncbaseHostOptions & { wasm?: RustWasmModule }): {
   host: SharedSyncbaseHost;
   connect(): SharedPortLike;
-  connectClient(): LiveHostClient;
+  connectClient(userId?: string): LiveHostClient;
   /** Resolves once every queued host task and update delivery ran. */
   settled(): Promise<void>;
   /** The host has an upstream transport (a `SyncedStore` on it syncs). */
@@ -968,7 +968,7 @@ export function createInProcessHost(opts: SyncbaseHostOptions & { wasm?: RustWas
   return {
     host,
     connect,
-    connectClient: () => new LiveHostClient(connect()),
+    connectClient: (userId) => new LiveHostClient(connect(), userId),
     // Tabs post their live messages at the end of a turn (`LiveHostClient.send`), and the port
     // delivers them a microtask later: those reach the host before it is asked whether it settled.
     settled: async () => {

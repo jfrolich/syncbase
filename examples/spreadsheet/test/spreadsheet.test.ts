@@ -39,7 +39,7 @@ async function seededStore() {
     wasm: wasm as unknown as RustWasmModule,
     opfsOptions: { getOpfsRoot: async () => null },
   });
-  const store = new SyncedStore({ models: SPREADSHEET_MODELS, lockfile, host, syncGroups: SPREADSHEET_SEED_GROUPS });
+  const store = new SyncedStore({ userId: "u", models: SPREADSHEET_MODELS, lockfile, host, syncGroups: SPREADSHEET_SEED_GROUPS });
   await store.create(Workbook, { title: "FY2026 Operating Plan" }, { id: WORKBOOK_ID }).save();
   for (const { id, ...fields } of SEED_LINES) await store.create(BudgetRow, fields, { id, syncGroups: [SHEET_GROUP] }).save();
   const settle = async () => {

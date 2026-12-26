@@ -46,7 +46,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 use crate::auth::Auth;
 use crate::ids::MOST_IDS;
 use crate::objects::ServerObjects;
-use crate::wal::{sync_dir, Audience, EventGroups, Route, ServerWal};
+use crate::wal::{sync_path, Audience, EventGroups, Route, ServerWal};
 
 pub type Engine = SyncbaseEngine<ServerObjects, ServerWal>;
 
@@ -124,6 +124,12 @@ pub struct CommitRequest {
     pub user_id: String,
     pub sync_groups: Vec<String>,
     pub mutations: Vec<Mutation>,
+    /// Of the connection it came on, set when a commit of one that is not `answered` failed.
+    /// The client connects again and sends every unconfirmed write in its order, so no later
+    /// write of the old connection may commit before that.
+    pub failed: Option<Arc<AtomicBool>>,
+    /// The client waits for the answer, so a failure does not end the connection.
+    pub answered: bool,
 }
 
 /// A committed event as clients get it: the event (a row that moved into
@@ -363,9 +369,9 @@ impl Workspace {
         let wal = ServerWal::open(dir, opts.wal_fsync)?;
         let objects = ServerObjects::open(dir, wal.clone())?;
         // Whoever made these may have died before it synced them.
-        sync_dir(dir)?;
+        sync_path(dir)?;
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            sync_dir(parent)?;
+            sync_path(parent)?;
         }
         let mut engine = SyncbaseEngine::open(schema.clone(), objects.clone(), wal.clone())?;
         engine.set_defer_jobs(true);
@@ -684,7 +690,17 @@ impl Workspace {
                     Err(_) => break,
                 }
             }
+            let (late, group): (Vec<_>, Vec<_>) = group.into_iter().partition(|(req, _)| {
+                req.failed.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+            });
+            for (_, reply) in late {
+                let _ = reply.send(Err("an earlier write of the connection failed".into()));
+            }
+            if group.is_empty() {
+                continue;
+            }
             let (requests, replies): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+            let connections: Vec<_> = requests.iter().filter(|r| !r.answered).filter_map(|r| r.failed.clone()).collect();
             self.writer_wants_engine.store(true, Ordering::Release);
             let before = self.wal.last_seq();
             let result = self.commit_group(requests, &mut dedup);
@@ -692,6 +708,9 @@ impl Workspace {
                 // The log has events of a commit that its client takes for failed,
                 // and whose numbers no other may get.
                 self.fail();
+            }
+            if result.is_err() {
+                connections.iter().for_each(|f| f.store(true, Ordering::Release));
             }
             self.writer_wants_engine.store(false, Ordering::Release);
             let group = Applied {
@@ -949,7 +968,8 @@ impl Workspace {
                 }
                 let lookup = |key: &RowKey| match staged.get(key) {
                     Some(row) => Ok(Some(row.clone())),
-                    None => view.get_raw(key),
+                    // The row cannot be read, which says nothing about the mutation.
+                    None => view.get_raw(key).map_err(|e| Error::Storage(e.to_string())),
                 };
                 let primitives = match registry.expand(&op, head + 1, &lookup) {
                     Ok(ops) => ops,
@@ -1125,7 +1145,11 @@ impl Workspace {
             engine.abandon_job();
             self.wal.set_step(false);
         }
-        synced.and(self.objects.finish_step())
+        let done = synced.and(self.objects.finish_step());
+        if self.wal.is_broken() {
+            self.fail();
+        }
+        done
     }
 
     fn job_loop(&self) {
@@ -1160,7 +1184,20 @@ impl Workspace {
                 let waited_out = self.yield_to_writer();
                 let mut engine = self.engine.write();
                 if engine.job_kind().is_none() {
-                    let Some(req) = self.next_job(&engine, force) else {
+                    let started = self.next_job(&engine, force).map_or(Ok(false), |req| {
+                        if req == JobRequest::Flush {
+                            force = false;
+                        }
+                        // The last thing `next_job` looks at: when it finds nothing to
+                        // merge, nothing is due.
+                        let last = matches!(req, JobRequest::Compact { .. });
+                        engine.start_job(req).map(|started| started || !last)
+                    });
+                    if let Err(e) = started {
+                        self.jobs.lock().error = Some(e.to_string());
+                        break;
+                    }
+                    if matches!(started, Ok(false)) {
                         self.wal.set_step(true);
                         engine.reclaim_step(usize::MAX);
                         self.wal.set_step(false);
@@ -1168,13 +1205,6 @@ impl Workspace {
                         if let Err(e) = self.finish_step() {
                             self.jobs.lock().error = Some(e.to_string());
                         }
-                        break;
-                    };
-                    if req == JobRequest::Flush {
-                        force = false;
-                    }
-                    if let Err(e) = engine.start_job(req) {
-                        self.jobs.lock().error = Some(e.to_string());
                         break;
                     }
                 }
@@ -1475,16 +1505,18 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_workspace_syncs_its_directory_even_if_another_process_made_it() {
+    fn opening_a_workspace_syncs_its_directory_and_log_even_if_another_process_made_them() {
         let root = temp("dirs");
         let dir = root.join("ws-w");
         std::fs::create_dir_all(dir.join("wal")).unwrap();
         std::fs::create_dir_all(dir.join("objects")).unwrap();
+        let log = dir.join("wal/00000000000000000001.wal");
+        std::fs::write(&log, []).unwrap();
         let ws = Workspace::open(&dir, schema(), Options::default()).unwrap();
         ws.close();
         let synced = SYNCED.with(|s| s.take());
         assert!(
-            synced.contains(&dir) && synced.contains(&root),
+            [&dir, &root, &log].iter().all(|p| synced.contains(p)),
             "{synced:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -1508,6 +1540,8 @@ mod tests {
                 client_event_id: format!("c{id}"),
                 op: Ok(op),
             }],
+            failed: None,
+            answered: true,
         }
     }
 
@@ -1538,10 +1572,7 @@ mod tests {
         ws.commit(put("1")).await.unwrap();
         ws.flush().unwrap();
         ws.close();
-        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
         let (objects, away) = (root.join("objects"), root.join("away"));
-        std::fs::rename(&objects, &away).unwrap();
-        std::fs::create_dir(&objects).unwrap();
         let batch = || {
             let mut req = put("1");
             let one = req.mutations[0].op.clone().unwrap();
@@ -1554,10 +1585,24 @@ mod tests {
             });
             req
         };
-        // A rejected mutation is one that its client drops.
-        ws.commit(batch()).await.unwrap_err();
-        std::fs::remove_dir(&objects).unwrap();
-        std::fs::rename(&away, &objects).unwrap();
+        for damaged in [false, true] {
+            // Opened first: the row is not in memory yet.
+            let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+            std::fs::rename(&objects, &away).unwrap();
+            std::fs::create_dir(&objects).unwrap();
+            for entry in std::fs::read_dir(&away).unwrap().filter(|_| damaged) {
+                let path = entry.unwrap().path();
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[20] ^= 1;
+                std::fs::write(objects.join(path.file_name().unwrap()), bytes).unwrap();
+            }
+            // A rejected mutation is one that its client drops.
+            ws.commit(batch()).await.unwrap_err();
+            std::fs::remove_dir_all(&objects).unwrap();
+            std::fs::rename(&away, &objects).unwrap();
+            ws.close();
+        }
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
         assert_eq!(ws.commit(batch()).await.unwrap().events.len(), 1);
         ws.close();
         let _ = std::fs::remove_dir_all(&root);
@@ -1580,6 +1625,102 @@ mod tests {
         let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
         assert!(rows(&ws).unwrap() >= 1);
         ws.commit(put("3")).await.unwrap();
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Its rows would be there after a power loss, and not the ids that make a retry known.
+    #[tokio::test]
+    async fn a_flush_does_not_save_what_the_log_could_not_sync() {
+        let root = temp("flush-sync");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        ws.commit(put("1")).await.unwrap();
+        ws.wal.faults().sync.store(true, Ordering::SeqCst);
+        ws.flush().unwrap_err();
+        assert!(!root.join("manifest.json").exists());
+        // The next sync would succeed, and prove nothing.
+        rows(&ws).unwrap_err();
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The client sends both again: the later one must not be there first.
+    #[tokio::test]
+    async fn after_a_failed_write_no_later_one_of_its_connection_commits() {
+        let root = temp("failed-write");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        let failed = Some(Arc::new(AtomicBool::new(false)));
+        let of = |id, answered| CommitRequest { failed: failed.clone(), answered, ..put(id) };
+        // One that is answered tells the client itself: the next ones go on.
+        *ws.wal.faults().room.lock() = Some(20);
+        ws.commit(of("1", true)).await.unwrap_err();
+        *ws.wal.faults().room.lock() = None;
+        ws.commit(of("1", false)).await.unwrap();
+        *ws.wal.faults().room.lock() = Some(20);
+        ws.commit(of("2", false)).await.unwrap_err();
+        *ws.wal.faults().room.lock() = None;
+        ws.commit(of("3", false)).await.unwrap_err();
+        ws.commit(of("4", true)).await.unwrap_err();
+        ws.commit(put("5")).await.unwrap();
+        assert_eq!(rows(&ws).unwrap(), 2);
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_closes_the_connection_that_waits_for_no_answer() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let root = temp("failed-socket");
+        let server = crate::Server::new(root.clone(), schema(), Options::default());
+        let (addr, _task) = crate::start(server.clone(), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let ws = server.workspace("default").unwrap();
+        let url = format!("ws://{addr}/sync/ws?user=u&groups=a");
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let write = |id: &str, ask: &str| {
+            let text = format!(
+                r#"{{"type":"mutate"{ask},"mutations":[{{"clientEventId":"c{id}","op":{{"op":"put","model":"M","id":"{}","fields":{{}}}}}}]}}"#,
+                rid(id)
+            );
+            Message::Text(text.into())
+        };
+        *ws.wal.faults().room.lock() = Some(20);
+        socket.send(write("1", "")).await.unwrap();
+        while *ws.wal.faults().room.lock() != Some(0) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        *ws.wal.faults().room.lock() = None;
+        // On its way before the client reads of the close. One with an `id` does not commit either.
+        socket.send(write("2", r#","id":2"#)).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
+        let Message::Close(Some(close)) = frame.unwrap().unwrap().unwrap() else {
+            panic!("not closed")
+        };
+        assert_eq!(u16::from(close.code), 1012);
+        while let Some(Ok(_)) = socket.next().await {}
+        ws.commit(put("3")).await.unwrap();
+        assert_eq!(rows(&ws).unwrap(), 1);
+        server.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_that_compacts_from_the_first_segment_on_comes_to_rest() {
+        let root = temp("l0-one");
+        let opts = Options { compact_l0: 1, ..Options::default() };
+        let ws = Workspace::open(&root, schema(), opts).unwrap();
+        for id in ["1", "2"] {
+            ws.commit(put(id)).await.unwrap();
+            ws.wake_jobs(true);
+            let until = Instant::now() + Duration::from_secs(5);
+            while !ws.jobs.lock().idle {
+                assert!(Instant::now() < until, "the jobs never end");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(ws.engine.read().manifest().segments.len(), 1);
         ws.close();
         let _ = std::fs::remove_dir_all(&root);
     }

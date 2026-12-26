@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use syncbase_core::codec::{BinReader, BinWriter};
 use syncbase_core::{create_dir_durable, Result};
 
-use crate::wal::{io, sync_dir};
+use crate::wal::{io, sync_path};
 
 /// Client event ids remembered for repeated commits, in memory and here.
 pub const MOST_IDS: usize = 1 << 20;
@@ -111,7 +111,7 @@ impl SavedIds {
             create_dir_durable(&self.dir)?;
             let path = self.dir.join(format!("{:020}.ids", first.0));
             File::create(&path).map_err(|e| io(&path, e))?;
-            sync_dir(&self.dir)?;
+            sync_path(&self.dir)?;
             self.files.retain(|f| f.path != path);
             self.files.push(IdFile {
                 path,

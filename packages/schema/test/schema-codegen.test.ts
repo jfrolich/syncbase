@@ -134,7 +134,7 @@ describe("@syncbase/schema declarative IR & multi-target codegen", () => {
         wasm: (await loadSyncbaseWasm()) as unknown as RustWasmModule,
         opfsOptions: { getOpfsRoot: async () => null },
       });
-      const store = new SyncedStore({ models: gen.GENERATED_MODELS, host, syncGroups: [`team:${rid("eng")}`] });
+      const store = new SyncedStore({ userId: "u", models: gen.GENERATED_MODELS, host, syncGroups: [`team:${rid("eng")}`] });
 
       const team: any = store.create(gen.Team, { name: "Engineering", slug: "eng" }, { id: rid("eng") });
       await team.save();

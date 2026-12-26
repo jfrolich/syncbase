@@ -22,6 +22,7 @@ import { Model, buildSchemaDescriptor, defineCommand, field, model } from "@sync
 import {
   type AuthenticatedUser, type BeforeWriteHook, type HibernatableWebSocket, MemoryObjectStore, type PartitionResolver, PartitionedWorkspaceSequencer,
   WorkspaceFanout, WorkspaceSequencer, createSyncbaseWorker, defineOutboxHandler, defineServerCommand, objectStoreAsR2Bucket,
+  namedUser,
 } from "@syncbase/runtime";
 import { createStandaloneSyncbaseServer, openDiskSqlite } from "@syncbase/node";
 
@@ -69,13 +70,14 @@ const resolver: PartitionResolver = {
 };
 /** The groups of each user, when not both teams. */
 type Members = Map<string, string[]> & { once?: { user: string; path: string; groups: string[] }; refused?: string };
-/** `outsider` is unknown. */
+/** `outsider` is unknown, and so is a name that did not arrive as the client has it. */
+const NAMES = /^([\w-]+|zoë\+1 100%)$/;
 const authenticator = (members: Members) => (req: Request): AuthenticatedUser | null => {
   const query = new URL(req.url).searchParams;
-  const userId = query.get("user") ?? req.headers.get("x-user");
+  const userId = namedUser(req);
   const until = (query.get("token") ?? req.headers.get("authorization") ?? "").split("until:")[1];
   const expiresAt = until ? Number(until) : undefined;
-  if (!userId || userId === "outsider" || userId === members.refused || (expiresAt && expiresAt <= Date.now())) return null;
+  if (!userId || !NAMES.test(userId) || userId === "outsider" || userId === members.refused || (expiresAt && expiresAt <= Date.now())) return null;
   const once = members.once?.user === userId && new URL(req.url).pathname.endsWith(members.once.path) ? members.once.groups : undefined;
   if (once) members.once = undefined;
   return { workspaceId: "ws", userId, syncGroups: once ?? members.get(userId) ?? GROUPS, expiresAt };

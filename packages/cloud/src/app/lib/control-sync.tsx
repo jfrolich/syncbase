@@ -28,7 +28,7 @@ export function ControlSyncProvider({ projectId, children }: { projectId: string
       baseUrl: `${location.origin}/api/projects/${projectId}/control`, schemaVersion: CONTROL_SCHEMA_VERSION, autoReconnect: true,
     });
     const { client, close } = openReplica({
-      schema: CONTROL_SCHEMA, schemaVersion: CONTROL_SCHEMA_VERSION, impersonateUserId: "",
+      schema: CONTROL_SCHEMA, schemaVersion: CONTROL_SCHEMA_VERSION, impersonateUserId: "reader",
     }, transport, ({ connection, headSeq, syncError }) => {
       setStatus({ connection: syncError ? "disconnected" : connection, headSeq });
     });

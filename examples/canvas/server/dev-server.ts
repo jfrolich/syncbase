@@ -14,6 +14,7 @@ import {
   compactWorkspaceR2,
   createWasmSegmentCodec,
   readInstantBootstrap,
+  namedUser,
 } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import lockfile from "../syncbase.lock.json";
@@ -105,7 +106,7 @@ const server = Bun.serve<WsData>({
     const url = new URL(req.url);
     // The app works under a prefix (`/canvas`, `/canvas/r/<room>`): its sync and API calls carry it.
     url.pathname = url.pathname.replace(/^.*?(?=\/(?:sync|api)\/)/, "");
-    const userId = url.searchParams.get("user") ?? req.headers.get("x-user") ?? "ada";
+    const userId = namedUser(req) ?? "ada";
     // Everyone on the demo board may see and edit it.
     const syncGroups = CANVAS_SEED_GROUPS;
 

@@ -42,7 +42,7 @@ export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, e
   const host = createInProcessHost({ schema, wasm, transport, dbName, scopeDetachMs: 0, maxCachedScopes: limit, schemaVersion,
     migrations: [{ fromVersion: 1, toVersion: 2, up: row => row, upOp: op => op }],
     createScopeTransport: (_, k) => k === key ? scoped : offline.transport(), opfsOptions: { getOpfsRoot: async () => root, idleFlushMs: 0 } });
-  const tab = () => new SyncedStore({ models, schemaVersion, host: { connect: host.connect, dbName, upstream: true }, syncGroups: groups });
+  const tab = () => new SyncedStore({ userId: "u", models, schemaVersion, host: { connect: host.connect, dbName, upstream: true }, syncGroups: groups });
   const store = tab();
   const settle = async () => { await host.settled(); await store.settled(); };
   await store.connect();

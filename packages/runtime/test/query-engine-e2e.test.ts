@@ -499,7 +499,7 @@ describe("the tail of queries comes from the owner, not the Fan-out mirror", () 
     const byPriority = await query(worker, { model: "Issue", filter: { type: "eq", field: "priority", value: 7 } }, "eng");
     expect(ids(byPriority)).toEqual([id(6)]);
     // The flushed version of the moved row never matches its old team.
-    const eng = await query(worker, { model: "Issue", filter: { type: "eq", field: "teamId", value: "eng" } }, "admin");
+    const eng = await query(worker, { model: "Issue", filter: { type: "eq", field: "teamId", value: "eng" } }, "eng");
     expect(ids(eng)).not.toContain(id(10));
 
     // After a flush moves the root on, queries read the owner's in-memory root, not manifest.json.
@@ -514,7 +514,7 @@ describe("the tail of queries comes from the owner, not the Fan-out mirror", () 
     const after = await query(worker, { model: "Issue", filter: { type: "in", field: "_id", values: [id(6), id(8)] } }, "eng");
     expect(after.hits.map((h) => [h.id, h.fields.priority])).toEqual([[id(6), 5]]);
     expect(after.headSeq).toBe(seq.manifest.headSeq);
-    const moved = await aggregate(worker, { model: "Issue", filter: { type: "eq", field: "teamId", value: "eng" }, aggregate: { measures: [{ name: "n", kind: "countAll" }] } }, "admin");
+    const moved = await aggregate(worker, { model: "Issue", filter: { type: "eq", field: "teamId", value: "eng" }, aggregate: { measures: [{ name: "n", kind: "countAll" }] } }, "eng");
     expect(moved.groups[0]!.columns.n).toBe(ids(eng).length);
     expect(manifestReads).toBe(0);
   });
@@ -835,7 +835,7 @@ describe("schema upgrades, HTTP 426, and HTTP 400", () => {
       minClientSchemaVersion: 2,
       migrations,
       hotReadSource: "r2-only",
-      authenticate: async (req) => ({ workspaceId: WS, userId: "u", syncGroups: USERS[req.headers.get("x-user") ?? "admin"]! }),
+      authenticate: async (req) => ({ workspaceId: WS, userId: req.headers.get("x-user") ?? "admin", syncGroups: USERS[req.headers.get("x-user") ?? "admin"]! }),
       getR2: () => r2,
       getSequencer: () => seqV1,
       upgradeToFanout: async () => new Response("ws"),

@@ -88,6 +88,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       autoFlushThreshold: 1,
     });
     await host1.init(SCHEMA_JSON, "chaos-db");
+    host1.claim("u");
     host1.engine!.complete("[]");
     await host1.applyServerBatch(makeBatch(1, "n-1", "Confirmed v1"));
     await host1.idle();
@@ -175,6 +176,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       autoFlushThreshold: 1,
     });
     await host1.init(SCHEMA_JSON, "chaos-bak-db");
+    host1.claim("u");
     host1.engine!.complete("[]");
     await host1.applyServerBatch(makeBatch(1, "n-1", "Stable v1"));
     await host1.idle();
@@ -213,6 +215,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       const open = async () => {
         const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => opfs.root, idleFlushMs: 0 });
         const { headSeq } = await host.init(SCHEMA_JSON, name);
+        host.claim("u");
         host.engine!.complete("[]");
         return { host, headSeq };
       };
@@ -244,6 +247,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       const open = async (root: OpfsDirectoryHandleLike, onStep = () => {}) => {
         const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => root, idleFlushMs: 0, scheduleStep: async (step) => { onStep(); step(); } });
         await host.init(SCHEMA_JSON, "clash");
+        host.claim("u");
         host.engine!.complete("[]");
         return host;
       };
@@ -289,6 +293,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
         run();
       } });
       await host.init(SCHEMA_JSON, "clear");
+      host.claim("u");
       host.engine!.complete("[]");
       const add = (seq: number, into = host.engine!) => host.applySyncPage((engine) => {
         engine.applyServerBatch(makeBatch(seq, rid(`n${seq}`), "x"));
@@ -308,6 +313,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       for (const copy of saved) {
         const reopened = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => createSyncAccessOpfs(copy).root, idleFlushMs: 0 });
         await reopened.init(SCHEMA_JSON, "clear");
+        reopened.claim("u");
         expect([at, reopened.complete, decodeRows(reopened.engine!.exportConfirmedRows!(false)).length]).toEqual([at, true, reopened.workspaceCursor]);
       }
       expect([at, reloaded === undefined]).toEqual([at, at > steps]);
@@ -328,6 +334,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
           op.id === rid("bad") ? { ...op, id: "bad" } : { ...op, fields: { ...op.fields, title: `${op.fields.title} (v2)` } } }],
       });
       await host.init(SCHEMA_JSON, "full-db");
+      host.claim("u");
       const write = async (id: string) => {
         const p = { ...makePending(rid(id), id), localSeq: 9 };
         host.engine!.applyLocal(p.clientEventId, JSON.stringify(opToRustJson(p.op)));
@@ -373,6 +380,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       autoFlushThreshold: 1,
     });
     await host1.init(SCHEMA_JSON, "chaos-corrupt-db");
+    host1.claim("u");
     host1.engine!.complete("[]");
     await host1.applyServerBatch(makeBatch(1, "n-1", "Confirmed"));
     await host1.idle();

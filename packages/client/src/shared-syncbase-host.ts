@@ -23,7 +23,7 @@ import {
   type UpgradeRequiredInfo,
   WebSocketSyncTransport,
 } from "./transport.ts";
-import { OpfsWorkerHost, yieldMacrotask, type HostAddress, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
+import { OpfsWorkerHost, SavedDataError, yieldMacrotask, type HostAddress, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
 import { rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
 import { DEFAULT_QUERY_LIMITS, jsValueToWireValue, toWireCursor, toWireQuerySpec, type FilterExpr, type QueryCursor, type QuerySpec } from "./query-types.ts";
 import { encodeRows } from "./row-codec.ts";
@@ -50,15 +50,18 @@ export type HostSyncRequest =
  * only through live queries.
  */
 export type HostEngineRequest =
-  /** `resumed`: this tab shows rows of the host before this one. */
-  | { type: "init"; schemaJson: string; dbName: string; resumed?: boolean }
+  /**
+   * `resumed`: this tab shows rows of the host before this one. `clearId`: `LiveHostClient.clearId`. Fails
+   * with `SavedDataError` when the replica is not `userId`'s to use.
+   */
+  | { type: "init"; schemaJson: string; dbName: string; userId: string; clearId?: string | null; resumed?: boolean }
   /** The host's sync cursor, pending writes and loaded-slice markers. */
   | { type: "syncState" }
   /** Evict rows (a stepped job); with `atSeq`, rows whose confirmed state is newer stay. Answers with how many changed. */
   | { type: "evictRows"; keys: RowKey[]; atSeq?: number }
   | { type: "flushL0" }
-  /** Clear the replica, the drafts and the pending writes; `clearId` names this clear from then on. */
-  | { type: "clearOpfs"; clearId: string }
+  /** Clear the replica, the drafts and the pending writes, whoever's they are; `clearId` names this clear from then on. */
+  | { type: "clearOpfs"; clearId: string; schemaJson: string; dbName: string }
   /** Planner report (`ExplainReport` in wire form) for a wire `QuerySpec` (`toWireQuerySpec`). */
   | { type: "explain"; specJson: string; overlay?: string; analyze: boolean };
 
@@ -74,8 +77,6 @@ export type RemoteMethod = "remoteQuery" | "remoteAggregate" | "remoteExplain";
  * changed, a new message the other side must answer.
  */
 export const HOST_PROTOCOL = 4;
-
-const CLEARED = "the app cleared its saved data: connect this tab again before it writes";
 
 /** Minimal MessagePort abstraction (native `MessagePort`, `SharedWorker.port`, or test double). */
 export interface SharedPortLike {
@@ -115,7 +116,6 @@ export type SharedTabMessage =
       token?: string;
       /** The tab answers `tokenRequest`: the app gave it a function instead of a token. */
       renewsToken?: boolean;
-      userId?: string;
       binary?: boolean;
       autoReconnect?: boolean;
     }
@@ -127,7 +127,7 @@ export type SharedTabMessage =
   | { type: "remote"; rpcId: number; method: RemoteMethod; spec: QuerySpec; schemaVersion?: number; analyze?: boolean }
   | { type: "awareness"; frame: AwarenessFrame }
   /** Live queries (RFC 0004 section 6.1, `host.ts`). */
-  | { type: "live"; msgs: LiveTabMessage[] }
+  | { type: "live"; userId: string; msgs: LiveTabMessage[] }
   /** The host's sync loop (`HostSyncRequest`); answered with `rpcResult`. */
   | { type: "sync"; rpcId: number; req: HostSyncRequest }
   /** The tab goes offline (`SyncedStore.disconnect`): the upstream closes once no tab is connected. */
@@ -145,6 +145,8 @@ export type SharedHostMessage =
       upgradeRequired?: UpgradeRequiredInfo;
       /** The upstream refused a remote query (`RemoteQueryError`): its HTTP status. */
       remoteQueryStatus?: number;
+      /** `SavedDataError`. */
+      savedData?: SavedDataError["code"];
     }
   | { type: "awareness"; frame: AwarenessFrame }
   | { type: "crdtRelay"; frame: CrdtRelayFrame }
@@ -173,7 +175,6 @@ export interface SharedSyncbaseHostOptions {
   createTransport?: (config: {
     baseUrl: string;
     token?: AuthToken;
-    userId?: string;
     binary?: boolean;
     autoReconnect?: boolean;
   }) => SyncTransport;
@@ -297,6 +298,10 @@ interface PageEnd {
 
 interface TabSession {
   readonly id: string;
+  /** Whose tab it is, once it said so. */
+  userId?: string;
+  /** The saved data was cleared since this tab last named the clear it knew of. */
+  cleared?: boolean;
   /** Number of this port in the engine's live table, once it sent a live message. */
   liveTab?: number;
   /** The last update part sent said `more`: the tab waits for the end of that update. */
@@ -312,7 +317,7 @@ interface TabSession {
   /** The tab gets new tokens from the app (`configure`), or it was given one. */
   renewsToken?: boolean;
   token?: string;
-  /** Subscriptions and reads of models a first bootstrap is still loading (`HostSync.holdModels`). */
+  /** Subscriptions and reads that wait: of models a first bootstrap is still loading, or of a tab of another user. */
   readonly heldSubs: Map<number, LiveSubscribeRequest>;
   /**
    * Subscriptions whose slice is not loaded yet (RFC 0004 section 6.8): the engine holds them
@@ -333,7 +338,6 @@ export class SharedSyncbaseHost {
   private readonly _createTransport: (config: {
     baseUrl: string;
     token?: AuthToken;
-    userId?: string;
     binary?: boolean;
     autoReconnect?: boolean;
   }) => SyncTransport;
@@ -349,7 +353,8 @@ export class SharedSyncbaseHost {
   private _nextTabId = 1;
   private _lastUnionSubs: number[] = [];
   private readonly _schema?: SchemaDescriptor;
-  private readonly _dbName: string;
+  /** What the engine is opened with: from the options, else from the first tab's `init`. */
+  private _opensWith?: { schemaJson: string; dbName: string };
   private readonly _queue = new HostQueue();
   /** Set once a live tab connected: engine requests then go through the queue. */
   private _liveTabs = 0;
@@ -382,19 +387,18 @@ export class SharedSyncbaseHost {
         new WebSocketSyncTransport({
           baseUrl: cfg.baseUrl,
           token: cfg.token,
-          userId: cfg.userId,
           binary: cfg.binary,
           autoReconnect: cfg.autoReconnect,
         }));
     this._schema = options.schema;
-    this._dbName = options.dbName ?? "syncbase";
+    if (options.schema) this._opensWith = { schemaJson: JSON.stringify(options.schema), dbName: options.dbName ?? "syncbase" };
     this._worker = options.worker;
     this._liveUpdateBudgetMs = options.liveUpdateBudgetMs ?? 3;
     this._windowRetryMs = Math.max(1, options.retryBaseDelayMs ?? WINDOW_RETRY_MS);
     this._transport = options.transport ?? null;
     this._sync = new HostSync({
       scopeTransport: key => {
-        const config = { ...this.config, autoReconnect: false, syncPathPrefix: `/sync/scopes/${encodeURIComponent(key)}` };
+        const config = { ...this.config, userId: this._opfsHost?.userId ?? undefined, autoReconnect: false, syncPathPrefix: `/sync/scopes/${encodeURIComponent(key)}` };
         return options.createScopeTransport?.(config, key) ?? new WebSocketSyncTransport(config);
       },
       scopeDetachMs: options.scopeDetachMs,
@@ -405,6 +409,9 @@ export class SharedSyncbaseHost {
       ready: async () => {
         await this.liveEngine();
         return this._opfsHost!;
+      },
+      claim: (tabId, { userId, clearId }) => {
+        this.claim(this._tabs.get(tabId) ?? { userId }, clearId);
       },
       run: (priority, task) => this._queue.run(priority, task),
       flushLive: () => this.scheduleLiveFlush(),
@@ -417,10 +424,13 @@ export class SharedSyncbaseHost {
       slicesReady: (slices) => this.slicesReady(slices),
       batchApplied: (batch) => this.refreshWindows(batch),
       trace: this.trace,
-      releaseModel: (model) => this.releaseModel(model),
+      releaseModel: (model) => {
+        this._loadingModels.delete(model);
+        this.releaseHeld();
+      },
       caughtUp: () => this.markCaughtUp(),
       status: (status) => {
-        this.broadcast({ type: "syncStatus", status: this.withDatabaseState(status) });
+        this.broadcastStatus(status);
       },
       opened: (transport) => {
         if (!transport.onConnectionState) this.upstreamState("connected");
@@ -455,7 +465,8 @@ export class SharedSyncbaseHost {
   private askToken(): string | Promise<string> {
     // The workspace's connection and the rooms' can ask at the same time.
     if (this._tokenRequest) return this._tokenRequest.answer;
-    const known = [...this._tabs.values()].filter((t) => this._sync.mayGiveToken(t.id));
+    const owner = this._opfsHost?.userId ?? undefined;
+    const known = [...this._tabs.values()].filter((t) => owner !== undefined && t.userId === owner && this._sync.mayGiveToken(t.id));
     const tabs = known.filter((t) => t.renewsToken);
     if (tabs.length === 0) return known.filter((t) => t.token).at(-1)?.token ?? Promise.reject(new Error("no open tab can get a token"));
     const { promise, resolve, reject } = Promise.withResolvers<string>();
@@ -502,7 +513,7 @@ export class SharedSyncbaseHost {
           onDatabaseUnavailable: () => {
             this._withoutDb = true;
             this._opfsOptions?.onDatabaseUnavailable?.();
-            this.broadcast({ type: "syncStatus", status: this.withDatabaseState(this._sync.status(null)) });
+            this.broadcastStatus(this._sync.status(null));
           },
           onNotice: () => this._sync.pushStatus(),
           onDatabaseTakeover: (from) => this.handOver(from),
@@ -547,7 +558,6 @@ export class SharedSyncbaseHost {
       unsubscribePort: () => port.removeEventListener?.("message", listener),
     };
     this._tabs.set(tabId, session);
-    this.sendToTab(session, { type: "connectionState", state: this._connectionState });
     return tabId;
   }
 
@@ -567,7 +577,7 @@ export class SharedSyncbaseHost {
     } catch {}
 
     // The connection stays open for the other tabs, so the server cannot report this one gone.
-    for (const [channel, from] of tab.presence) {
+    for (const [channel, from] of this.foreign(tab) ? [] : tab.presence) {
       const leave: AwarenessFrame = { channel, ...from, payload: new Uint8Array(0), timestampMs: Date.now() };
       this.broadcast({ type: "awareness", frame: leave });
       this._transport?.sendAwareness(leave);
@@ -579,9 +589,67 @@ export class SharedSyncbaseHost {
     if (this._tabs.size === 0 && this._opfsHost?.isReady) void this._opfsHost.flushL0().catch(() => {});
   }
 
+  /** The replica is another user's: this tab gets none of its rows, and nothing it asks or writes counts. */
+  private foreign(tab: { userId?: string }): boolean {
+    const owner = this._opfsHost?.userId ?? null;
+    return owner !== null && tab.userId !== owner;
+  }
+
+  /**
+   * The replica is the tab's user's from now on, if it was nobody's. `clearId`: the last clear the tab
+   * knew of. After another one it may still show the user who signed out, so it takes nothing until
+   * the app connects it again.
+   */
+  private claim(tab: { userId?: string; cleared?: boolean }, clearId?: string | null): void {
+    const host = this._opfsHost!;
+    if (this.foreign(tab)) throw new SavedDataError("other-user");
+    if (clearId === undefined ? tab.cleared : clearId === null || (host.clearId !== "" && clearId !== host.clearId)) throw new SavedDataError("cleared");
+    tab.cleared = false;
+    const taken = host.userId === null;
+    host.claim(tab.userId!);
+    this.speakForOwner();
+    if (!taken) return;
+    for (const t of this._tabs.values()) {
+      if (!this.foreign(t) || t.liveTab === undefined) continue;
+      this.holdSubs(t, () => true);
+      for (const req of t.heldSubs.values()) this.showNothing(t, host.engine!, req);
+    }
+    this.releaseHeld();
+  }
+
+  /** The tab says whose it is: only then it is told of the connection. */
+  private identify(tab: TabSession, userId: string): void {
+    if (tab.userId === userId) return;
+    tab.userId = userId;
+    if (!this.foreign(tab)) this.sendToTab(tab, { type: "connectionState", state: this._connectionState });
+  }
+
+  /** The server hears whose data this is, whichever tab opened the connection: it refuses a token of someone else. */
+  private speakForOwner(): void {
+    const owner = this._opfsHost?.userId;
+    if (this._transport && owner != null) this._transport.userId = owner;
+  }
+
+  private broadcastStatus(status: HostSyncStatus): void {
+    for (const tab of this._tabs.values()) this.sendToTab(tab, { type: "syncStatus", status: this.statusFor(tab, status) });
+  }
+
+  /** The tab of another user hears of a clear and of a new host, and nothing of the data. */
+  private statusFor(tab: TabSession, status = this._sync.status(this._opfsHost)): HostSyncStatus {
+    if (!this.foreign(tab)) {
+      const mine = status.droppedWrites?.filter((d) => d.userId === tab.userId);
+      return this.withDatabaseState(mine ? { ...status, droppedWrites: mine } : status);
+    }
+    return this.withDatabaseState({
+      scopes: {}, connection: "disconnected", bootstrapped: false, syncing: null, headSeq: 0, partitionSeqs: {}, durableSeq: null,
+      provisional: 0, pending: 0, syncGroups: [], error: null, upgradeRequired: status.upgradeRequired, clearId: this._opfsHost!.clearId,
+    });
+  }
+
   private withDatabaseState(status: HostSyncStatus): HostSyncStatus {
-    if (!this._withoutDb && !this._handedOver) return status;
-    return { ...status, ...(this._withoutDb ? { localDatabaseUnavailable: true } : {}), ...(this._handedOver ? { databaseHandedOver: this._handedOver } : {}) };
+    const withoutDb = this._withoutDb || this._opfsHost?.unread;
+    if (!withoutDb && !this._handedOver) return status;
+    return { ...status, ...(withoutDb ? { localDatabaseUnavailable: true } : {}), ...(this._handedOver ? { databaseHandedOver: this._handedOver } : {}) };
   }
 
   /**
@@ -606,7 +674,7 @@ export class SharedSyncbaseHost {
     }
     this._handedOver = { to };
     this._opfsOptions?.onDatabaseTakeover?.(to);
-    this.broadcast({ type: "syncStatus", status: this.withDatabaseState(this._sync.status(null)) });
+    this.broadcastStatus(this._sync.status(null));
     this.dispose();
     this._worker?.close();
   }
@@ -670,9 +738,22 @@ export class SharedSyncbaseHost {
     }
   }
 
+  /** The engine opens for a clear: what tabs send after the clear waits for it. */
+  private _openingToClear: Promise<unknown> | null = null;
+
   private async handleTabMessage(tabId: string, msg: SharedTabMessage): Promise<void> {
+    if (this._openingToClear) await this._openingToClear;
     const tab = this._tabs.get(tabId);
     if (!tab) return;
+    if (msg.type === "engine" && msg.req.type === "init") this.identify(tab, msg.req.userId);
+    if (msg.type === "engine" && "schemaJson" in msg.req) this._opensWith ??= { schemaJson: msg.req.schemaJson, dbName: msg.req.dbName };
+    if (msg.type === "live") this.identify(tab, msg.userId);
+    if (msg.type === "engine" && msg.req.type === "clearOpfs" && !this._opfsHost?.isReady) {
+      const opening = this.liveEngine().catch(() => {});
+      this._openingToClear = opening;
+      await opening;
+      this._openingToClear = null;
+    }
 
     if (msg.type === "bye") {
       this.detachTab(tabId);
@@ -686,12 +767,13 @@ export class SharedSyncbaseHost {
 
     if (msg.type === "awareness") {
       const { frame } = msg;
+      if (this.foreign(tab)) return;
       if ((frame.kind ?? "state") === "state") {
         if (frame.payload.byteLength === 0) tab.presence.delete(frame.channel);
         else tab.presence.set(frame.channel, { clientId: frame.clientId, userId: frame.userId });
       }
       for (const peer of this._tabs.values()) {
-        if (peer.id !== tabId) {
+        if (peer.id !== tabId && !this.foreign(peer)) {
           this.sendToTab(peer, { type: "awareness", frame: msg.frame });
         }
       }
@@ -745,7 +827,8 @@ export class SharedSyncbaseHost {
 
     if (msg.type === "sync") {
       // Before any later message of this tab runs (its subscriptions after a failover).
-      if (msg.req.kind === "connect") {
+      if (msg.req.kind === "connect") this.identify(tab, msg.req.params.userId);
+      if (msg.req.kind === "connect" && !this.foreign(tab)) {
         this._sync.prepareConnect(tab.id, this._opfsHost);
         // Queries this tab subscribed before it asked to connect: the server can answer them now.
         for (const w of tab.remoteSubs.values()) if (w.due || !w.answered) this.askWindow(tab, w);
@@ -772,16 +855,16 @@ export class SharedSyncbaseHost {
         tab.renewsToken = msg.renewsToken;
         tab.token = msg.token;
         const token = msg.token || msg.renewsToken ? () => this.askToken() : undefined;
-        this.config = { baseUrl: msg.baseUrl, token, userId: msg.userId, binary: msg.binary };
+        this.config = { baseUrl: msg.baseUrl, token, binary: msg.binary };
         if (!this._transport) {
           this._transport = this._createTransport({
             baseUrl: msg.baseUrl,
             token,
-            userId: msg.userId,
             binary: msg.binary,
             autoReconnect: msg.autoReconnect,
           });
           this.attachTransportListeners(this._transport);
+          this.speakForOwner();
         }
         this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result: null });
       } catch (err) {
@@ -805,6 +888,7 @@ export class SharedSyncbaseHost {
           break;
         }
         case "remote": {
+          if (this._opfsHost?.userId !== tab.userId) throw new SavedDataError(this.foreign(tab) ? "other-user" : "cleared");
           const call = transport[msg.method];
           if (!call) throw new Error(`Upstream transport does not support ${msg.method}`);
           const result =
@@ -822,9 +906,15 @@ export class SharedSyncbaseHost {
 
   /** A tab's engine request (`HostEngineRequest`), run on the host's engine. */
   private async engineRequest(tab: TabSession, host: OpfsWorkerHost, req: HostEngineRequest): Promise<unknown> {
+    if (req.type !== "init" && req.type !== "clearOpfs" && this.foreign(tab)) throw new SavedDataError("other-user");
     switch (req.type) {
-      case "init":
-        return this.openReplica(host, req);
+      case "init": {
+        const opened = await this.openReplica(host, req);
+        // Of a tab that goes on with a new host the app asked nothing: it only checks.
+        if (!req.resumed) this.claim(tab, req.clearId);
+        else if (this.foreign(tab)) throw new SavedDataError("other-user");
+        return opened;
+      }
       case "syncState":
         return host.syncState();
       case "evictRows":
@@ -836,6 +926,9 @@ export class SharedSyncbaseHost {
       }
       case "clearOpfs": {
         const cleared = this._sync.clear(req.clearId);
+        for (const t of this._tabs.values()) t.cleared = true;
+        // At once: a tab the app connects next must know of it.
+        this.broadcastStatus(this._sync.status(host));
         // A tab may still answer it for the user who signed out.
         this._tokenRequest?.reject(new Error("the saved data was cleared"));
         this._tokenRequest = null;
@@ -861,8 +954,8 @@ export class SharedSyncbaseHost {
   private async liveEngine(): Promise<RustWasmEngineInstance> {
     const host = await this.ensureOpfsHost();
     if (!host.engine) {
-      if (!this._schema) throw new Error("SharedSyncbaseHost: no engine yet and no schema (pass models to serveSyncbaseHost)");
-      await this.openReplica(host, { schemaJson: JSON.stringify(this._schema), dbName: this._dbName });
+      if (!this._opensWith) throw new Error("SharedSyncbaseHost: no engine yet and no schema (pass models to serveSyncbaseHost)");
+      await this.openReplica(host, this._opensWith);
     }
     this._sync.restoreSlices(host, !this._resumed && !host.tookOver);
     const engine = host.engine!;
@@ -882,25 +975,27 @@ export class SharedSyncbaseHost {
       tab.port.postMessage({ type: "liveHost", durable: this._opfsHost!.durable, clearId: this._opfsHost!.clearId });
     }
     const t = tab.liveTab;
-    // The tab may still show what the last clear forgot: another user's rows.
-    const stale = "clearId" in msg && msg.clearId !== undefined && (msg.clearId === null || (this._opfsHost!.clearId !== "" && msg.clearId !== this._opfsHost!.clearId));
     switch (msg.kind) {
       case "subscribe":
-        if (this._loadingModels.has(msg.req.spec.model)) {
+        if (this.foreign(tab) || this._loadingModels.has(msg.req.spec.model)) {
           tab.heldSubs.set(msg.req.subId, msg.req);
+          if (this.foreign(tab) && msg.req.shown) this.showNothing(tab, engine, msg.req);
           return;
         }
         this.subscribeLive(tab, engine, msg.req);
         return;
       case "unsubscribe":
-        if (tab.heldSubs.delete(msg.subId)) return;
+        if (tab.heldSubs.delete(msg.subId)) {
+          engine.liveUnsubscribe!(t, msg.subId);
+          return;
+        }
         for (const s of slicesOf(tab.liveSubs.get(msg.subId))) this._sync.used(s);
         tab.liveSubs.delete(msg.subId);
         tab.remoteSubs.delete(msg.subId);
         engine.liveUnsubscribe!(t, msg.subId);
         return;
       case "read":
-        if (msg.keys.some((k) => this._loadingModels.has(k.model))) {
+        if (this.foreign(tab) ? msg.keys.length > 0 : msg.keys.some((k) => this._loadingModels.has(k.model))) {
           tab.heldReads.push({ reqId: msg.reqId, keys: msg.keys, ...(msg.view !== undefined ? { view: msg.view } : {}) });
           return;
         }
@@ -913,8 +1008,10 @@ export class SharedSyncbaseHost {
         return;
       case "mutate": {
         tab.lastMutateSeq = Math.max(tab.lastMutateSeq ?? 0, msg.localSeq);
-        if (stale) {
-          engine.liveReject!(t, BigInt(msg.localSeq), msg.clientEventId, CLEARED);
+        try {
+          this.claim(tab, msg.clearId);
+        } catch (err) {
+          engine.liveReject!(t, BigInt(msg.localSeq), msg.clientEventId, (err as Error).message);
           return;
         }
         const pendingJson = engine.liveMutate!(
@@ -937,7 +1034,7 @@ export class SharedSyncbaseHost {
         return;
       }
       case "overlay":
-        if (stale && msg.action !== "discard") throw new Error(CLEARED);
+        if (msg.action !== "discard") this.claim(tab, msg.clearId);
         if (msg.action === "create") engine.createOverlay!(msg.name, msg.fromOptimistic ?? false);
         else if (msg.action === "discard") engine.discardOverlay!(msg.name);
         else {
@@ -1302,6 +1399,7 @@ export class SharedSyncbaseHost {
 
   /** A tab's request to the sync loop. */
   private async handleSync(tab: TabSession, req: HostSyncRequest): Promise<HostSyncStatus | number | null> {
+    if (req.kind !== "connect" && this.foreign(tab)) throw new SavedDataError("other-user");
     switch (req.kind) {
       case "attachScope":
         await this._sync.scopes.attach(tab.id, req.scopeKey);
@@ -1311,7 +1409,7 @@ export class SharedSyncbaseHost {
         return null;
       case "connect":
         await this._sync.connect(tab.id, req.params);
-        return this.withDatabaseState(this._sync.status(this._opfsHost));
+        return this.statusFor(tab);
       case "setSyncGroups":
         return this._sync.setSyncGroups(tab.id, req.syncGroups);
       case "loadPartial":
@@ -1323,7 +1421,7 @@ export class SharedSyncbaseHost {
         return null;
       case "status":
         await this.liveEngine();
-        return this.withDatabaseState(this._sync.status(this._opfsHost));
+        return this.statusFor(tab);
     }
   }
 
@@ -1333,26 +1431,35 @@ export class SharedSyncbaseHost {
    * result it has) and are answered again once the model is in.
    */
   private holdModels(models: ReadonlySet<string>): void {
-    const engine = this._opfsHost?.engine;
     for (const m of models) this._loadingModels.add(m);
-    for (const tab of this._tabs.values()) {
-      if (tab.liveTab === undefined || !engine) continue;
-      for (const [subId, req] of tab.liveSubs) {
-        if (!models.has(req.spec.model)) continue;
-        engine.liveUnsubscribe!(tab.liveTab, subId);
-        tab.liveSubs.delete(subId);
-        tab.heldSubs.set(subId, req);
-      }
+    for (const tab of this._tabs.values()) this.holdSubs(tab, (model) => models.has(model));
+  }
+
+  private holdSubs(tab: TabSession, which: (model: string) => boolean): void {
+    const engine = this._opfsHost?.engine;
+    if (tab.liveTab === undefined || !engine) return;
+    for (const [subId, req] of tab.liveSubs) {
+      if (!which(req.spec.model)) continue;
+      engine.liveUnsubscribe!(tab.liveTab, subId);
+      tab.liveSubs.delete(subId);
+      tab.remoteSubs.delete(subId);
+      tab.heldSubs.set(subId, req);
     }
   }
 
-  /** A model's bootstrap rows are in: its waiting queries run now. */
-  private releaseModel(model: string): void {
-    if (!this._loadingModels.delete(model)) return;
+  /** A held query of the last user's tab stops to show what it found for that user. */
+  private showNothing(tab: TabSession, engine: RustWasmEngineInstance, req: LiveSubscribeRequest): void {
+    const { slice: _slice, shown: _shown, ...rest } = req;
+    const spec = { ...req.spec, filter: { type: "in" as const, field: "_id", values: [] } };
+    engine.liveSubscribe!(tab.liveTab!, JSON.stringify({ ...rest, ids: [], spec: toWireQuerySpec(spec) }));
+  }
+
+  /** Queries that no longer wait (a model's bootstrap rows are in, a user owns the replica) run now. */
+  private releaseHeld(): void {
     const engine = this._opfsHost?.engine;
     if (!engine) return;
     for (const tab of this._tabs.values()) {
-      if (tab.liveTab === undefined) continue;
+      if (tab.liveTab === undefined || this.foreign(tab)) continue;
       for (const [subId, req] of tab.heldSubs) {
         if (this._loadingModels.has(req.spec.model)) continue;
         tab.heldSubs.delete(subId);
@@ -1488,7 +1595,7 @@ export class SharedSyncbaseHost {
               // Nothing else runs between the take and this check: what is left belongs to this update.
               const more = e.liveHasUpdate?.(tab.liveTab) ?? false;
               if (more) split = true;
-              const status = { headSeq: this._sync.active && host ? host.workspaceCursor : Number(e.headSeq()), pending: host?.livePendingCount ?? 0 };
+              const status = this.foreign(tab) ? { headSeq: 0, pending: 0 } : { headSeq: this._sync.active && host ? host.workspaceCursor : Number(e.headSeq()), pending: host?.livePendingCount ?? 0 };
               // Only a last part carries the acknowledgement (`appliedLocalSeq`): a write is never
               // acknowledged (`liveAck`) before the update that shows its effect is complete, or the
               // tab drops its patch and shows the row without the write in between.
@@ -1547,7 +1654,7 @@ export class SharedSyncbaseHost {
   private computeUnionSubscriptions(): number[] {
     const union = new Set<number>();
     for (const tab of this._tabs.values()) {
-      for (const h of tab.subscriptions) union.add(h);
+      if (!this.foreign(tab)) for (const h of tab.subscriptions) union.add(h);
     }
     return Array.from(union).sort((a, b) => a - b);
   }
@@ -1565,10 +1672,11 @@ export class SharedSyncbaseHost {
     await this._sync.syncSubscriptions();
   }
 
+  /** To the tabs of the user whose data this is. */
   private broadcast(msg: SharedHostMessage): void {
     const encoded = encodeWire(msg);
     for (const tab of this._tabs.values()) {
-      tab.port.postMessage(encoded);
+      if (!this.foreign(tab)) tab.port.postMessage(encoded);
     }
   }
 
@@ -1577,6 +1685,8 @@ export class SharedSyncbaseHost {
   }
 
   private sendRpcError(tab: TabSession, rpcId: number, err: unknown): void {
+    // It hears first of the clear it did not know of.
+    if (err instanceof SavedDataError) this.sendToTab(tab, { type: "syncStatus", status: this.statusFor(tab) });
     if (err instanceof UpgradeRequiredError) {
       this.sendToTab(tab, {
         type: "rpcResult",
@@ -1593,6 +1703,7 @@ export class SharedSyncbaseHost {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
       ...(err instanceof RemoteQueryError ? { remoteQueryStatus: err.status } : {}),
+      ...(err instanceof SavedDataError ? { savedData: err.code } : {}),
     });
   }
 }

@@ -288,6 +288,43 @@ class SyncbaseSyncTest {
         }
     }
 
+    @Test
+    fun `what a client saved is only for its user, until it is cleared`() = sync {
+        val dir = Files.createTempDirectory("syncbase-kotlin-users-").toFile()
+        try {
+            val name = "zoë+1 100%"
+            val zoe = client(name, storageDir = dir.path)
+            zoe.connect()
+            val task = zoe.task("saved")
+            until("confirmed") { zoe.pendingCount.value == 0 }
+            zoe.disconnect()
+            zoe.update("Task", task, mapOf("title" to "unsent"))
+            assertContains(assertFailsWith<SyncbaseOtherUserException> { client("carol", storageDir = dir.path) }.message!!, "clear")
+            assertEquals(1, client(name, storageDir = dir.path).pendingCount.value)
+
+            // Cleared for the refused user, without a client.
+            SyncbaseClient.clear(dir.path)
+            val carol = client("carol", storageDir = dir.path)
+            assertEquals(listOf(0, 0), listOf(carol.count("Task"), carol.pendingCount.value))
+            carol.connect()
+            assertEquals("saved", carol.value("Task", task, "title"))
+
+            // Cleared by the client itself: it saves nothing before it connects, and not once the next user came.
+            carol.clear()
+            assertFailsWith<IllegalStateException> { carol.task("nobody's") }
+            client("dan", storageDir = dir.path).task("of dan")
+            assertFailsWith<SyncbaseOtherUserException> { carol.connect() }
+            assertFailsWith<IllegalStateException> { carol.task("nobody's") }
+            assertEquals(1, client("dan", storageDir = dir.path).pendingCount.value)
+
+            // The app was killed after it deleted the owner, before the rest.
+            java.io.File(dir, "owner").delete()
+            assertEquals(0, client("eve", storageDir = dir.path).pendingCount.value)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private fun answered(kind: String) = sync(kind) {
         val ann = client("ann")
         ann.connect()
