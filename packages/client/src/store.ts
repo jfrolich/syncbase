@@ -396,6 +396,7 @@ export class SyncedStore {
     // Refused, or the data was cleared: the app says that this tab goes on, with the data as it is now.
     if (client.clearId === null) this._hostInit = this._localRestore = null;
     client.clearId = this._clearing ?? this._heardClearId;
+    const opens = !this._hostInit;
     const restored = this.restoreLocal();
     if (!this._upstream) {
       await restored;
@@ -406,6 +407,7 @@ export class SyncedStore {
     const connected = this.hostConnect(restored);
     connected.catch(() => {});
     await restored;
+    if (opens) this.sendWatched();
     return connected;
   }
 
@@ -496,10 +498,8 @@ export class SyncedStore {
     try {
       await this._port.request({ type: "clearOpfs", clearId, schemaJson: JSON.stringify(this.schema), dbName: this._hostDbName });
     } finally {
-      if (this._clearing === clearId) {
-        this._clearing = null;
-        this._heardClearId = clearId;
-      }
+      // The host named it (`heardClear`), and any clear of another tab after it.
+      if (this._clearing === clearId) this._clearing = null;
     }
     await this._cache.client.sync();
   }
@@ -1090,16 +1090,23 @@ export class SyncedStore {
     const { kind } = parseScopeKey(scopeKey);
     if (!Object.values(this.schema.models).some(m => m.scope?.kind === kind)) throw new Error(`Unknown scope kind ${kind}`);
     this.leases.set(scopeKey, (this.leases.get(scopeKey) ?? 0) + 1);
-    const attached = this.hostInit().then(() => this.hostSync({ kind: "attachScope", scopeKey }));
+    // Refused: `connect` attaches it.
+    void this.hostInit().then(() => this.leases.has(scopeKey) && this.hostSync({ kind: "attachScope", scopeKey })).catch(() => {});
     let released = false;
     return () => {
       if (released) return;
       released = true;
       const n = this.leases.get(scopeKey)! - 1;
-      if (n) this.leases.set(scopeKey, n);
-      else this.leases.delete(scopeKey);
-      void attached.then(() => this.hostSync({ kind: "detachScope", scopeKey })).catch(() => {});
+      if (n) return void this.leases.set(scopeKey, n);
+      this.leases.delete(scopeKey);
+      void this._hostInit?.then(() => this.leases.has(scopeKey) || this.hostSync({ kind: "detachScope", scopeKey })).catch(() => {});
     };
+  }
+
+  /** What this tab watches, for a host that does not know it: a new one, or one that refused this tab. */
+  private sendWatched(): void {
+    if (this._activeSubscriptions.size > 0) this.sendSubscriptions();
+    for (const scopeKey of this.leases.keys()) this.hostSync({ kind: "attachScope", scopeKey }).catch(() => {});
   }
 
   private waitForScope(key: string) {
@@ -1348,7 +1355,7 @@ export class SyncedStore {
     void (async () => {
       const open = await opened.then(() => true, () => false);
       const connected = open && this._hostOnline ? this.hostConnect() : undefined;
-      if (connected) for (const [scopeKey, count] of this.leases) for (let i = 0; i < count; i++) void this.hostSync({ kind: "attachScope", scopeKey });
+      if (open) this.sendWatched();
       if (!rebound) cache.client.rebind(port);
       const slices = [...this._hostSlices.values()];
       if (open && slices.length > 0) await this.hostSync({ kind: "loadPartial", slices });

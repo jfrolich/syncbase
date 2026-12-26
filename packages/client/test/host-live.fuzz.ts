@@ -43,6 +43,8 @@ import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import { rid } from "./rid.ts";
 import { ScriptedServer, killable, memoryOpfs, type ScriptedTransport } from "./scripted-server.ts";
 import { queryResultFromFrame } from "../src/engine-binding.ts";
+import type { SharedPortClient } from "../src/shared-syncbase-client.ts";
+import type { HostEngineRequest, HostSyncRequest } from "../src/shared-syncbase-host.ts";
 import {
   type LiveHostClient,
   type LiveResult,
@@ -601,6 +603,12 @@ class World {
       expect(t.errors.filter((m) => !/overlay|cleared its saved data/i.test(m)), `${ctx} tab ${ti} errors`).toEqual([]);
       for (const subId of t.subscriptions()) {
         const req = t.request(subId)!;
+        // The app did not connect this tab since a clear.
+        if (t.clearId === null) {
+          const { ids = [], count = 0 } = t.result(subId) ?? {};
+          expect([ids, count], `${ctx} tab ${ti} sub ${subId} of a refused tab`).toEqual([[], 0]);
+          continue;
+        }
         const { slice: _slice, ...asked } = req;
         const fresh = JSON.parse(e.liveRunFresh!(JSON.stringify({ ...asked, spec: toWireQuerySpec(req.spec) })));
         const expected = this.expectedResult(ti, subId, req, fresh);
@@ -1145,7 +1153,8 @@ class CacheWorld extends World {
         store.dehydrateUnused(r.int(4));
         break;
       case "load":
-        quiet(store.load(Issue, r.pick(IDS)));
+        // In a tab that did not connect since a clear it waits until the tab does.
+        if (store.cache!.client.clearId !== null) quiet(store.load(Issue, r.pick(IDS)));
         break;
       case "reconnect":
         store._rebindHost(this.connectStore(si));
@@ -1794,6 +1803,7 @@ class SyncWorld extends CacheWorld {
       this.user = `u${this.log.length}`;
       replace(clearing);
     }
+    if (clears && r.chance(0.5)) await this.askRefused(clearing);
     if (r.chance(0.5)) await this.settleAll();
     if (r.chance(0.5)) {
       this.noteRebind(this.stores.map((_, i) => i));
@@ -1825,6 +1835,62 @@ class SyncWorld extends CacheWorld {
     }
     for (const m of this.mounts) m.checked = m.values.length - 1;
     this.mountPairs(r.int(this.stores.length));
+  }
+
+  /**
+   * The tab that cleared goes on alone, with a draft. Every other tab, which did not connect since or is
+   * another user's, asks all a tab can ask: each is refused, and nothing of the next user changes.
+   */
+  private async askRefused(clearing: number): Promise<void> {
+    const next = this.stores[clearing]!;
+    this.srv.down = false;
+    this.transport!.restore();
+    await next.connect().catch(() => {});
+    await this.settleAll();
+    next.createOverlay(OVERLAY);
+    await next.applyLocalToOverlay(OVERLAY, { op: "put", model: "Issue", id: rid(`draft ${this.log.length}`), fields: { ...fieldsOf(this.r7), title: "draft" }, syncGroups: [] } as MutationOp);
+    await this.settleAll();
+    const state = () => {
+      const host = this.host.host.opfsHost!, st = this.host.host.sync.status(host);
+      return { user: host.userId, drafts: host.draftWrites().length, waiting: defaultPending(this.wasmEngine), rows: [...this.hostRows().keys()].sort(), groups: st.syncGroups, scopes: st.scopes, connection: st.connection, held: this.host.host.sync.slices(), followed: this.host.host.unionSubscriptions, inbox: this.srv.inbox.length };
+    };
+    const before = state();
+    expect(before.drafts, "the draft of the next user").toBe(1);
+    const keys = [...this.hostRows().keys()].map((k) => k.split("\u0000")).map(([model, id]) => ({ model: model!, id: id! }));
+    const engine: Record<Exclude<HostEngineRequest["type"], "init" | "clearOpfs">, HostEngineRequest> = {
+      syncState: { type: "syncState" },
+      evictRows: { type: "evictRows", keys },
+      flushL0: { type: "flushL0" },
+      explain: { type: "explain", specJson: JSON.stringify(toWireQuerySpec({ model: "Issue" })), analyze: true },
+    };
+    const sync: Record<Exclude<HostSyncRequest["kind"], "connect">, HostSyncRequest> = {
+      attachScope: { kind: "attachScope", scopeKey: "session:a" },
+      detachScope: { kind: "detachScope", scopeKey: "session:a" },
+      setSyncGroups: { kind: "setSyncGroups", syncGroups: this.r7.pick([[], ["g:9"], "all"]) },
+      loadPartial: { kind: "loadPartial", slices: [{ model: "Comment", indexName: "issueId", keyValue: rid("of no one") }] },
+      rebootstrap: { kind: "rebootstrap" },
+      status: { kind: "status" },
+    };
+    const asked: Array<Promise<string>> = [];
+    for (let i = 0; i < this.stores.length; i++) {
+      if (i === clearing) continue;
+      const store = this.stores[i]!, port = (store as unknown as { _port: SharedPortClient })._port;
+      const requests = [
+        ...Object.values(engine).map((req) => () => port.request(req)),
+        ...Object.values(sync).map((req) => () => port.sync(req)),
+        ...(["remoteQuery", "remoteAggregate", "remoteExplain"] as const).map((method) => () => port.remote(method, { model: "Issue" })),
+        () => port.updateSubscriptions([1, 2, 3]),
+      ];
+      for (const ask of requests) asked.push(ask().then(() => "answered", (err: unknown) => String((err as { code?: string }).code ?? err)));
+      port.sendAwareness({ channel: "doc:x", clientId: "last", userId: "last", payload: new Uint8Array([1]), timestampMs: 0 });
+      const client = store.cache!.client;
+      for (const action of ["create", "discard", "promote"] as const) client.overlay(action, OVERLAY);
+      port.goOffline();
+    }
+    for (const answer of await Promise.all(asked)) expect(["other-user", "cleared"], "what a refused tab asks").toContain(answer);
+    await this.settleAll();
+    expect(state(), "the next user's data after a refused tab asked").toEqual(before);
+    next.discardOverlay(OVERLAY);
   }
 
   /** The user's groups change on the server. */
@@ -2288,7 +2354,9 @@ class SyncWorld extends CacheWorld {
     const pending = (JSON.parse(this.wasmEngine.pendingMutations!()) as unknown[]).length;
     if (!online || !this.host.host.caughtUp || !this.isQuiet(pending)) return shown;
     // An answer for all groups has the rows of one the user got since the hello, and the connection does not follow them.
-    if (this.firstGroups === "all" && [...this.srv.access ?? []].some((g) => !this.transport!.groups.includes(g))) return shown;
+    // They stay until the next hello, also when the user lost that group again.
+    const unfollowed = (groups: Iterable<string>) => [...groups].some((g) => !this.transport!.groups.includes(g));
+    if (this.firstGroups === "all" && (unfollowed(this.srv.access ?? []) || [...this.hostRows().values()].some((row) => unfollowed(row.syncGroups)))) return shown;
     syncStats.windowChecks++;
     const want = this.serverAnswer(req);
     const pick = (r: LiveResult | undefined) => JSON.stringify(req.mode === "count" ? r?.count ?? null : [r?.ids ?? [], r?.total, r?.hasNext ?? false]);

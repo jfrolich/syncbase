@@ -1191,7 +1191,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
       // Only a connect that was waiting for its load goes on, with a new one.
       expect([phase, at, rows(h)]).toEqual([phase, at, h.host.opfsHost!.complete ? 40 : 0]);
       expect(pending(h)).toEqual([]);
-      await a.flushPersistence();
+      await h.host.opfsHost!.flushL0();
       a.dispose();
       h.host.dispose();
       const { h: h2, a: a2 } = start();
@@ -1224,7 +1224,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     release.resolve();
     await clear;
     expect(await Promise.all(reloads)).toEqual(["refused", "refused"]);
-    await expect(a.performRebootstrap()).rejects.toThrow("connect before loading");
+    await expect(a.performRebootstrap()).rejects.toThrow("connect this tab again");
     await expect(h.host.sync.loadPartial([{ model: "Issue", indexName: "status", keyValue: "todo" }])).rejects.toThrow("connect before loading");
     expect(h.host.opfsHost!.engine!.get("Issue", rid("x"))).toBeUndefined();
     await a.connect();
@@ -1611,6 +1611,52 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     for (const stop of stops) stop();
     away.dispose();
     later.host.dispose();
+  });
+
+  test.each(["alice", "bob"])("a tab of alice that did not connect since the clear neither reads nor changes the data of the next user (%s)", async (user) => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    srv.commit([put(rid("x"), "g:1"), put(rid("secret"), "g:2")]);
+    const transport = srv.transport(), h = open(srv, memoryOpfs(), { transport });
+    const stale = tab(h, ["g:1"], 1, undefined, "alice"), next = tab(h, ["g:2"], 1, undefined, user);
+    await stale.connect();
+    await stale.load(Issue, rid("x"));
+    await settle(h, [stale]);
+    transport.holdQueries = true;
+    // The server answers it for whoever is connected by then, as a retry with a new token does.
+    const asked = stale.remoteQuery({ model: "Issue" }).catch((err) => err);
+    while (transport.calls.query === 0) await Bun.sleep(0);
+    srv.access = new Set(["g:1", "g:2"]);
+    next.clearPersistence();
+    await next.connect();
+    next.createOverlay("draft");
+    await next.applyLocalToOverlay("draft", { op: "patch", model: "Issue", id: rid("secret"), fields: { title: "draft" } });
+    transport.releaseQueries();
+    const refused = { code: user === "alice" ? "cleared" : "other-user" };
+    expect(await asked).toMatchObject(refused);
+
+    stale.createOverlay("draft");
+    stale.discardOverlay("draft");
+    await expect(stale.setSyncGroups(["g:1"])).rejects.toMatchObject(refused);
+    await expect(stale.evictRows([{ model: "Issue", id: rid("secret") }])).rejects.toMatchObject(refused);
+    next.setSyncGroups(["g:1", "g:2"]);
+    await settle(h, [stale, next]);
+    const { engine, syncGroups } = h.host.opfsHost!;
+    expect([h.host.opfsHost!.draftWrites().length, syncGroups, engine!.get("Issue", rid("secret")) !== undefined]).toEqual([1, ["g:1", "g:2"], true]);
+    // The next user may read this row too, but it is not in the tab that shows the last one.
+    expect([stale.get(Issue, rid("x")), engine!.get("Issue", rid("x")) !== undefined]).toEqual([undefined, true]);
+    for (const s of [stale, next]) s.dispose();
+    h.host.dispose();
+  });
+
+  test("two tabs clear at once, and each connects after its own clear", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    const h = open(srv, memoryOpfs()), a = tab(h, ["g:1"]), b = tab(h, ["g:1"]);
+    for (const s of [a, b]) await s.connect();
+    const cleared = [a.clearPersistence(), b.clearPersistence()];
+    for (const c of cleared) await c;
+    for (const s of [a, b]) await s.connect();
+    for (const s of [a, b]) s.dispose();
+    h.host.dispose();
   });
 
   test("a connect that waits for its load does not go on after another tab's clear, as the user it was for", async () => {

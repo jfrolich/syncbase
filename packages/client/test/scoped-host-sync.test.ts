@@ -224,6 +224,33 @@ test("a clear also forgets which rooms the user opened", async () => {
   host.host.dispose();
 });
 
+test("a clear closes the rooms of the tabs: they open again only for a tab the app connects, also one opened meanwhile", async () => {
+  const root = memoryOpfs(), files = root as unknown as { keys(): string[]; get(k: string): Uint8Array };
+  const { store, tab, socket, wait, settle, host } = await setup(root);
+  const stale = tab();
+  await stale.connect();
+  const leave = stale.attachScope(key);
+  store.attachScope("session:b");
+  await wait("live");
+  const { connect } = socket.calls;
+  await store.clearPersistence();
+  await store.connect();
+  await settle();
+  expect([Object.keys(store.hostSyncStatus!.scopes), socket.calls.connect]).toEqual([["session:b"], connect]);
+  leave();
+  await settle();
+  await store.flushPersistence();
+  const saved = files.keys().filter((k) => k.includes("manifest.json")).map((k) => new TextDecoder().decode(files.get(k))).join("");
+  expect(saved).not.toContain(key);
+  // Refused until it connects.
+  stale.attachScope(key);
+  await settle();
+  expect(socket.calls.connect).toBe(connect);
+  await stale.connect();
+  await wait("live");
+  host.host.dispose();
+});
+
 test("one collection lease covers load + watcher and a detached cache can be evicted", async () => {
   const { store, socket, host, wait, settle } = await setup(undefined, 0);
   const col = store.where(Message, "sessionId", "a");

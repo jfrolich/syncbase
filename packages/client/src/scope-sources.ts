@@ -13,7 +13,7 @@ export interface ScopeSyncStatus {
 class Slot implements ScopeSyncStatus {
   state: ScopeSyncStatus["state"] = "detached";
   error: string | null = null;
-  tabs = new Map<string, number>();
+  tabs = new Set<string>();
   transport?: SyncTransport;
   unsub: Array<() => void> = [];
   sent = new Set<string>();
@@ -36,7 +36,6 @@ export class ScopeSources {
   /** When the last tab left each room, saved with the replica: past `limit`, the one left first goes. */
   left: Record<string, number> = {};
   constructor(private deps: {
-    ready(): Promise<OpfsWorkerHost>;
     transport(key: string): SyncTransport;
     params(): HostSyncTabParams;
     online(): boolean;
@@ -63,20 +62,17 @@ export class ScopeSources {
     return s;
   }
 
-  async attach(tab: string, key: string) {
-    const s = this.slot(await this.deps.ready(), key);
+  attach(host: OpfsWorkerHost, tab: string, key: string) {
+    const s = this.slot(host, key);
     clearTimeout(s.timer);
-    s.tabs.set(tab, (s.tabs.get(tab) ?? 0) + 1);
+    s.tabs.add(tab);
     if (s.state === "revoked") this.set(s, "detached");
     this.start(s);
   }
 
-  detach(tab: string, key: string, all = false) {
+  detach(tab: string, key: string) {
     const s = this.slots.get(key);
-    if (!s?.tabs.has(tab)) return;
-    const left = s.tabs.get(tab)! - 1;
-    if (left && !all) s.tabs.set(tab, left);
-    else s.tabs.delete(tab);
+    if (!s?.tabs.delete(tab)) return;
     if (s.tabs.size || s.pending().length) return;
     const close = () => {
       if (s.state === "revoked" || s.state === "evicting" || s.pending().length) return;
@@ -93,9 +89,15 @@ export class ScopeSources {
     this.trim(host);
   }
 
-  releaseTab(tab: string) { for (const key of this.slots.keys()) this.detach(tab, key, true); }
+  releaseTab(tab: string) { for (const key of this.slots.keys()) this.detach(tab, key); }
   stop() {
     for (const s of this.slots.values()) if (s.state !== "evicting" && s.state !== "revoked") this.close(s);
+  }
+  /** The saved data was cleared: the rooms and their names were the last user's. */
+  clear() {
+    for (const s of this.slots.values()) this.close(s);
+    this.slots.clear();
+    this.left = {};
   }
   resume(host: OpfsWorkerHost) {
     for (const s of this.slots.values()) if (s.tabs.size) this.start(s);
@@ -317,6 +319,7 @@ export class ScopeSources {
     this.set(s, "evicting");
     const { host, key, generation } = s;
     void this.deps.publish(async () => {
+      if (generation !== s.generation) return;
       delete this.left[key];
       await host.forgetScope(key);
       if (generation !== s.generation) return;

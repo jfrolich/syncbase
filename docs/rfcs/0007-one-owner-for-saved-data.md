@@ -76,7 +76,9 @@ An app that forgot to clear at sign-out showed the last user's rows to the next 
 
 The first user to open an empty replica owns it. In the browser the host saves the owner and the ID of the last clear in `owner.json`, before any row or edit. The manifest and `pending.sbw1` name that clear, and files of another clear, or without an owner, count as deleted. So a kill in the middle of a clear cannot give rows to the wrong user.
 
-Every tab names its user to the host. The host refuses one that is not the owner with `SavedDataError`, and gives it no rows, results, presence or status. It never asks that tab for a token. Only `clearPersistence()` works there. After a clear the next user to connect is the owner. A load or a `connect()` from before the clear fails and does not go on for that user, and tabs the last user left open go empty.
+Every tab names its user to the host. The host refuses a tab for one of two reasons: its user is not the owner, or the data was cleared since the app last connected it. **One check decides this for every message of a tab.** A refused tab can say who it is, connect, clear and leave. Everything else it asks fails with `SavedDataError`, and it gets no rows, results, presence or status. The host never asks it for a token. The same check runs again before an answer goes out, because a clear can come while the server answers, and the answer may then be the next user's.
+
+After a clear the next user to connect is the owner. At the clear every tab goes empty, and the host forgets its rooms. A tab that connects again sends the rooms and lists it has open, so none of them waits in the host under the name of the last user.
 
 The server checks the same thing once more. Each request names the user, and all servers refuse a token of someone else, also after a custom `authenticate`. The tabs share one connection, so the server never sees the token of a tab that joins it. That tab is checked by the host alone, on the ID the app gives. An app that passes the wrong ID with the right token is refused on its first request.
 

@@ -256,7 +256,6 @@ export class HostSync {
   private _socketSignal?: AbortSignal;
   private _repair?: { error?: unknown };
   readonly scopes = new ScopeSources({
-    ready: () => this._deps.ready(),
     transport: key => this._deps.scopeTransport!(key),
     params: () => ({ ...this.defaultParams(), syncGroups: this.groups() }),
     online: () => !this._disposed && this.wantsOnline(),
@@ -449,6 +448,7 @@ export class HostSync {
    * only once the app connects them again (`OpfsWorkerHost.clearId`, which becomes `clearId`).
    */
   async clear(clearId: string): Promise<void> {
+    this.clears++;
     // In the turn the request arrived in, before any later message of its tab.
     const host = this._host ?? await this._deps.ready();
     for (const t of this._tabs.values()) {
@@ -457,7 +457,7 @@ export class HostSync {
     }
     this._auth.abort();
     this._auth = new AbortController();
-    this.scopes.stop();
+    this.scopes.clear();
     this.cancelRetry();
     this.disconnectUpstream();
     // Its queries ask the server once a tab is online again; what they show goes with the rows.
@@ -469,14 +469,15 @@ export class HostSync {
     this._requestedGroups = null;
     this.purgePending = false;
     this._bootstrapped = false;
-    // The names of the rooms are the last user's too.
-    this.scopes.left = {};
     const cleared = host.clear(clearId);
     this._deps.flushLive();
     this.pushStatus();
     await cleared;
     this.pushStatus();
   }
+
+  /** How often `clear` ran. */
+  clears = 0;
 
   /** Whether the host may use a tab's token: with tabs online only theirs. */
   mayGiveToken(tabId: string): boolean {
@@ -521,7 +522,9 @@ export class HostSync {
    * on asking for them. Without it, every group outside the tabs' union leaves. `asked`: see `renew`.
    */
   private changeGroups(update: () => void, { asked, removed }: { asked?: SyncGroups; removed?: Set<string> | "all" }): Promise<number> {
+    const { clears } = this;
     const run = this.groupTransition.then(() => {
+      if (clears !== this.clears) return null;
       update();
       return this.applyGroups(true, removed);
     });
@@ -529,6 +532,7 @@ export class HostSync {
     // able to cancel a growth bootstrap or handshake that is still waiting.
     this.groupTransition = run.catch(() => {});
     return run.then(async change => {
+      if (change === null) return 0;
       if (change ? change.epoch === this.authEpoch : this.wantsOnline()) await this.renew(asked);
       return change?.purged ?? 0;
     });
