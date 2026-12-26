@@ -152,6 +152,8 @@ export interface OpfsWorkerHostOptions {
    * first.
    */
   scheduleStep?: (step: () => void, priority: 1 | 2) => Promise<void>;
+  /** How long to wait, in ms, for a file of the replica that another worker has open (default 1,000). */
+  fileWaitMs?: number;
   /** Phases of the open, ingests and jobs (benchmarks, `host-trace.ts`). */
   trace?: HostTrace;
   /**
@@ -223,13 +225,25 @@ const OWNER_FILE = "owner.json";
  * The saved data is not this tab's to use. `"other-user"`: it belongs to another `userId`, whose
  * rows and unsent writes this tab must not see or send: call `clearPersistence()` to forget them, then
  * `connect()`. `"cleared"`: another tab cleared it (the user may have signed out), so the app
- * decides who goes on: call `connect()` again, or open a store for the new user.
+ * decides who goes on: call `connect()` again, or open a store for the new user. `"unreadable"`: the
+ * browser cannot read it now. It is left as it is, with the unsent writes in it: `connect()` tries
+ * again, and `clearPersistence()` deletes it.
  */
 export class SavedDataError extends Error {
-  constructor(readonly code: "other-user" | "cleared") {
-    super(code === "cleared" ? "the app cleared its saved data: connect this tab again" : "the saved data is another user's: call clearPersistence() first");
+  constructor(readonly code: "other-user" | "cleared" | "unreadable") {
+    super({
+      "other-user": "the saved data is another user's: call clearPersistence() first",
+      cleared: "the app cleared its saved data: connect this tab again",
+      unreadable: "the browser cannot read the saved data: call connect() to try again, or clearPersistence() to delete it",
+    }[code]);
   }
 }
+
+/** How Firefox and Safari say that a private window has no OPFS. */
+const NO_STORAGE = ["SecurityError", "UnknownError"];
+/** How browsers say that another worker has the file open (Safari: the second). */
+const FILE_IN_USE = ["NoModificationAllowedError", "InvalidStateError"];
+const nameOf = (err: unknown) => String((err as { name?: unknown } | null)?.name);
 
 /** Rows did not go in: a clear, a lost group or a reload came after they were asked for. */
 export class StaleReadError extends Error {
@@ -242,7 +256,7 @@ async function removeFile(dir: OpfsDirectoryHandleLike, name: string, recursive 
   try {
     await dir.removeEntry(name, { recursive });
   } catch (err) {
-    if ((err as { name?: string }).name !== "NotFoundError") throw err;
+    if (nameOf(err) !== "NotFoundError") throw err;
   }
 }
 
@@ -356,6 +370,7 @@ export class OpfsWorkerHost {
     this._onDatabaseTakeover = options.onDatabaseTakeover;
     this._address = options.address;
     this._databaseLock = options.databaseLock;
+    this._fileWaitMs = options.fileWaitMs ?? 1_000;
     this._trace = options.trace;
     this._getOpfsRoot =
       options.getOpfsRoot ??
@@ -367,6 +382,9 @@ export class OpfsWorkerHost {
       });
   }
 
+  private readonly _fileWaitMs: number;
+  /** Until when the open waits for a file in use. */
+  private _waitUntil = 0;
   private readonly _customRoot: boolean;
   private readonly _onDatabaseUnavailable?: () => void;
   private readonly _onDatabaseTakeover?: (from: HostAddress | null) => void | Promise<void>;
@@ -416,11 +434,6 @@ export class OpfsWorkerHost {
   /** `OWNER_FILE` as last written or read (`null`: neither, or the write failed). */
   private _savedOwner: string | null = null;
   private _ownerSave: Promise<void> = Promise.resolve();
-  /** The saved data, when it could not be read: this host runs without it, and only a clear touches it. */
-  private _unread: OpfsDirs | null = null;
-  get unread(): boolean {
-    return this._unread !== null;
-  }
   /**
    * Names the last clear of the saved data (`""`: never cleared), saved beside it: a tab that has
    * not connected since names another one, and may still show what the clear forgot.
@@ -454,8 +467,10 @@ export class OpfsWorkerHost {
   }
 
   private async readOwner(dbDir: OpfsDirectoryHandleLike): Promise<void> {
+    let files = 0;
     for (const name of [OWNER_FILE, `${OWNER_FILE}.bak`]) {
       const bytes = await this.readOpfsFile(dbDir, name);
+      if (bytes) files++;
       try {
         const text = new TextDecoder().decode(bytes!);
         const { clearId, userId } = JSON.parse(text) as Owner;
@@ -467,6 +482,8 @@ export class OpfsWorkerHost {
         this._torn.add(OWNER_FILE);
       }
     }
+    // A kill leaves one of them whole. During the first save it can leave one that is not, before anything else is saved.
+    if (files === 2) throw new Error(`${OWNER_FILE} is damaged`);
   }
 
   /** Whether a file saved after the clear `clearId` is of the user whose data this is. */
@@ -528,7 +545,8 @@ export class OpfsWorkerHost {
 
   /**
    * Open the engine with `schemaJson` and restore the replica `dbName` (once: a second call
-   * answers with the open engine's cursor).
+   * answers with the open engine's cursor). Without what it cannot read it would send old writes
+   * after newer ones, so it throws a `SavedDataError` instead; call it again to try again.
    */
   async init(schemaJson: string, dbName: string): Promise<{
     clearId: string;
@@ -559,8 +577,22 @@ export class OpfsWorkerHost {
       this._schemaHash = schemaFingerprint(schemaJson);
       let engine: RustWasmEngineInstance | null = null;
       const tDirs = this._trace?.now() ?? 0;
-      let dirs = await this.openOpfs(dbName);
-      this._trace?.add("open.dirs", tDirs);
+      this._waitUntil = Date.now() + this._fileWaitMs;
+      let dirs: OpfsDirs | null;
+      let saved: SavedPending | null = null;
+      try {
+        dirs = await this.openOpfs(dbName);
+        this._trace?.add("open.dirs", tDirs);
+        if (dirs) {
+          await this.readOwner(dirs.dbDir);
+          saved = await this.readPending(dirs.dbDir);
+        }
+      } catch (err) {
+        console.warn(`syncbase: the browser cannot read the saved data: ${err instanceof Error ? err.message : String(err)}`);
+        this._clearId = "";
+        this._userId = this._savedOwner = null;
+        throw new SavedDataError("unreadable");
+      }
       let writes: PendingMutation[] = [];
       const objectsOnDisk = new Map<string, string>();
       let files = new Set<string>();
@@ -569,20 +601,6 @@ export class OpfsWorkerHost {
       // was recorded may be any schema's, so it counts as another.
       let savedUnderThisSchema = true;
       let migrated = false;
-      let saved: SavedPending | null = null;
-      if (dirs) {
-        try {
-          await this.readOwner(dirs.dbDir);
-          saved = await this.readPending(dirs.dbDir);
-        } catch (err) {
-          // Unsent writes are nowhere else: the next host may be able to read them.
-          console.warn(`syncbase: the saved data cannot be read, so this session runs without it: ${err instanceof Error ? err.message : String(err)}`);
-          this._clearId = "";
-          this._userId = this._savedOwner = null;
-          this._unread = dirs;
-          dirs = null;
-        }
-      }
       if (dirs) {
         const tRestore = this._trace?.now() ?? 0;
         const restored = await this.restoreFromOpfs(schemaJson, dirs, objectsOnDisk);
@@ -860,10 +878,6 @@ export class OpfsWorkerHost {
    */
   async clear(clearId: string): Promise<void> {
     const ready = this.requireReady();
-    if (this._unread) {
-      ready.dirs = this._unread;
-      this._unread = null;
-    }
     ready.engine.clear();
     this.takeDropped(ready);
     this._clearId = clearId;
@@ -884,6 +898,17 @@ export class OpfsWorkerHost {
     })]);
     const error = this._saveErrors.get("writes");
     if (error !== undefined) throw new Error(`the unsent writes were not deleted: ${error}`);
+  }
+
+  /** `clear` for saved data that `init` could not read. `init` opens what is left of it: nothing. */
+  async clearUnread(dbName: string, clearId: string): Promise<void> {
+    const dirs = await this.openOpfs(dbName);
+    if (!dirs) return;
+    this._clearId = clearId;
+    this._userId = this._savedOwner = null;
+    await this.saveOwner(dirs);
+    await this.writePending(dirs, []);
+    await this.wipeConfirmedFiles(dirs);
   }
 
   /**
@@ -1413,30 +1438,29 @@ export class OpfsWorkerHost {
   }
 
   private async openOpfs(dbName: string): Promise<OpfsDirs | null> {
-    try {
-      const root = await this._getOpfsRoot();
-      if (!root) return null;
-      const clean = dbName.replace(/[^a-zA-Z0-9._-]/g, "_");
-      if (!this._customRoot || this._databaseLock) {
-        const lock = await this.holdDatabaseLock(`syncbase-db:${clean}`);
-        if (!lock.held) {
-          if (lock.deniedBy !== undefined && this._onDatabaseTakeover) {
-            // A newer build already holds the replica and declined takeover: hand our tabs over to it.
-            await this._onDatabaseTakeover(lock.deniedBy);
-            return null;
-          }
-          // Another host keeps the replica: this one runs without it, as where there is no OPFS.
-          this._onDatabaseUnavailable?.();
+    const root = await this._getOpfsRoot().catch((err: unknown) => {
+      if (NO_STORAGE.includes(nameOf(err))) return null;
+      throw err;
+    });
+    if (!root) return null;
+    const clean = dbName.replace(/[^a-zA-Z0-9._-]/g, "_");
+    if (!this._customRoot || this._databaseLock) {
+      const lock = await this.holdDatabaseLock(`syncbase-db:${clean}`);
+      if (!lock.held) {
+        if (lock.deniedBy !== undefined && this._onDatabaseTakeover) {
+          // A newer build already holds the replica and declined takeover: hand our tabs over to it.
+          await this._onDatabaseTakeover(lock.deniedBy);
           return null;
         }
-        this.tookOver = lock.handedOver === true;
+        // Another host keeps the replica: this one runs without it, as where there is no OPFS.
+        this._onDatabaseUnavailable?.();
+        return null;
       }
-      const dbDir = await root.getDirectoryHandle(`syncbase-${clean}`, { create: true });
-      const objDir = await dbDir.getDirectoryHandle("objects", { create: true });
-      return { dbDir, objDir };
-    } catch {
-      return null;
+      this.tookOver = lock.handedOver === true;
     }
+    const dbDir = await root.getDirectoryHandle(`syncbase-${clean}`, { create: true });
+    const objDir = await dbDir.getDirectoryHandle("objects", { create: true });
+    return { dbDir, objDir };
   }
 
   /**
@@ -1660,7 +1684,7 @@ export class OpfsWorkerHost {
     return this.readOpfsFile(dir, name).catch(() => null);
   }
 
-  /** `null` when there is no such file; throws when it cannot be read. */
+  /** `null` when there is no such file; throws when it cannot be read, for one in use after a while. */
   private async readOpfsFile(
     dir: OpfsDirectoryHandleLike,
     name: string,
@@ -1684,8 +1708,10 @@ export class OpfsWorkerHost {
       }
       return null;
     } catch (err) {
-      if ((err as { name?: string }).name !== "NotFoundError") throw err;
-      return null;
+      if (nameOf(err) === "NotFoundError") return null;
+      if (!FILE_IN_USE.includes(nameOf(err)) || Date.now() >= this._waitUntil) throw err;
+      await new Promise((r) => setTimeout(r, Math.min(25, this._fileWaitMs)));
+      return this.readOpfsFile(dir, name);
     }
   }
 }

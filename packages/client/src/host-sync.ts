@@ -90,8 +90,7 @@ export interface HostSyncStatus {
   /**
    * The host of another build of the app (an older worker whose tabs are still open) keeps the
    * local database and did not hand it over (`OpfsWorkerHostOptions.onDatabaseUnavailable`):
-   * this host runs without it. It loaded from the server and saves nothing. Also when the browser
-   * could not read whose data it is or its unsent writes: they stay for a later host, or until a clear.
+   * this host runs without it. It loaded from the server and saves nothing.
    */
   localDatabaseUnavailable?: boolean;
   /**
@@ -384,12 +383,13 @@ export class HostSync {
   async connect(tabId: string, params: HostSyncTabParams): Promise<void> {
     const tab = this.tab(tabId);
     tab.online = true;
-    const host = await this._deps.ready();
+    let host: OpfsWorkerHost;
     // A tab of another version of the app than the host's (RFC 0004 section 8.9): its queries
     // and writes name another schema, so it does not sync through this host. An older tab
     // reloads; a newer one waits for the old host to go (the app's other tabs reload).
     const tabVersion = params.schemaVersion ?? 1;
     try {
+      host = await this._deps.ready();
       if (tabVersion !== host.schemaVersion) {
         throw new UpgradeRequiredError({
           serverSchemaVersion: host.schemaVersion,
@@ -992,7 +992,7 @@ export class HostSync {
       this._statusScheduled = false;
       void this._deps.ready().then(
         (host) => this._deps.status(this.status(host)),
-        () => this._deps.status(this.status(null)),
+        (err: unknown) => this._deps.status({ ...this.status(null), error: err instanceof Error ? err.message : String(err) }),
       );
     });
   }

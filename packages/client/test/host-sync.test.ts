@@ -578,7 +578,7 @@ describe("CRDT fields on the host (RFC 0004 section 8.6)", () => {
 describe("host sync loop: reopen, groups and retries (bugs found by the reopen action of host-live)", () => {
   const put = (id: string, group: string): { op: MutationOp } => ({ op: { op: "put", model: "Issue", id, fields: { title: id, status: "todo", prio: 1 }, syncGroups: [group] } as MutationOp });
   const open = (srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>, extra: Record<string, unknown> = {}) =>
-    createInProcessHost({ schema, wasm, dbName: "reopen", transport: srv.transport(), opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 }, ...extra });
+    createInProcessHost({ schema, wasm, dbName: "reopen", transport: srv.transport(), opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0, fileWaitMs: 0 }, ...extra });
   const tab = (host: ReturnType<typeof open>, groups: SyncGroups, schemaVersion = 1, onReject?: (r: StoreReject) => void, userId = "u") => {
     const port = host.connect();
     return new SyncedStore({ userId, models: [Issue], host: { connect: () => port, dbName: "reopen", upstream: true }, syncGroups: groups, schemaVersion, onReject });
@@ -1292,55 +1292,125 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     for (const host of [h, next]) host.host.dispose();
   });
 
-  test.each(["owner.json", "pending.sbw1"])("while %s cannot be read a host runs without the saved data and keeps it, until a clear", async (file) => {
+  /** `opfs`, of which `fails` makes the browser refuse files and folders. */
+  const failing = (opfs: ReturnType<typeof memoryOpfs>, fails: (name: string) => boolean): typeof opfs => {
+    const check = (name: string) => {
+      if (fails(name)) throw new DOMException("in use", "NoModificationAllowedError");
+    };
+    return { ...opfs, getDirectoryHandle: async (...args) => {
+      check(args[0]);
+      const dir = await opfs.getDirectoryHandle(...args);
+      return { ...dir, getFileHandle: async (name, options) => (check(name), dir.getFileHandle(name, options)), removeEntry: async (name, options) => (check(name), dir.removeEntry(name, options)) };
+    } };
+  };
+
+  test.each(["owner.json", "pending.sbw1", "syncbase-reopen", "a damaged owner.json"])("while the browser cannot read %s nothing opens and nothing is lost: connect() tries again, and a clear deletes it", async (what) => {
     const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
     srv.commit([put(rid("x"), "g:1")]);
     const opfs = memoryOpfs(), disk = opfs as unknown as { keys(): string[]; get(k: string): Uint8Array };
-    let locked = false;
-    const root: typeof opfs = { ...opfs, getDirectoryHandle: async (...args) => {
-      const dir = await opfs.getDirectoryHandle(...args);
-      return { ...dir, getFileHandle: async (name, options) => {
-        if (locked && name.startsWith(file)) throw new DOMException("in use", "NoModificationAllowedError");
-        return dir.getFileHandle(name, options);
-      } };
-    } };
-    const start = async () => {
+    const files = () => Object.fromEntries(disk.keys().map((k) => [k, disk.get(k)]));
+    const owners = async (text: string) => {
+      const dir = await opfs.getDirectoryHandle("syncbase-reopen");
+      for (const name of ["owner.json", "owner.json.bak"]) {
+        const file = await (await dir.getFileHandle(name)).createWritable!();
+        await file.write(new TextEncoder().encode(text));
+        await file.close();
+      }
+    };
+    const damaged = what === "a damaged owner.json";
+    let locked = false, owner = "";
+    const lock = async (on: boolean) => {
+      if (!damaged) return void (locked = on);
+      if (on) owner = new TextDecoder().decode(disk.get("syncbase-reopen/owner.json"));
+      await owners(on ? owner.slice(0, 9) : owner);
+    };
+    const root = failing(opfs, (name) => locked && name.startsWith(what));
+    const start = () => {
       const h = open(srv, root), a = tab(h, ["g:1"]);
-      await a.connect();
-      await settle(h, [a]);
       return { h, a, close: () => { a.dispose(); h.host.dispose(); } };
     };
-    const first = await start();
+    const edit = async (a: SyncedStore, title: string) => {
+      const row = (await a.load(Issue, rid("x")))!;
+      row.title = title;
+      await row.save();
+    };
+    const first = start();
+    await first.a.connect();
     first.a.disconnect();
-    await first.a.create(Issue, { title: "unsent" }, { id: rid("unsent"), syncGroups: ["g:1"] }).save();
+    await edit(first.a, "older");
     await first.a.flushPersistence();
     first.close();
-    const files = () => Object.fromEntries(disk.keys().map((k) => [k, disk.get(k)]));
-    const saved = files();
 
-    locked = true;
-    const second = await start();
-    expect([second.h.host.opfsHost!.engine!.get("Issue", rid("x")) !== undefined, pending(second.h), second.a.hostSyncStatus?.localDatabaseUnavailable]).toEqual([true, [], true]);
+    await lock(true);
+    const saved = files();
+    const second = start();
+    const unreadable = { code: "unreadable" };
+    await expect(second.a.connect()).rejects.toMatchObject(unreadable);
+    await expect(second.a.restoreLocal()).rejects.toMatchObject(unreadable);
+    // It waits, and goes out after what the file holds.
+    const newer = edit(second.a, "newer");
+    await Bun.sleep(2);
+    expect([files(), srv.inbox.length, second.a.hostSyncStatus?.error]).toEqual([saved, 0, expect.stringContaining("cannot read the saved data")]);
+    await lock(false);
+    await second.a.connect();
+    await newer;
+    await settle(second.h, [second.a]);
+    expect([srv.inbox.map((m) => (m.op as { fields?: Record<string, unknown> }).fields?.title), second.a.hostSyncStatus?.error]).toEqual([["older", "newer"], null]);
+    srv.process();
+    await settle(second.h, [second.a]);
     await second.a.flushPersistence();
     second.close();
-    expect(files()).toEqual(saved);
 
-    locked = false;
-    const third = await start();
-    expect([srv.inbox.length, third.a.hostSyncStatus?.localDatabaseUnavailable]).toEqual([1, undefined]);
-    third.close();
-
-    locked = true;
-    const fourth = await start();
-    locked = false;
-    await fourth.a.clearPersistence();
+    await lock(true);
+    const third = start();
+    await expect(third.a.connect()).rejects.toMatchObject(unreadable);
+    if (!damaged) {
+      await expect(third.a.clearPersistence()).rejects.toThrow("in use");
+      expect(disk.keys().some((k) => k.endsWith("manifest.json"))).toBeTrue();
+      await lock(false);
+    }
+    await third.a.clearPersistence();
     expect(disk.keys().filter((k) => !k.includes("owner.json"))).toEqual([]);
-    await fourth.a.connect();
-    await settle(fourth.h, [fourth.a]);
-    await fourth.a.flushPersistence();
-    expect(disk.keys().some((k) => k.endsWith("manifest.json"))).toBeTrue();
-    expect(fourth.a.hostSyncStatus?.localDatabaseUnavailable).toBeUndefined();
-    fourth.close();
+    await third.a.connect();
+    await settle(third.h, [third.a]);
+    expect((await third.a.load(Issue, rid("x")))!.title).toBe("newer");
+    third.close();
+  });
+
+  test("a file that is in use for a moment only delays the open; a tab that found a new host waits longer", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    srv.commit([put(rid("x"), "g:1")]);
+    let locked = true;
+    const root = failing(memoryOpfs(), (name) => locked && name.startsWith("owner.json"));
+    const start = (fileWaitMs: number) => open(srv, root, { opfsOptions: { getOpfsRoot: async () => root, idleFlushMs: 0, fileWaitMs } });
+    const h = start(500), a = tab(h, ["g:1"]);
+    const connected = a.connect();
+    await Bun.sleep(1);
+    locked = false;
+    await connected;
+    await a.flushPersistence();
+    h.host.dispose();
+    locked = true;
+    const next = start(0);
+    a._rebindHost(next.connect());
+    await Bun.sleep(1);
+    expect(next.host.opfsHost!.isReady).toBeFalse();
+    locked = false;
+    await a.create(Issue, { title: "after" }, { id: rid("after"), syncGroups: ["g:1"] }).save();
+    await settle(next, [a]);
+    expect([a.hostSyncStatus?.connection, srv.inbox.map((m) => m.op.id)]).toEqual(["connected", [rid("after")]]);
+    a.dispose();
+    next.host.dispose();
+  });
+
+  test.each(["SecurityError", "UnknownError"])("a private window without storage (%s) syncs and saves nothing", async (name) => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    srv.commit([put(rid("x"), "g:1")]);
+    const h = open(srv, memoryOpfs(), { opfsOptions: { getOpfsRoot: async () => { throw new DOMException("no", name); } } }), a = tab(h, ["g:1"]);
+    await a.connect();
+    expect([(await a.load(Issue, rid("x")))?.id, a.persistenceBackend]).toEqual([rid("x"), "host:memory"]);
+    a.dispose();
+    h.host.dispose();
   });
 
   test.each<[string, SyncGroups]>([["named", ["g:1", "g:2"]], ["all", "all"]])("a group the server gives later: setSyncGroups asks for it again, and its rows come (%s)", async (_how, groups) => {

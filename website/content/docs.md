@@ -385,7 +385,7 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 
 | Method | Description |
 | --- | --- |
-| `connect(): Promise<void>` | Open the saved local copy, then load or catch up and stay live. Reconnects with backoff. Offline with a saved copy it resolves too. Rejects with a `SavedDataError` when the copy is [another user's](#sign-out-and-switch-users). |
+| `connect(): Promise<void>` | Open the saved local copy, then load or catch up and stay live. Reconnects with backoff. Offline with a saved copy it resolves too. Rejects with a `SavedDataError` when the copy is [another user's](#sign-out-and-switch-users), or when the browser [cannot read it](#when-the-browser-cannot-read-the-copy). |
 | `disconnect()` / `dispose()` | Close the connection / release everything. |
 | `restoreLocal(): Promise<boolean>` | Open the saved local copy without touching the network. `true` when an earlier visit left one, so the app can render from it while `connect()` catches up. `connect()` calls it itself. |
 | `flushPersistence()` / `clearPersistence()` | Force a write to disk (rejects when the browser could not save) / wipe local data, unsent edits and [drafts](#overlays) included, whoever's they are. See [Sign out and switch users](#sign-out-and-switch-users). |
@@ -427,7 +427,20 @@ A wipe takes every tab offline and empties it, and deletes edits that were not s
 
 `clearPersistence()` rejects when the browser does not delete a file or save that the data was wiped. Call it again.
 
-When the browser cannot read whose copy it is, or the unsent edits in it, the app runs without the copy and leaves it as it is: it loads from the server and saves nothing (`hostSyncStatus.localDatabaseUnavailable`). The next start of the app tries again. `clearPersistence()` deletes the copy and saves again.
+### When the browser cannot read the copy
+
+The browser can fail to read whose copy it is, or the unsent edits in it, for example because a worker of a closed tab still has a file open. The app waits a second for such a file. After that nothing opens: `connect()` and `restoreLocal()` reject with a `SavedDataError` whose `code` is `"unreadable"`, and `hostSyncStatus.error` says so. The copy stays as it is, and queries and edits of the open tab wait. Call `connect()` again to try again, for example from a button. If it keeps failing, `clearPersistence()` deletes the copy with the unsent edits in it, so ask the user first.
+
+```ts
+try {
+  await store.connect();
+} catch (err) {
+  if (err instanceof SavedDataError && err.code === "unreadable") showRetry();
+  else throw err;
+}
+```
+
+The app does not go on without the copy, because edits made then would reach the server first, and the older ones in the copy would overwrite them later. A private window of Firefox or Safari has no storage at all. There the app works without a copy and saves nothing.
 
 ## Files
 

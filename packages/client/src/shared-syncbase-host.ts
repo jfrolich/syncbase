@@ -325,6 +325,8 @@ interface TabSession {
    */
   readonly remoteSubs: Map<number, WaitingSub>;
   heldReads: Array<{ reqId: number; keys: RowKey[]; view?: string }>;
+  /** Live messages that wait until the browser can read the saved data (`_unreadable`). */
+  waiting: LiveTabMessage[];
   readonly port: SharedPortLike;
   subscriptions: number[];
   /** Channels this tab has awareness state on, so peers can be told when the tab goes away. */
@@ -557,6 +559,7 @@ export class SharedSyncbaseHost {
       heldSubs: new Map(),
       remoteSubs: new Map(),
       heldReads: [],
+      waiting: [],
       unsubscribePort: () => port.removeEventListener?.("message", listener),
     };
     this._tabs.set(tabId, session);
@@ -668,9 +671,8 @@ export class SharedSyncbaseHost {
   }
 
   private withDatabaseState(status: HostSyncStatus): HostSyncStatus {
-    const withoutDb = this._withoutDb || this._opfsHost?.unread;
-    if (!withoutDb && !this._handedOver) return status;
-    return { ...status, ...(withoutDb ? { localDatabaseUnavailable: true } : {}), ...(this._handedOver ? { databaseHandedOver: this._handedOver } : {}) };
+    if (!this._withoutDb && !this._handedOver) return status;
+    return { ...status, ...(this._withoutDb ? { localDatabaseUnavailable: true } : {}), ...(this._handedOver ? { databaseHandedOver: this._handedOver } : {}) };
   }
 
   /**
@@ -770,10 +772,11 @@ export class SharedSyncbaseHost {
     if (msg.type === "engine" && "schemaJson" in msg.req) this._opensWith ??= { schemaJson: msg.req.schemaJson, dbName: msg.req.dbName };
     if (msg.type === "live") this.identify(tab, msg.userId);
     if (msg.type === "engine" && msg.req.type === "clearOpfs" && !this._opfsHost?.isReady) {
-      const opening = this.liveEngine().catch(() => {});
+      const opening = this.openToClear(msg.req).then(() => null, (err: unknown) => ({ err }));
       this._openingToClear = opening;
-      await opening;
+      const failed = await opening;
       this._openingToClear = null;
+      if (failed) return this.sendRpcError(tab, msg.rpcId, failed.err);
     }
 
     if (msg.type === "bye") {
@@ -825,22 +828,7 @@ export class SharedSyncbaseHost {
       const urgent = msg.msgs.filter((m) => m.kind !== "release");
       if (urgent.length > 0) tab.liveAsked = true;
       const releases = msg.msgs.filter((m) => m.kind === "release");
-      const run = (priority: 0 | 1, msgs: LiveTabMessage[]) =>
-        msgs.length === 0
-          ? Promise.resolve()
-          : this._queue.run(priority, async () => {
-              for (const m of msgs) {
-                const arrived = this.trace.now();
-                try {
-                  await this.handleLive(tab, m);
-                } catch (err) {
-                  const subId = m.kind === "subscribe" ? m.req.subId : undefined;
-                  tab.port.postMessage({ type: "liveError", ...(subId !== undefined ? { subId } : {}), error: err instanceof Error ? err.message : String(err) });
-                }
-                this.trace.add(`live.${m.kind}`, arrived);
-              }
-            });
-      await Promise.all([run(0, urgent), run(1, releases)]);
+      await Promise.all([this.runLive(tab, 0, urgent), this.runLive(tab, 1, releases)]);
       this.scheduleLiveFlush();
       return;
     }
@@ -917,10 +905,32 @@ export class SharedSyncbaseHost {
     });
   }
 
+  /** Run a tab's live messages in one queue task, after those that waited for the saved data. */
+  private async runLive(tab: TabSession, priority: 0 | 1, msgs: LiveTabMessage[]): Promise<void> {
+    if (msgs.length === 0 && tab.waiting.length === 0) return;
+    await this._queue.run(priority, async () => {
+      for (const m of [...tab.waiting.splice(0), ...msgs]) {
+        const arrived = this.trace.now();
+        try {
+          await this.handleLive(tab, m);
+        } catch (err) {
+          if (isUnreadable(err)) {
+            tab.waiting.push(m);
+            continue;
+          }
+          const subId = m.kind === "subscribe" ? m.req.subId : undefined;
+          tab.port.postMessage({ type: "liveError", ...(subId !== undefined ? { subId } : {}), error: err instanceof Error ? err.message : String(err) });
+        }
+        this.trace.add(`live.${m.kind}`, arrived);
+      }
+    });
+  }
+
   /** A tab's engine request (`HostEngineRequest`), run on the host's engine. */
   private async engineRequest(tab: TabSession, host: OpfsWorkerHost, req: HostEngineRequest): Promise<unknown> {
     switch (req.type) {
       case "init": {
+        this._unreadable = null;
         const opened = await this.openReplica(host, req);
         // Of a tab that goes on with a new host the app asked nothing: it only checks.
         if (!req.resumed) this.claim(tab, req.clearId);
@@ -962,15 +972,39 @@ export class SharedSyncbaseHost {
   /** Open the replica, once, and clean it up unless a tab shows rows of it, before any request reads it. */
   private async openReplica(host: OpfsWorkerHost, { schemaJson, dbName, resumed }: { schemaJson: string; dbName: string; resumed?: boolean }) {
     if (resumed) this._resumed = true;
-    const opened = await host.init(schemaJson, dbName);
-    this._sync.restoreSlices(host, !this._resumed && !host.tookOver);
-    return opened;
+    try {
+      const opened = await host.init(schemaJson, dbName);
+      this._sync.restoreSlices(host, !this._resumed && !host.tookOver);
+      for (const tab of this._tabs.values()) void this.runLive(tab, 0, []);
+      return opened;
+    } catch (err) {
+      if (isUnreadable(err)) {
+        this._unreadable = err;
+        // Its `error` says why nothing opens.
+        this._sync.pushStatus();
+      }
+      throw err;
+    }
+  }
+
+  /** The last open failed: the browser cannot read the saved data. Tried again when the app connects a tab, or a tab finds this host. */
+  private _unreadable: SavedDataError | null = null;
+
+  /** Open the replica for a clear, which also deletes one that the browser cannot read. */
+  private async openToClear({ dbName, clearId }: { dbName: string; clearId: string }): Promise<void> {
+    await this.liveEngine().catch(async (err: unknown) => {
+      if (!isUnreadable(err)) throw err;
+      await this._opfsHost!.clearUnread(dbName, clearId);
+      this._unreadable = null;
+      await this.liveEngine();
+    });
   }
 
   /** The engine for live tabs, opened with the host's schema if no tab sent `init` yet. */
   private async liveEngine(): Promise<RustWasmEngineInstance> {
     const host = await this.ensureOpfsHost();
     if (!host.engine) {
+      if (this._unreadable) throw this._unreadable;
       if (!this._opensWith) throw new Error("SharedSyncbaseHost: no engine yet and no schema (pass models to serveSyncbaseHost)");
       await this.openReplica(host, this._opensWith);
     }
@@ -1709,7 +1743,7 @@ export class SharedSyncbaseHost {
 
   private sendRpcError(tab: TabSession, rpcId: number, err: unknown): void {
     // It hears first of the clear it did not know of.
-    if (err instanceof SavedDataError) this.sendToTab(tab, { type: "syncStatus", status: this.statusFor(tab) });
+    if (err instanceof SavedDataError && !isUnreadable(err)) this.sendToTab(tab, { type: "syncStatus", status: this.statusFor(tab) });
     if (err instanceof UpgradeRequiredError) {
       this.sendToTab(tab, {
         type: "rpcResult",
@@ -1729,6 +1763,10 @@ export class SharedSyncbaseHost {
       ...(err instanceof SavedDataError ? { savedData: err.code } : {}),
     });
   }
+}
+
+function isUnreadable(err: unknown): err is SavedDataError {
+  return err instanceof SavedDataError && err.code === "unreadable";
 }
 
 /**

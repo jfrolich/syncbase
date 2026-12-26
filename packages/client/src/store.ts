@@ -143,6 +143,8 @@ export interface StoreDiagnostics {
 }
 
 const EMPTY_PAYLOAD = new Uint8Array(0);
+/** How long a tab that found a new host waits before it asks that to read the saved data again. */
+const REOPEN_MS = 100;
 
 /**
  * A tab's store (RFC 0004): the main-thread cache of an engine host. It owns the model object
@@ -389,7 +391,8 @@ export class SyncedStore {
    * Open the replica and ask the host to sync: it bootstraps or catches up, opens its one
    * upstream connection and sends its pending writes. Resolves once the host did and this tab's
    * cache shows it; offline with a restored replica it resolves too (the host retries). Rejects with
-   * `SavedDataError` when the saved data is another user's, or was cleared by another tab meanwhile.
+   * `SavedDataError` when the saved data is another user's, was cleared by another tab meanwhile, or
+   * cannot be read.
    */
   async connect(): Promise<void> {
     const client = this._cache.client;
@@ -429,7 +432,7 @@ export class SyncedStore {
 
   /** The host refused what this tab asked as of the clear `clearId`: it takes no part until the app connects it again. */
   private refused(err: unknown, clearId: string | null | undefined): void {
-    if (err instanceof SavedDataError && this._cache.client.clearId === clearId) this.forgetSaved();
+    if (err instanceof SavedDataError && err.code !== "unreadable" && this._cache.client.clearId === clearId) this.forgetSaved();
   }
 
   /** The host's saved data is gone; it loads nothing before this tab connects again. */
@@ -1353,7 +1356,15 @@ export class SyncedStore {
     if (!this._hostOnline) cache.client.rebind(port);
     const rebound = !this._hostOnline;
     void (async () => {
-      const open = await opened.then(() => true, () => false);
+      const on = this._port.port;
+      const reopen = async (err: unknown): Promise<boolean> => {
+        // The app did not ask to open it here, so it does not try again.
+        if (!(err instanceof SavedDataError) || err.code !== "unreadable") return false;
+        await new Promise((r) => setTimeout(r, REOPEN_MS));
+        return this._port.port === on && this.hostInit(true).then(() => true, reopen);
+      };
+      const open = await opened.then(() => true, reopen);
+      if (this._port.port !== on) return;
       const connected = open && this._hostOnline ? this.hostConnect() : undefined;
       if (open) this.sendWatched();
       if (!rebound) cache.client.rebind(port);
