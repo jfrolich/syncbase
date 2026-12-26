@@ -2,6 +2,7 @@ import { parseScopeKey } from "./decorators.ts";
 import type { HostSyncTabParams } from "./host-sync.ts";
 import type { OpfsWorkerHost } from "./opfs-worker.ts";
 import { decodeRow, decodeRows, encodeRows } from "./row-codec.ts";
+import { RETRY_RESET_MS, retryDelay } from "./retry.ts";
 import { syncFetchSignal, SyncHttpError, type SyncTransport } from "./transport.ts";
 import { isRowDeleted, type RowKey, type ServerBatch, type StreamRelayFrame, type MutationOp } from "./types.ts";
 
@@ -19,6 +20,8 @@ class Slot implements ScopeSyncStatus {
   sent = new Set<string>();
   generation = 0;
   attempt = 0;
+  /** When it went live, `Infinity` while it is not. */
+  since = Infinity;
   timer?: ReturnType<typeof setTimeout>;
   retry?: ReturnType<typeof setTimeout>;
   constructor(readonly key: string, readonly host: OpfsWorkerHost) {}
@@ -149,11 +152,13 @@ export class ScopeSources {
     if (s.generation !== gen) return;
     if (err instanceof SyncHttpError && [403, 410].includes(err.status)) return this.remove(s, true);
     this.close(s);
+    if (Date.now() - s.since >= RETRY_RESET_MS) s.attempt = 0;
+    s.since = Infinity;
     this.set(s, "error", String(err));
     s.retry = setTimeout(() => {
       this.set(s, "detached");
       this.start(s);
-    }, Math.min(30000, 250 * 2 ** s.attempt++));
+    }, retryDelay(s.attempt++, 250, 30_000));
   }
 
   private start(s: Slot) {
@@ -187,12 +192,13 @@ export class ScopeSources {
     const apply = (batch: ServerBatch) => this.deps.publish(async () => {
       if (!current()) return;
       await this.deps.apply(host, batch, key);
+      const answered = (id?: string | null) => { if (id && s.sent.delete(id)) s.attempt = 0; };
       for (const ev of batch.events) {
         this.deps.clear(key, affected(ev.op), ev.seq);
-        if (ev.clientEventId) s.sent.delete(ev.clientEventId);
+        answered(ev.clientEventId);
       }
-      for (const id of batch.ackedClientEventIds ?? []) s.sent.delete(id);
-      for (const r of batch.rejected) s.sent.delete(r.clientEventId);
+      for (const id of batch.ackedClientEventIds ?? []) answered(id);
+      for (const r of batch.rejected) answered(r.clientEventId);
       this.deps.status();
     });
     const catchUp = async (target?: number) => {
@@ -234,7 +240,7 @@ export class ScopeSources {
       }
       draining = false;
       if (!current() || handshake) return;
-      s.attempt = 0;
+      if (s.state !== "live") s.since = Date.now();
       this.set(s, "live");
       this.send(s);
     };
@@ -249,9 +255,9 @@ export class ScopeSources {
     }));
     if (transport.onScopeRevoked) s.unsub.push(transport.onScopeRevoked(() => { if (gen === s.generation) this.remove(s, true); }));
     let connected = false;
-    if (transport.onConnectionState) s.unsub.push(transport.onConnectionState(state => {
+    if (transport.onConnectionState) s.unsub.push(transport.onConnectionState((state, reason) => {
       if (state === "connected") connected = true;
-      if (connected && state === "disconnected") queueMicrotask(() => this.fail(s, gen, state));
+      if (connected && state === "disconnected") queueMicrotask(() => this.fail(s, gen, reason ?? state));
     }));
     try {
       await transport.connect({ ...params, lastSeq: cursor(), subscriptions: [],

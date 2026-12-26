@@ -348,7 +348,9 @@ public final class SyncbaseClient {
     public private(set) var rejections: [SyncbaseRejection] = []
     /// IDs two partitions share, as met since this client opened (up to 100).
     public private(set) var idClashes: [SyncbaseIdClash] = []
-    /// The last sync error (cleared by the next successful sync).
+    /// The last sync error, cleared by the next successful sync. When the server closed the
+    /// connection, that is not enough: a write it cannot commit ends each new one soon. Then it stays
+    /// until the server confirms a write or a connection lasted 30 seconds.
     public private(set) var lastError: String?
     /// Peers on each awareness channel, by client id.
     public private(set) var awarenessPeers: [String: [String: SyncbaseAwarenessPeer]] = [:]
@@ -373,7 +375,11 @@ public final class SyncbaseClient {
     @ObservationIgnored private var receiveTask: Task<Void, Never>?
     /// Resumed when the client is connected or offline (`connected()`).
     @ObservationIgnored private var waiting: [CheckedContinuation<Void, Never>] = []
+    /// The connections in a row that failed or ended before one was `proven`.
     @ObservationIgnored private var reconnectAttempt = 0
+    /// Why the server closed the last connection, until a later one is `proven`.
+    @ObservationIgnored private var ended: String?
+    @ObservationIgnored private var proving: Task<Void, any Error>?
     @ObservationIgnored private var isDisposed = false
     @ObservationIgnored private var tail: Task<Void, Never> = Task {}
     /// The last pending write this connection carried: the ones after it are to be sent.
@@ -466,6 +472,8 @@ public final class SyncbaseClient {
     /// replica's head), then stay connected over the WebSocket.
     public func connect() async throws {
         disconnect()
+        reconnectAttempt = 0
+        ended = nil
         let attempt = generation
         if cleared {
             setState(.connecting)
@@ -1095,10 +1103,22 @@ public final class SyncbaseClient {
         // Switch the receiver to live delivery without yielding after the empty check.
         handshake = nil
         setState(.connected)
+        proving = Task { [weak self] in
+            try await Task.sleep(for: .seconds(30))
+            self?.proven()
+        }
+    }
+
+    /// The server confirmed a write on the open connection, or it lasted.
+    private func proven() {
+        proving?.cancel()
         reconnectAttempt = 0
+        if ended != nil, lastError == ended { lastError = nil }
+        ended = nil
     }
 
     private func closeSocket() {
+        proving?.cancel()
         handshake?.cancel()
         handshake = nil
         receiveTask?.cancel()
@@ -1120,6 +1140,12 @@ public final class SyncbaseClient {
         for done in acks.values { done.resume() }
     }
 
+    /// Why the server closed `task`, when it said so.
+    private static func closeReason(_ task: any SyncSocket) -> String? {
+        guard let task = task as? URLSessionWebSocketTask, let reason = task.closeReason, !reason.isEmpty else { return nil }
+        return "the server closed the connection (\(task.closeCode.rawValue) \(String(decoding: reason, as: UTF8.self)))"
+    }
+
     /// The connection is lost: make another until the client goes offline.
     private func socketClosed(_ task: any SyncSocket, error: any Error) {
         guard socket === task, !isDisposed else { return }
@@ -1129,16 +1155,18 @@ public final class SyncbaseClient {
         closeSocket()
         awarenessPeers = awarenessPeers.mapValues { $0.filter { $0.value.connectionId == nil } }
         setState(.reconnecting)
-        lastError = String(describing: error)
+        ended = Self.closeReason(task) ?? ended
+        lastError = Self.closeReason(task) ?? String(describing: error)
         Task {
             while !isDisposed {
                 reconnectAttempt = min(reconnectAttempt + 1, 6)
-                try? await Task.sleep(nanoseconds: UInt64(250 << reconnectAttempt) * 1_000_000)
+                // Random, so that clients which lost one server do not come back together.
+                try? await Task.sleep(for: .milliseconds(Double(250 << reconnectAttempt) * .random(in: 0.5 ... 1)))
                 guard generation == attempt, !isDisposed, socket == nil else { return }
                 do {
                     try await openSocket()
                     guard generation == attempt else { return }
-                    lastError = nil
+                    lastError = ended
                     return
                 } catch {
                     guard generation == attempt else { return }
@@ -1190,7 +1218,9 @@ public final class SyncbaseClient {
                         try await catchUp(head: prev)
                     }
                     try Task.checkCancellation()
+                    let waiting = pendingCount
                     try applyBatch(batch)
+                    if pendingCount < waiting { proven() }
                 }
             case "subscribed":
                 if let id = (msg["ackId"] as? NSNumber)?.intValue { subAcks.removeValue(forKey: id)?.resume() }

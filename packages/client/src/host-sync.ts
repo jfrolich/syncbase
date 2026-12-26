@@ -37,6 +37,7 @@ import {
   UpgradeRequiredError,
   type UpgradeRequiredInfo,
 } from "./transport.ts";
+import { RETRY_RESET_MS, retryDelay } from "./retry.ts";
 import {
   type CommittedEvent,
   type IdClash,
@@ -296,7 +297,10 @@ export class HostSync {
   private readonly _provisional = new Map<string, { seq: number; mutation: PendingMutation }>();
   private _retry: ReturnType<typeof setTimeout> | null = null;
   private _retryAttempt = 0;
-  private _onlineSince = 0;
+  /** Why the last open connection ended, until a later one has proven itself (`proven`). */
+  private _ended: string | null = null;
+  /** Runs while a connection is open that has not proven itself yet. */
+  private _proving: ReturnType<typeof setTimeout> | null = null;
   /** What waits for the scheduled retry (`fetchSlices`). */
   private _afterRetry: Array<() => void> = [];
   private _statusScheduled = false;
@@ -470,6 +474,7 @@ export class HostSync {
     this._requestedGroups = null;
     this.purgePending = false;
     this._bootstrapped = false;
+    this._ended = null;
     const cleared = host.clear(clearId);
     this._deps.flushLive();
     this.pushStatus();
@@ -877,15 +882,40 @@ export class HostSync {
         // prefix even when all subsequent broadcasts were filtered out.
         this.disconnectUpstream();
         if (!(err instanceof UpgradeRequiredError)) this.scheduleRetry();
+        this._ended = err instanceof Error ? err.message : String(err);
       }
       this.fail(err);
     });
   }
 
-  onConnectionState(state: ConnectionState): void {
+  onConnectionState(state: ConnectionState, reason?: string): void {
     this._connection = state;
-    if (state === "connected") this._repair = undefined;
+    this.stopProving();
+    if (reason) this._ended = reason;
+    if (state === "connected") {
+      this._repair = undefined;
+      this._error = null;
+      this._proving = setTimeout(() => this.proven(), RETRY_RESET_MS);
+      if (typeof this._proving === "object") this._proving.unref?.();
+    }
     if (state !== "connected" && this._upstream.status === "online" && !this.wantsOnline()) this._upstream = { status: "idle" };
+    this.pushStatus();
+  }
+
+  private stopProving(): void {
+    if (this._proving) clearTimeout(this._proving);
+    this._proving = null;
+  }
+
+  /**
+   * The server confirmed a write on this connection, or it lasted `RETRY_RESET_MS`. Opening is no
+   * proof: a write the server cannot commit ends every connection right after it opened.
+   */
+  private proven(): void {
+    this.stopProving();
+    this._ended = null;
+    this._retryAttempt = 0;
+    this._deps.transport()?.connectionProven?.();
     this.pushStatus();
   }
 
@@ -913,7 +943,7 @@ export class HostSync {
       pending: host?.livePendingCount ?? 0,
       ...(host?.engine ? { clearId: host.clearId } : {}),
       syncGroups: host?.syncGroups ?? this.groups(),
-      error: this._error,
+      error: this._error ?? this._ended,
       upgradeRequired: this._upgradeRequired,
       ...(host?.idClashes.size ? { idClashes: [...host.idClashes.values()] } : {}),
       ...(host?.droppedWrites.length ? { droppedWrites: [...host.droppedWrites] } : {}),
@@ -936,6 +966,7 @@ export class HostSync {
     this._attempt.abort();
     this.scopes.stop();
     this.cancelRetry();
+    this.stopProving();
   }
 
   // -- internals ------------------------------------------------------------------
@@ -1218,6 +1249,7 @@ export class HostSync {
     this._socketSignal = undefined;
     this._repair = undefined;
     this._upstream = { status: "idle" };
+    this.stopProving();
     this._deps.transport()?.disconnect();
   }
 
@@ -1259,7 +1291,6 @@ export class HostSync {
       () => {
         if (signal.aborted) return;
         this._upstream = { status: "online" };
-        this._onlineSince = Date.now();
         this._error = null;
         this.pushStatus();
         void this._deps.sendLiveWrites();
@@ -1325,10 +1356,7 @@ export class HostSync {
   /** Reconnect backoff while a tab wants to be online (the transport's own retries cover a socket that drops). */
   private scheduleRetry(): void {
     if (this._disposed || this._retry || !this.wantsOnline()) return;
-    // A connection that broke soon after it opened (its answers were refused) counts as a failure.
-    if (this._onlineSince && Date.now() - this._onlineSince > RETRY_RESET_MS) this._retryAttempt = 0;
-    this._onlineSince = 0;
-    const delay = Math.min(30_000, this._retryBaseMs * 2 ** this._retryAttempt++);
+    const delay = retryDelay(this._retryAttempt++, this._retryBaseMs, 30_000);
     const t = setTimeout(() => {
       this._retry = null;
       const waiting = this._afterRetry.splice(0);
@@ -1609,6 +1637,8 @@ export class HostSync {
     const authorization = this._auth.signal;
     const completions = scope ? undefined : await this.enteringRows(host, b, fresh, into, signal);
     const refused = host.refusedWrites(b.rejected);
+    // An event sent before it is durable may still be taken back.
+    const waiting = this._proving && !scope && into === host.engine && !(tracks && b.headSeq > b.durableSeq!) ? host.livePendingCount : 0;
     await this.write(() => host.applySyncPage(engine => {
       // A purge or socket replacement may have canceled the page while it
       // waited behind a flush. Check inside the same turn as publication.
@@ -1624,6 +1654,7 @@ export class HostSync {
       if (!scope && into === host.engine) this._deps.batchApplied?.(b);
     }, into));
     if (into !== host.engine) return void this._refused.push(...refused);
+    if (this._proving && host.livePendingCount < waiting) this.proven();
     if (refused.length) await this.reportRefused(host, refused);
     if (scope) return;
     this.scopes.parentsChanged(host, [...b.events.flatMap(({ op }) => op.op === "batch" ? op.ops : [op]), ...b.evictedKeys ?? []]);
@@ -2005,9 +2036,6 @@ const REFETCH_BATCH = 100;
 
 /** Queries per window whose facts are kept. */
 const WINDOW_FACTS_KEPT = 32;
-
-/** After this long online, the next retry starts from the shortest delay again. */
-const RETRY_RESET_MS = 30_000;
 
 /** `Kept` as saved with the replica. */
 type Followed = SliceKey & { facts?: Record<string, WindowFacts> };

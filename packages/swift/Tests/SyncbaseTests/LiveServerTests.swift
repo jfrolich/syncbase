@@ -490,6 +490,31 @@ final class LiveServerTests: XCTestCase {
         }
     }
 
+    func testAClientWhoseConnectionsKeepEndingWaitsLongerEachTimeAndSaysWhy() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann")
+        try await ann.connect()
+        var last = Duration.zero
+        for _ in 0 ..< 3 {
+            _ = try await Self.post("/\(made.id)/cut")
+            try await until("noticed") { ann.connectionState == .reconnecting }
+            XCTAssertTrue(ann.lastError?.contains("owner changed") == true, ann.lastError ?? "no error")
+            let from = ContinuousClock.now
+            try await until("back") { ann.connectionState == .connected }
+            last = from.duration(to: .now)
+        }
+        XCTAssertGreaterThanOrEqual(last, .milliseconds(900))
+        // It stays until a connection has proven itself: an app that shows it does not flicker.
+        XCTAssertTrue(ann.lastError?.contains("owner changed") == true, ann.lastError ?? "no error")
+        try ann.create("Task", id: id(), fields: ["title": "works again"], syncGroups: ["team:a"])
+        try await until("confirmed") { ann.pendingCount == 0 && ann.lastError == nil }
+        _ = try await Self.post("/\(made.id)/cut")
+        try await until("noticed") { ann.connectionState == .reconnecting }
+        let from = ContinuousClock.now
+        try await until("back") { ann.connectionState == .connected }
+        XCTAssertLessThan(from.duration(to: .now), .milliseconds(900))
+    }
+
     func testAUserWhoseConnectionsEndedGetsTheRowsBackIfTheServerStillAcceptsThem() async throws {
         let made = try await workspace(), ann = try client(made, "ann"), bob = try client(made, "bob", groups: nil)
         try ann.create("Task", id: id(), fields: ["title": "t"], syncGroups: ["team:a"])

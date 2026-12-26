@@ -70,6 +70,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.min
+import kotlin.random.Random
 
 enum class SyncbaseConnectionState {
     DISCONNECTED,
@@ -151,6 +152,8 @@ class SyncbaseHttpException(val status: Int, path: String, body: String) :
  */
 internal class ShortAnswerException(path: String) :
     IOException("$path: the user's access changed since the last connection: connect to load these rows")
+
+internal class ClosedByServerException(message: String) : IOException(message)
 
 /** The data saved in `storageDir` is another user's: [SyncbaseClient.clear] of the directory first deletes it. */
 class SyncbaseOtherUserException :
@@ -285,7 +288,7 @@ class SyncbaseClient(
         override fun onMessage(webSocket: WebSocket, text: String) = add(webSocket, text.length) { text }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) =
-            end(webSocket, IOException("the server closed the connection ($code $reason)"))
+            end(webSocket, ClosedByServerException("the server closed the connection ($code $reason)"))
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = end(webSocket, t)
 
@@ -367,8 +370,27 @@ class SyncbaseClient(
 
     private val _lastError = MutableStateFlow<Throwable?>(null)
 
-    /** The last sync error (cleared by the next successful connection). */
+    /**
+     * The last sync error, cleared by the next successful connection. When the server closed the
+     * connection, that is not enough: a write it cannot commit ends each new one soon. Then it
+     * stays until the server confirms a write or a connection lasted 30 seconds.
+     */
     val lastError: StateFlow<Throwable?> = _lastError.asStateFlow()
+
+    /** The connections in a row that failed or ended before one was [proven]. */
+    @Volatile
+    private var failures = 0
+
+    /** Why the server closed the last connection, until a later one is [proven]. */
+    @Volatile
+    private var ended: ClosedByServerException? = null
+
+    /** The server confirmed a write on the open connection, or it lasted. */
+    private fun proven() {
+        failures = 0
+        if (ended != null && _lastError.value === ended) _lastError.value = null
+        ended = null
+    }
 
     // --- Connection ---
 
@@ -440,18 +462,18 @@ class SyncbaseClient(
 
     private suspend fun stayConnected(opened: CompletableDeferred<Unit>) {
         val self = currentCoroutineContext().job
-        var failures = 0
+        failures = 0
         while (true) {
             try {
                 runConnection {
-                    failures = 0
-                    _lastError.value = null
+                    _lastError.value = ended
                     setState(self, SyncbaseConnectionState.CONNECTED)
                     opened.complete(Unit)
                 }
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 _lastError.value = e
+                if (e is ClosedByServerException) ended = e
                 if (e is SyncbaseUpgradeRequiredException || !opened.isCompleted && e !is ShortAnswerException) {
                     setState(self, SyncbaseConnectionState.DISCONNECTED)
                     opened.completeExceptionally(e)
@@ -460,7 +482,8 @@ class SyncbaseClient(
             }
             setState(self, SyncbaseConnectionState.RECONNECTING)
             failures = min(failures + 1, 6)
-            delay(250L shl failures)
+            // Random, so that clients which lost one server do not come back together.
+            delay(((250L shl failures) * Random.nextDouble(0.5, 1.0)).toLong())
         }
     }
 
@@ -508,6 +531,10 @@ class SyncbaseClient(
             this@SyncbaseClient.link = link
             ready.complete(Unit)
             opened()
+            launch {
+                delay(PROVEN_MS)
+                proven()
+            }
             launch {
                 while (true) {
                     sendPending(link)
@@ -718,7 +745,9 @@ class SyncbaseClient(
         val held = heldPartitions()
         if (vector != null && vector.any { (pid, seq) -> (held[pid] ?: 0) < seq }) catchUp(head, vector)
         else if (head > engine.headSeq().toLong()) catchUp(head)
+        val waiting = engine.pendingCount()
         applyBatch(batch)
+        if (engine.pendingCount() < waiting) proven()
     }
 
     private suspend fun receive(frame: JSONObject) {
@@ -1051,6 +1080,7 @@ class SyncbaseClient(
         /** How long the server may take to answer a hello, or a page of `/sync/delta`. */
         private const val ANSWER_MS = 10_000L
         private const val PING_MS = 20_000L
+        private const val PROVEN_MS = 30_000L
         private const val DELTA_PAGE = 250
         private const val SLICES_PER_REQUEST = 100
         private const val MAX_WAITING_BYTES = 16L shl 20

@@ -448,7 +448,7 @@ export class SharedSyncbaseHost {
     }
   }
 
-  private upstreamState(state: ConnectionState): void {
+  private upstreamState(state: ConnectionState, reason?: string): void {
     this._connectionState = state;
     if (state === "connected") {
       void this.sendLiveWrites();
@@ -461,7 +461,7 @@ export class SharedSyncbaseHost {
       this._sentLive.clear();
       this._following = null;
     }
-    this._sync.onConnectionState(state);
+    this._sync.onConnectionState(state, reason);
     this.broadcast({ type: "connectionState", state });
   }
 
@@ -741,7 +741,7 @@ export class SharedSyncbaseHost {
     }
     if (transport.onConnectionState) {
       this._unsubTransport.push(
-        transport.onConnectionState((state) => this.upstreamState(state)),
+        transport.onConnectionState((state, reason) => this.upstreamState(state, reason)),
       );
     }
     if (transport.onRevoke) {

@@ -1,3 +1,4 @@
+import { retryDelay } from "./retry.ts";
 import type {
   AggregateResult,
   ExplainReport,
@@ -376,8 +377,13 @@ export interface SyncTransport {
   onServerBatch(listener: (batch: ServerBatch) => void): () => void;
   onAwareness(listener: (frame: AwarenessFrame) => void): () => void;
   onCrdtRelay?(listener: (frame: CrdtRelayFrame) => void): () => void;
-  /** Needed by a transport that reopens its connection: the host sends waiting writes again after each `connected`. */
-  onConnectionState?(listener: (state: ConnectionState) => void): () => void;
+  /**
+   * Needed by a transport that reopens its connection: the host sends waiting writes again after
+   * each `connected`. `reason`: why the server closed the connection, when it said so.
+   */
+  onConnectionState?(listener: (state: ConnectionState, reason?: string) => void): () => void;
+  /** The server confirmed a write on this connection, or it lasted: the next reconnect waits the shortest time again. */
+  connectionProven?(): void;
   /** `"all"`: the server ended this connection, and the next one tells what the user still has. */
   onRevoke?(listener: (removedGroups: SyncGroups) => void): () => void;
   onUpgradeRequired?(listener: (info: UpgradeRequiredInfo) => void): () => void;
@@ -396,13 +402,14 @@ type ConnectParams = Parameters<SyncTransport["connect"]>[0];
  * any --close 4426 | upgrade_required | HTTP 426--> upgradeBlocked
  * any --disconnect()--> idle          any --connect()--> connecting
  * ```
- * `attempt` counts consecutive failed opens and sets the backoff delay.
+ * `attempt` sets the backoff delay. It counts the sockets in a row that did not open, or closed
+ * before the host called `connectionProven`.
  */
 type SocketState =
   | { status: "idle" }
   | { status: "authorizing"; cancel(): void }
   | { status: "connecting"; ws: WebSocket; attempt: number; cancel(): void }
-  | { status: "open"; ws: WebSocket; cancel(): void }
+  | { status: "open"; ws: WebSocket; attempt: number; cancel(): void }
   | { status: "backoff"; timer: ReturnType<typeof setTimeout>; attempt: number }
   | { status: "upgradeBlocked" };
 
@@ -456,7 +463,7 @@ export class WebSocketSyncTransport implements SyncTransport {
   private readonly _batchListeners = new Set<(batch: ServerBatch) => void>();
   private readonly _awarenessListeners = new Set<(frame: AwarenessFrame) => void>();
   private readonly _crdtRelayListeners = new Set<(frame: CrdtRelayFrame) => void>();
-  private readonly _connListeners = new Set<(state: ConnectionState) => void>();
+  private readonly _connListeners = new Set<(state: ConnectionState, reason?: string) => void>();
   private readonly _revokeListeners = new Set<(removedGroups: SyncGroups) => void>();
   private readonly _upgradeListeners = new Set<(info: UpgradeRequiredInfo) => void>();
 
@@ -650,7 +657,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         } while (buffer.length);
         if (!isCurrent() || settled) return;
         waiting = false;
-        this._socket = { status: "open", ws, cancel };
+        this._socket = { status: "open", ws, attempt, cancel };
         this.emitConn("connected");
         settle();
       };
@@ -681,7 +688,8 @@ export class WebSocketSyncTransport implements SyncTransport {
       };
 
       ws.onclose = (ev) => {
-        settle(new Error(`WebSocket closed (${ev.code})`));
+        const why = `WebSocket closed (${ev.code}${ev.reason ? `: ${ev.reason}` : ""})`;
+        settle(new Error(why));
         if (!isCurrent()) return;
         this.settleSubAcks();
         if (ev.code === 4403 || ev.code === 4410) {
@@ -692,7 +700,7 @@ export class WebSocketSyncTransport implements SyncTransport {
           this.blockForUpgrade();
           return;
         }
-        this.socketGone(this._socket.status === "connecting" ? attempt : 0);
+        this.socketGone(this._socket.status === "open" ? this._socket.attempt : attempt, ev.reason ? why : undefined);
       };
 
       ws.onmessage = (ev) => {
@@ -787,11 +795,15 @@ export class WebSocketSyncTransport implements SyncTransport {
     }
   }
 
+  connectionProven(): void {
+    if (this._socket.status === "open") this._socket.attempt = 0;
+  }
+
   /** The current socket closed or failed: back off and retry, or go idle. */
-  private socketGone(attempt: number): void {
-    this.emitConn("disconnected");
+  private socketGone(attempt: number, reason?: string): void {
+    this.emitConn("disconnected", reason);
     if (this._autoReconnect && this._lastConnectParams) {
-      this.scheduleReconnect(Math.min(5_000, this._reconnectBaseDelayMs * 2 ** attempt), attempt + 1);
+      this.scheduleReconnect(retryDelay(attempt, this._reconnectBaseDelayMs, 5_000), attempt + 1);
     } else {
       this._socket = { status: "idle" };
     }
@@ -1068,7 +1080,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     return () => this._crdtRelayListeners.delete(listener);
   }
 
-  onConnectionState(listener: (state: ConnectionState) => void): () => void {
+  onConnectionState(listener: (state: ConnectionState, reason?: string) => void): () => void {
     this._connListeners.add(listener);
     return () => this._connListeners.delete(listener);
   }
@@ -1083,8 +1095,8 @@ export class WebSocketSyncTransport implements SyncTransport {
     return () => this._upgradeListeners.delete(listener);
   }
 
-  private emitConn(state: ConnectionState): void {
-    for (const l of this._connListeners) l(state);
+  private emitConn(state: ConnectionState, reason?: string): void {
+    for (const l of this._connListeners) l(state, reason);
   }
 
   private async checkHttpOk(res: Response, label: string): Promise<void> {

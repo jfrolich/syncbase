@@ -30,6 +30,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.system.measureTimeMillis
 
 /** Clients against the servers `scripts/native-test-server.ts` runs. */
 class SyncbaseSyncTest {
@@ -201,6 +202,27 @@ class SyncbaseSyncTest {
         until("both have both") { listOf(ann, bob).all { it.row("Task", a) != null && it.row("Task", b) != null && it.pendingCount.value == 0 } }
         assertEquals(SyncbaseConnectionState.CONNECTED, ann.connectionState.value)
         assertNull(ann.lastError.value)
+    }
+
+    @Test
+    fun `a client whose connections keep ending waits longer each time and says why`() = sync {
+        val ann = client("ann")
+        ann.connect()
+        val waits = (1..3).map {
+            control("cut")
+            until("noticed") { ann.connectionState.value == SyncbaseConnectionState.RECONNECTING }
+            assertContains(ann.lastError.value!!.message!!, "owner changed")
+            measureTimeMillis { until("back") { ann.connectionState.value == SyncbaseConnectionState.CONNECTED } }
+        }
+        assertTrue(waits[2] >= 900, "$waits")
+        // It stays until a connection has proven itself: an app that shows it does not flicker.
+        assertContains(ann.lastError.value!!.message!!, "owner changed")
+        ann.task("works again")
+        until("confirmed") { ann.pendingCount.value == 0 && ann.lastError.value == null }
+        control("cut")
+        until("noticed") { ann.connectionState.value == SyncbaseConnectionState.RECONNECTING }
+        val short = measureTimeMillis { until("back") { ann.connectionState.value == SyncbaseConnectionState.CONNECTED } }
+        assertTrue(short < 900, "$short")
     }
 
     @Test

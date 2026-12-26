@@ -160,7 +160,7 @@ class FakeWebSocket {
   binaryType = "blob";
   sent: unknown[] = [];
   onopen: (() => void) | null = null;
-  onclose: ((ev: { code: number }) => void) | null = null;
+  onclose: ((ev: { code: number; reason: string }) => void) | null = null;
   onerror: ((ev: unknown) => void) | null = null;
   onmessage: ((ev: { data: unknown }) => void) | null = null;
   constructor(url: string) {
@@ -178,9 +178,9 @@ class FakeWebSocket {
     this.readyState = 1;
     this.onopen?.();
   }
-  serverClose(code = 1006): void {
+  serverClose(code = 1006, reason = ""): void {
     this.readyState = 3;
-    this.onclose?.({ code });
+    this.onclose?.({ code, reason });
   }
 }
 
@@ -448,6 +448,62 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       await Bun.sleep(8);
       expect(FakeWebSocket.instances).toHaveLength(1);
       t.disconnect();
+    }));
+
+  test("a server that ends each connection soon after it opened is asked less and less often, and the app hears why", () =>
+    withFakeSockets(async () => {
+      const transport = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false });
+      transport.fetchBootstrap = async () => ({ rows: [], headSeq: 0 });
+      transport.fetchDelta = async () => ({ events: [], rejected: [], headSeq: 0 });
+      const host = createInProcessHost({ wasm, schema: buildSchemaDescriptor([Note]), dbName: "backoff", transport,
+        opfsOptions: { getOpfsRoot: async () => null } });
+      const port = host.connect();
+      const store = new SyncedStore({ userId: "u", models: [Note], host: { connect: () => port, dbName: "backoff", upstream: true } });
+      let connected = Promise.withResolvers<void>();
+      transport.onConnectionState((state) => {
+        if (state === "connecting") queueMicrotask(() => {
+          const ws = FakeWebSocket.instances.at(-1)!;
+          ws.open();
+          ws.onmessage!({ data: JSON.stringify({ type: "hello_ack", syncGroups: [], headSeq: 0 }) });
+        });
+        if (state === "connected") connected.resolve();
+      });
+      const status = () => host.host.sync.status(host.host.opfsHost);
+      const realTimeout = globalThis.setTimeout;
+      const waits: number[] = [];
+      /** The server closes the connection; the wait before the next one passes at once. */
+      const drop = async () => {
+        await connected.promise;
+        connected = Promise.withResolvers();
+        globalThis.setTimeout = ((fn: () => void, wait: number) => (waits.push(wait), realTimeout(fn, 0))) as typeof setTimeout;
+        FakeWebSocket.instances.at(-1)!.serverClose(1012, "commit failed");
+        globalThis.setTimeout = realTimeout;
+        expect(status().error).toContain("commit failed");
+      };
+      try {
+        await store.connect();
+        for (let i = 0; i < 7; i++) await drop();
+        // The app shows why until a connection has proven itself: no flicker with each new one.
+        await connected.promise;
+        expect(status()).toMatchObject({ connection: "connected", error: expect.stringContaining("commit failed") });
+        // Up to half is taken off at random, so that clients do not come back together.
+        for (const [i, full] of [250, 500, 1_000, 2_000, 4_000, 5_000, 5_000].entries()) {
+          expect(waits[i]).toBeGreaterThanOrEqual(full / 2);
+          expect(waits[i]).toBeLessThanOrEqual(full);
+        }
+        // The server confirms a write: the error goes, and the next wait is short again.
+        await store.create(Note, { title: "a" }).save();
+        const [write] = host.host.opfsHost!.liveWrites();
+        FakeWebSocket.instances.at(-1)!.onmessage!({ data: JSON.stringify({ type: "delta", batch: { events: [], rejected: [], ackedClientEventIds: [write!.clientEventId], headSeq: 0 } }) });
+        await host.settled();
+        expect(status().error).toBeNull();
+        await drop();
+        expect(waits[7]).toBeLessThanOrEqual(250);
+      } finally {
+        globalThis.setTimeout = realTimeout;
+        store.dispose();
+        host.host.dispose();
+      }
     }));
 
   test("an unexpected close backs off, then reconnects and repairs again", () =>
