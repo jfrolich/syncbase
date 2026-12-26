@@ -1230,6 +1230,9 @@ export class HostSync {
     await host.flushL0();
   }
 
+  /** A hello said once which groups the user has. */
+  private _confirmed = false;
+
   /**
    * The server said which of the groups asked for the user has (`given`): the rows of all others
    * go, and the replica is fetched again when it is not whole or lacks the rows of one.
@@ -1237,6 +1240,7 @@ export class HostSync {
   private async confirmGroups(host: OpfsWorkerHost, given: string[], signal: AbortSignal, replace = false): Promise<void> {
     let lacks = false;
     await this.dropping(host, () => { lacks = host.engine!.confirmGroups(JSON.stringify(given)); });
+    this._confirmed = true;
     // The last connection may have delivered events that its owner lost before they were durable: only
     // a fresh bootstrap is without them, and this host's writes in them are sent again.
     const provisional = this.hasProvisionalState();
@@ -1582,7 +1586,10 @@ export class HostSync {
         // What a query of a list held in part showed is asked of the server again.
         this._deps.slicesDropped?.([...this._kept.values()].flatMap((k) => this.isWhole(k.slice) ? [] : [k.slice]));
         this._deps.slicesReady?.(this.slices());
-        this._deps.caughtUp?.();
+        // Before the first hello, a reload may be for the groups of older saved data only. Views kept from
+        // the last host may show rows of others the user has: they stay until those are here.
+        const wanted = this._requestedGroups ?? [];
+        if (this._confirmed || wanted === "all" || wanted.every((g) => groups.includes(g))) this._deps.caughtUp?.();
         this.scopes.resume(host);
         this._deps.flushLive();
       }));
