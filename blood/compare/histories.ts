@@ -3,7 +3,7 @@
 import { misshapen, routed } from "./programs";
 import { type Engine, files, frame, keyed, reclaimedEarlier, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, oddPages, refusedSave, refusedLoads, reusedImport, startedOver };
+export { cachedReads, editOverReplaced, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, oddPages, refusedSave, refusedLoads, reusedImport, startedOver };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -424,6 +424,36 @@ function lateAnswers(engines: [Engine, Engine], count: Count) {
   });
   same("late answers", states[0], states[1]);
   count("lateAnswers");
+}
+
+/** An edit of a row whose version in memory does not contain the deleted one on file. An event of another
+ * partition was skipped while the row was live; as a reopened store replays it, an import has deleted
+ * the row, so the event replaces it. A version without a partition then takes that name away again. */
+function editOverReplaced(engines: [Engine, Engine], count: Count) {
+  const id = rid("a"), version = (seq: number, flags: number, recreated: number, field: string) => {
+    const w = new W().u64(seq).u8(flags);
+    if (flags & 1) w.u64(seq);
+    if (flags & 4) w.str("p0");
+    return frame([keyed("m", id, w.u64(recreated).u64(0).u32(0).u32(1).str(field).u64(seq).u8(0).u8(4).str(field).done())]);
+  };
+  const patch = (title: string) => ({ model: "m", id, op: "patch", fields: { title: { t: "String", v: title } } });
+  const states = engines.map((e) => {
+    e.objects.clear();
+    let x = e.instance()!;
+    for (const [code, data] of [
+      [9, new W().u8(1)], [210, new W().bytes(version(1, 4, 1, "n"))],
+      [2, json({ events: [{ seq: 2, clientEventId: null, partitionId: "p1", op: patch("skipped") }], headSeq: 2, rejected: [] })],
+      [23, new W().bytes(engines[0].build(version(3, 5, 1, "n"), 512)).str("import")], [210, new W().bytes(version(2, 0, 1, "body"))],
+      [1, new W().str("l").str(JSON.stringify(patch("mine")))],
+    ] as const) if (typeof x.step(code, data.done()) === "number") throw Error(`${e.name}: call ${code} failed`);
+    x.drop();
+    x = e.instance()!;
+    const state = x.step(0) as Uint8Array;
+    x.drop();
+    return state;
+  });
+  same("an edit of a row that replaced another", states[0], states[1]);
+  count("editOverReplaced");
 }
 
 /** A load that is given up, or refused because the app took a row away, leaves no files. */

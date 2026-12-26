@@ -7,7 +7,7 @@ pub struct SyncbaseEngine {
     manifest: Manifest
     caches: ReadCaches
     transformer: Transformer = Transformer {}
-    memtable: MemLayer = MemLayer.new()
+    memtable: MemLayer = MemLayer { whole: true }
     overlay: OptimisticOverlay = OptimisticOverlay.new()
     named: SortedMap<str,OptimisticOverlay> = SortedMap.new<str,OptimisticOverlay>()
     commands: CommandRegistry = CommandRegistry.new()

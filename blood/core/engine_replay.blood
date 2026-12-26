@@ -59,6 +59,8 @@ priv fn replay_in(mut e: SyncbaseEngine, mut left: Unreplayed, mut cache: ReadCa
         provide { CrdtHost.None } { let _ = stage_event(mut staged,event,e.schema,e.commands,e.manifest.replica,mut clashes,{ key =>
             resolve_write(mem,e.manifest,e.transformer,mut cache,key,mut broken)
         })? }
+        // The row of another partition is still on file, unlike after `publish_page`.
+        if clashes.replaced { e.memtable.whole = false }
         let _ = commit_staged(mut e,move staged)?
         e.manifest.head_seq = std.num.max(e.manifest.head_seq,event.seq)
         left.event += 1

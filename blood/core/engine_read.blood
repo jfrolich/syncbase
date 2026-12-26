@@ -9,7 +9,7 @@ priv fn frozen_masks(frozen: view Option<Box<Frozen>>) -> Option<view TailMasks>
 // own cache and share the engine under a read lock for the view's lifetime.
 pub fn SyncbaseEngine.confirmed_view(e: view SyncbaseEngine) -> ReadView {
     ReadView { schema: e.schema, manifest: e.manifest, transformer: e.transformer,
-        memtable: mem_stack(e.frozen,e.memtable), masked_active: .Some(e.masks), masked_frozen: frozen_masks(e.frozen), whole: true }
+        memtable: mem_stack(e.frozen,e.memtable), masked_active: .Some(e.masks), masked_frozen: frozen_masks(e.frozen) }
 }
 pub fn SyncbaseEngine.view(e: view SyncbaseEngine) -> ReadView {
     // An empty layer changes no answer.
@@ -25,9 +25,7 @@ pub fn SyncbaseEngine.tail_view(e: view SyncbaseEngine, which: LiveView) -> Read
 }
 /// The row of `key` without overlays, deleted or not, for which these make no view.
 pub fn SyncbaseEngine.get_confirmed(e: view SyncbaseEngine, key: RowKey, mut caches: ReadCaches) -> Option<Packed> needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
-    let mem = mem_stack(e.frozen,e.memtable)
-    if mem.get(key) is .Some(p) && p.is_plain() { return .Some(p.to_owned()) }
-    get_confirmed_row(mem,e.manifest,e.transformer,mut caches,key)?
+    get_confirmed_row(mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut caches,key)?
 }
 /// Whether there is no row of `key`, deleted or not, as far as that shows without a file: false
 /// says nothing.

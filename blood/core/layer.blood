@@ -525,6 +525,9 @@ pub struct MemLayer {
     priv count: u64 = 0
     priv version: u64 = 0
     priv rows_only: bool = false
+    /// Each row contains what is flushed of it. True of an engine's: it adds a row with its flushed
+    /// state, and an import or a migration joins the new one. See `replay_in` for the exception.
+    priv whole: bool = false
     /// Slots removed by `remove_deferred` and not yet cleaned up, with their models.
     priv removed: Vec<(str, u32)> = []
 }
@@ -813,7 +816,7 @@ priv fn ModelPostings.bury(mut m: ModelPostings, slot: u32, plain: Vec<EntryKey>
 
 /// Make all postings anew, after the schema changed.
 pub fn MemLayer.reindex(mut l: MemLayer, schema: SchemaDescriptor) fails { Error } {
-    let next = MemLayer { rows_only: l.rows_only }
+    let next = MemLayer { rows_only: l.rows_only, whole: l.whole }
     for m in l.models {
         let r = m.rows()
         while !r.is_empty() {

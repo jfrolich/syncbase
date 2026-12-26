@@ -32,10 +32,6 @@ priv fn resolve_write(mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCac
 }
 
 priv fn confirmed_base(mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, key: RowKey, mut broken: Option<ObjectError>) -> Result<Option<RowState>,Error> needs { ObjectStore, BlockHost } {
-    if mem.get(key) is .Some(p) && p.is_plain() {
-        let .Ok(row) = try p.decode() else { return .Err(.Corrupt) }
-        return .Ok(.Some(move row))
-    }
     let found = get_confirmed_row(mem,m,t,mut c,key) catch {
         ObjectError.Storage => return .Err(note_failure(mut broken,.Storage))
         ObjectError.NotFound => return .Err(note_failure(mut broken,.NotFound))

@@ -15,9 +15,6 @@ pub struct ReadView {
     /// supersede. No document is in both.
     masked_frozen: Option<view TailMasks> = .None
     masked_active: Option<view TailMasks> = .None
-    /// The memtable's rows contain what is flushed of them, as those of an engine do: it adds a row
-    /// with its flushed state, and an import or a migration joins the new one.
-    whole: bool = false
     /// Caches that the host lends to all its readers.
     lent: Option<view ReadCaches> = .None
 }
@@ -113,13 +110,13 @@ fn add_version(mut out: Option<StoredRow>, move next: StoredRow) fails { Error }
 }
 
 /// Whether joining a version of the row that it contains gives the same bytes: a join may write a
-/// deletion, an incomplete row and the updates of a CRDT in another way. A row with a partition may
-/// have replaced a flushed one of another.
-fn Packed.is_plain(p: Packed) -> bool { !p.crdts && p.bytes[8] & 7 == 0 }
+/// deletion, an incomplete row and the updates of a CRDT in another way.
+priv fn Packed.is_plain(p: Packed) -> bool { !p.crdts && p.bytes[8] & 3 == 0 }
 
 /// The row of `key` without overlays, deleted or not.
 pub fn get_confirmed_row(memtable: MemStack, manifest: Manifest, t: Transformer, mut caches: ReadCaches, key: RowKey, lent: Option<view ReadCaches> = .None) -> Option<Packed> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let held = memtable.get(key)
+    if held is .Some(p) && memtable.active.whole && p.is_plain() { return .Some(p.to_owned()) }
     let .Some(flushed) = get_flushed_row_with_doc_id(manifest, t, mut caches, key, lent)? else { return if held is .Some(p) { .Some(p.to_owned()) } else { .None } }
     if held is .Some(p) { flushed.merge_from(p.view(), .None)? }
     .Some(move flushed.row)
@@ -144,14 +141,14 @@ priv fn BlockCaches.load_block(mut c: BlockCaches, number: u64, id: str, f: Segm
 
 /// The view for a reader that has these caches beside its own. See `ReadCaches.to_lend`.
 pub fn ReadView.with_lent(v: ReadView, lent: view ReadCaches) -> ReadView {
-    ReadView { schema: v.schema, manifest: v.manifest, transformer: v.transformer, memtable: v.memtable, overlays: v.overlays.clone(), masked_frozen: v.masked_frozen, masked_active: v.masked_active, whole: v.whole, lent: .Some(lent) }
+    ReadView { schema: v.schema, manifest: v.manifest, transformer: v.transformer, memtable: v.memtable, overlays: v.overlays.clone(), masked_frozen: v.masked_frozen, masked_active: v.masked_active, lent: .Some(lent) }
 }
 
 /// The view with one more overlay on top.
 pub fn ReadView.with_overlay(v: ReadView, overlay: view MemLayer) -> ReadView {
     let overlays: Vec<view MemLayer> = v.overlays.clone()
     overlays.push(move overlay)
-    ReadView { schema: v.schema, manifest: v.manifest, transformer: v.transformer, memtable: v.memtable, overlays, masked_frozen: v.masked_frozen, masked_active: v.masked_active, whole: v.whole, lent: v.lent }
+    ReadView { schema: v.schema, manifest: v.manifest, transformer: v.transformer, memtable: v.memtable, overlays, masked_frozen: v.masked_frozen, masked_active: v.masked_active, lent: v.lent }
 }
 
 /// The row of `key`, deleted or not. The top overlay that holds it decides alone.
@@ -161,7 +158,6 @@ pub fn ReadView.get_raw(v: ReadView, key: RowKey, mut caches: ReadCaches) -> Opt
         i -= 1
         if v.overlays[i].get(key) is .Some(p) { return .Some(p.to_owned()) }
     }
-    if v.whole && v.memtable.get(key) is .Some(p) && p.is_plain() { return .Some(p.to_owned()) }
     get_confirmed_row(v.memtable, v.manifest, v.transformer, mut caches, key, v.lent)?
 }
 

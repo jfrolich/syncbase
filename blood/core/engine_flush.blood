@@ -27,7 +27,7 @@ priv fn doc_at(j: FlushJob, rank: u64) -> Option<u64> { if j.docs[rank] == NO_DO
 priv fn start_flush(mut e: SyncbaseEngine) -> Option<FlushJob> fails { Error } {
     if e.frozen.is_none() {
         if e.memtable.is_empty() { e.stored = .Some(e.current_cover()); return .None }
-        let active = MemLayer.new()
+        let active = MemLayer { whole: e.memtable.whole }
         active.set_rows_only(e.memtable.rows_only(),e.schema)?
         e.frozen = .Some(Box.new(Frozen { mem: std.mem.replace(mut e.memtable,move active),
             masks: std.mem.replace(mut e.masks,TailMasks.new()), head: e.manifest.head_seq,
