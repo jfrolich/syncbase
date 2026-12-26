@@ -28,10 +28,10 @@ import type {
   WebLocksLike,
 } from "./shared-syncbase-host.ts";
 import { HOST_PROTOCOL } from "./shared-syncbase-host.ts";
-import type { HostAddress } from "./opfs-worker.ts";
+import { type HostAddress, SavedDataError } from "./opfs-worker.ts";
 import { SyncedStore, type SyncedStoreOptions } from "./store.ts";
 import { ATTACH_PORT_MESSAGE } from "./host.ts";
-import { type AuthToken, type ConnectionState, RemoteQueryError, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
+import { type AuthToken, type ConnectionState, RemoteQueryError, type SyncGroups, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
 import type { AwarenessFrame, CrdtRelayFrame, QuerySpec, SchemaDescriptor } from "./types.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
 
@@ -42,7 +42,6 @@ export interface SharedPortClientOptions {
   /** The upstream the host opens when it has none yet (sent once, as `configure`). */
   baseUrl?: string;
   token?: AuthToken;
-  userId?: string;
   binary?: boolean;
   autoReconnect?: boolean;
 }
@@ -59,7 +58,6 @@ export class SharedPortClient {
   private readonly _config?: {
     baseUrl: string;
     token?: AuthToken;
-    userId?: string;
     binary?: boolean;
     autoReconnect?: boolean;
   };
@@ -92,7 +90,6 @@ export class SharedPortClient {
       this._config = {
         baseUrl: options.baseUrl,
         token: options.token,
-        userId: options.userId,
         binary: options.binary,
         autoReconnect: options.autoReconnect,
       };
@@ -218,7 +215,6 @@ export class SharedPortClient {
         rpcId: 0,
         baseUrl: cfg.baseUrl,
         ...(typeof cfg.token === "function" ? { renewsToken: true } : { token: cfg.token }),
-        userId: cfg.userId,
         binary: cfg.binary,
         autoReconnect: cfg.autoReconnect,
       })
@@ -248,7 +244,7 @@ export class SharedPortClient {
         if (msg.ok) pending.resolve(msg.result);
         else if (msg.upgradeRequired) pending.reject(new UpgradeRequiredError(msg.upgradeRequired));
         else if (msg.remoteQueryStatus !== undefined) pending.reject(new RemoteQueryError(msg.error, msg.remoteQueryStatus));
-        else pending.reject(new Error(msg.error));
+        else pending.reject(msg.savedData ? new SavedDataError(msg.savedData) : new Error(msg.error));
         break;
       }
       case "awareness":
@@ -277,7 +273,7 @@ export class SharedPortClient {
         const ask = this._config?.token;
         if (typeof ask !== "function") return;
         const answer = (reply: { token: string } | { error: string }) =>
-          this.post(encodeWire({ type: "token", ...reply } satisfies SharedTabMessage));
+          this.post(encodeWire({ type: "token", id: msg.id, ...reply } satisfies SharedTabMessage));
         void Promise.resolve().then(ask).then((token) => answer({ token }), (err: unknown) => answer({ error: String(err) }));
         break;
       }
@@ -581,9 +577,10 @@ export interface BrowserSyncbaseOptions {
    */
   worker: (kind: "shared" | "dedicated", name: string) => SyncbaseWorkerLike;
   baseUrl: string;
-  userId?: string;
+  /** Whose data this browser saves (`SyncedStoreOptions.userId`). */
+  userId: string;
   token?: AuthToken;
-  syncGroups?: string[];
+  syncGroups?: SyncGroups;
   /** Database & SharedWorker/lock namespace (default: `syncbase-<userId>`). */
   dbName?: string;
   /** Must equal the worker entry's `schemaVersion` (default: the lockfile's, else 1). */
@@ -618,7 +615,7 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
   if (typeof window === "undefined") {
     throw new Error("createBrowserSyncbase runs in a browser tab; elsewhere use new SyncedStore({ models, host: createInProcessHost(...) })");
   }
-  const dbName = options.dbName ?? `syncbase-${options.userId ?? "default"}`;
+  const dbName = options.dbName ?? `syncbase-${options.userId}`;
   const { schema, schemaVersion } = resolveSchema(options);
   const commandNames = options.commands
     ? (Array.isArray(options.commands) ? options.commands : Object.values(options.commands)).map((c) => c.name)
@@ -675,9 +672,9 @@ export function createBrowserSyncbase(options: BrowserSyncbaseOptions): {
       connect: () => port,
       dbName,
       upstream: true,
-      transport: { baseUrl: options.baseUrl, ...(options.token ? { token: options.token } : {}), ...(options.userId ? { userId: options.userId } : {}) },
+      transport: { baseUrl: options.baseUrl, ...(options.token ? { token: options.token } : {}) },
     },
-    ...(options.userId ? { userId: options.userId } : {}),
+    userId: options.userId,
     ...(options.syncGroups ? { syncGroups: options.syncGroups } : {}),
     ...(options.schemaVersion !== undefined ? { schemaVersion: options.schemaVersion } : {}),
     ...(options.onUpgradeRequired ? { onUpgradeRequired: options.onUpgradeRequired } : {}),

@@ -27,6 +27,7 @@ import {
   S3ObjectStore,
   createClusterSyncbaseServer,
 } from "../src/index.ts";
+import { bothWalModes } from "./cluster-suite.ts";
 import { type MockS3, startMockS3 } from "./mock-s3.ts";
 import { rid } from "../../client/test/rid.ts";
 
@@ -331,6 +332,8 @@ for (const walMode of ["follower", "epoch"] as const) {
     }, 30_000);
     }
 
+    // In epoch mode the next test covers this: its second owner crashes with writes only in its WAL.
+    if (walMode === "follower" || bothWalModes()) {
     test("hard crash failover: a survivor recovers the dead owner's WAL through S3 with zero lost acknowledged writes", async () => {
       // Nothing is consolidated or uploaded in the background: at the crash the
       // acknowledged writes live only in the hot WAL (follower disks, or wal/e1/ in the bucket).
@@ -388,6 +391,7 @@ for (const walMode of ["follower", "epoch"] as const) {
       expect(texts(fresh)).toEqual(expected);
       expect(next.sequencer(ws)!.manifest.headSeq).toBe(7); // no duplicate, no hole
     }, 40_000);
+    }
 
     test("graceful rolling restart, a crash, then runGc: bundles and expired leases go by HTTP DELETE, seals stay, state stays readable", async () => {
       const c = await startManagedS3Cluster(walMode);

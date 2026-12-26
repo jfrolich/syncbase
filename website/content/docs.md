@@ -216,7 +216,7 @@ Give the store and the worker entry the lockfile and they take the schema and `s
 ```ts
 import lockfile from "./syncbase.lock.json";
 
-createBrowserSyncbase({ models: MODELS, lockfile, worker, baseUrl });
+createBrowserSyncbase({ models: MODELS, lockfile, worker, baseUrl, userId });
 serveSyncbaseHost({ models: MODELS, lockfile, commands });   // syncbase.worker.ts
 ```
 
@@ -344,8 +344,8 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | `worker` | `(kind, name) => Worker \| SharedWorker` | Constructs the worker entry, a module that calls `serveSyncbaseHost`. Required. See the [Quickstart](#4-create-a-store-and-connect). |
 | `baseUrl` | `string` | The sync server. Required. |
 | `token` | `string \| (() => string \| Promise<string>)` | The client's JWT, or a function that gets one from your backend. See [Token renewal](#token-renewal). |
-| `userId` | `string` | Acting user id. |
-| `syncGroups` | `string[]` | Groups this client subscribes to. Must be a subset of what its token grants. |
+| `userId` | `string` | The ID of the signed-in user. Required: the local copy belongs to this user, and the server refuses a token of another one. An app without sign-in passes one fixed ID. See [Sign out and switch users](#sign-out-and-switch-users). |
+| `syncGroups` | `string[] \| "all"` | Groups this client subscribes to. Must be a subset of what its token grants. Without any, the client gets public rows only. `"all"` asks for every group the user has. For a Syncbase Cloud admin that includes groups that appear later. A tab that asks for `"all"` keeps every row, whatever groups the other tabs name. A user who gets a group while connected gets its rows on the next connection; `setSyncGroups("all")` makes one now. |
 | `lockfile` | `syncbase.lock.json` | The schema lockfile. The store takes its schema and `schemaVersion` from it; give the worker entry the same one. |
 | `dbName` | `string` | Name of the saved local copy and of the shared worker (default `syncbase-<userId>`). |
 | `schemaVersion` | `number` | This client's schema version (default: the lockfile's, else `1`). |
@@ -378,16 +378,17 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | --- | --- | --- |
 | `models` | `ModelClass[]` | All model classes. Required. |
 | `host` | engine host | From `createInProcessHost(...)`. Required. |
-| `lockfile`, `userId`, `clientId`, `syncGroups`, `schemaVersion`, `maxCachedModels`, `dehydrateAfterMs`, `onUpgradeRequired`, `onReject` | | As above. `clientId` is a stable id for this replica, generated if omitted. |
+| `userId` | `string` | As above. Required. |
+| `lockfile`, `clientId`, `syncGroups`, `schemaVersion`, `maxCachedModels`, `dehydrateAfterMs`, `onUpgradeRequired`, `onReject` | | As above. `clientId` is a stable id for this replica, generated if omitted. |
 
 ### Methods
 
 | Method | Description |
 | --- | --- |
-| `connect(): Promise<void>` | Open the saved local copy, then load or catch up and stay live. Reconnects with backoff. Offline with a saved copy it resolves too. |
+| `connect(): Promise<void>` | Open the saved local copy, then load or catch up and stay live. Reconnects with backoff. Offline with a saved copy it resolves too. Rejects with a `SavedDataError` when the copy is [another user's](#sign-out-and-switch-users). |
 | `disconnect()` / `dispose()` | Close the connection / release everything. |
 | `restoreLocal(): Promise<boolean>` | Open the saved local copy without touching the network. `true` when an earlier visit left one, so the app can render from it while `connect()` catches up. `connect()` calls it itself. |
-| `flushPersistence()` / `clearPersistence()` | Force a write to disk (rejects when the browser could not save) / wipe local data. After a wipe while connected, nothing is saved until the next connect loads a fresh copy. |
+| `flushPersistence()` / `clearPersistence()` | Force a write to disk (rejects when the browser could not save) / wipe local data, unsent edits and [drafts](#overlays) included, whoever's they are. See [Sign out and switch users](#sign-out-and-switch-users). |
 | `create(Model, fields?, { id?, syncGroups? })` | New unsaved instance bound to the store. Call `save()`. |
 | `get(Model, id)` | Synchronous lookup. Returns `undefined` if not loaded. |
 | `getSuspense(Model, id)` | Like `get`, but loads by id and throws the promise for `<Suspense>`. |
@@ -406,9 +407,27 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 
 ### Reactive properties
 
-`connectionState` (`"disconnected" | "connecting" | "connected"`), `pendingCount`, `headSeq`, `syncGroups`, `upgradeRequired`, `hostSyncStatus` (the host's cursors and error, `storageError`, plus up to 100 each of `idClashes` and `droppedWrites`). Reading them inside `useQuery` or `useReactive` re-renders on change.
+`connectionState` (`"disconnected" | "connecting" | "connected"`), `pendingCount`, `headSeq`, `syncGroups`, `upgradeRequired`, `hostSyncStatus` (the host's cursors and error, `storageError`, `clearId` (names the last wipe of the local data), plus up to 100 each of `idClashes` and `droppedWrites`). Reading them inside `useQuery` or `useReactive` re-renders on change.
 
 `hostSyncStatus.storageError` is set while the browser does not save, for example because its storage is full. Edits still apply and still reach the server, but an edit the server has not confirmed is lost if the app closes. The next save that succeeds writes everything and clears the field.
+
+### Sign out and switch users
+
+The local copy belongs to the user whose store opened it first. A store with another `userId` gets nothing of it, online or offline: `connect()` and `restoreLocal()` reject with a `SavedDataError` whose `code` is `"other-user"`, its queries stay pending, and its writes are refused. This holds for a second tab, and for the next start of the app. The default `dbName` contains the `userId`, so each user of a browser has a copy; with one `dbName` for all users, the next one is refused until the copy is wiped. Wipe it when a user signs out:
+
+```ts
+await store.clearPersistence();
+store.dispose();
+// Next user: a new store with their userId.
+```
+
+A refused store may call it too, for example after the app asked whether to delete the last user's unsent edits. Await it before you make the store of the next user.
+
+A wipe takes every tab offline, and deletes edits that were not sent. Nothing loads until a tab calls `connect()`, and the user of that tab then owns the new copy. A `connect()` or load that another tab started before the wipe rejects with the code `"cleared"`. Other tabs of the last user go empty once the next user owns the copy, and their writes are refused (`onReject`). While nobody does, such a tab can call `connect()` to go on.
+
+`clearPersistence()` rejects when the browser does not delete a file or save that the data was wiped. Call it again.
+
+When the browser cannot read whose copy it is, or the unsent edits in it, the app runs without the copy and leaves it as it is: it loads from the server and saves nothing (`hostSyncStatus.localDatabaseUnavailable`). The next start of the app tries again. `clearPersistence()` deletes the copy and saves again.
 
 ## Files
 
@@ -905,6 +924,8 @@ store.discardOverlay("agent:triage");
 | `discardOverlay(name): boolean` | Drop it. |
 | `listOverlays(): string[]` | Active overlays. |
 
+Overlays live in memory. `clearPersistence()` drops them without a report, because their writes were not to be sent yet.
+
 ## Presence
 
 Awareness is ephemeral state on a channel — cursors, selections, "agent is reading file X". It travels through fan-out DOs only, is never persisted and never reaches the sequencer.
@@ -1054,6 +1075,8 @@ Or from the CLI: `syncbase token --secret $JWT_SECRET --user alice --workspace a
 
 The token is sent as `Authorization: Bearer <jwt>` or `?token=<jwt>` on the WebSocket URL.
 
+**The token must be of the user the client names.** Clients send their `userId` with every request to `/sync/`: as `?user=<id>`, or else in the header `x-user`, where every UTF-8 byte outside `!` to `~`, and `%`, is written as `%XX`. All servers answer 401 when the token is of someone else, so a browser that kept the last user's session cannot fill this user's copy or send their edits. This also checks the user that your own `authenticate` returns: its `userId` must be the one your client passes. A request that names nobody is accepted. Tabs share one connection, so the server sees the token of the tab that gave it; the browser compares the `userId` of every other tab.
+
 ### Token renewal
 
 A connection ends when its token's `exp` passes: the server closes the WebSocket with code 4401, and writes sent after that are not committed. Give the TypeScript client a function to go on with a new token:
@@ -1062,7 +1085,7 @@ A connection ends when its token's `exp` passes: the server closes the WebSocket
 token: async () => (await fetch("/api/sync-token")).text(),
 ```
 
-The client calls it when a connection opens and when the server answers 401. An answer may take 10 seconds. With `createBrowserSyncbase` all tabs share one connection, and the first tab that answers gives the token. Writes made in between wait and are sent on the new connection. With a fixed `token` string, the client keeps its rows and unsent writes but cannot connect again.
+The client calls it when a connection opens and when the server answers 401. An answer may take 10 seconds. With `createBrowserSyncbase` all tabs of a user share one connection, and the first tab that answers gives the token. After `clearPersistence()` only tabs that called `connect()` since are asked. Writes made in between wait and are sent on the new connection. With a fixed `token` string, the client keeps its rows and unsent writes but cannot connect again.
 
 The Swift client takes the function as `tokenProvider`. The Kotlin client takes a fixed `token` only.
 
@@ -1514,13 +1537,13 @@ await compactor.sweepOrphans();   // unreferenced objects, including what its ow
 
 The declarative POST routes accept JSON `{ spec: QuerySpec, syncGroups?, analyze? }`, with ordinary JavaScript-valued filters. `syncGroups` can narrow the caller's authorized groups, never expand them. `analyze` applies to explain.
 
-On the TypeScript Worker, Node and Rust servers, bootstrap, delta, partial reads and WebSocket routing use the intersection of authenticated and requested groups. Pass `syncGroups` as a comma-separated query parameter on GET requests and as an array in `hello` and each `partial-batch` request item. Omitting it keeps all memberships. An empty list requests only public rows. A Syncbase Cloud secret key or developer session may read every group: it gets the groups it names, also those no row has yet, and all groups when it names none.
+On the TypeScript Worker, Node and Rust servers, bootstrap, delta, partial reads and WebSocket routing use the intersection of authenticated and requested groups. Pass `syncGroups` as a comma-separated query parameter on GET requests and as an array in `hello` and each `partial-batch` request item. Omitting it keeps all memberships. An empty list requests only public rows, for every caller. **Every answer that carries rows names the groups it covers in `syncGroups`**: bootstrap, delta, each partial load, query and aggregate. For a scoped route those are the reader's narrowed groups, though the room's ACL decides what it reads. A Syncbase Cloud secret key or developer session may read every group: it gets the groups it names, also those no row has yet, and all groups when it omits `syncGroups`. An answer to it then names the groups of the whole workspace, also when a query reads one partition.
 
 **Sync group names must be non-empty and cannot contain commas.** `syncGroups=A,B` requests two groups. Use `[]` (`syncGroups=` in a URL) for public rows only. Both `[""]` and `["A,B"]` are invalid. Scoped reads check the current room ACL against the narrowed groups, including each batch item and each query, aggregate or explain request. If any item lacks access, the server rejects the whole batch with HTTP 403.
 
 Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. The Rust server sends a commit group of more than 500 events as several batches, so that applying it does not hold up the client's queries. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`. When a connection's subscriptions hide everything its own write changed, the server sends the write's ID in `ackedClientEventIds` instead of an event. To receive the row too, subscribe to `(model, "id", rowId)` before sending the write.
 
-Apply each live `delta` or HTTP page as one change: apply its events, remove `evictedKeys`, and save its `headSeq` and any `partitionSeqs` together. A row that leaves and returns within that page stays present. A newly visible row arrives in full. While `hasMore` is true, request another page even if `events` is empty. Reject a page that claims more without advancing a cursor. A partition missing from an existing vector starts at zero, regardless of the scalar head. Drop its rows and cursor when access ends.
+Apply each live `delta` or HTTP page as one change: apply its events, remove the rows of `evictedKeys` (each entry has the `seq` of the event that took the row away), and save its `headSeq` and any `partitionSeqs` together. A row that leaves and returns within that page stays present. A newly visible row arrives in full. While `hasMore` is true, request another page even if `events` is empty. Reject a page that claims more without advancing a cursor. A partition missing from an existing vector starts at zero, regardless of the scalar head. Drop its rows and cursor when access ends.
 
 `GET /sync/delta` accepts `lastSeq`, `limit`, optional JSON `partitionSeqs`, and optional `subscriptions` (comma-separated numeric hashes). A set too large for a URL goes in the body of a `POST` instead, as `{ subscriptions: number[] }`; the other options stay in the URL. Hashes narrow delivery per row, including inside batches. They never grant access. Bootstrap each newly subscribed slice separately. An event carries the hashes of the indexes its server knew when it committed, so load a slice again after you add its index. If history lacks the old and new routing information, `rebootstrapRequired: true` means replace the replica from a fresh snapshot.
 
@@ -1528,17 +1551,17 @@ On reconnect, `hello_ack` supplies a durable target. Pass its `{ headSeq, partit
 
 A failed gap repair during the drain restarts the handshake before the client reports a connection. Even a filtered first broadcast signals a missed prefix. Each delta and point read has a 10-second deadline. A snapshot or slice load has no total limit and fails when no data arrives for `handshakeTimeoutMs`. React Native's `fetch` cannot report partial data, so there a load gets six times that long in all. A custom `SyncTransport` must fail stalled `fetchBootstrap` and `fetchPartial` calls itself, and can implement `whileLoading` to pause its own connection deadline. Closing or replacing a socket cancels its requests. If repair fails after connection, the TypeScript host drops queued successors and reconnects with bounded backoff from the last applied cursor. It needs no further broadcast to retry.
 
-**The server confirms the reader's groups on every connect.** `hello_ack`, the `subscribed` answer and the bootstrap response carry `syncGroups`: those of the requested groups the reader has. The client removes the rows of every other group it held, lists unsent edits on them in `droppedWrites`, and loads the replica again when it lacks the rows of a confirmed group. This covers access that changed while the app was closed. An offline client cannot know that access ended, so it keeps showing the saved rows until it connects. A custom `SyncTransport` passes the confirmed groups as the third argument of `repair`. One that does not repair on connect returns `syncGroups` with its bootstrap instead; if those are fewer than the client asked for, the client bootstraps on every connect.
+**The server confirms the reader's groups on every connect.** `hello_ack`, the `subscribed` answer and the bootstrap response carry `syncGroups`: those of the requested groups the reader has. The client removes the rows of every other group it held, lists unsent edits on them in `droppedWrites`, and loads the replica again when it lacks the rows of a confirmed group. This covers access that changed while the app was closed. An offline client cannot know that access ended, so it keeps showing the saved rows until it connects. A custom `SyncTransport` calls `repair(syncGroups, target?, signal?)` with the confirmed groups on every connection, before it delivers live batches, also when it reopens one by itself. One that reopens connections implements `onConnectionState`, because the client sends its waiting edits after each `connected`. Every later answer with rows names its groups too, in the same field. If it covers fewer groups than the client holds, the client drops that answer and reconnects, so one wrong answer removes nothing. A load that got such an answer waits for the new connection. After `disconnect()` no connection comes, so the load fails and tells the app to connect.
 
-The saved replica is always a complete one. A first load is saved once it has finished. A client replacing its snapshot keeps the old copy on disk until the new one is complete, then switches with one write. If the app closes in between, it reopens with the old copy, or starts the first load again. Pending edits and drafts are kept either way.
+The saved replica is always a complete one. A first load is saved once it has finished. A client replacing its snapshot keeps the old copy on disk until the new one is complete, then switches with one write. If the app closes in between, it reopens with the old copy, or starts the first load again. Pending edits are kept either way.
 
 After a replacement snapshot, the client checks every target cursor again, even on the first room attach. It fetches the missing prefix or reconnects if repair stalls. Before it replaces a snapshot, a client fetches its loaded slices and followed rows again; the Swift client also fetches the rows of the pages it loaded. If that fails, it keeps the replica it has and tries again. A failed first `store.load` never blocks the socket.
 
-The host fetches any missing base rows before applying a page. A failed or canceled read leaves all edits, evictions and cursors on that page unapplied, even after reopening OPFS. An eviction invalidates outstanding partial and window answers even when `store.evictRows` returns zero.
+The host fetches any missing base rows before applying a page. A failed or canceled read leaves all edits, evictions and cursors on that page unapplied, even after reopening OPFS. A row that the server takes away while a list or page is on its way stays out of that answer, and the other rows go in. So a list finishes loading however often rows leave. Only a clear, a lost group or a replacement snapshot makes the client fetch again.
 
 When sync groups change, the TypeScript host cancels the old connection, discards queued frames and stale replies, and retries reads under the new groups. The host processes `setSyncGroups` calls in order. A shrink saves the purge and the narrower coverage together. If the browser cannot save it, the rows leave the screen but stay on disk until a later save succeeds, and `hostSyncStatus.storageError` says so. Only a snapshot establishes coverage for a new group. A fresh `hello_ack` determines which partitions remain authorized. If a partition disappears the host replaces the replica; otherwise it retains the existing cursors.
 
-Partial loads preserve field clocks without advancing replication cursors. Partitioned responses carry `evictedKeys: [{ model, id, partitionId, seq }]`. Every client checks each eviction against its own cursor, row owner and row clock. A row loaded at A:70 survives A:6 and B:1001 evictions but leaves at A:71.
+Partial loads preserve field clocks without advancing replication cursors. Partitioned responses carry `evictedKeys: [{ model, id, partitionId, seq }]`, others the same without `partitionId`. Every client checks each eviction against its own cursor, row owner and row clock. A row loaded at A:70 survives A:6 and B:1001 evictions but leaves at A:71.
 
 ### Writing to a split workspace
 
@@ -1580,7 +1603,7 @@ To move a row, create it under a new ID in the target partition, then delete the
 
 If two partitions do hold a live row with the same ID, sync continues and every other row still applies. Clients and merged server queries show the row of the partition whose name sorts first. Fields of the two rows never mix, and an edit goes to the partition of the row on screen. The host logs a warning and lists the clash in `store.hostSyncStatus.idClashes` as `{ key, shown, hidden }`. Swift and Kotlin list it in `client.idClashes`. To repair it, copy one row to a new ID and delete the original. If you delete the row that is shown, the other one appears after its next `put` or the next time it loads. The TypeScript host then reads the whole row from the server. In Swift and Kotlin, a `put` that names only some fields shows only those until the row loads again. A merged server query hides the second row without reporting it, so a client that only queries a partial model may not see the warning. A client that loaded slices of a partial model compares only the rows it receives: when the row of the first partition is outside those slices, the client shows the second row, although a server query returns neither.
 
-The host saves each pending edit with its partition and its place in the queue, so edits made before a restart are sent before newer ones. When it cannot put a saved edit back after a restart, for example because the app no longer has the command, the edit is no longer valid, or the app went back to an older schema version or lacks a migration, it removes the edit from the saved queue, logs a warning, and lists it in `store.hostSyncStatus.droppedWrites` with the reason. A dropped edit is never sent later, so while the storage is full it is listed only once the saved queue is written again. The same list holds edits the server had not confirmed when their row left the client because the app gave up a sync group (`setSyncGroups`), the server took one away, or the app called `evictRows`. If only the row moved out of the client's groups or was deleted, its edits stay queued while the row is hidden, and the server accepts or rejects them as usual. An edit that only moves a row into a group the user lost is dropped, and the row stays as it was. A rejection goes to `onReject` in the tab that made the edit. If that tab was closed, the rejected edit is listed in `droppedWrites` too. Syncbase Cloud keeps its own directory and fills in the partition of each write itself. A write to Cloud may name it too, and gets `cross-partition write` when the directory says otherwise.
+The host saves each pending edit with its partition and its place in the queue, so edits made before a restart are sent before newer ones. When it cannot put a saved edit back after a restart, for example because the app no longer has the command, the edit is no longer valid, or the app went back to an older schema version or lacks a migration, it removes the edit from the saved queue, logs a warning, and lists it in `store.hostSyncStatus.droppedWrites` with the reason. A dropped edit is never sent later, so while the storage is full it is listed only once the saved queue is written again. The same list holds edits that a wipe of the local data dropped, and those the server had not confirmed when their row left the client because the app gave up a sync group (`setSyncGroups`), the server took one away, or the app called `evictRows`. If only the row moved out of the client's groups or was deleted, its edits stay queued while the row is hidden, and the server accepts or rejects them as usual. An edit that only moves a row into a group the user lost is dropped, and the row stays as it was. A rejection goes to `onReject` in the tab that made the edit. If that tab was closed, the rejected edit is listed in `droppedWrites` too. Only the user who made an edit finds it in the list. Syncbase Cloud keeps its own directory and fills in the partition of each write itself. A write to Cloud may name it too, and gets `cross-partition write` when the directory says otherwise.
 
 `syncGroupPartitionResolver` routes a row to its first group unless a model override applies. A reader who belongs only to a later group can miss the row. Use a single-partition workspace or `ScopedSyncRoom` for multi-group or public rows. In Syncbase Cloud, changing `fanoutShards` with `field` or `syncGroup` partitioning returns HTTP 409 because it would remap existing owner records.
 

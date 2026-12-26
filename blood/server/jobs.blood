@@ -1,5 +1,81 @@
 namespace syncbase.server
 
+/// What a slice of a job has yet to do on the disk. It runs with the engine in hand, where every
+/// commit and read would wait for a sync: this is done once the engine is free again, in the order
+/// of the fields, and before the next slice.
+struct Later {
+    /// Objects written and not synced. No manifest names them.
+    files: Vec<str> = []
+    manifest: Option<Vec<u8>> = .None
+    /// The head of that manifest.
+    head: u64 = 0
+    /// Objects that the manifest no longer names.
+    deletes: Vec<str> = []
+    trim: Option<u64> = .None
+}
+layer LaterObjects(later: std.sync.Mutex<Later>, root: str): syncbase.core.ObjectStore needs { std.sys.Fs, syncbase.core.ObjectStore } {
+    fn put(key: str, data: [u8]) fails { syncbase.core.ObjectError } {
+        syncbase.native_store.write_unsynced("$root/${syncbase.native_store.encode(key)}",data)?
+        // A new object may take the name of one that is still to go.
+        later.with { mut l => l.deletes.retain { k => k != key }; l.files.push(key.clone()) }
+    }
+    fn delete(key: str) fails { syncbase.core.ObjectError } {
+        later.with { mut l => l.files.retain { k => k != key }; l.deletes.push(key.clone()) }
+    }
+    ..
+}
+layer LaterWal(later: std.sync.Mutex<Later>, log: std.sync.Mutex<ServerWal>, root: str): syncbase.core.WalStore needs { std.sys.Fs, syncbase.core.WalStore } {
+    fn save_manifest(m: syncbase.core.Manifest) fails { syncbase.core.ObjectError } {
+        if !log.with({ mut w => w.differs(m) }) { return }
+        // Those that this slice wrote; the manifest may name them.
+        sync_objects(later,root)?
+        let bytes = syncbase.core.to_json(m).view_of().to_vec()
+        later.with { mut l => l.manifest = .Some(bytes.clone()); l.head = m.head_seq }
+        log.with { mut w => w.saves_later(m) }
+    }
+    fn trim_up_to(seq: u64) fails { syncbase.core.ObjectError } { later.with { mut l => l.trim = .Some(seq) } }
+    ..
+}
+/// Make the objects written so far durable. After an error they may not be.
+priv fn sync_objects(later: std.sync.Mutex<Later>, root: str) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let files = later.with { mut l => std.mem.take(mut l.files) }
+    if files.is_empty() { return }
+    for key in files { syncbase.native_store.sync_file("$root/${syncbase.native_store.encode(key)}")? }
+    syncbase.native_store.sync_dir(root)?
+}
+/// Make the log durable up to `head` before a manifest covers those events: only the log has their
+/// ids, by which an edit that is sent again is known. Mostly the commits have synced it by now. The
+/// file is opened anew, for commits would wait for the descriptor that they share.
+fn Space.keep_log(s: Space, head: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    if s.settled.load(.Acquire) >= head { return }
+    if s.log.with({ mut w => w.to_sync() }) is .Some(file) && (try syncbase.native_store.sync_file(file.path)).is_err() { s.failed.store(true,.Release) }
+    // Commits sync the file too, and the writer when it begins the next. An error of theirs does not
+    // show here: wait until they have said it.
+    if s.syncer.with({ mut _held => s.failed.load(.Acquire) }) || s.log.with({ mut w => w.broken }) { fail .Storage }
+}
+/// Do what the last slice left on the disk, while commits and reads go on. A job whose objects
+/// cannot be synced is given up. A manifest that cannot be saved stays for the next call: until
+/// then the one on the disk has its objects, and the log every event since.
+priv fn Space.finish_slice(s: Space) needs { std.sys.Fs, syncbase.core.ObjectStore } fails { syncbase.core.ObjectError } {
+    let synced = try sync_objects(s.later,s.objects)
+    if synced.is_err() { provide { LaterObjects(s.later,s.objects) } { s.engine.write { mut e => e.abandon_job() } } }
+    if s.later.with({ mut l => l.manifest.clone() }) is .Some(bytes) {
+        s.keep_log(s.later.with({ mut l => l.head }))?
+        syncbase.native_store.replace(s.path,"manifest.json",bytes)?
+        s.later.with { mut l => l.manifest = .None }
+    }
+    let (deletes,trim) = s.later.with { mut l => (std.mem.take(mut l.deletes),std.mem.replace(mut l.trim,.None)) }
+    for key in deletes { syncbase.core.ObjectStore.delete(key) ?? () }
+    if trim is .Some(seq) && s.log.with({ mut w => w.take_leaving(seq) }) is .Some((ids,leaving)) {
+        let saved = try ids.save(leaving)
+        s.log.with { mut w => w.put_back(move ids,move leaving,saved.is_ok()) }
+        if saved.is_err() { fail .Storage }
+        let removed = s.log.with { mut w => try w.remove_up_to(seq) }
+        if removed.is_err() { fail .Storage }
+    }
+    if synced.is_err() { fail .Storage }
+}
+
 /// Ends a slice at its end, or from its middle on once the writer wants the engine.
 layer Deadline(urgent: std.sync.Atomic<bool>, middle: u64): syncbase.core.StepClock needs { std.sys.Clock } {
     fn expired(id: u64) -> bool {
@@ -33,9 +109,9 @@ priv fn slice(s: Space, mut e: syncbase.core.SyncbaseEngine, opts: Options, mut 
     let now = std.sys.Clock.now()
     let end = now+std.num.min((std.u64.MAX-now)/1000,std.num.max(opts.job_step_us,1u64))*1000
     let budget = syncbase.core.StepBudget.timed(end)
-    provide { EngineWal(s.log), NoCommands, syncbase.core.CrdtHost.Yjs, Deadline(s.urgent,if whole { end } else { now+(end-now)/2 }) } {
+    provide { EngineWal(s.log) } { provide { LaterWal(s.later,s.log,s.objects), NoCommands, syncbase.core.CrdtHost.Yjs, Deadline(s.urgent,if whole { end } else { now+(end-now)/2 }) } {
         let _ = e.step_job(mut budget)?
-    }
+    } }
     if e.manifest.generation != generation {
         let left: Vec<str> = [g.id.clone() for g in e.manifest.segments]
         for id in before { if !left.contains(id) { s.blocks.forget(id) } }
@@ -47,17 +123,27 @@ priv fn slice(s: Space, mut e: syncbase.core.SyncbaseEngine, opts: Options, mut 
 /// Run a slice of a job, once the writer has had the engine if it wants it. `None` if it failed:
 /// the engine is as before and the next commit tries again.
 fn Space.step(s: Space, opts: Options, mut force: bool) -> Option<bool> needs { std.sys.Clock, std.sys.Fs } {
+    provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
+        s.stepping.with { mut _one =>
+            // Only a slice that failed left anything.
+            if (try s.finish_slice()).is_err() { return .None }
+            let more = s.slice_when_free(opts,mut force)
+            if (try s.finish_slice()).is_err() { return .None }
+            more
+        }
+    }
+}
+fn Space.slice_when_free(s: Space, opts: Options, mut force: bool) -> Option<bool> needs { std.sys.Clock, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost } {
     let until = std.sys.Clock.now()+4000*std.num.min(opts.job_step_us,1000000u64)
     let late = false
     while !late && (s.urgent.load(.Acquire) || s.engine.wanted()) {
         std.sys.Clock.sleep(std.time.Duration { ns: 20000 })
         late = std.sys.Clock.now() >= until
     }
-    let more = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
+    provide { LaterObjects(s.later,s.objects) } {
         s.engine.write { mut e =>
             let result: Option<bool> = try slice(s,mut e,opts,mut force,late)
             result
         }
     }
-    more
 }

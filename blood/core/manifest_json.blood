@@ -365,7 +365,37 @@ impl ToJson for ReplayRecord {
     }
 }
 
-priv const COVERAGE_FIELDS: [str; 2] = ["groups", "slices"]
+priv const COVERAGE_FIELDS: [str; 5] = ["groups", "instant", "slices", "cursors", "note"]
+priv const CURSOR_FIELDS: [str; 3] = ["workspace", "partitions", "scopes"]
+
+pub fn json_cursors(mut p: JsonReader) -> Cursors fails { std.json.Bad } {
+    let (out, seen) = (Cursors {}, 0u64)
+    p.enter_object()?
+    while json_field(mut p, CURSOR_FIELDS, mut seen)? is .Some(i) {
+        match i {
+            0 => { out.workspace = p.read_u64()? }
+            1 => { out.partitions = json_counts(mut p)? }
+            _ => { out.scopes = json_counts(mut p)? }
+        }
+    }
+    out
+}
+
+impl ToJson for Cursors {
+    fn write_json(x: Cursors, mut w: JsonWriter) {
+        w.begin_object()
+        w.field_u64("workspace", x.workspace)
+        put_field(mut w, "partitions", x.partitions)
+        put_field(mut w, "scopes", x.scopes)
+        w.end_object()
+    }
+}
+
+priv fn json_str_set(mut p: JsonReader) -> std.BTreeSet<str> fails { std.json.Bad } {
+    let out = std.BTreeSet.new<str>()
+    for s in move json_strs(mut p)? { let _ = out.insert(move s) }
+    out
+}
 
 /// Three strings: a model, an index and a key.
 priv fn json_slice(mut p: JsonReader) -> (str, str, str) fails { std.json.Bad } {
@@ -374,22 +404,24 @@ priv fn json_slice(mut p: JsonReader) -> (str, str, str) fails { std.json.Bad } 
     (parts[0].clone(), parts[1].clone(), parts[2].clone())
 }
 
-priv fn json_coverage(mut p: JsonReader) -> Coverage fails { std.json.Bad } {
-    let out = Coverage {}
-    let seen: u64 = 0
+pub fn json_slices(mut p: JsonReader) -> Vec<(str,str,str)> fails { std.json.Bad } {
+    let (out, inside): (Vec<(str,str,str)>, bool) = ([], false)
+    while json_item(mut p, mut inside)? { out.push(json_slice(mut p)?) }
+    out
+}
+
+pub fn json_coverage(mut p: JsonReader) -> Coverage fails { std.json.Bad } {
+    let (out, seen) = (Coverage {}, 0u64)
     p.enter_object()?
     while json_field(mut p, COVERAGE_FIELDS, mut seen)? is .Some(i) {
-        if i == 0 {
-            if json_null(mut p)? { continue }
-            let groups = std.BTreeSet.new<str>()
-            for g in move json_strs(mut p)? { let _ = groups.insert(move g) }
-            out.groups = .Some(move groups)
-        } else {
-            let inside = false
-            while json_item(mut p, mut inside)? { out.slices.push(json_slice(mut p)?) }
+        match i {
+            0 => { if !json_null(mut p)? { out.groups = .Some(json_str_set(mut p)?) } }
+            1 => { out.instant = json_str_set(mut p)? }
+            2 => { out.slices = json_slices(mut p)? }
+            3 => { out.cursors = json_cursors(mut p)? }
+            _ => { out.note = p.read_str()? }
         }
     }
-    json_require_all(p, seen, 0b10)?
     out
 }
 
@@ -398,18 +430,25 @@ impl ToJson for Coverage {
         w.begin_object()
         w.key("groups")
         if x.groups is .Some(g) { ToJson.write_json(g.to_vec_cloned(), mut w) } else { w.null() }
+        put_field(mut w, "instant", x.instant.to_vec_cloned())
         w.key("slices")
-        w.begin_array()
-        for s in x.slices {
-            w.begin_array()
-            w.str(s.0)
-            w.str(s.1)
-            w.str(s.2)
-            w.end_array()
-        }
-        w.end_array()
+        write_slices(mut w, x.slices)
+        if x.cursors != (Cursors {}) { put_field(mut w, "cursors", x.cursors) }
+        if !x.note.is_empty() { w.field_str("note", x.note) }
         w.end_object()
     }
+}
+
+pub fn write_slices(mut w: JsonWriter, slices: Vec<(str,str,str)>) {
+    w.begin_array()
+    for s in slices {
+        w.begin_array()
+        w.str(s.0)
+        w.str(s.1)
+        w.str(s.2)
+        w.end_array()
+    }
+    w.end_array()
 }
 
 // In the order in which they are written, as is best for `json_field`.
@@ -452,7 +491,7 @@ impl ToJson for Manifest {
         put_field(mut w, "index", x.index)
         if !x.replay.is_empty() { put_field(mut w, "replay", x.replay) }
         if x.replica { put_field(mut w, "replica", x.replica) }
-        if x.coverage.groups.is_some() || !x.coverage.slices.is_empty() { put_field(mut w, "coverage", x.coverage) }
+        if x.coverage != (Coverage {}) { put_field(mut w, "coverage", x.coverage) }
         w.end_object()
     }
 }

@@ -3,6 +3,7 @@ import {
   type CommittedEvent,
   type PartitionCursorMap,
   type PendingMutation,
+  type Eviction,
   type RowKey,
   type RowState,
   type RustWasmModule,
@@ -168,6 +169,11 @@ export class WorkspaceFanout implements FanoutTarget {
     | { status: "lingering"; wake: () => void } = { status: "idle" };
   private _writeQueue: BufferedWrite[] = [];
   private _queuedMutationCount = 0;
+  /**
+   * Connections a commit failed for. Their clients connect again and send every unconfirmed
+   * write in its order, so no later write of the old connection may commit before that.
+   */
+  private readonly _failedSockets = new WeakSet<HibernatableWebSocket>();
 
   // Hot-tail mirror keyed by partitionId (or "" for single-sequencer workspaces).
   private readonly _hotStreams = new Map<string, HotTailStream>();
@@ -328,7 +334,7 @@ export class WorkspaceFanout implements FanoutTarget {
             return;
           }
           att.syncGroups = resolveEffectiveGroups(att.syncGroups, msg.syncGroups, att.allSyncGroups);
-          if (msg.syncGroups.length) att.allSyncGroups = false;
+          att.allSyncGroups = false;
         }
         if (this.scope && !scopeAclAllows(this.scope.acl(), att.syncGroups)) {
           ws.close(1008, "scope revoked");
@@ -481,7 +487,8 @@ export class WorkspaceFanout implements FanoutTarget {
 
   /**
    * End a user's live connections: their clients drop the rows of every group they had. A room's
-   * client stays away (4403); the workspace's connects again, and `authenticate` decides. Returns how many sockets closed.
+   * client stays away (4403); the workspace's connects again with the groups the app asked for, and
+   * `authenticate` decides which rows come back. Returns how many sockets closed.
    */
   disconnectUser(userId: string): number {
     let closed = 0;
@@ -490,7 +497,7 @@ export class WorkspaceFanout implements FanoutTarget {
       if (att.userId !== userId) continue;
       const frame = this.scope
         ? { type: "scope_revoked", scopeKey: this.scope.key, reason: "access_revoked" }
-        : { type: "revoke", removedGroups: att.syncGroups };
+        : { type: "revoke", removedGroups: "all" };
       try { ws.send(att.binary ? encodeWire(frame) : JSON.stringify(frame)); } catch { /* disconnected */ }
       try { ws.close(4403, "access_revoked"); closed++; } catch { /* disconnected */ }
       this._sockets.delete(ws);
@@ -515,7 +522,7 @@ export class WorkspaceFanout implements FanoutTarget {
     for (const ws of this.allSockets()) {
       const att = this.readAttachment(ws);
       const matching: CommittedEvent[] = [];
-      const evictedKeys: RowKey[] = [];
+      const evictedKeys: Eviction[] = [];
       const folds = new Map<string, DeltaFold>();
       for (const ev of batch.events) {
         if (att.scopeAuthorized && this.scope) {
@@ -750,7 +757,7 @@ export class WorkspaceFanout implements FanoutTarget {
 
     const partitionSeqs = options.partitionSeqs && { ...options.partitionSeqs };
     const events: CommittedEvent[] = [];
-    const evictedKeys: RowKey[] = [];
+    const evictedKeys: Eviction[] = [];
     let headSeq = afterSeq;
     let hasMore = false;
     for (const [pid, cursor] of Object.entries(partitionSeqs ?? { "": afterSeq })) {
@@ -1009,8 +1016,14 @@ export class WorkspaceFanout implements FanoutTarget {
           await this.linger();
         }
 
-        const pending = this._writeQueue.splice(0, this._writeQueue.length);
+        const pending = this._writeQueue.splice(0, this._writeQueue.length).filter((item) => {
+          const socket = item.socket ?? item.httpWaiter?.socket;
+          if (!socket || !this._failedSockets.has(socket)) return true;
+          item.httpWaiter?.reject(new Error("an earlier write of the connection failed"));
+          return false;
+        });
         this._queuedMutationCount = 0;
+        if (pending.length === 0) continue;
 
         // Keep each caller's identity and reply channel intact inside the group commit.
         const entries = pending.map(({ userId, syncGroups, mutations, clientSchemaVersion }) => {
@@ -1030,12 +1043,11 @@ export class WorkspaceFanout implements FanoutTarget {
             }
           }
         } catch (err) {
-          const failed = new Set<HibernatableWebSocket>();
           for (const item of pending) {
             item.httpWaiter?.reject(err);
-            if (item.socket) failed.add(item.socket);
-          }
-          for (const socket of failed) {
+            const socket = item.socket ?? item.httpWaiter?.socket;
+            if (!socket || this._failedSockets.has(socket)) continue;
+            this._failedSockets.add(socket);
             try { socket.close(1012, "commit failed"); } catch { /* disconnected */ }
           }
         }

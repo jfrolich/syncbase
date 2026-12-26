@@ -79,13 +79,19 @@ const OP_PURGE_UNAUTHORIZED_ROWS: u32 = 230
 const OP_TAKE_ID_CLASHES: u32 = 231
 const OP_TAKE_DROPPED_WRITES: u32 = 232
 const OP_PARTITION_SEQS: u32 = 233
-const OP_REPLACE_REPLICA: u32 = 234
+const OP_LOAD_SNAPSHOT: u32 = 234
 const OP_IS_COMPLETE: u32 = 235
 const OP_HELD_SLICES: u32 = 236
 const OP_HYDRATE_SLICE: u32 = 237
 const OP_CONFIRM_GROUPS: u32 = 238
 const OP_PENDING_COUNT: u32 = 239
 const OP_NEXT_WRITES: u32 = 240
+const OP_BEGIN_LOAD: u32 = 241
+const OP_FINISH_LOAD: u32 = 242
+const OP_CLEAR: u32 = 243
+const OP_READ_TOKEN: u32 = 244
+const OP_COVERS_GROUPS: u32 = 245
+const OP_INSTANT_MODELS: u32 = 246
 
 /// What `boundary.c` keeps of an engine: the bits of `marks`.
 const MARK_COMPLETE: i32 = 1

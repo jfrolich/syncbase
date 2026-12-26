@@ -111,7 +111,7 @@ test("same-origin sockets see new groups only as admin and reject preview writes
     const move = { ...patch, id: rid("public"), syncGroups: ["red"] };
     a.send(JSON.stringify({ type: "mutate", ...mutations(move) }));
     expect(await evicted).toMatchObject({ type: "delta", batch: { events: [], evictedKeys: [{ model: "Note", id: rid("public") }] } });
-    expect((await call(`${member}/delta?lastSeq=4`)).evictedKeys).toEqual([{ model: "Note", id: rid("public") }]);
+    expect((await call(`${member}/delta?lastSeq=4`)).evictedKeys).toEqual([{ model: "Note", id: rid("public"), seq: expect.any(Number) }]);
     const restored = next(b);
     a.send(JSON.stringify({ type: "mutate", ...mutations({ ...move, syncGroups: [] }) }));
     expect((await restored).events[0]?.op.id).toBe(rid("public"));
@@ -120,9 +120,11 @@ test("same-origin sockets see new groups only as admin and reject preview writes
   } finally { for (const socket of sockets) socket.close(); }
 });
 
-test("the socket and the bootstrap give an admin the same groups: every one, or those it names", async () => {
+test("the socket and the bootstrap give an admin the same groups: every one, those it names, or none", async () => {
   const Socket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
-  for (const [asked, given, rows] of [[[], undefined, ["blue", "public", "red"]], [["blue", "unused"], ["blue", "unused"], ["blue", "public"]]] as const) {
+  for (const [asked, given, rows] of [
+    [undefined, undefined, ["blue", "public", "red"]], [["blue", "unused"], ["blue", "unused"], ["blue", "public"]], [[], [], ["public"]],
+  ] as const) {
     const socket = new Socket(origin.replace("http", "ws") + admin + "/ws", { headers: { ...owner, origin } });
     const next = () => new Promise<any>(resolve => { socket.onmessage = e => resolve(JSON.parse(e.data)); });
     try {
@@ -131,17 +133,36 @@ test("the socket and the bootstrap give an admin the same groups: every one, or 
       socket.send(JSON.stringify({ type: "hello", syncGroups: asked, subscriptions: [] }));
       socket.send(JSON.stringify({ type: "subscribe", ackId: 1, subscriptions: [] }));
       const { syncGroups } = await answer;
-      const boot = await call(`${admin}/bootstrap?syncGroups=${asked.join(",")}`);
+      const boot = await call(`${admin}/bootstrap${asked ? `?syncGroups=${asked.join(",")}` : ""}`);
       const shown = boot.rows.map((r: { key: { id: string } }) => r.key.id);
       expect(["blue", "public", "red"].filter(id => shown.includes(rid(id)))).toEqual([...rows]);
       expect([...boot.syncGroups].sort()).toEqual([...syncGroups].sort());
       if (given) expect(syncGroups).toEqual([...given]);
-      const live = next(), id = `live-${asked.length}`;
-      await call(`${admin}/mutate`, mutations(put(id, asked[1] ?? "never-used")));
+      const live = next(), id = `live-${asked?.length}`;
+      await call(`${admin}/mutate`, mutations(asked?.length === 0 ? put(id) : put(id, asked?.[1] ?? "never-used")));
       expect((await live).batch.events[0].op.id).toBe(rid(id));
     } finally { socket.close(); }
   }
 });
+
+test("every answer names all groups of an admin, whichever partition a query reads", async () => {
+  for (const strategy of [{ strategy: "model", mapping: { Note: "notes", Todo: "todos" } }, { strategy: "field", fields: { Note: "title", Todo: "title" } }]) {
+    const split = `/api/projects/${(await call("/api/projects", { name: strategy.strategy })).project.id}`;
+    const fields = [{ name: "title", fieldType: "string", indexed: true }];
+    await call(`${split}/schema`, { models: { Note: { fields }, Todo: { fields } } });
+    await call(`${split}/partitions`, strategy, owner, "PUT");
+    const sync = `${split}/workspaces/default/sync`;
+    const row = (model: string, title: string, group: string) => ({ op: "put", model, id: rid(title), fields: { title }, syncGroups: [group],
+      ...(strategy.mapping && { partition: strategy.mapping[model as "Note"] }) });
+    expect((await call(`${sync}/mutate`, mutations(row("Note", "n", "red"), row("Todo", "t", "blue")))).rejected).toEqual([]);
+    const filter = { type: "eq", field: "title", value: "n" };
+    const read = { spec: { model: "Note", filter } };
+    for (const answer of [await call(`${sync}/bootstrap`), await call(`${sync}/query`, read), await call(`${sync}/delta?lastSeq=0`)]) {
+      expect(answer.syncGroups.toSorted()).toEqual(["blue", "red"]);
+    }
+    expect((await call(`${sync}/query`, { ...read, syncGroups: ["blue"] }))).toMatchObject({ syncGroups: ["blue"], hits: [] });
+  }
+}, 20_000);
 
 test("a socket's write outside its subscriptions is acknowledged, and a large set of them fits a catch-up", async () => {
   const Socket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string> }) => WebSocket;

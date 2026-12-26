@@ -19,11 +19,13 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.Callback
@@ -41,6 +43,7 @@ import okio.ByteString.Companion.encodeUtf8
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import uniffi.syncbase_ffi.FfiException
 import uniffi.syncbase_ffi.ReplicaSlice
 import uniffi.syncbase_ffi.SyncbaseNativeEngine
 import uniffi.syncbase_ffi.YrsDocument
@@ -56,6 +59,8 @@ import uniffi.syncbase_ffi.evalSyncGroups
 import uniffi.syncbase_ffi.schemaJsonFromLockfile
 import uniffi.syncbase_ffi.subscriptionHash
 import java.io.Closeable
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -79,7 +84,8 @@ data class SyncbaseClientConfig(
     val schemaJson: String,
     val userId: String,
     val token: String? = null,
-    val syncGroups: List<String> = emptyList(),
+    /** The sync groups to sync: `null` is every one the user has, an empty list only rows without a group. */
+    val syncGroups: List<String>? = null,
     val storageDir: String? = null,
     val schemaVersion: UInt = 1u,
     /** Each model's sync group templates (`"board:{boardId}"`): `create` fills a row's groups from them. */
@@ -103,7 +109,7 @@ data class SyncbaseClientConfig(
             lockfileJson: String,
             userId: String,
             token: String? = null,
-            syncGroups: List<String> = emptyList(),
+            syncGroups: List<String>? = null,
             storageDir: String? = null,
             partitionOf: ((model: String, fields: JSONObject, syncGroups: List<String>) -> String?)? = null,
         ): SyncbaseClientConfig {
@@ -138,6 +144,17 @@ data class SyncbaseIdClash(val model: String, val id: String, val shown: String,
 
 class SyncbaseHttpException(val status: Int, path: String, body: String) :
     IOException("$path failed ($status): ${body.take(300)}")
+
+/**
+ * The server answered for fewer sync groups than the replica holds, so the answer is not used and the
+ * client connects again: the hello tells whether the user lost one.
+ */
+internal class ShortAnswerException(path: String) :
+    IOException("$path: the user's access changed since the last connection: connect to load these rows")
+
+/** The data saved in `storageDir` is another user's: [SyncbaseClient.clear] of the directory first deletes it. */
+class SyncbaseOtherUserException :
+    IOException("the saved data is another user's: delete it with SyncbaseClient.clear(storageDir) before this user opens it")
 
 /** The server no longer speaks to this version of the app's schema. */
 class SyncbaseUpgradeRequiredException(reason: String) : IOException("upgrade required: $reason")
@@ -207,7 +224,13 @@ class SyncbaseClient(
     private val engine: SyncbaseNativeEngine
 
     init {
-        validateGroups(config.syncGroups)
+        validateGroups(config.syncGroups.orEmpty())
+        require(config.userId.isNotEmpty()) { "a client needs the ID of its user" }
+        config.storageDir?.let {
+            // What was left without a user is nobody's.
+            if (owner(it) == null) clear(it)
+            claim(it, config.userId)
+        }
         engine = SyncbaseNativeEngine.openWithCommands(
             schemaJson = config.schemaJson,
             storageDir = config.storageDir,
@@ -226,11 +249,7 @@ class SyncbaseClient(
      * out once the set is non-empty (RFC 0004 section 8.9).
      */
     private val instantModelHashes: Set<UInt> by lazy {
-        val models = JSONObject(config.schemaJson).optJSONObject("models") ?: return@lazy emptySet()
-        models.keys().asSequence()
-            .filter { models.getJSONObject(it).optString("loadStrategy", "instant") == "instant" }
-            .map { subscriptionHash(it, "*", "") }
-            .toSet()
+        engine.instantModels().map { subscriptionHash(it, "*", "") }.toSet()
     }
 
     /**
@@ -294,6 +313,14 @@ class SyncbaseClient(
     @Volatile
     private var opening: CompletableDeferred<Unit>? = null
 
+    /** [clear] ran and no [connect] since: nothing loads. */
+    @Volatile
+    private var cleared = false
+
+    /** The sync groups the open connection's hello named. */
+    @Volatile
+    private var granted: List<String>? = null
+
     /** Keeps the client connected; `null` when disconnected. Guarded by `this`. */
     private var connection: Job? = null
 
@@ -322,11 +349,11 @@ class SyncbaseClient(
     /** Local writes the server has not confirmed yet. */
     val pendingCount: StateFlow<Int> = _pendingCount.asStateFlow()
 
-    private val _rejections = MutableStateFlow(emptyList<SyncbaseRejection>())
+    private val _rejections = MutableStateFlow(dropped())
 
     /**
-     * Writes the server rejected, and unconfirmed ones that went with a row this client lost
-     * access to, oldest first.
+     * Writes the server rejected, and unconfirmed ones this client dropped: with a row it lost
+     * access to, in [clear], or as an older version of the app's schema made them. Oldest first.
      */
     val rejections: StateFlow<List<SyncbaseRejection>> = _rejections.asStateFlow()
 
@@ -355,6 +382,8 @@ class SyncbaseClient(
         }
         try {
             previous?.cancelAndJoin()
+            if (cleared) config.storageDir?.let { claim(it, config.userId) }
+            cleared = false
             next.start()
             next.invokeOnCompletion { opened.completeExceptionally(IOException("disconnected")) }
             opened.await()
@@ -372,6 +401,23 @@ class SyncbaseClient(
             connection = null
             _connectionState.value = SyncbaseConnectionState.DISCONNECTED
         }
+    }
+
+    /**
+     * Forget everything saved, for example when the user signs out: the rows and the unsent writes,
+     * which [rejections] reports. The client is offline after it, and loads and writes nothing until
+     * [connect]. Another user may open the `storageDir` now.
+     */
+    suspend fun clear() {
+        val open = synchronized(this) { connection.also { disconnect() } }
+        open?.join()
+        cleared = true
+        withContext(Dispatchers.IO) {
+            config.storageDir?.let { remove(it, "owner") }
+            engine.clear()
+        }
+        synchronized(followed) { followed.clear() }
+        changed()
     }
 
     /** Disconnect for good and free the engine. */
@@ -399,7 +445,7 @@ class SyncbaseClient(
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 _lastError.value = e
-                if (!opened.isCompleted || e is SyncbaseUpgradeRequiredException) {
+                if (e is SyncbaseUpgradeRequiredException || !opened.isCompleted && e !is ShortAnswerException) {
                     setState(self, SyncbaseConnectionState.DISCONNECTED)
                     opened.completeExceptionally(e)
                     return
@@ -422,7 +468,7 @@ class SyncbaseClient(
                 put("type", "hello")
                 put("clientId", clientId)
                 put("userId", config.userId)
-                put("syncGroups", JSONArray(config.syncGroups))
+                putOpt("syncGroups", config.syncGroups?.let { JSONArray(it) })
                 put("lastSeq", engine.headSeq().toLong())
                 put("partitionSeqs", JSONObject(heldPartitions()))
                 put("subscriptions", subscriptions())
@@ -441,7 +487,9 @@ class SyncbaseClient(
                 val vector = ack.optJSONObject("partitionSeqs")?.seqs()
                 val lost = vector != null && !vector.keys.containsAll(heldPartitions().keys)
                 // The user may have lost or gained groups since the replica was saved.
-                val lacks = JSONObject(engine.confirmGroups(ack.givenGroups())).getBoolean("lacks")
+                val given = ack.givenGroups()
+                granted = given
+                val lacks = JSONObject(engine.confirmGroups(given)).getBoolean("lacks")
                 changed()
                 if (lost || lacks) bootstrap()
                 // A server that is behind this replica started over: only an answer without a target says so.
@@ -462,6 +510,7 @@ class SyncbaseClient(
             while (true) receive(link.next())
         } finally {
             this@SyncbaseClient.link = null
+            granted = null
             link.socket.cancel()
             // The next hello carries the whole set: nobody waits for an answer of this connection.
             ready.complete(Unit)
@@ -512,7 +561,7 @@ class SyncbaseClient(
         val request = Request.Builder().url(url)
             .header("Accept", SBW1_MIME)
             .header("x-syncbase-schema-version", config.schemaVersion.toString())
-            .header("x-user", config.userId)
+            .header("x-user", headerValue(config.userId))
             .apply {
                 config.token?.let { header("Authorization", "Bearer $it") }
                 body?.let { post(it.toString().encodeUtf8().toRequestBody("application/json".toMediaType())) }
@@ -542,12 +591,21 @@ class SyncbaseClient(
     }
 
     /** Which of the groups asked for the user has, as the server says in an answer. */
-    private fun JSONObject.givenGroups() = optJSONArray("syncGroups")?.strings() ?: config.syncGroups
+    private fun JSONObject.givenGroups() = optJSONArray("syncGroups")?.strings() ?: config.syncGroups.orEmpty()
+
+    /** Refuse an answer that covers fewer sync groups than `target` holds, and connect again. */
+    private fun JSONObject.checked(path: String, target: SyncbaseNativeEngine): JSONObject {
+        if (target.coversGroups(givenGroups())) return this
+        link?.let {
+            synchronized(this@SyncbaseClient) { if (connection != null) _connectionState.value = SyncbaseConnectionState.RECONNECTING }
+            it.socket.cancel()
+        }
+        throw ShortAnswerException(path)
+    }
 
     /** `groups` is for `syncbase-server --dev-auth`, which takes the user's groups from the client. */
-    private val groupsParam get() = config.syncGroups.joinToString(",").let {
-        if (it.isEmpty()) emptyMap() else mapOf("syncGroups" to it, "groups" to it)
-    }
+    private val groupsParam get() =
+        config.syncGroups?.joinToString(",")?.let { mapOf("syncGroups" to it, "groups" to it) }.orEmpty()
 
     // --- Sync (every function below runs with `replica` held) ---
 
@@ -555,41 +613,56 @@ class SyncbaseClient(
      * Replace the confirmed rows with the server's: the instant models, and the rows of partial ones
      * held here. In one step once all are read, so a failed read or a killed app leaves the old ones.
      */
-    private suspend fun bootstrap() {
+    private suspend fun bootstrap() = engine.beginLoad().use { load ->
         val instant = fetch("sync/bootstrap")
-        val slices = synchronized(followed) { (followed + engine.heldSlices()).toList() }
-        val rows = instant.getJSONArray("rows").objects() + fetchSlices(slices)
-        engine.replaceReplica(
-            engineRowsFromServer(JSONArray(rows).toString()),
+        // It covers the groups the connection's hello named and no more: one the user got since may send
+        // no events here, so the next hello must load it again.
+        val granted = granted
+        if (granted != null && !instant.givenGroups().containsAll(granted)) throw ShortAnswerException("sync/bootstrap")
+        load.loadSnapshot(
+            engineRowsFromServer(instant.getJSONArray("rows").toString()),
             instant.getLong("headSeq").toULong(),
             (instant.optJSONObject("partitionSeqs") ?: JSONObject()).toString(),
-            instant.givenGroups(),
-            slices,
+            granted ?: instant.givenGroups(),
         )
+        val slices = synchronized(followed) { (followed + engine.heldSlices()).toList() }
+        fetchSlices(slices, load)
+        // The lists were read after the bootstrap: with the changes between, no commit shows in part.
+        if (slices.isNotEmpty()) catchUp(null, target = load)
+        engine.finishLoad(load)
         changed()
     }
 
-    /** The rows of `slices`, as the server sends them. */
-    private suspend fun fetchSlices(slices: List<ReplicaSlice>): List<JSONObject> =
-        slices.chunked(SLICES_PER_REQUEST).flatMap { part ->
+    /** Fetch the rows of `slices` into the replica, or the engine of a load. */
+    private suspend fun fetchSlices(slices: List<ReplicaSlice>, target: SyncbaseNativeEngine) =
+        slices.chunked(SLICES_PER_REQUEST).forEach { part ->
+            val token = target.readToken()
+            // After the token, which a clear from here on makes stale.
+            if (cleared) throw IOException("the replica was cleared: connect before loading rows")
             val requests = part.map {
                 JSONObject().put("model", it.model).put("indexName", it.index).put("keyValue", it.key)
-                    .put("syncGroups", JSONArray(config.syncGroups))
+                    .putOpt("syncGroups", config.syncGroups?.let { JSONArray(it) })
             }
-            fetch("sync/partial-batch", body = JSONObject().put("requests", JSONArray(requests)))
-                .getJSONArray("results").objects().flatMap { it.getJSONArray("rows").objects() }
+            val results = fetch("sync/partial-batch", body = JSONObject().put("requests", JSONArray(requests))).getJSONArray("results").objects()
+            part.zip(results) { slice, answer ->
+                val rows = answer.checked("sync/partial-batch", target).getJSONArray("rows")
+                target.hydrateSlice(slice, engineRowsFromServer(rows.toString()), token)
+            }
         }
 
-    /** Read the server's changes in pages until the replica covers `vector`, or `head` without partitions, or all of them. */
-    private suspend fun catchUp(head: Long?, vector: Map<String, Long>? = null) {
+    /**
+     * Read the server's changes in pages until `target` (the replica, or the engine of a load) covers
+     * `vector`, or `head` without partitions, or all of them.
+     */
+    private suspend fun catchUp(head: Long?, vector: Map<String, Long>? = null, target: SyncbaseNativeEngine = engine) {
         fun covered() = when {
-            vector != null -> heldPartitions().let { held -> vector.all { (pid, seq) -> (held[pid] ?: 0) >= seq } }
-            else -> head != null && engine.headSeq().toLong() >= head
+            vector != null -> heldPartitions(target).let { held -> vector.all { (pid, seq) -> (held[pid] ?: 0) >= seq } }
+            else -> head != null && target.headSeq().toLong() >= head
         }
         var replaced = false
         while (!covered()) {
-            val before = heldPartitions()
-            val from = engine.headSeq().toLong()
+            val before = heldPartitions(target)
+            val from = target.headSeq().toLong()
             val query = mutableMapOf<String, String>()
             query["lastSeq"] = from.toString()
             query["limit"] = DELTA_PAGE.toString()
@@ -604,24 +677,24 @@ class SyncbaseClient(
             val page = fetch("sync/delta", query, body, wholeMs = ANSWER_MS)
             val behind = before.isEmpty() && page.optLong("headSeq", from) < from
             if (behind || page.optBoolean("rebootstrapRequired") || (page.optJSONArray("rebootstrapPartitions")?.length() ?: 0) > 0) {
-                if (replaced) throw IOException("the server asked for a second bootstrap")
+                if (replaced || target !== engine) throw IOException("the server asked for a second bootstrap")
                 replaced = true
                 bootstrap()
                 if (head == null && vector == null) return
             } else {
-                applyBatch(page)
+                applyBatch(page.checked("sync/delta", target), target)
                 if (!page.optBoolean("hasMore") && head == null && vector == null) return
             }
             if (covered()) return
-            val held = heldPartitions()
-            val progress = if (held.isEmpty()) engine.headSeq().toLong() > from else held.any { (pid, seq) -> seq > (before[pid] ?: 0) }
+            val held = heldPartitions(target)
+            val progress = if (held.isEmpty()) target.headSeq().toLong() > from else held.any { (pid, seq) -> seq > (before[pid] ?: 0) }
             if (!progress) throw IOException("sync/delta made no progress after $from $before")
         }
     }
 
     /** Apply a server batch (a `delta` frame or a `/sync/delta` page). */
-    private fun applyBatch(batch: JSONObject) {
-        engineBatchFromServer(batch.toString(), engine.headSeq())?.let { engine.applyServerBatch(it) }
+    private fun applyBatch(batch: JSONObject, target: SyncbaseNativeEngine = engine) {
+        engineBatchFromServer(batch.toString(), target.headSeq())?.let { target.applyServerBatch(it) }
         val refused = batch.optJSONArray("rejected")?.objects().orEmpty()
             .map { SyncbaseRejection(it.getString("clientEventId"), it.optString("reason")) }
         changed(refused)
@@ -645,15 +718,23 @@ class SyncbaseClient(
         when (frame.optString("type")) {
             "delta" -> frame.optJSONObject("batch")?.let { replica.withLock { applyLive(it) } }
             "subscribed" -> subscribeAcks.remove(frame.optInt("ackId"))?.complete(Unit)
-            "revoke" -> frame.optJSONArray("removedGroups")?.let {
-                replica.withLock { engine.purgeUnauthorizedRows(config.syncGroups - it.strings().toSet()) }
+            "revoke" -> granted?.let {
+                // "all": the server closes this connection too. The next one asks for the same groups again.
+                val allowed = if (frame.opt("removedGroups") == "all") emptyList()
+                    else it - frame.optJSONArray("removedGroups")?.strings().orEmpty().toSet()
+                granted = allowed
+                replica.withLock { engine.purgeUnauthorizedRows(allowed) }
                 changed()
             }
             "upgrade_required" -> throw SyncbaseUpgradeRequiredException(frame.optString("reason"))
         }
     }
 
-    private fun heldPartitions(): Map<String, Long> = JSONObject(engine.partitionSeqs()).seqs()
+    private fun heldPartitions(of: SyncbaseNativeEngine = engine): Map<String, Long> = JSONObject(of.partitionSeqs()).seqs()
+
+    /** Writes the engine gave up since the last call. */
+    private fun dropped() = JSONArray(engine.takeDroppedWrites()).objects()
+        .map { SyncbaseRejection(it.getString("clientEventId"), it.getString("error")) }
 
     /** The replica changed: update what the app observes. */
     @Synchronized
@@ -661,8 +742,7 @@ class SyncbaseClient(
         _headSeq.value = engine.headSeq()
         _partitionSeqs.value = heldPartitions()
         _pendingCount.value = engine.pendingCount().toInt()
-        val dropped = JSONArray(engine.takeDroppedWrites()).objects()
-            .map { SyncbaseRejection(it.getString("clientEventId"), "access to its row ended before the server confirmed it") }
+        val dropped = dropped()
         if (refused.isNotEmpty() || dropped.isNotEmpty()) _rejections.value += refused + dropped
         for (clash in JSONArray(engine.takeIdClashes()).objects()) {
             val key = clash.getJSONObject("key")
@@ -710,12 +790,23 @@ class SyncbaseClient(
 
     private suspend fun load(slice: ReplicaSlice) {
         try {
-            // Subscribed first: an event committed after the rows were read arrives live, and waits
-            // for them (`replica`).
-            syncSubscriptions()
-            replica.withLock {
-                engine.hydrateSlice(slice, engineRowsFromServer(JSONArray(fetchSlices(listOf(slice))).toString()))
-                changed()
+            while (true) {
+                try {
+                    // Subscribed first: an event committed after the rows were read arrives live, and
+                    // waits for them (`replica`). Again each time, for the case that `clear` emptied the set.
+                    synchronized(followed) { followed.add(slice) }
+                    syncSubscriptions()
+                    replica.withLock {
+                        fetchSlices(listOf(slice), engine)
+                        changed()
+                    }
+                    return
+                } catch (_: FfiException.Stale) {
+                    // Cleared meanwhile: again if it connected since.
+                } catch (e: ShortAnswerException) {
+                    val state = connectionState.first { it == SyncbaseConnectionState.CONNECTED || it == SyncbaseConnectionState.DISCONNECTED }
+                    if (state == SyncbaseConnectionState.DISCONNECTED) throw e
+                }
             }
         } catch (e: Throwable) {
             // Unless a bootstrap brought it meanwhile.
@@ -768,12 +859,16 @@ class SyncbaseClient(
 
     /** Apply a client `MutationOp` (the web client's shape, plain values) and send it. Returns its `clientEventId`. */
     fun write(op: JSONObject): String {
+        checkWritable()
         val clientEventId = newEventId()
         engine.applyLocal(clientEventId, engineOp(op))
         changed()
         wake.trySend(Unit)
         return clientEventId
     }
+
+    /** After a clear a write would be nobody's. */
+    private fun checkWritable() = check(!cleared) { "the replica was cleared: connect before writing" }
 
     private fun newEventId() = "$clientId:${UUID.randomUUID()}"
 
@@ -887,6 +982,7 @@ class SyncbaseClient(
 
     /** Apply an engine `MutationOp` and send it. Returns `{"pending", "affected"}` JSON. */
     fun mutate(opJson: String): String {
+        checkWritable()
         val res = engine.applyLocal(newEventId(), opJson)
         changed()
         wake.trySend(Unit)
@@ -928,6 +1024,7 @@ class SyncbaseClient(
      * the overlay, and send them to the server. Returns `{"pending", "affected"}` JSON.
      */
     fun promoteOverlay(name: String): String {
+        checkWritable()
         val res = engine.promoteOverlay(name)
         changed()
         wake.trySend(Unit)
@@ -941,17 +1038,49 @@ class SyncbaseClient(
         return existed
     }
 
-    private companion object {
-        const val SBW1_MIME = "application/x-syncbase-bin"
+    companion object {
+        private const val SBW1_MIME = "application/x-syncbase-bin"
 
         /** How long the server may take to answer a hello, or a page of `/sync/delta`. */
-        const val ANSWER_MS = 10_000L
-        const val PING_MS = 20_000L
-        const val DELTA_PAGE = 250
-        const val SLICES_PER_REQUEST = 100
-        const val MAX_WAITING_BYTES = 16L shl 20
-        const val MAX_QUEUED_BYTES = 1L shl 20
+        private const val ANSWER_MS = 10_000L
+        private const val PING_MS = 20_000L
+        private const val DELTA_PAGE = 250
+        private const val SLICES_PER_REQUEST = 100
+        private const val MAX_WAITING_BYTES = 16L shl 20
+        private const val MAX_QUEUED_BYTES = 1L shl 20
+
+        /**
+         * Delete everything a client saved in [storageDir], whoever's it is, so that any user may open
+         * it. No client may use the directory.
+         */
+        fun clear(storageDir: String) {
+            // Rows without an owner count as deleted, so the owner goes first.
+            for (name in listOf("owner", "wal", "objects")) remove(storageDir, name)
+        }
+
+        private fun remove(dir: String, name: String) {
+            if (!File(dir, name).deleteRecursively()) throw IOException("cannot delete $dir/$name")
+        }
+
+        /** The user whose data [dir] holds. The file is there before any row or write. */
+        private fun owner(dir: String): String? = File(dir, "owner").takeIf { it.exists() }?.readText()
+
+        private fun claim(dir: String, user: String) {
+            owner(dir)?.let { return if (it == user) Unit else throw SyncbaseOtherUserException() }
+            File(dir).mkdirs()
+            val new = File(dir, "owner.new")
+            FileOutputStream(new).use {
+                it.write(user.encodeToByteArray())
+                it.fd.sync()
+            }
+            if (!new.renameTo(File(dir, "owner"))) throw IOException("cannot write to $dir")
+        }
     }
+}
+
+/** Text as UTF-8 in which every byte outside `!` to `~`, and `%`, is written `%XX`. */
+private fun headerValue(text: String) = text.encodeToByteArray().joinToString("") {
+    if (it in 0x21..0x7e && it != '%'.code.toByte()) it.toInt().toChar().toString() else "%%%02X".format(it)
 }
 
 private fun validateGroups(groups: List<String>) =

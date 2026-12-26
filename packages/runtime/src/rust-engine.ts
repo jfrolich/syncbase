@@ -142,7 +142,7 @@ export class RustEngine {
     // recording this page. Rust checks the final owner and row clock.
     const evictedKeys = batch.evictedKeys?.filter(key => {
       const pid = key.partitionId ?? batch.partitionId;
-      return !pid || (key.seq ?? batch.partitionSeqs?.[pid] ?? batch.headSeq) > (this._partitionSeqs.get(pid) ?? 0);
+      return !pid || key.seq > (this._partitionSeqs.get(pid) ?? 0);
     });
     const doneIds = new Set<string>(batch.rejected.map((r) => r.clientEventId));
     const rustRejected = [...batch.rejected];

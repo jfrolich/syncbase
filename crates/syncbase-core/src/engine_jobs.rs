@@ -218,6 +218,13 @@ pub enum JobStep {
     Done(Box<JobDone>),
 }
 
+/// What the segments cover ([`SyncbaseEngine::stored_manifest`]).
+#[derive(Clone)]
+pub(super) struct Stored {
+    pub(super) coverage: Coverage,
+    pub(super) partition_seqs: BTreeMap<String, u64>,
+}
+
 /// The memtable a flush is writing.
 pub(super) struct Frozen {
     pub(super) layer: MemLayer,
@@ -225,6 +232,8 @@ pub(super) struct Frozen {
     pub(super) bases: FlushedBases,
     /// Head when it froze: the flush covers the log up to here.
     pub(super) head: u64,
+    /// What the segments cover once it is one of them.
+    pub(super) stored: Stored,
     /// Replay records it covers (a prefix of `manifest.replay`).
     pub(super) replay_records: usize,
     /// `replay_logged` when it froze.
@@ -458,8 +467,6 @@ pub(super) struct EvictJob {
     keys: BTreeSet<RowKey>,
     replacement: Option<Vec<(RowKey, RowState)>>,
     cursors: Option<(u64, BTreeMap<String, u64>)>,
-    /// `replacement` is a bootstrap, which covers this.
-    coverage: Option<Coverage>,
     allowed_groups: Option<BTreeSet<String>>,
     phase: EvictPhase,
     /// Segments still to scan (key range and Bloom filter admit a key).
@@ -596,7 +603,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             JobRequest::Evict {
                 keys,
                 allowed_groups,
-            } => self.start_evict(keys, allowed_groups)?,
+            } => {
+                // By the app or a purge: an answer on its way would bring the rows back.
+                self.expire_reads();
+                self.start_evict(keys, allowed_groups)?
+            }
         };
         let started = job.is_some();
         self.job = job;
@@ -655,8 +666,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// response): the objects the stored manifest names then stay, since a
     /// reopen needs them, and [`Self::discard`] deletes the others. A store
     /// that does not answer leaves them all to the sweep of the next open.
-    fn save_job_manifest(&self, next: &Manifest, written: &mut Vec<String>) -> Result<()> {
-        if let Err(e) = self.wal.save_manifest(next) {
+    pub(super) fn save_job_manifest(&self, next: &Manifest, written: &mut Vec<String>) -> Result<()> {
+        if let Err(e) = self.save_manifest(next) {
             match self.wal.load_manifest() {
                 Ok(stored) => {
                     let named = named_objects(&stored);
@@ -827,7 +838,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
     }
 
-    fn reserve_numbers(&mut self, n: u64) -> u64 {
+    pub(super) fn reserve_numbers(&mut self, n: u64) -> u64 {
         let num = self.next_segment_num;
         self.next_segment_num += n;
         num
@@ -838,6 +849,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     fn start_flush(&mut self) -> Option<Job> {
         if self.frozen.is_none() {
             if self.memtable.is_empty() {
+                self.stored = Some(self.current_cover());
                 return None;
             }
             let rows_only = self.memtable.rows_only();
@@ -847,6 +859,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 layer,
                 bases: std::mem::take(&mut self.flushed_bases),
                 head: self.manifest.head_seq,
+                stored: self.current_cover(),
                 replay_records: self.manifest.replay.len(),
                 logged: self.replay_logged,
                 rewritten: BTreeSet::new(),
@@ -1141,6 +1154,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.deleted = deleted;
         self.cache_footer(j.seg_id.clone(), footer);
         let frozen = self.frozen.take().expect("frozen");
+        self.stored = Some(frozen.stored);
         for key in &frozen.rewritten {
             if !self.memtable.contains_key(key) {
                 continue;
@@ -1404,7 +1418,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 self.seal_compact_output(j, last)?;
             }
             j.segment = j.outputs.last().cloned();
-            if !budget.check() {
+            if !budget.alone() {
                 return Ok(None);
             }
         }
@@ -1507,7 +1521,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 models.iter().cloned(),
                 self.block_transformer(),
             )?);
-            if !budget.check() {
+            if !budget.alone() {
                 return Ok(None);
             }
         }
@@ -1553,7 +1567,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let keys = self.export_confirmed_rows(true)?.into_iter().filter(belongs)
             .map(|(k, _)| k).chain(rows.iter().map(|(k, _)| k.clone())).collect();
         let cursors = self.cursors_with(&rows);
-        self.publish_rows(keys, rows, Some(cursors), None)
+        self.publish_rows(keys, rows, Some(cursors))
     }
 
     /// The cursors once `rows` are all there is up to the newest of them.
@@ -1562,42 +1576,15 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         (newest, self.manifest.partition_seqs.clone())
     }
 
-    /// Replace every confirmed row and the cursors with a bootstrap's. Pending writes stay, also on
-    /// rows it lacks (they may be of a slice hydrated next): the server answers them.
-    /// `rows` holds the lists of `coverage` too; one of a list may be newer than `head`.
-    /// A `head` below the replica's is of a server that started over: the old state is cleared
-    /// first, and a crash after that leaves an empty replica that covers nothing.
-    pub fn replace_replica(&mut self, rows: Vec<(RowKey, RowState)>, head: u64, partitions: BTreeMap<String, u64>, mut coverage: Coverage) -> Result<Vec<AffectedRow>> {
-        coverage.slices.retain(|(_, index, _)| index != "id");
-        self.finish_jobs()?;
-        // An event only the log has would replay over the new rows at the next open.
-        self.check_log()?;
-        #[cfg(feature = "yrs")]
-        for (key, row) in &rows {
-            crate::mutation::check_yjs_row(&self.schema, &key.model, row)?;
-        }
-        let mut clashes = Clashes::default();
-        let rows = clashes.one_per_id(rows);
-        let cleared = if head < self.head_seq() { self.reset_confirmed_state()? } else { Vec::new() };
-        let keys = self.export_confirmed_rows(true)?.into_iter().map(|(key, _)| key).collect();
-        let mut affected = self.publish_rows(keys, rows, Some((head, partitions)), Some(coverage))?;
-        if !cleared.is_empty() {
-            affected = self.affected_rows(affected.into_iter().chain(cleared).map(|row| row.key).collect())?;
-        }
-        self.clashes.report(clashes);
-        Ok(affected)
-    }
-
     /// Take `keys` out and put `rows` in, in one publication: what the server says. Pending writes
     /// stay, also on a row that goes, until the server answers them. The head moves only to that of
     /// `cursors`: a newer row does not say that the events before it are here.
-    pub(super) fn publish_rows(&mut self, mut keys: BTreeSet<RowKey>, rows: Vec<(RowKey, RowState)>, cursors: Option<(u64, BTreeMap<String, u64>)>, coverage: Option<Coverage>) -> Result<Vec<AffectedRow>> {
+    pub(super) fn publish_rows(&mut self, mut keys: BTreeSet<RowKey>, rows: Vec<(RowKey, RowState)>, cursors: Option<(u64, BTreeMap<String, u64>)>) -> Result<Vec<AffectedRow>> {
         keys.extend(rows.iter().map(|(k, _)| k.clone()));
         let Some(Job::Evict(mut job)) = self.start_evict(keys, None)? else {
             return Ok(Vec::new());
         };
         job.cursors = cursors;
-        job.coverage = coverage;
         job.replacement = Some(rows);
         self.job = Some(Job::Evict(job));
         loop {
@@ -1631,7 +1618,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             keys,
             replacement: None,
             cursors: None,
-            coverage: None,
             allowed_groups,
             phase: EvictPhase::Scan,
             todo,
@@ -1856,9 +1842,19 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             let mut next = self.manifest.clone();
             if revoke {
                 next.partition_seqs.clear();
-                if let (Some(groups), Some(allowed)) = (&mut next.coverage.groups, &j.allowed_groups) {
-                    groups.retain(|g| allowed.contains(g));
+            }
+            if revoke {
+                self.stored.iter_mut().for_each(|s| s.partition_seqs.clear());
+            }
+            if let Some(allowed) = &j.allowed_groups {
+                for coverage in [&mut next.coverage].into_iter().chain(self.stored.as_mut().map(|s| &mut s.coverage)) {
+                    coverage.groups.iter_mut().for_each(|groups| groups.retain(|g| allowed.contains(g)));
+                    // Rows of a room may have gone, which the room's own events would not bring back.
+                    coverage.cursors.scopes.values_mut().for_each(|seq| *seq = 0);
                 }
+            }
+            if !remove_ids.is_empty() && j.replacement.as_ref().is_some_and(|rows| !rows.is_empty()) {
+                self.stored = None;
             }
             if remove_ids.is_empty() {
                 next.generation += 1;
@@ -1912,9 +1908,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 next.head_seq = next.head_seq.max(*head);
                 next.partition_seqs = partitions.clone();
             }
-            if let Some(coverage) = j.coverage.take() {
-                next.coverage = coverage;
-            }
             self.save_job_manifest(&next, &mut j.written)?;
             self.manifest = next;
             for (id, footer) in new_footers {
@@ -1959,7 +1952,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             op_any(&p.op, &mut |o| evict.contains(&o.row_key())) || assigns_unauthorized(&p.op)
         };
         let mut rebase = replacing;
-        for ov in std::iter::once(&mut self.overlay).chain(self.named_overlays.values_mut()) {
+        for (at, ov) in std::iter::once(&mut self.overlay).chain(self.named_overlays.values_mut()).enumerate() {
             for k in evict {
                 if ov.layer().contains_key(k) {
                     touched.insert(k.clone());
@@ -1969,9 +1962,14 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             if !replacing {
                 for p in ov.drop_pending_where(drop_pending) {
                     rebase = true;
+                    // Only the default view's writes are saved. The server refuses one that stays.
+                    if at == 0 {
+                        let _ = self.wal.remove_pending(p.local_seq);
+                    }
                     // A draft forked from the default view holds copies of its writes.
-                    if self.dropped.iter().all(|d| d.client_event_id != p.client_event_id) {
-                        self.dropped.push(p);
+                    if self.dropped.iter().all(|d| d.write.client_event_id != p.client_event_id) {
+                        let error = "its row left this client before the server confirmed the write: access to it ended, or the app evicted it";
+                        self.dropped.push(DroppedWrite { write: p, error: error.into() });
                     }
                 }
             }

@@ -44,6 +44,8 @@ fn caller(groups: &[&str], mutations: Vec<Mutation>) -> CommitRequest {
     CommitRequest {
         user_id: "u".into(),
         sync_groups: groups.iter().map(|g| g.to_string()).collect(),
+        failed: None,
+        answered: true,
         mutations,
     }
 }
@@ -255,11 +257,14 @@ async fn put_patch_delete_idempotency_and_sync_groups() {
         )),
     )
     .await;
-    assert!(both.0.unwrap().rejected.is_empty());
-    assert!(both.1.unwrap().rejected.is_empty());
+    let (put, patch) = (both.0.unwrap(), both.1.unwrap());
+    assert!(put.rejected.is_empty());
+    assert!(patch.rejected.is_empty());
+    // Over HTTP (`blood/server-tests`) the patch can arrive first. The later write wins.
+    let last = if put.events[0].event.seq < patch.events[0].event.seq { "done" } else { "open" };
     assert_eq!(
         field(&ws, "i9", "status"),
-        Some(syncbase_core::Value::String("done".into()))
+        Some(syncbase_core::Value::String(last.into()))
     );
     ws.close();
 }
@@ -349,6 +354,7 @@ async fn queries_sort_page_count_search_and_aggregate() {
                 next_cursor: Some(cursor),
             },
             0,
+            &[],
         );
         let client_cursor = parse_json(&e.finish())
             .unwrap()
@@ -728,7 +734,7 @@ async fn http_contract_in_json_and_sbw1() {
     assert_eq!(status, 200);
     assert_eq!(
         String::from_utf8(res).unwrap(),
-        r#"{"groups":[{"columns":{"n":1,"status":"open"}}],"totalGroups":1,"hasNext":false,"headSeq":2}"#
+        r#"{"groups":[{"columns":{"n":1,"status":"open"}}],"totalGroups":1,"hasNext":false,"headSeq":2,"syncGroups":["a"]}"#
     );
 
     // Client mistakes are 400s with a message.

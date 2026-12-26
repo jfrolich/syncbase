@@ -29,7 +29,9 @@ pub linear struct ServerWal {
     /// Whom the events that are about to come are for, by seq.
     priv staged: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
     priv saved: Option<syncbase.core.Manifest> = .None
-    ids: SavedIds
+    priv ids: SavedIds
+    /// The ids of the events in the log, by seq.
+    priv logged: Vec<(u64,str)> = []
     /// The ids that were saved when the log was opened.
     old_ids: OldIds
 }
@@ -44,6 +46,8 @@ pub fn ServerWal.open(root: str, fsync: bool) -> ServerWal from {} needs { std.s
         files.push((first,"$dir/${entry.name}"))
     }
     files.sort_by_key { f => f.0 }
+    // Whoever wrote the newest may have died before it synced it. The others were synced by then.
+    if fsync && files.len() > 0 { syncbase.native_store.sync_file(files[files.len()-1].1)? }
     let (ids,old_ids) = SavedIds.open(root)?
     ServerWal { root: root.clone(), files, fsync, ids, old_ids }
 }
@@ -125,7 +129,7 @@ pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedE
     log.torn = false
     log.used = end
     log.last = std.num.max(log.last,events[events.len()-1].seq)
-    for e in events { log.ids.keep(e) }
+    for e in events { log.keep_id(e) }
 }
 
 priv fn scan(path: str, last: bool, cut: bool, after: u64, mut out: Vec<History>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
@@ -201,14 +205,46 @@ fn read_files(files: Vec<(u64,str)>, after: u64) -> Vec<History> needs { std.sys
 /// The newest event the log holds.
 fn ServerWal.last_seq(log: ServerWal) -> u64 { log.last }
 
+/// Keep the id of an event of the log for when it leaves it.
+fn ServerWal.keep_id(mut log: ServerWal, e: syncbase.core.CommittedEvent) {
+    if e.client_event_id is .Some(id) { log.logged.push((e.seq,id.clone())) }
+}
+/// How many of the oldest files hold only events up to `seq`, and the last event of those.
+priv fn ServerWal.covered(log: ServerWal, seq: u64) -> (u64,u64) {
+    if log.last > 0 && log.last <= seq { return (log.files.len(),log.last) }
+    let (n,last): (u64,u64) = (0,0)
+    while n+1 < log.files.len() && (seq == std.u64.MAX || log.files[n+1].0 <= seq+1) { n += 1; last = log.files[n].0.saturating_sub(1) }
+    (n,last)
+}
+/// Take the ids of the events that a trim up to `seq` takes from the log, and the files for them,
+/// to save them without the lock of the log. None if nothing goes.
+fn ServerWal.take_leaving(mut log: ServerWal, seq: u64) -> Option<(SavedIds,Vec<(u64,str)>)> {
+    let (n,last) = log.covered(seq)
+    if n == 0 { return .None }
+    let leaving: Vec<(u64,str)> = []
+    let left: Vec<(u64,str)> = []
+    for pair in move std.mem.take(mut log.logged) { if pair.0 <= last { leaving.push(move pair) } else { left.push(move pair) } }
+    log.logged = left
+    .Some((std.mem.replace(mut log.ids,SavedIds { dir: "" }),leaving))
+}
+/// Give back what `take_leaving` took, with the ids unless they were saved.
+fn ServerWal.put_back(mut log: ServerWal, move ids: SavedIds, move leaving: Vec<(u64,str)>, saved: bool) {
+    log.ids = move ids
+    if saved { return }
+    for pair in move std.mem.take(mut log.logged) { leaving.push(move pair) }
+    log.logged = move leaving
+}
 pub fn ServerWal.trim_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
-    // The oldest files that hold only events up to `seq`, and the last event of those.
-    let (covered,last): (u64,u64) = (0,0)
-    if log.last > 0 && log.last <= seq { covered = log.files.len(); last = log.last }
-    else { while covered+1 < log.files.len() && (seq == std.u64.MAX || log.files[covered+1].0 <= seq+1) { covered += 1; last = log.files[covered].0.saturating_sub(1) } }
-    if covered == 0 { return }
+    let .Some((ids,leaving)) = log.take_leaving(seq) else { return }
     // From the log to the files of ids: a crash leaves them in one or the other.
-    log.ids.save(last)?
+    let saved = try ids.save(leaving)
+    log.put_back(move ids,move leaving,saved.is_ok())
+    if saved.is_err() { fail .Storage }
+    log.remove_up_to(seq)?
+}
+/// Delete the files that hold only events up to `seq`, whose ids are saved.
+fn ServerWal.remove_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let covered = log.covered(seq).0
     let removed: u64 = 0
     defer {
         log.first = .None
@@ -233,9 +269,12 @@ priv fn same(a: syncbase.core.Manifest, b: syncbase.core.Manifest) -> bool {
         a.schema_version == b.schema_version && a.replica == b.replica && a.replay == b.replay &&
         a.segments == b.segments && a.index == b.index
 }
+/// Whether `m` has to be saved. The log gives the head after a restart: a commit alone saves nothing.
+fn ServerWal.differs(log: ServerWal, m: syncbase.core.Manifest) -> bool { if log.saved is .Some(old) { !same(old,m) } else { true } }
+/// `Later` has the manifest.
+fn ServerWal.saves_later(mut log: ServerWal, m: syncbase.core.Manifest) { log.saved = .Some(m.clone()) }
 pub fn ServerWal.save_manifest(mut log: ServerWal, m: syncbase.core.Manifest) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
-    // The log gives the head after a restart: a commit alone saves nothing.
-    if log.saved is .Some(old) && same(old,m) { return }
+    if !log.differs(m) { return }
     provide { syncbase.native_store.FsWalStore(log.root.clone()) } { syncbase.core.WalStore.save_manifest(m)? }
     log.saved = .Some(m.clone())
 }

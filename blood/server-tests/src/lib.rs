@@ -463,7 +463,7 @@ impl Workspace {
             has_more: truth("hasMore"),
             evicted: items(v.get("evictedKeys"))
                 .iter()
-                .map(|k| serde_json::from_slice(&value::to_json(k)).unwrap())
+                .map(|k| (serde_json::from_slice(&value::to_json(k)).unwrap(), number(k, "seq")))
                 .collect(),
         })
     }

@@ -57,6 +57,9 @@ export class Memo extends Model {
 
 export const GROUPS = ["team:all"];
 
+/** Set by `cluster-epoch.fuzz.ts`: tests the critical path runs in one WAL mode run in both. */
+export const bothWalModes = () => process.env.SYNCBASE_BOTH_WAL_MODES === "1";
+
 export function authenticate(req: Request): AuthenticatedUser | null {
   const header = req.headers.get("authorization");
   const token = header?.startsWith("Bearer ") ? header.slice(7) : new URL(req.url).searchParams.get("token");
@@ -387,6 +390,8 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
     });
     }
 
+    // The epoch mode's own part of a graceful stop is in `cluster-s3.test.ts` and in "runGc after a graceful stop".
+    if (walMode === "follower" || bothWalModes()) {
     test("graceful rolling restart: a surviving replica takes over a handed-back workspace with no lost mutation", async () => {
       const c = trackCluster(await startCluster(walMode));
       const ws = "rolling";
@@ -433,6 +438,7 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       await until(() => settled(a) && texts(b).length === 10, "the last replica to serve both clients");
       expect(c.ownerOf(ws)).toBe(c.live()[0]);
     }, 30_000);
+    }
 
     test("hard crash failover: the survivor fences and recovers the dead owner's WAL, with zero lost acknowledged writes", async () => {
       // Nothing is consolidated or uploaded in the background: the acknowledged

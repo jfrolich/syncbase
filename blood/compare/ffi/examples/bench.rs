@@ -133,8 +133,8 @@ fn main() {
     let partial = || schema().replace("\"name\":\"Issue\"", "\"loadStrategy\":\"partial\",\"name\":\"Issue\"");
     let replica = move |dir: Option<String>| {
         let e = SyncbaseNativeEngine::open(partial(), dir).unwrap();
-        e.replace_replica("[]".into(), 5000, "{\"p1\":5000,\"p2\":17}".into(), vec!["g1".into(), "g2".into()], vec![]).unwrap();
-        for i in 0..50 { e.hydrate_slice(list(i), rows_of(i * 20, 20, format!("team{i}"))).unwrap(); }
+        e.try_replace("[]".into(), 5000, "{\"p1\":5000,\"p2\":17}".into(), vec!["g1".into(), "g2".into()], vec![]).unwrap();
+        for i in 0..50 { e.hydrate_slice(Some(list(i)), rows_of(i * 20, 20, format!("team{i}")), e.read_token().unwrap()).unwrap(); }
         e.hydrate_rows(rows_of(1000, 200, "none".into()), None).unwrap();
         e
     };
@@ -157,18 +157,18 @@ fn main() {
     bench("hydrateSlice, 20 rows", 5, &|| {
         let e = replica(None);
         let all: Vec<String> = (0..50).map(|i| rows_of(i * 20, 20, format!("team{i}"))).collect();
-        Box::new(move |i| { e.hydrate_slice(list(i % 50), all[i % 50].clone()).unwrap(); })
+        Box::new(move |i| { e.hydrate_slice(Some(list(i % 50)), all[i % 50].clone(), e.read_token().unwrap()).unwrap(); })
     });
     bench("hydrateSlice, 20 rows, files", 5, &|| {
         let d = tempfile::tempdir().unwrap();
         let e = replica(Some(d.path().to_str().unwrap().into()));
         let all: Vec<String> = (0..50).map(|i| rows_of(i * 20, 20, format!("team{i}"))).collect();
-        Box::new(move |i| { let _ = &d; e.hydrate_slice(list(i % 50), all[i % 50].clone()).unwrap(); })
+        Box::new(move |i| { let _ = &d; e.hydrate_slice(Some(list(i % 50)), all[i % 50].clone(), e.read_token().unwrap()).unwrap(); })
     });
     bench("hydrateRows without a head, 20 rows", 5, &|| { let (e, rows) = (replica(None), rows_of(1000, 20, "none".into())); Box::new(move |_| { e.hydrate_rows(rows.clone(), None).unwrap(); }) });
     bench("replaceReplica, 1,000 rows", 1, &|| {
         let (e, rows) = (replica(None), rows_of(0, 1000, "team1".into()));
-        Box::new(move |i| { e.replace_replica(rows.clone(), 5000 + i as u64, "{\"p1\":9}".into(), vec!["g1".into()], vec![list(1)]).unwrap(); })
+        Box::new(move |i| { e.try_replace(rows.clone(), 5000 + i as u64, "{\"p1\":9}".into(), vec!["g1".into()], vec![list(1)]).unwrap(); })
     });
     bench("applyServerBatch, 1 event of a partition", 5, &|| {
         let e = replica(None);

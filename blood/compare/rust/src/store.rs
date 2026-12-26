@@ -24,6 +24,7 @@ extern "C" {
 }
 
 /// The runner's objects, kept in the JS heap, with the defaults of `ObjectStore`.
+#[derive(Clone)]
 pub struct JsObjects;
 
 fn host(op: u32, key: &str, offset: u64, n: u64, data: &[u8], out: &mut [u8]) -> Result<usize> {

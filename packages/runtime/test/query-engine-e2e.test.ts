@@ -499,7 +499,7 @@ describe("the tail of queries comes from the owner, not the Fan-out mirror", () 
     const byPriority = await query(worker, { model: "Issue", filter: { type: "eq", field: "priority", value: 7 } }, "eng");
     expect(ids(byPriority)).toEqual([id(6)]);
     // The flushed version of the moved row never matches its old team.
-    const eng = await query(worker, { model: "Issue", filter: { type: "eq", field: "teamId", value: "eng" } }, "admin");
+    const eng = await query(worker, { model: "Issue", filter: { type: "eq", field: "teamId", value: "eng" } }, "eng");
     expect(ids(eng)).not.toContain(id(10));
 
     // After a flush moves the root on, queries read the owner's in-memory root, not manifest.json.
@@ -514,7 +514,7 @@ describe("the tail of queries comes from the owner, not the Fan-out mirror", () 
     const after = await query(worker, { model: "Issue", filter: { type: "in", field: "_id", values: [id(6), id(8)] } }, "eng");
     expect(after.hits.map((h) => [h.id, h.fields.priority])).toEqual([[id(6), 5]]);
     expect(after.headSeq).toBe(seq.manifest.headSeq);
-    const moved = await aggregate(worker, { model: "Issue", filter: { type: "eq", field: "teamId", value: "eng" }, aggregate: { measures: [{ name: "n", kind: "countAll" }] } }, "admin");
+    const moved = await aggregate(worker, { model: "Issue", filter: { type: "eq", field: "teamId", value: "eng" }, aggregate: { measures: [{ name: "n", kind: "countAll" }] } }, "eng");
     expect(moved.groups[0]!.columns.n).toBe(ids(eng).length);
     expect(manifestReads).toBe(0);
   });
@@ -689,7 +689,8 @@ describe("client remote transport <-> local Rust engine parity", () => {
       for (const shape of shapes) {
         const remote = await store.remoteQuery(shape);
         const localResult = local.query!(shape);
-        const { headSeq, ...remoteResult } = remote;
+        const { headSeq, syncGroups, ...remoteResult } = remote;
+        expect(syncGroups).toEqual(USERS.eng!);
         expect(headSeq).toBeGreaterThan(0);
         expect(ids(remoteResult)).toEqual(ids(localResult));
         // BM25 statistics are the view's: the server scores with every row
@@ -714,7 +715,7 @@ describe("client remote transport <-> local Rust engine parity", () => {
         const seen = await walk(async (spec) => {
           flip++;
           if (flip % 2 === 1) {
-            const { headSeq: _h, ...page } = await store.remoteQuery(spec);
+            const { headSeq: _h, syncGroups: _g, ...page } = await store.remoteQuery(spec);
             return page;
           }
           return local.query!(spec);
@@ -738,10 +739,11 @@ describe("client remote transport <-> local Rust engine parity", () => {
       ];
       for (const aggregate of aggSpecs) {
         const spec: QuerySpec = { model: "Issue", aggregate };
-        const { headSeq: _h, ...remote } = await store.remoteAggregate(spec);
+        const { headSeq: _h, syncGroups, ...remote } = await store.remoteAggregate(spec);
+        expect(syncGroups).toEqual(USERS.eng!);
         expect(remote).toEqual(local.aggregate!(spec));
         const builder = store.query(Issue).whereNe("status", "done");
-        const { headSeq: _h2, ...viaBuilder } = await builder.remoteAggregate(aggregate);
+        const { headSeq: _h2, syncGroups: _g, ...viaBuilder } = await builder.remoteAggregate(aggregate);
         // The same aggregate on the host (the tab's cached answer).
         expect(viaBuilder).toEqual(await cached(tab, () => builder.aggregate(aggregate)));
       }
@@ -833,7 +835,7 @@ describe("schema upgrades, HTTP 426, and HTTP 400", () => {
       minClientSchemaVersion: 2,
       migrations,
       hotReadSource: "r2-only",
-      authenticate: async (req) => ({ workspaceId: WS, userId: "u", syncGroups: USERS[req.headers.get("x-user") ?? "admin"]! }),
+      authenticate: async (req) => ({ workspaceId: WS, userId: req.headers.get("x-user") ?? "admin", syncGroups: USERS[req.headers.get("x-user") ?? "admin"]! }),
       getR2: () => r2,
       getSequencer: () => seqV1,
       upgradeToFanout: async () => new Response("ws"),
@@ -1111,12 +1113,12 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     expect((await explain(worker, orderFirst, true)).counts.rowsReturned).toBe(4);
     const shapes: QuerySpec[] = [
       orderFirst,
-      { model: "Issue", sort: [{ field: "estimate", direction: "desc" }], limit: 3 },
-      { model: "Issue", filter: { type: "text", field: "title", query: "rust" }, sort: [{ field: "_score", direction: "desc" }], limit: 3 },
+      { model: "Issue", sort: [{ field: "estimate", direction: "desc" }], limit: 9 },
+      { model: "Issue", filter: { type: "text", field: "title", query: "rust" }, sort: [{ field: "_score", direction: "desc" }], limit: 5 },
       { model: "Issue", filter: { type: "and", clauses: [{ type: "eq", field: "teamId", value: "eng" }, { type: "eq", field: "status", value: "todo" }] } },
-      { model: "Issue", filter: { type: "range", field: "priority", gte: 1, lt: 9 }, sort: [{ field: "priority", direction: "desc" }, { field: "_id" }], limit: 5 },
+      { model: "Issue", filter: { type: "range", field: "priority", gte: 1, lt: 9 }, sort: [{ field: "priority", direction: "desc" }, { field: "_id" }], limit: 9 },
       { model: "Issue", filter: { type: "prefix", field: "createdAt", prefix: "2026-02" }, select: ["_id", "priority"], limit: 6 },
-      { model: "Issue", filter: { type: "ne", field: "status", value: "done" }, sort: [{ field: "createdAt" }], limit: 7, includeTotal: true },
+      { model: "Issue", filter: { type: "ne", field: "status", value: "done" }, sort: [{ field: "createdAt" }], limit: 9, includeTotal: true },
     ];
     for (const user of ["admin", "eng"]) {
       for (const shape of shapes) {

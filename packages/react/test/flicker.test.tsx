@@ -148,7 +148,7 @@ async function setup() {
     opfsOptions: { getOpfsRoot: async () => null },
   });
   const { gate, connection } = gatedHost(host);
-  const store = new SyncedStore({ models: [Person, Ticket], host: connection });
+  const store = new SyncedStore({ userId: "u", models: [Person, Ticket], host: connection });
   await store.connect();
   // Team A: a1..a3 (todo), a4 (done); team B: b1, b2; team C: c1.
   server.batch([

@@ -2,6 +2,28 @@ import Foundation
 import XCTest
 @testable import Syncbase
 
+/// A real socket whose first answer waits for `answer`.
+private final class SlowSocket: SyncSocket, @unchecked Sendable {
+    let task: URLSessionWebSocketTask
+    let asked = XCTestExpectation(description: "the hello went out")
+    let (gate, answer) = AsyncStream<Void>.makeStream()
+
+    init(_ task: URLSessionWebSocketTask) {
+        self.task = task
+        task.resume()
+    }
+
+    func send(_ message: URLSessionWebSocketTask.Message) async throws { try await task.send(message) }
+
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        asked.fulfill()
+        for await _ in gate {}
+        return try await task.receive()
+    }
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) { task.cancel(with: closeCode, reason: reason) }
+}
+
 /// Clients against the real servers of `scripts/native-test-server.ts`, which `scripts/test-swift.sh` starts.
 @MainActor
 final class LiveServerTests: XCTestCase {
@@ -20,9 +42,9 @@ final class LiveServerTests: XCTestCase {
         try JSONDecoder().decode(Workspace.self, from: try await Self.post("/new/standalone"))
     }
 
-    private func client(_ made: Workspace, _ user: String, storage: URL? = nil, token: (@Sendable () async throws -> String)? = nil) throws -> SyncbaseClient {
+    private func client(_ made: Workspace, _ user: String, groups: [String]? = ["team:a", "team:b"], storage: URL? = nil, version: UInt32 = 2, token: (@Sendable () async throws -> String)? = nil) throws -> SyncbaseClient {
         let client = try SyncbaseClient(config: SyncbaseClientConfig(
-            baseURL: URL(string: made.url)!, schemaJSON: made.schemaJson, userId: user, tokenProvider: token, syncGroups: ["team:a", "team:b"], storageDirectory: storage, schemaVersion: 2,
+            baseURL: URL(string: made.url)!, schemaJSON: made.schemaJson, userId: user, tokenProvider: token, syncGroups: groups, storageDirectory: storage, schemaVersion: version,
             commandsJSON: #"[{"name":"vote","model":"Task","op":{"kind":"serverOnly"}},{"name":"ask","model":"Line","op":{"kind":"serverOnly"}}]"#
         ))
         addTeardownBlock { await client.disconnect() }
@@ -92,7 +114,10 @@ final class LiveServerTests: XCTestCase {
         do {
             let bob = try client(made, "bob", storage: dir)
             XCTAssertNotNil(bob.row("Task", secret), "offline it shows what it saved")
+            let list = bob.liveQuery(SyncbaseQuery("Card").where("list", "todo"))
+            XCTAssertEqual(list.rows.count, 3)
             try await bob.connect()
+            XCTAssertEqual(list.rows.map { $0["title"]?.stringValue }, ["changed"])
             for gone in [bob.row("Task", secret), bob.row("Card", deleted), bob.row("Card", moved)] { XCTAssertNil(gone) }
             for card in [changed, written, paged] { XCTAssertEqual(bob.row("Card", card)?["title"]?.stringValue, "changed") }
             let entered = id()
@@ -106,6 +131,173 @@ final class LiveServerTests: XCTestCase {
         XCTAssertNotNil(bob.row("Task", secret))
         XCTAssertNotNil(bob.row("Card", moved), "the lists come with the rows of the new group")
         XCTAssertNil(bob.row("Card", deleted))
+    }
+
+    func testAnEditMadeBeforeTheAppWasKilledIsSentWhenItRunsAgain() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let made = try await workspace()
+        let ann = try client(made, "ann"), task = id()
+        try await ann.connect()
+        try ann.create("Task", id: task, fields: ["title": "old", "votes": 0], syncGroups: ["team:a"])
+        try await until("confirmed") { ann.pendingCount == 0 }
+        let bob = try client(made, "bob", storage: dir)
+        try await bob.connect()
+        bob.disconnect()
+        try bob.update("Task", id: task, fields: ["title": "by bob"])
+        try bob.runCommand("vote", model: "Task", id: task, payload: 2)
+        // `bob` still runs: a killed app closes nothing.
+        let again = try client(made, "bob", storage: dir)
+        XCTAssertEqual(again.pendingCount, 2)
+        XCTAssertEqual(again.row("Task", task)?["title"]?.stringValue, "by bob")
+        try await again.connect()
+        try await until("ann has both") { ann.row("Task", task)?["title"]?.stringValue == "by bob" && ann.row("Task", task)?["votes"]?.intValue == 2 }
+        try await until("confirmed") { again.pendingCount == 0 }
+    }
+
+    func testClearAndANewSchemaVersionDropUnsentEditsAndReportThem() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let made = try await workspace()
+        let bob = try client(made, "bob", storage: dir), task = id(), card = id()
+        try bob.create("Task", id: task, fields: ["title": "saved"], syncGroups: ["team:a"])
+        try bob.create("Card", id: card, fields: ["title": "saved", "list": "todo"], syncGroups: ["team:a"])
+        try await bob.connect()
+        try await until("confirmed") { bob.pendingCount == 0 }
+        let todo = SyncbaseSlice(model: "Card", field: "list", value: "todo")
+        try await bob.loadSlice(todo)
+        bob.disconnect()
+        let unsent = try bob.update("Task", id: task, fields: ["title": "unsent"])
+        try bob.createOverlay(name: "draft", fromOptimistic: true)
+        let load = Task { try await bob.loadSlice(SyncbaseSlice(model: "Card", field: "list", value: "other")) }
+        try await bob.clear()
+        if case .success = await load.result { XCTFail("rows loaded into a cleared replica") }
+        XCTAssertEqual(bob.rejections.map(\.clientEventId), [unsent])
+        XCTAssertEqual(try bob.listOverlays(), [], "the draft held the unsent edit")
+        XCTAssertNil(bob.row("Task", task))
+
+        // The next user of the device, on the same directory.
+        let carol = try client(made, "carol", storage: dir)
+        XCTAssertEqual(carol.pendingCount, 0)
+        XCTAssertNil(carol.row("Task", task))
+        try await carol.connect()
+        XCTAssertEqual(carol.row("Task", task)?["title"]?.stringValue, "saved")
+        XCTAssertNil(carol.row("Card", card), "the list of the last user")
+        carol.disconnect()
+        let old = try carol.update("Task", id: task, fields: ["title": "of version 2"])
+        let updated = try client(made, "carol", storage: dir, version: 3)
+        XCTAssertEqual(updated.pendingCount, 0)
+        XCTAssertEqual(updated.rejections.map(\.clientEventId), [old])
+        XCTAssertEqual(updated.row("Task", task)?["title"]?.stringValue, "saved")
+    }
+
+    func testWhatAClientSavedIsOnlyForItsUserUntilItIsCleared() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let made = try await workspace(), name = "zoë+1 100%", task = id()
+        let zoe = try client(made, name, storage: dir)
+        try await zoe.connect()
+        try zoe.create("Task", id: task, fields: ["title": "saved"], syncGroups: ["team:a"])
+        try await until("confirmed") { zoe.pendingCount == 0 }
+        zoe.disconnect()
+        try zoe.update("Task", id: task, fields: ["title": "unsent"])
+        func assertRefused(_ error: any Error) {
+            guard case SyncbaseError.otherUser = error else { return XCTFail("\(error)") }
+            XCTAssertTrue("\(error)".contains("clear"))
+        }
+        XCTAssertThrowsError(try client(made, "carol", storage: dir), "", assertRefused)
+        // The owner cannot be read for a while.
+        let owner = dir.appendingPathComponent("owner").path
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: owner)
+        XCTAssertThrowsError(try client(made, name, storage: dir))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: owner)
+        let again = try client(made, name, storage: dir)
+        XCTAssertEqual(again.pendingCount, 1)
+        XCTAssertEqual(again.row("Task", task)?["title"]?.stringValue, "unsent")
+
+        // Cleared for the refused user, without a client.
+        try SyncbaseClient.clear(storageDirectory: dir)
+        let carol = try client(made, "carol", storage: dir)
+        XCTAssertEqual([carol.rowCount("Task"), carol.pendingCount], [0, 0])
+        try await carol.connect()
+        XCTAssertEqual(carol.row("Task", task)?["title"]?.stringValue, "saved")
+
+        // Cleared by the client itself: it saves nothing before it connects, and not once the next user came.
+        try await carol.clear()
+        func write(_ client: SyncbaseClient) throws { try client.create("Task", id: id(), fields: ["title": "t"], syncGroups: ["team:a"]) }
+        XCTAssertThrowsError(try write(carol))
+        try write(try client(made, "dan", storage: dir))
+        do { try await carol.connect(); XCTFail("connected") } catch { assertRefused(error) }
+        XCTAssertThrowsError(try write(carol))
+        XCTAssertEqual(try client(made, "dan", storage: dir).pendingCount, 1)
+
+        // The app was killed after it deleted the owner, before the rest.
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("owner"))
+        XCTAssertEqual(try client(made, "eve", storage: dir).pendingCount, 0)
+    }
+
+    func testAnAnswerThatCoversFewerGroupsThanTheConnectionIsNotUsed() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann"), bob = try client(made, "bob")
+        try await ann.connect()
+        try await bob.connect()
+        let hidden = id(), missed = id()
+        try ann.create("Card", id: hidden, fields: ["title": "c", "list": "todo"], syncGroups: ["team:b"])
+        try await until("confirmed") { ann.pendingCount == 0 }
+        func answerLess(_ path: String) async throws {
+            _ = try await Self.post("/\(made.id)/groups?user=bob&groups=team:a&once=\(path)")
+        }
+        let todo = SyncbaseSlice(model: "Card", field: "list", value: "todo")
+        try await answerLess("partial-batch")
+        try await bob.loadSlice(todo)
+        XCTAssertNotNil(bob.row("Card", hidden))
+        try await answerLess("query")
+        let total = try await bob.loadQuery(SyncbaseQuery("Card").where("title", "c").limit(5).withTotal())
+        XCTAssertEqual(total, 1)
+
+        bob.disconnect()
+        try ann.create("Task", id: missed, fields: ["title": "t"], syncGroups: ["team:b"])
+        try await until("confirmed") { ann.pendingCount == 0 }
+        try await answerLess("delta")
+        try? await bob.connect()
+        try await until("it connects again by itself") { bob.connectionState == .connected && bob.lastError == nil }
+        XCTAssertNotNil(bob.row("Task", missed))
+    }
+
+    func testAListLoadedWhileTheServerAnswersTheHelloIsFollowed() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann"), bob = try client(made, "bob")
+        try await ann.connect()
+        try await bob.connect()
+        bob.disconnect()
+        let url = made.url.replacingOccurrences(of: "http", with: "ws") + "/sync/ws?clientId=slow&schemaVersion=2&user=bob"
+        let socket = SlowSocket(URLSession.shared.webSocketTask(with: URL(string: url)!))
+        let opening = Task { try await bob.openSocket(socket) }
+        await fulfillment(of: [socket.asked], timeout: 5)
+        let load = Task { try await bob.loadSlice(SyncbaseSlice(model: "Card", field: "list", value: "todo")) }
+        try await Task.sleep(for: .milliseconds(100))
+        socket.answer.finish()
+        try await opening.value
+        try await load.value
+        let card = id()
+        try ann.create("Card", id: card, fields: ["title": "later", "list": "todo"], syncGroups: ["team:a"])
+        try await until("the later row") { bob.row("Card", card) != nil }
+    }
+
+    func testAClientThatNamesNoGroupsSyncsAllTheUserHas() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann"), every = try client(made, "bob", groups: nil), open = try client(made, "carl", groups: [])
+        let shown = id(), later = id()
+        try ann.create("Task", id: shown, fields: ["title": "for everyone"], syncGroups: [])
+        try ann.create("Task", id: id(), fields: ["title": "a"], syncGroups: ["team:a"])
+        try await ann.connect()
+        try await until("confirmed") { ann.pendingCount == 0 }
+        try await every.connect()
+        try await open.connect()
+        try ann.create("Task", id: later, fields: ["title": "b"], syncGroups: ["team:b"])
+        try await until("the later row") { every.row("Task", later) != nil }
+        XCTAssertEqual(try every.rows(SyncbaseQuery("Task")).count, 3)
+        XCTAssertEqual(try open.rows(SyncbaseQuery("Task")).map(\.id), [shown])
     }
 
     func testLoadingAListTwiceWaitsForItsRowsBothTimes() async throws {
@@ -230,6 +422,59 @@ final class LiveServerTests: XCTestCase {
         let again = try bob.openRoom(key)
         XCTAssertFalse(again === mine)
         try await until("the refusal") { again.isRevoked }
+    }
+
+    func testClearForgetsTheRoomsAndTheToken() async throws {
+        actor Backend {
+            var asked = 0
+            func token() -> String {
+                asked += 1
+                return "until:\(Int(Date().timeIntervalSince1970 * 1000) + 3_600_000)"
+            }
+        }
+        let made = try await workspace(), backend = Backend()
+        let ann = try client(made, "ann", token: { await backend.token() }), bob = try client(made, "bob")
+        try await ann.connect()
+        try await bob.connect()
+        let open = id(), closing = id(), line = id()
+        let stays = try ann.openRoom("chat:\(open)"), goes = try ann.openRoom("chat:\(closing)")
+        let theirs = try bob.openRoom("chat:\(closing)")
+        try stays.create("Line", id: line, fields: ["chatId": .string(open), "text": "saved"])
+        try await until("the rooms") { stays.pendingCount == 0 && stays.connectionState == .connected && goes.connectionState == .connected }
+        ann.disconnect()
+        let unsent = try goes.create("Line", id: id(), fields: ["chatId": .string(closing), "text": "unsent"])
+        // It waits for the answer to its write.
+        ann.closeRoom("chat:\(closing)")
+        try await ann.clear()
+        XCTAssertEqual(goes.rejections.map(\.clientEventId), [unsent])
+        XCTAssertEqual([goes.rowCount("Line"), stays.rowCount("Line")], [0, 0])
+
+        try await ann.connect()
+        try await until("the open room") { stays.row("Line", line)?["text"] == "saved" }
+        let asked = await backend.asked
+        XCTAssertEqual(asked, 2)
+        XCTAssertEqual(goes.connectionState, .disconnected)
+        try bob.create("Task", id: id(), fields: ["title": "after"], syncGroups: ["team:a"])
+        try await until("a later write") { ann.rowCount("Task") == 1 }
+        XCTAssertEqual(theirs.rowCount("Line"), 0)
+    }
+
+    func testAUserWhoseConnectionsEndedGetsTheRowsBackIfTheServerStillAcceptsThem() async throws {
+        let made = try await workspace(), ann = try client(made, "ann"), bob = try client(made, "bob", groups: nil)
+        try ann.create("Task", id: id(), fields: ["title": "t"], syncGroups: ["team:a"])
+        try await ann.connect()
+        try await bob.connect()
+        for client in [ann, bob] {
+            try await until("the row") { client.rowCount("Task") == 1 }
+            _ = try await Self.post("/\(made.id)/disconnect?user=\(client.config.userId)")
+            try await until("it leaves") { client.rowCount("Task") == 0 }
+            try await until("it comes back") { client.rowCount("Task") == 1 }
+        }
+        _ = try await Self.post("/\(made.id)/disconnect?user=ann&refuse=1")
+        try await until("the refusal") { ann.rowCount("Task") == 0 }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(ann.rowCount("Task"), 0)
+        XCTAssertNotEqual(ann.connectionState, .connected)
     }
 
     func testAClientFollowsAServerThatStartedOver() async throws {

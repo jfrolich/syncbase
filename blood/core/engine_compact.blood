@@ -54,7 +54,7 @@ priv fn compact_walk(mut e: SyncbaseEngine, mut j: CompactJob, mut budget: StepB
     if !budget.check() { j.writer = .Some(move writer); return false }
     if writer.row_count() > 0 || j.outputs.is_empty() { seal_compact_output(mut j,move writer)? }
     j.sealed = true
-    budget.check()
+    budget.alone()
 }
 
 priv fn compact_manifest(mut e: SyncbaseEngine, mut j: CompactJob) needs { WalStore } fails { ObjectError } {
@@ -62,7 +62,7 @@ priv fn compact_manifest(mut e: SyncbaseEngine, mut j: CompactJob) needs { WalSt
     let outputs = [item.0.clone() for item in j.outputs]
     let generation = next.generation
     next.apply_compaction(generation,j.remove_ids,move outputs,.Some(j.watermark))?
-    save_files(next,mut j.written)?
+    e.save_files(next,mut j.written)?
     e.manifest = move next
     e.followup = .Some(.IndexMerge(true))
 }

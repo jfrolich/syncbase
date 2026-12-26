@@ -652,8 +652,8 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #3 par
     let emitBatch!: (batch: ServerBatch) => void;
     const seenDeltaPartitionSeqs: Array<PartitionCursorMap | undefined> = [];
 
-    const makeTransport = (): SyncTransport => ({
-      async connect() {},
+    const makeTransport = (partitionSeqs: PartitionCursorMap): SyncTransport => ({
+      connect: async ({ repair, syncGroups }) => repair?.(syncGroups as string[], { headSeq: 0, partitionSeqs }),
       disconnect() {},
       async sendMutations() {},
       async updateSubscriptions() {},
@@ -718,7 +718,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #3 par
 
     const tab1 = hostStore({
       models: [Issue, AuditLog],
-      transport: makeTransport(),
+      transport: makeTransport({ "team:eng": 2, "team:design": 1 }),
       opfs,
       clientId: "client-1",
       userId: "alice",
@@ -769,7 +769,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #3 par
 
     const tab2 = hostStore({
       models: [Issue, AuditLog],
-      transport: makeTransport(),
+      transport: makeTransport({ "team:eng": 3, "team:design": 2 }),
       opfs,
       clientId: "client-1",
       userId: "alice",

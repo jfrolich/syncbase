@@ -66,18 +66,42 @@ fn narrow(groups: Vec<str>, asked: Option<Vec<str>>) -> Vec<str> {
     if asked is .Some(list) { [g.clone() for g in list if groups.contains(g)] } else { groups.clone() }
 }
 
+/// Whom a request says it is from.
+priv enum Named { Nobody, User(str), Unreadable }
+/// The `user` parameter, or else the header `x-user`: UTF-8 in which every byte outside `!` to `~`,
+/// and `%`, is written `%XX`. A space may stay as it is.
+priv fn named(headers: Vec<(str,str)>, query: Vec<(str,str)>) -> Named {
+    if first(query,"user") is .Some(id) { return .User(id) }
+    let .Some(raw) = first(headers,"x-user") else { return .Nobody }
+    let bytes: [u8] = raw
+    for b in bytes { if b < 32 || b > 126 { return .Unreadable } }
+    let decoded: Option<Vec<u8>> = try std.enc.percent_decode_bytes(bytes)
+    let .Some(id) = decoded else { return .Unreadable }
+    let text: Option<str> = try std.text.from_utf8(id)
+    if text is .Some(name) { .User(name) } else { .Unreadable }
+}
+
+priv fn user_of(token: str, secret: str, now: f64, name: Named) -> Option<User> {
+    let user = verify_token(token,secret,now)?
+    match name {
+        .Nobody => .Some(user)
+        .User(id) => if id == user.user_id { .Some(user) } else { .None }
+        .Unreadable => .None
+    }
+}
+/// Who a request is from, or `None` if that is not to be believed. A token is for the user that the
+/// request names, if it names one.
 pub fn Auth.authenticate(auth: Auth, headers: Vec<(str,str)>, query: Vec<(str,str)>, now: f64) -> Option<User> {
+    let name = named(headers,query)
     if auth is .Jwt(secret) {
         if first(headers,"authorization") is .Some(h) && h.starts_with("Bearer ") {
             let token = std.text.trim(h[7..])
-            if token != "" { return verify_token(token,secret,now) }
+            if token != "" { return user_of(token,secret,now,name) }
         }
         let .Some(token) = first(query,"token") else { return .None }
-        return verify_token(token,secret,now)
+        return user_of(token,secret,now,name)
     }
-    let user_id = first(query,"user")
-    if user_id is .None { user_id = first(headers,"x-user") }
-    let .Some(id) = user_id else { return .None }
+    let .User(id) = name else { return .None }
     let workspace_id = first(query,"workspace") ?? (first(headers,"x-workspace") ?? "default")
     let sync_groups: Vec<str> = []
     let groups = first(query,"groups")

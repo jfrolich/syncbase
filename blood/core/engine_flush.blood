@@ -23,12 +23,12 @@ priv struct FlushJob {
 
 priv fn start_flush(mut e: SyncbaseEngine) -> Option<FlushJob> fails { Error } {
     if e.frozen.is_none() {
-        if e.memtable.is_empty() { return .None }
+        if e.memtable.is_empty() { e.stored = .Some(e.current_cover()); return .None }
         let active = MemLayer.new()
         active.set_rows_only(e.memtable.rows_only(),e.schema)?
         e.frozen = .Some(Box.new(Frozen { mem: std.mem.replace(mut e.memtable,move active),
             bases: std.mem.replace(mut e.bases,FlushedBases {}), head: e.manifest.head_seq,
-            replay_records: e.manifest.replay.len(), logged: e.replay_logged }))
+            replay_records: e.manifest.replay.len(), logged: e.replay_logged, stored: e.current_cover() }))
     }
     let .Some(frozen) = e.frozen else { fail .Corrupt }
     let generation = e.manifest.generation+1
@@ -122,7 +122,7 @@ priv fn flush_manifest(mut e: SyncbaseEngine, mut j: FlushJob, meta: SegmentMeta
     if j.index_file.take() is .Some(file) && IndexRun.new(0,[move file]) is .Some(run) { next.index.runs.push(move run) }
     next.index.next_doc_id = j.changes.next_doc_id()
     next.index.stats = j.changes.stats()
-    save_files(next,mut j.written)?
+    e.save_files(next,mut j.written)?
     e.manifest = move next
     extend_delete_sets(mut e.deleted,gone)
     dropped

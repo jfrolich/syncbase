@@ -4,6 +4,8 @@ priv struct EngineHandle {
     engine: syncbase.core.SyncbaseEngine
     live: syncbase.core.LiveTable = syncbase.core.LiveTable.new()
     caches: syncbase.core.ReadCaches
+    /// The copy of a load that runs.
+    load: Option<Box<syncbase.core.SyncbaseEngine>> = .None
 }
 priv fn engine_schema() -> syncbase.core.SchemaDescriptor {
     let schema = syncbase.core.SchemaDescriptor.new()
@@ -126,7 +128,7 @@ priv fn engine_operation(mut e: syncbase.core.SyncbaseEngine, code: u32, mut r: 
         21 => w.push_byte(if e.reclaim_step(r.word()?.to_u64())? { 1 } else { 0 })
         22 => write_affected(e.purge_unauthorized_rows([r.text()?])?,mut w)
         23 => { let data = r.blob()?.to_vec(); let _ = e.import_segment(data,r.text()?,0)? }
-        24 => w.push_bytes(syncbase.core.to_json(e.stored_manifest()))
+        24 => if e.stored_manifest() is .Some(m) { w.push_bytes(syncbase.core.to_json(m)) } else { w.push_bytes("null") }
         28 => {
             let report = syncbase.core.check_index(e.manifest,e.schema,true,e.transformer) catch {
                 syncbase.core.CheckFailure { rule, .. } => { w.push_byte(rule_number(rule)); return }
@@ -136,8 +138,8 @@ priv fn engine_operation(mut e: syncbase.core.SyncbaseEngine, code: u32, mut r: 
         }
         29 => e.warm_job_keys([r.key()?])
         25 => {
-            w.push_u32_le(e.mark_partial_loaded("m","title",r.text()?))
-            for hash in e.loaded_subscription_hashes() { w.push_u32_le(hash) }
+            e.cover_slice(("m","title",r.text()?))?
+            w.push_bytes(syncbase.core.to_json(e.manifest.coverage))
         }
         26 => {
             let ir = syncbase.core.SchemaIR.from_json(r.blob()?)?
@@ -162,9 +164,12 @@ pub fn sb_engine_step(h: u64, code: u32, data: [u8], mut out: [u8]) -> i64 {
         let failed: i64 = 0
         try {
             if code < 30 { engine_operation(mut e.engine,code,mut r,mut w)? }
-            else if code >= 60 { extra_operation(mut e,code,mut r,mut w)? }
+            else if code >= 200 { load_operation(mut e,code,mut r,mut w)? }
+            else if code >= 60 && code < 100 { extra_operation(mut e,code,mut r,mut w)? }
             else { live_operation(mut e.engine,mut e.live,mut e.caches,code,mut r,mut w)? }
         } catch {
+            syncbase.core.Stale {} => failed = -5
+            syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => failed = -1
             // The store failed: the call may succeed later.
             syncbase.core.ObjectError.Storage | syncbase.core.ObjectError.NotFound => failed = -2
             syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.StoreError.Invalid | syncbase.core.StoreError.Transform |

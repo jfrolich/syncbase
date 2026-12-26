@@ -122,4 +122,38 @@ pub layer FsWalStore(root: str): syncbase.core.WalStore needs { std.sys.Fs } {
         let bytes = syncbase.core.to_json(m)
         replace(root, "manifest.json", bytes.view_of())?
     }
+    fn load_pending() -> Vec<syncbase.core.PendingMutation> fails { syncbase.core.ObjectError } {
+        let entries = std.sys.Fs.list_lossless("$root/pending") catch { _ => fail .Storage }
+        let out: Vec<syncbase.core.PendingMutation> = []
+        for entry in entries.entries {
+            let name = std.text.from_utf8_lossy(entry.name)
+            let path = "$root/pending/$name"
+            let .Some(data) = read_optional(path)? else { continue }
+            if name.ends_with(".json") && pending(data) is .Some(p) { out.push(p) }
+            // Half written when the app or the machine stopped.
+            else { std.sys.Fs.remove(path) ?? () }
+        }
+        out
+    }
+    fn save_pending(p: syncbase.core.PendingMutation) fails { syncbase.core.ObjectError } {
+        // Whole after a killed app. Not synced to the disk: on every edit, that would block the app
+        // for milliseconds to survive a power cut too.
+        let path = pending_path(root, p.local_seq)
+        write_unsynced("$path%t", p.to_json())?
+        std.sys.Fs.rename("$path%t", path) catch { _ => { std.sys.Fs.remove("$path%t") ?? (); fail .Storage } }
+    }
+    fn remove_pending(local_seq: u64) fails { syncbase.core.ObjectError } {
+        std.sys.Fs.remove(pending_path(root, local_seq)) catch { e => { if e.kind is .NotFound { return }; fail .Storage } }
+    }
+}
+
+/// The directory of a log that keeps pending writes: one file for each, named by its number.
+pub fn open_log(root: str) -> str needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let _ = open("$root/pending")?
+    root.clone()
+}
+priv fn pending_path(root: str, local_seq: u64) -> str { "$root/pending/$local_seq.json" }
+priv fn pending(data: [u8]) -> Option<syncbase.core.PendingMutation> {
+    let .Ok(j) = try syncbase.core.Json.parse(data) else { return .None }
+    try syncbase.core.PendingMutation.parse(j)
 }

@@ -3,7 +3,7 @@
 import { misshapen, routed } from "./programs";
 import { type Engine, files, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, oddPages, refusedSave, reusedImport };
+export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, oddPages, refusedSave, refusedLoads, reusedImport, startedOver };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -81,7 +81,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
   const ids = kind === "wide" ? Array.from({ length: 400 }, (_, i) => rid(`k${String((i * 7919) % 1000).padStart(4, "0")}`)) : ["a", "b", "c", "d", "e", "😀"].map(rid);
   const log: string[] = [];
   for (const e of engines) e.objects.clear();
-  let instances = engines.map((e) => e.instance(opened(transformer))!), head = 0, n = 0, cursors: Record<string, number> = {};
+  let instances = engines.map((e) => e.instance(opened(transformer))!), head = 0, n = 0, loading = false, token = 0n, cursors: Record<string, number> = {};
   /** The highest head that the last call may leave: events after it would be skipped. */
   let most = Infinity;
   const pending: string[] = [], unlike = (what: string) => `history ${seed} (${kind}) ${what} after ${log.slice(-12).join(" ")}`;
@@ -144,9 +144,13 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     // Blood also refuses such a segment only when it reads the rows.
     if (kind === "damage" && log.some((x) => /^(reopen|stored)~(seg|imp)/.test(x)) && s[0] instanceof Uint8Array && s[1] === -1) { count("wide:stricter"); return false; }
     same(unlike(`state ${what}`), s[0], s[1]);
-    const held = instances.map(coverageOf);
+    const held = instances.map((x) => coverageOf(x));
     same(unlike(`cursors ${what}`), held[0], held[1]);
-    cursors = JSON.parse(held[0]!)[0] ?? {};
+    cursors = JSON.parse(held[0]!.split("\n")[1]!);
+    if (loading) for (const code of [300, 517]) {
+      const of = instances.map((x) => x.step(code));
+      same(unlike(`state ${code} of the load ${what}`), of[0], of[1]);
+    }
     if (s[0] instanceof Uint8Array) head = Math.min(1e9, Number(new DataView(s[0].buffer).getBigUint64(0, true)));
     if (head > most) throw Error(unlike(`head ${head}, above ${most},`));
     most = Infinity;
@@ -164,8 +168,11 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     let name = "reopen", id = transformer;
     if (r.int(4) === 0) {
       const stored = instances.map((x) => x.step(24) as Uint8Array);
-      engines.forEach((e, i) => { e.objects.set("@manifest", stored[i]!); e.objects.delete("@wal"); });
-      name = "stored";
+      // Without one, the segments are not a whole replica: such a host flushes first.
+      if (stored[0]!.length > 4) {
+        engines.forEach((e, i) => { e.objects.set("@manifest", stored[i]!); for (const key of e.objects.keys()) if (/^@(wal|pending)/.test(key)) e.objects.delete(key); });
+        name = "stored";
+      } else count("wide:noStored");
     }
     for (const x of instances) x.drop();
     instances = [];
@@ -188,6 +195,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     same(unlike("open"), !!next[0], !!next[1]);
     if (!next[0]) return false;
     instances = next as typeof instances;
+    loading = false;
     return true;
   }
   /** Open what one of the last call's writes left, perhaps the store of the other engine, and perhaps go on from there. */
@@ -202,6 +210,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     if (next[0] && r.int(4) === 0) {
       for (const x of instances) x.drop();
       instances = next as typeof instances;
+      loading = false;
       log.push(`crashed${at + 1}`);
     } else {
       for (const x of next) x?.drop();
@@ -223,7 +232,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     }
     const evictedKeys = evictions ? Array.from({ length: evictions }, () => {
       const pid = partitionSeqs && r.int(8) ? r.pick(Object.keys(partitionSeqs)) : place(), end = (partitionSeqs ? (pid ? partitionSeqs[pid] : Object.values(partitionSeqs)[0]) : headSeq) ?? 1;
-      return { model: r.int(5) ? "m" : "p", id: r.pick(ids), partitionId: pid, seq: r.int(3) ? undefined : Math.max(0, end - r.pick([0, 0, 1, 2, r.int(4) ? 0 : -1])) };
+      return { model: r.int(5) ? "m" : "p", id: r.pick(ids), partitionId: pid, seq: r.int(30) === 0 ? undefined : Math.max(0, end - r.pick([0, 0, 1, 2, r.int(4) ? 0 : -1])) };
     }) : undefined;
     const batch = new W().str(JSON.stringify({ events, headSeq, rejected, partitionSeqs, evictedKeys, sourceFiltered: r.int(4) ? undefined : true }));
     // Rows of it can be newer: from a slice, or read whole.
@@ -231,7 +240,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     const read = (r.int(8) ? events : [...events, { op: { model: "m", id: r.pick(ids) } }]).filter(() => r.int(2));
     const answer = whole && read.length ? run("page", 84, new W().raw(batch.done()).bytes(frame(read.map((e) => oneRow(e.op.model!, e.op.id!))))) : run("server", 2, batch);
     if (answer !== -1 || kind === "damage") return answer;
-    const why = instances.map((x) => new TextDecoder().decode(x.step(85, batch.done()) as Uint8Array));
+    const why = instances.map((x) => x.step(85, batch.done())).map((x) => (typeof x === "number" ? "not a page" : new TextDecoder().decode(x)));
     if (why[0]) { same(unlike("page refusal"), why[0], why[1]); count("wide:pageRefusal"); }
     return answer;
   }
@@ -247,9 +256,45 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     else if (list.length > 4) count("wide:someClashes");
     return list;
   }
+  const positions = () => ({ workspace: Math.max(0, head + r.pick([0, 0, -1, 2])), partitions: Object.fromEntries(partitions.filter(() => r.int(2)).map((pid) => [pid, r.int(head + 3)])), scopes: r.int(3) ? {} : { "r:1": r.int(9) } });
+  function readToken() {
+    const answer = run("readToken", 208, new W(), true);
+    if (answer instanceof Uint8Array) token = new DataView(answer.buffer).getBigUint64(0, true);
+    return answer;
+  }
+  /** What a client does to load everything anew beside the rows it shows. */
+  function loadStep() {
+    if (!loading) {
+      const answer = run("beginLoad", 200);
+      loading = answer instanceof Uint8Array;
+      if (loading && r.int(5)) { // the snapshot comes first
+        const w = new W().u64(Math.max(0, r.int(6) ? head + r.pick([0, 0, 1, 5, -2]) : r.int(head + 1))), some = partitions.filter(() => r.int(2)), groups = r.pick([["g"], ["h", "g"], [], ["g", "g"]]);
+        w.u8(some.length);
+        for (const pid of some) w.str(pid).u64(r.int(head + 3));
+        w.u8(groups.length);
+        for (const g of groups) w.str(g);
+        return run("load.complete", 512, w);
+      }
+      return answer;
+    }
+    const events = () => Array.from({ length: r.int(4) }, (_, i) => ({ seq: Math.max(0, head + 1 + i + r.pick([0, 0, 1, -2])), clientEventId: r.pick([...pending.slice(-3), null]), op: mutation(r, r.pick(ids), ids), partitionId: place() }));
+    switch (r.int(12)) {
+      case 0: case 1: case 2: return run("load.rows", 510, new W().bytes(rows()));
+      case 3: return run("load.slice", 511, slice(new W()).bytes(rows()));
+      case 4: case 5: { // events that came meanwhile, some the answers to pending writes
+        const own = events(), partitionSeqs = parted && r.int(2) ? Object.fromEntries(own.map((e) => [(e.partitionId ??= r.pick(partitions)), 0])) : undefined;
+        if (partitionSeqs) for (const e of own) partitionSeqs[e.partitionId!] = Math.max(partitionSeqs[e.partitionId!]!, e.seq);
+        const evictedKeys = r.int(3) ? undefined : [{ model: r.pick(["m", "p"]), id: r.pick(ids), partitionId: partitionSeqs ? Object.keys(partitionSeqs)[0] : place(), seq: r.int(head + 3) }];
+        return run("load.page", 302, json({ events: own, headSeq: head + own.length, rejected: r.int(3) ? [] : pending.slice(-1).map((clientEventId) => ({ clientEventId, reason: "no" })), partitionSeqs, evictedKeys, sourceFiltered: r.int(3) ? undefined : true }));
+      }
+      case 6: return run(...r.pick<[string, number, W?]>([["load.flush", 311], ["load.startFlush", 316, new W().u8(0)], ["load.step", 317, budget()], ["load.cursors", 513, json(positions())], ["load.note", 514, new W().str("loaded")]]));
+      case 7: loading = false; return run("discardLoad", 203);
+      default: loading = false; return run("finishLoad", 201);
+    }
+  }
   function step() {
     const id = r.pick(ids), event = () => mutation(r, r.pick(ids), ids);
-    switch (r.int(38)) {
+    switch (r.int(43)) {
       case 0: case 1: pending.push(`e${n}`); {
         // A batch for a partition can name rows of others.
         const two = [id, r.pick(ids)].map((x) => ({ model: "m", id: x, op: r.pick(["put", "patch"]), fields: { title: { t: "String", v: "mine" } } }));
@@ -265,7 +310,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
         return page(events, Math.max(0, head + events.length + r.pick([0, 0, 0, 3, -2])), r.int(3) ? [] : pending.slice(-1).map((clientEventId) => ({ clientEventId, reason: "no" })));
       }
       case 6: case 7: return run("hydrate", 3, new W().bytes(rows()).u64(Math.max(0, head + r.pick([0, 1, -1]))));
-      case 8: return r.int(2) ? run("hydrateAsIs", 69, new W().bytes(rows())) : part("hydratePart", 74, new W().bytes(rows()));
+      case 8: return r.int(2) ? run("hydrateAsIs", 69, new W().bytes(rows())) : part("hydratePart", 210, new W().bytes(rows()));
       case 9: case 10: return run("commit", 4, new W().str(`c${n}`).str(JSON.stringify(mutation(r, id, ids))));
       case 11: case 12: return run("flush", 11);
       case 13: {
@@ -302,18 +347,15 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       case 30: // Rust finishes a running compaction with its own mergers, Blood with those of the engine.
         run("finish", 19, new W(), true);
         return run("compactHost", 73, r.int(2) ? new W().u64(r.int(head + 2)).u8(0) : new W().u64(0).u8(1).str(JSON.stringify(migrations(r))));
-      case 31: case 32: { // a bootstrap
-        const w = new W().bytes(rows()).u64(Math.max(0, head + r.pick([0, 0, 1, 5, -2]))), some = partitions.filter(() => r.int(2)), k = r.int(4);
-        w.u8(some.length);
-        for (const pid of some) w.str(pid).u64(r.int(head + 3));
-        const groups = r.pick([undefined, ["g"], ["h", "g"], [], ["g", "g"]]);
-        w.u8(Number(!!groups));
-        if (groups) { w.u8(groups.length); for (const g of groups) w.str(g); }
-        w.u8(k);
-        for (let i = 0; i < k; i++) slice(w);
-        return run("bootstrap", 77, w);
+      case 31: case 32: case 37: case 38: return loadStep();
+      case 33: case 39: { // rows that a client asked for a while ago, or just now
+        if (r.int(4) === 0) return readToken();
+        if (r.int(3) === 0 && readToken() === null) return null;
+        return part("hydrateSlice", 209, slice(new W().u64(token)).bytes(rows()));
       }
-      case 33: return part("hydrateSlice", 78, slice(new W()).bytes(rows()));
+      case 40: return run("clear", 204);
+      case 41: return run(...r.pick<[string, number, W]>([["setCursors", 213, json(positions())], ["setNote", 214, new W().str(r.pick(["", "n", "é"]))], ["dropSlices", 215, slice(new W().u8(1))],
+        ["restoreCoverage", 216, json({ groups: r.pick([null, ["g"], ["h", "g"]]), instant: r.pick([[], ["m"], ["m", "p"]]), slices: [["p", "title", "x"], ["m", "title", "x"], ["p", "gone", "x"], ["p", "id", ids[0]]].filter(() => r.int(2)), cursors: r.int(2) ? positions() : undefined, note: r.pick([undefined, "kept"]) })]]));
       case 34: { const groups = r.pick([["g"], ["g", "h"], [], ["q", "g"]]), w = new W().u8(groups.length); for (const g of groups) w.str(g); return run("confirmGroups", 79, w); }
       case 35: return run("trim", 81, new W().u8(r.int(3)).u8(r.int(4)));
       case 36: {
@@ -335,10 +377,10 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
   for (const x of instances) x.drop();
 }
 
-/** The cursors of partitions and what the replica is complete for, as the manifest holds them. */
-function coverageOf(x: NonNullable<ReturnType<Engine["instance"]>>): string {
-  const m = JSON.parse(new TextDecoder().decode(x.step(24) as Uint8Array));
-  return JSON.stringify([m.partitionSeqs, m.coverage]);
+/** What the replica covers and its cursors of partitions, a line each, with all that the engine tells of
+ * them, now (`code` 217, or 517 for the copy of a load) and in the manifest that a reopen finds. */
+function coverageOf(x: NonNullable<ReturnType<Engine["instance"]>>, code = 217): string {
+  return Buffer.from(x.step(code) as Uint8Array).toString("latin1");
 }
 
 /** Pages with a member of the wrong shape, on a store that has some rows. */
@@ -358,6 +400,100 @@ function oddPages(engines: [Engine, Engine], count: Count, seed: number) {
   });
   for (let i = 0; i < 3; i++) same(`odd page ${seed} ${new TextDecoder().decode(odd.slice(4))} ${["answer", "state", "cursors"][i]}`, answers[0]![i], answers[1]![i]);
   count(typeof answers[0]![0] === "number" ? "oddPage:error" : "oddPage");
+}
+
+/** The server takes rows of p0 away at 5, and then an answer with rows of these IDs arrives: only an
+ * older version from p0 stays out, also when p1 has a row of the same ID. */
+function lateAnswers(engines: [Engine, Engine], count: Count) {
+  const rows = ["p0", "p1", undefined].flatMap((partition) => [4, 5, 6].map((seq) => ({ id: rid(`${partition}-${seq}`), partition, seq })));
+  const states = engines.map((e) => {
+    e.objects.clear();
+    const x = e.instance()!, evictedKeys = rows.map(({ id }) => ({ model: "m", id, partitionId: "p0", seq: 5 }));
+    x.step(2, json({ events: [], headSeq: 6, rejected: [], partitionSeqs: { p0: 5 }, evictedKeys }).done());
+    x.step(210, new W().bytes(frame(rows.map(({ id, partition, seq }) => {
+      const w = new W().u64(seq).u8(partition ? 4 : 0);
+      if (partition) w.str(partition);
+      return keyed("m", id, w.u64(seq).u64(0).u32(0).u32(1).str("title").u64(seq).u8(0).u8(4).str("late").done());
+    }))).done());
+    const state = x.step(0) as Uint8Array, text = Buffer.from(state).toString("latin1");
+    for (const { id, partition, seq } of rows) if (text.includes(id) !== (partition === "p1" || seq >= 5)) throw Error(`a late row of ${partition} at ${seq} is ${text.includes(id) ? "" : "not "}there`);
+    x.drop();
+    return state;
+  });
+  same("late answers", states[0], states[1]);
+  count("lateAnswers");
+}
+
+/** A load that is given up, or refused because the app took a row away, leaves no files. */
+function refusedLoads(engines: [Engine, Engine], count: Count) {
+  for (const refused of [false, true]) for (const e of engines) {
+    e.objects.clear();
+    const x = e.instance()!, rows = (...ids: string[]) => new W().bytes(frame(ids.map((id) => titled(1, id, "t"))));
+    x.step(3, rows("a", "b").u64(1).done());
+    x.step(200);
+    const before = new Set(e.objects.keys());
+    x.step(510, rows("a", "c").done());
+    x.step(311);
+    const added = [...e.objects.keys()].filter((key) => !before.has(key));
+    if (!added.length) throw Error("a flushed load has no files");
+    if (refused) x.step(13, new W().str("m").str("a").done());
+    if ((typeof x.step(refused ? 201 : 203) === "number") !== refused) throw Error(`a load was ${refused ? "not " : ""}refused`);
+    const left = added.filter((key) => e.objects.has(key));
+    if (left.length) throw Error(`a load that was ${refused ? "refused" : "given up"} leaves ${left}`);
+    x.drop();
+    count("refusedLoads");
+  }
+}
+
+/** A server that lost its data has a lower head, which a load takes. One write of that load fails, or all
+ * from it on, and it lands or not: a restart finds the old replica, the new one, or an empty
+ * one that covers nothing. Then the load goes in: nothing old comes back or keeps a new row out, and
+ * an unsent edit stays. */
+function startedOver(engines: [Engine, Engine], count: Count) {
+  const put = (id: string) => ({ model: "m", id: rid(id), op: "put", fields: { title: { t: "String", v: id } }, sync_groups: ["g"] });
+  const server = (seq: number, id: string) => json({ events: [{ seq, clientEventId: null, op: put(id) }], headSeq: seq, rejected: [] }).done();
+  for (const flushed of [false, true]) for (const how of ["late", "refuse"] as const) for (const once of [false, true]) for (let k = 0, whole = false; !whole; k++) {
+    const states = engines.map((e) => {
+      const what = `${e.name}: a lower head ${flushed ? "over a flushed event " : ""}with ${once ? "only " : ""}a ${how} write ${k}`, answers: (Uint8Array | string)[] = [];
+      e.objects.clear();
+      let x = e.instance()!;
+      const load = (id: string, seq: number, head: number) => [[200], [510, new W().bytes(frame([titled(seq, rid(id), "t")])).done()], [512, new W().u64(head).u8(0).u8(1).str("g").done()], [201]]
+        .every(([code, data]) => typeof x.step(code as number, data as Uint8Array | undefined) !== "number");
+      const reopen = () => { x.drop(); x = e.instance()!; if (!x) throw Error(`${what}: it does not open`); };
+      const found = () => {
+        const text = Buffer.from(x.step(0) as Uint8Array).toString("latin1"), covers = coverageOf(x);
+        answers.push(x.step(0) as Uint8Array, covers);
+        if (!text.includes(rid("mine"))) throw Error(`${what}: the unsent edit is gone`);
+        return `${["old", "event", "new", "next"].filter((id) => text.includes(rid(id)))}${covers.includes('"groups":["g"]') ? "" : " covers nothing"}`;
+      };
+      x.step(9, Uint8Array.of(1));
+      if (!load("old", 4, 5) || typeof x.step(2, server(6, "event")) === "number") throw Error(`${what}: no old replica`);
+      if (flushed) x.step(11);
+      if (typeof x.step(1, new W().str("l").str(JSON.stringify(put("mine"))).done()) === "number") throw Error(`${what}: no edit`);
+      let writes = 0;
+      e.fault = (op) => ((op === 0 || op === 3) && writes++ >= k ? (writes === k + 1 ? how : once ? undefined : "refuse") : undefined);
+      const done = load("new", 1, 1);
+      delete e.fault;
+      whole = writes <= k;
+      reopen();
+      const now = found();
+      if (now !== "new" && (done || (now !== "old,event" && now !== " covers nothing"))) throw Error(`${what}: ${now} after a load that ${done ? "succeeded" : "failed"}`);
+      // The old server took the new row away, late in its life, and answers to a list are on their way.
+      const gone = json({ events: [], headSeq: 100, rejected: [], evictedKeys: [{ model: "m", id: rid("new"), seq: 90 }] }).done();
+      if (typeof x.step(2, gone) === "number") throw Error(`${what}: no eviction`);
+      const list = (token: Uint8Array) => x.step(209, new W().raw(token).str("p").str("id").str("x").bytes(frame([titled(1, rid("new"), "t")])).done());
+      const token = x.step(208) as Uint8Array;
+      if (!load("new", 1, 1) || typeof x.step(2, server(2, "next")) === "number") throw Error(`${what}: no new replica`);
+      if (typeof list(token) !== "number") throw Error(`${what}: rows of the old server went in`);
+      if (typeof list(x.step(208) as Uint8Array) === "number") throw Error(`${what}: rows of the new server did not`);
+      reopen();
+      if (found() !== "new,next") throw Error(`${what}: ${found()} at last`);
+      x.drop();
+      return answers;
+    });
+    states[0]!.forEach((a, i) => same(`a lower head, ${once ? "only " : ""}${how} write ${k}, answer ${i}`, a, states[1]![i]!));
+    count("startedOver");
+  }
 }
 
 /** A flush stopped at any row while the frozen layer is rebuilt: ascending ids split its chunks
@@ -454,12 +590,12 @@ function failedCommits(engines: [Engine, Engine], count: Count) {
       if (step(write("b", 2))) fail("the failure was not reported");
       delete e.fault;
       // An empty bootstrap, which would leave the logged event to replay over it.
-      if (logged && step(["bootstrap", 77, new W().bytes(frame([])).u64(9).u8(0).u8(0).u8(0).done()])) fail("a bootstrap did not see the logged event");
+      if (logged && step(["beginLoad", 200, new Uint8Array()]) && step(["finishLoad", 201, new Uint8Array()])) fail("a load did not see the logged event");
       if (step(write("c", 2)) === logged) fail(logged ? "a second event took the number of the logged one" : "the write could not be made again");
       if (!step(["local", 1, new W().str("l").str(put("d")).done()]) || !step(["reject", 2, json({ events: [], headSeq: 0, rejected: [{ clientEventId: "l", reason: "no" }] }).done()]) !== logged) fail("local writes");
       x.drop();
       x = e.instance()!;
-      const rows = rowsOf(x);
+      const rows = rowsOf(x, logged ? 1 : 0); // the local write that nothing could refuse
       if (!step(write("e", 3))) fail("no write after a reopen");
       x.drop();
       return rows;
@@ -518,12 +654,12 @@ function reusedImportOf(rust: Engine, e: Engine, count: Count) {
   count("reusedImport");
 }
 
-/** The confirmed rows in the state of an engine without pending writes. */
-function rowsOf(x: NonNullable<ReturnType<Engine["instance"]>>) {
+/** The confirmed rows in the state of an engine, after its pending writes, which are `pending`. */
+function rowsOf(x: NonNullable<ReturnType<Engine["instance"]>>, pending = 0) {
   const s = x.step(0) as Uint8Array, d = new DataView(s.buffer, s.byteOffset);
   const at = 17 + d.getUint32(13, true) + 1; // after the phase of a job, and whether a layer is frozen
-  if (d.getUint32(at, true)) throw Error("pending writes");
-  return s.slice(at + 4);
+  if (d.getUint32(at, true) !== pending) throw Error(`${d.getUint32(at, true)} pending writes`);
+  return s.slice(at);
 }
 
 /** Reads of the store by calls whose footers and blocks the engine holds. */

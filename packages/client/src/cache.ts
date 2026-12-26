@@ -33,7 +33,7 @@ import { type Signal, batch, isCapturingRender, runInTransition, signal, suspend
 import { getModelMeta, type ModelClass } from "./decorators.ts";
 import type { LiveHostClient, LiveHostStatus, LiveMode, LiveResult, LiveSubscribeRequest, LiveUpdateEvent } from "./host.ts";
 import { viewKey } from "./host.ts";
-import type { Model, RowSource } from "./model.ts";
+import { DELETED_ROW, type Model, type RowSource } from "./model.ts";
 import type { QuerySpec } from "./query-types.ts";
 import { type MutationOp, type RowKey, type RowState, isRowDeleted } from "./types.ts";
 import type { StreamRelayFrame } from "./types.ts";
@@ -75,8 +75,6 @@ export interface CacheStats {
 
 /** Writes `onReject` can still name (`HostCache._sent`). */
 const SENT_WRITES_KEPT = 16_384;
-
-const DELETED_ROW: RowState = { fields: {}, deletedAt: 1, recreatedSeq: 0, syncGroups: [], updatedSeq: 0 };
 
 function sameResult(a: LiveResult, b: LiveResult): boolean {
   if (a.error !== b.error || a.total !== b.total || (a.hasNext ?? false) !== (b.hasNext ?? false) || a.count !== b.count) return false;

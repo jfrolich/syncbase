@@ -40,7 +40,7 @@ function memoryOpfs(): OpfsDirectoryHandleLike {
     },
     async getFileHandle(name, opts) {
       const key = `${prefix}${name}`;
-      if (!opts?.create && !files.has(key)) throw new Error(`Not found: ${key}`);
+      if (!opts?.create && !files.has(key)) throw new DOMException(`Not found: ${key}`, "NotFoundError");
       const handle: OpfsFileHandleLike = {
         async createWritable() {
           return {
@@ -72,7 +72,7 @@ function memoryOpfs(): OpfsDirectoryHandleLike {
 describe("explicit client state machines", () => {
   test("Model lifecycle: new -> persisted -> deleted, and hydration resets it", async () => {
     const host = createInProcessHost({ models: [Note], wasm, opfsOptions: { getOpfsRoot: async () => null } });
-    const store = new SyncedStore({ models: [Note], host });
+    const store = new SyncedStore({ userId: "u", models: [Note], host });
     const note = store.create(Note, { title: "a" });
     expect(note.lifecycle).toBe("new");
     expect(note.isNew).toBe(true);
@@ -107,7 +107,7 @@ describe("explicit client state machines", () => {
     const reply = (rpcId: number, result: { ok: true; result: unknown } | { ok: false; error: string }) => {
       for (const l of listeners) l({ data: encodeWire({ type: "rpcResult", rpcId, ...result }) });
     };
-    const store = new SyncedStore({ models: [Note], host: { connect: () => port } });
+    const store = new SyncedStore({ userId: "u", models: [Note], host: { connect: () => port } });
     const inits = () => posted.filter((m) => m.type === "init");
 
     const first = Promise.allSettled([store.restoreLocal(), store.restoreLocal()]);
@@ -129,7 +129,7 @@ describe("explicit client state machines", () => {
     reply(inits()[2]!.rpcId, { ok: true, result: { headSeq: 0, hasSnapshot: false, opfs: false } });
     await new Promise((r) => setTimeout(r, 0));
     const state = posted.find((m) => m.type === "syncState")!;
-    reply(state.rpcId, { ok: true, result: { headSeq: 0, pending: 0, slicesJson: "[]" } });
+    reply(state.rpcId, { ok: true, result: { headSeq: 0, pending: 0, slices: [] } });
     expect(await c).toBe(false);
     // Open: later calls answer without another round trip.
     expect(await store.restoreLocal()).toBe(false);
@@ -204,7 +204,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       const gate = Promise.withResolvers<void>();
       const seen: number[] = [];
       t.onServerBatch(b => seen.push(b.headSeq));
-      const connecting = t.connect({ ...params, repair: async target => {
+      const connecting = t.connect({ ...params, repair: async (_, target) => {
         expect(target?.partitionSeqs).toEqual({ A: 1000, B: 6 });
         await gate.promise;
       }, drained: async () => {
@@ -215,7 +215,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       ws.open();
       const live = (headSeq: number) => ws.onmessage!({ data: JSON.stringify({ type: "delta", batch: { events: [], rejected: [], headSeq } }) });
       live(6);
-      ws.onmessage!({ data: JSON.stringify({ type: "hello_ack", headSeq: 1000, partitionSeqs: { A: 1000, B: 6 } }) });
+      ws.onmessage!({ data: JSON.stringify({ type: "hello_ack", syncGroups: [], headSeq: 1000, partitionSeqs: { A: 1000, B: 6 } }) });
       live(7); live(8);
       expect(seen).toEqual([]);
       gate.resolve();
@@ -244,7 +244,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
         if (state === "connecting") queueMicrotask(() => {
           const ws = FakeWebSocket.instances.at(-1)!;
           ws.open();
-          ws.onmessage!({ data: JSON.stringify({ type: "hello_ack", headSeq: cursors.length ? 2 : 0 }) });
+          ws.onmessage!({ data: JSON.stringify({ type: "hello_ack", syncGroups: [], headSeq: cursors.length ? 2 : 0 }) });
         });
         if (state === "connected" && cursors.length) repaired.resolve();
       });
@@ -273,7 +273,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
         if (state === "connected") { opens++; ready.resolve(); }
       });
       const connecting = t.connect({ ...params,
-        repair: async (_, signal) => {
+        repair: async (_, __, signal) => {
           if (!expired && phase === "repair") { expired = signal; await stalled.promise; }
         },
         drained: async signal => {
@@ -282,7 +282,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       });
       const hello = (ws: FakeWebSocket) => {
         ws.open();
-        ws.onmessage!({ data: JSON.stringify({ type: "hello_ack", headSeq: 7 }) });
+        ws.onmessage!({ data: JSON.stringify({ type: "hello_ack", syncGroups: [], headSeq: 7 }) });
       };
       const old = FakeWebSocket.instances[0]!;
       hello(old);
@@ -326,7 +326,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
         return new Response(new ReadableStream({ async start(out) {
           for (let i = 0; headSeq > 1 && i < 30; i++) {
             out.enqueue(" ");
-            await Bun.sleep(silent ? 1000 : 8);
+            await Bun.sleep(silent ? 1000 : 4);
             if (req.signal.aborted) return;
           }
           out.enqueue(JSON.stringify({ rows: [], headSeq }));
@@ -334,10 +334,10 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
         } }));
       },
       websocket: { message(ws, data) {
-        if (JSON.parse(String(data)).type === "hello") ws.send(JSON.stringify({ type: "hello_ack", headSeq: 2 }));
+        if (JSON.parse(String(data)).type === "hello") ws.send(JSON.stringify({ type: "hello_ack", syncGroups: [], headSeq: 2 }));
       } },
     });
-    const transport = new WebSocketSyncTransport({ baseUrl: server.url.origin, binary: false, handshakeTimeoutMs: 150 });
+    const transport = new WebSocketSyncTransport({ baseUrl: server.url.origin, binary: false, handshakeTimeoutMs: 80 });
     const { host } = createInProcessHost({ wasm, schema: buildSchemaDescriptor([Note]), dbName: "slow-snapshot", transport,
       opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
     try {
@@ -370,7 +370,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       },
       websocket: { message(ws, data) {
         const msg = JSON.parse(String(data));
-        if (msg.type === "hello") ws.send(JSON.stringify({ type: "hello_ack", headSeq: trimmed ? 3 : 1 }));
+        if (msg.type === "hello") ws.send(JSON.stringify({ type: "hello_ack", syncGroups: [], headSeq: trimmed ? 3 : 1 }));
         if (msg.type === "subscribe") ws.send(JSON.stringify({ type: "subscribed", ackId: msg.ackId, capabilities: ["hello_ack"] }));
       } },
     });
@@ -403,7 +403,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       await expect(connecting).rejects.toThrow("overflow");
       expect(ws.readyState).toBe(3);
       let ordinary = false;
-      const retry = t.connect({ ...params, repair: async target => { ordinary = target === undefined; } });
+      const retry = t.connect({ ...params, repair: async (_, target) => { ordinary = target === undefined; } });
       const next = FakeWebSocket.instances[1]!;
       next.open();
       next.onmessage!({ data: JSON.stringify({ type: "subscribed", ackId: 0 }) });
@@ -450,21 +450,23 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       t.disconnect();
     }));
 
-  test("an unexpected close backs off, then reconnects and reports it", () =>
+  test("an unexpected close backs off, then reconnects and repairs again", () =>
     withFakeSockets(async () => {
       const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, reconnectBaseDelayMs: 2 });
-      let reconnects = 0;
-      t.onReconnect(() => reconnects++);
-      const c1 = t.connect(params);
+      let repairs = 0;
+      const c1 = t.connect({ ...params, repair: async () => { repairs++; } });
       FakeWebSocket.instances[0]!.open();
+      FakeWebSocket.instances[0]!.onmessage!({ data: JSON.stringify({ type: "hello_ack", syncGroups: [], headSeq: 0 }) });
       await c1;
       FakeWebSocket.instances[0]!.serverClose();
       expect(t.socketStatus).toBe("backoff");
       await Bun.sleep(8);
       expect(t.socketStatus).toBe("connecting");
       FakeWebSocket.instances[1]!.open();
+      FakeWebSocket.instances[1]!.onmessage!({ data: JSON.stringify({ type: "hello_ack", syncGroups: [], headSeq: 0 }) });
+      await Bun.sleep(0);
       expect(t.socketStatus).toBe("open");
-      expect(reconnects).toBe(1);
+      expect(repairs).toBe(2);
       t.disconnect();
     }));
 });
@@ -475,7 +477,7 @@ describe("SyncedStore sync lifecycle", () => {
     const opfs = memoryOpfs();
     const opfsOptions = { getOpfsRoot: async () => opfs, idleFlushMs: 0 };
     const seedHost = createInProcessHost({ models: [Note], wasm, opfsOptions });
-    const seed = new SyncedStore({ models: [Note], host: seedHost });
+    const seed = new SyncedStore({ userId: "u", models: [Note], host: seedHost });
     const draft = seed.create(Note, { title: "offline draft" }, { id: rid("n1") });
     await draft.save();
     await seed.flushPersistence();
@@ -485,7 +487,7 @@ describe("SyncedStore sync lifecycle", () => {
     let bootstraps = 0;
     const sent: number[] = [];
     const transport: SyncTransport = {
-      async connect() {},
+      connect: async ({ repair, syncGroups }) => repair?.(syncGroups as string[]),
       disconnect() {},
       async sendMutations(m) {
         sent.push(m.length);
@@ -504,7 +506,7 @@ describe("SyncedStore sync lifecycle", () => {
       onAwareness: () => () => {},
     };
     const host = createInProcessHost({ models: [Note], wasm, transport, opfsOptions });
-    const store = new SyncedStore({ models: [Note], host });
+    const store = new SyncedStore({ userId: "u", models: [Note], host });
     await Promise.all([store.connect(), store.connect()]);
     expect(bootstraps).toBe(1);
     expect(store.pendingCount).toBe(1);

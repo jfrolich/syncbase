@@ -97,17 +97,22 @@ async function data(request: Request, env: Env, c: EngineConfig, identity: Ident
     return new Response(responseJson({ row }), { headers: { "content-type": "application/json" } });
   }
   let target: string | undefined;
+  let named = url.searchParams.has("syncGroups");
   if (!single && c.partitions.strategy !== "hash" && request.method === "POST" && ["query", "aggregate", "explain"].includes(action)) {
     const copy = request.clone();
     const body = request.headers.get("content-type")?.includes(SYNCBASE_BINARY_MIME) ?
-      decodeWire<QuerySpec & { spec?: QuerySpec }>(new Uint8Array(await copy.arrayBuffer())) : await json(copy);
+      decodeWire<QuerySpec & { spec?: QuerySpec; syncGroups?: string[] }>(new Uint8Array(await copy.arrayBuffer())) : await json(copy);
     const spec = typeof body?.model === "string" ? body : body?.spec;
     if (spec && Object.hasOwn(c.schema.models, spec.model)) target = queryPartition(c.partitions, spec);
+    named ||= body?.syncGroups !== undefined;
   }
   const ids = single ? [""] : target ? [target] : ["mutate", "import", "stream"].includes(action) ? [] : await timed(io, "fanout", shard.partitions());
   if (!ids.length) ids.push("core");
-  if (identity.trusted && !["mutate", "import", "stream", "migration-status"].includes(action) && !action.startsWith("rows/")) {
-    const all = await timed(io, "sequencer", Promise.all(ids.map(pid => sequencer(env, c, pid).groups())));
+  // A trusted caller that names no group reads all of them. An answer names those of every
+  // partition, also when it reads one: a client takes a shorter list for a loss of access.
+  if (identity.trusted && !named && !["mutate", "import", "stream", "migration-status"].includes(action) && !action.startsWith("rows/")) {
+    const every = target ? new Set([target, ...await timed(io, "fanout", shard.partitions())]) : new Set(ids);
+    const all = await timed(io, "sequencer", Promise.all([...every].map(pid => sequencer(env, c, pid).groups())));
     groups = [...new Set(all.flat())];
   }
   const auth = { workspaceId: root(c), userId: identity.userId, syncGroups: groups, allSyncGroups: identity.trusted };
@@ -181,16 +186,16 @@ async function emptyPreview(request: Request, action: string, schemaVersion: num
     : Response.json(body);
   switch (action) {
     case "bootstrap": return reply({ rows: [], headSeq: 0, schemaVersion, syncGroups: [] });
-    case "query": return reply({ hits: [], hasNext: false, total: 0, headSeq: 0 });
-    case "aggregate": return reply({ groups: [], totalGroups: 0, hasNext: false, headSeq: 0 });
-    case "partial": return reply({ rows: [], firstSeq: 0, schemaVersion });
-    case "delta": return reply({ events: [], rejected: [], headSeq: 0 });
+    case "query": return reply({ hits: [], hasNext: false, total: 0, headSeq: 0, syncGroups: [] });
+    case "aggregate": return reply({ groups: [], totalGroups: 0, hasNext: false, headSeq: 0, syncGroups: [] });
+    case "partial": return reply({ rows: [], firstSeq: 0, schemaVersion, syncGroups: [] });
+    case "delta": return reply({ events: [], rejected: [], headSeq: 0, syncGroups: [] });
     case "partial-batch": case "mutate": {
       const body = request.headers.get("content-type")?.includes(SYNCBASE_BINARY_MIME)
         ? decodeWire(new Uint8Array(await request.arrayBuffer())) : await json(request);
       if (action === "partial-batch") {
         check(Array.isArray(body?.requests));
-        return reply({ results: body.requests.map(() => ({ rows: [], firstSeq: 0, schemaVersion })) });
+        return reply({ results: body.requests.map(() => ({ rows: [], firstSeq: 0, schemaVersion, syncGroups: [] })) });
       }
       check(Array.isArray(body?.mutations));
       const rejected = body.mutations.map(({ clientEventId }: { clientEventId: string }) =>

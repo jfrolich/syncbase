@@ -139,7 +139,7 @@ describe("compaction in a worker thread", () => {
     await worker.server.stop({ release: true });
     expect(worker.server.compactionWorker!.running).toBe(false);
     // A fresh owner over the same objects (the worker's manifest, nothing in memory) answers the same.
-    expect(await snapshot((await start({ store })).query)).toEqual(expected);
+    expect(await snapshot((await start({ store, compactionWorker: false })).query)).toEqual(expected);
   }, 60_000);
 
   test("a manual compaction on the owner fences the worker's compactor, and the next job claims the workspace back", async () => {

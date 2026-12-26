@@ -22,6 +22,7 @@ import {
   createWasmSegmentCodec,
   readInstantBootstrap,
   wrapR2Bucket,
+  namedUser,
 } from "@syncbase/cf";
 import { FileSystemObjectStore } from "@syncbase/node";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
@@ -157,7 +158,7 @@ const server = Bun.serve<WsData>({
   async fetch(req, srv) {
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors() });
     const url = new URL(req.url);
-    const userId = url.searchParams.get("user") ?? req.headers.get("x-user") ?? "jaap";
+    const userId = namedUser(req) ?? "jaap";
     const syncGroups = SYNC_GROUPS;
     // `SYNC_LOG=1`: one line per sync request (which requests a screen costs).
     if (SYNC_LOG && url.pathname.startsWith("/sync/")) console.log(`[sync] ${req.method} ${url.pathname}${url.pathname === "/sync/partial" ? url.search : ""}`);

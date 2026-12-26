@@ -2,6 +2,7 @@ import { Signal, batch, isCapturingRender, runInTransition, signal, suspendOn } 
 import { HostCache, type LiveEntry, type LiveEntryStatus, type LiveQueryKey } from "./cache.ts";
 import { type LiveHostStatus, LiveHostClient } from "./host.ts";
 import { type HostSyncStatus, type SliceKey, modelSlice } from "./host-sync.ts";
+import { SavedDataError, type SavedSlice } from "./opfs-worker.ts";
 import { SharedPortClient } from "./shared-syncbase-client.ts";
 import type { HostEngineRequest, HostSyncRequest, SharedPortLike } from "./shared-syncbase-host.ts";
 import type { HostAddress } from "./opfs-worker.ts";
@@ -27,7 +28,7 @@ import {
   indexKeyFields,
   toWireQuerySpec,
 } from "./query-types.ts";
-import { checkedSyncGroups, type ConnectionState, SyncbaseFiles, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
+import { type AnswerHead, checkedSyncGroups, type ConnectionState, SyncbaseFiles, type SyncGroups, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
 import {
   type AwarenessFrame,
   type CrdtFieldState,
@@ -60,7 +61,7 @@ export interface SyncbaseHostConnection {
    * The upstream the host opens when it has none yet (`createBrowserSyncbase`): the first tab
    * configures the host's one connection.
    */
-  readonly transport?: { baseUrl: string; token?: import("./transport.ts").AuthToken; userId?: string; binary?: boolean; autoReconnect?: boolean };
+  readonly transport?: { baseUrl: string; token?: import("./transport.ts").AuthToken; binary?: boolean; autoReconnect?: boolean };
 }
 
 export interface SyncedStoreOptions {
@@ -79,8 +80,17 @@ export interface SyncedStoreOptions {
    */
   host: SyncbaseHostConnection;
   clientId?: string;
-  userId?: string;
-  syncGroups?: string[];
+  /**
+   * Whose tab this is, as the server knows them. The host saves this user's rows and unsent writes, and
+   * refuses a store of another one with `SavedDataError` (`connect`, `restoreLocal`) until
+   * `clearPersistence()`. An app without sign-in passes one fixed ID.
+   */
+  userId: string;
+  /**
+   * The groups this tab syncs, of those its user has (default: none, so public rows only). `"all"`:
+   * every group the user may read.
+   */
+  syncGroups?: SyncGroups;
   /** Rows cached beyond those live queries reference (default 5,000, RFC 0004 section 9). */
   maxCachedModels?: number;
   /**
@@ -127,7 +137,7 @@ export interface StoreDiagnostics {
   headSeq: number;
   partitionSeqs: PartitionCursorMap;
   pendingCount: number;
-  syncGroups: string[];
+  syncGroups: SyncGroups;
   activeSubscriptions: number;
   hydratedModels: Record<string, number>;
 }
@@ -199,7 +209,7 @@ export class SyncedStore {
   private readonly _dehydrateAfterMs: number;
   private readonly _alwaysDehydrateOnIdle: boolean;
   private readonly _dehydrateTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private _syncGroups: string[];
+  private _syncGroups: SyncGroups;
   private _unsubPort: Array<() => void> = [];
 
   constructor(options: SyncedStoreOptions) {
@@ -207,13 +217,14 @@ export class SyncedStore {
       throw new Error("SyncedStore needs an engine host: createBrowserSyncbase(...), or { host: createInProcessHost(...) }");
     }
     this.clientId = options.clientId ?? generateId();
-    this.userId = options.userId ?? "anonymous";
+    if (!options.userId) throw new Error("SyncedStore needs a userId: the ID of the signed-in user (an app without sign-in passes one fixed ID)");
+    this.userId = options.userId;
     const resolved = resolveSchema(options);
     this.schema = resolved.schema;
     this.schemaVersion = resolved.schemaVersion;
     this._onUpgradeRequired = options.onUpgradeRequired;
     this._onDatabaseHandedOver = options.onDatabaseHandedOver;
-    this._syncGroups = [...checkedSyncGroups(options.syncGroups ?? [])];
+    this._syncGroups = checkedSyncGroups(options.syncGroups ?? []);
     this._alwaysDehydrateOnIdle = options.dehydrateAfterMs !== undefined;
     this._dehydrateAfterMs = options.dehydrateAfterMs ?? 30_000;
 
@@ -225,11 +236,12 @@ export class SyncedStore {
     }
 
     this._hostDbName = options.host.dbName ?? "syncbase";
-    this._files = options.host.files ?? (options.host.transport && new SyncbaseFiles(options.host.transport));
+    this._files = options.host.files ?? (options.host.transport && new SyncbaseFiles({ ...options.host.transport, userId: this.userId }));
     this._port = new SharedPortClient({ port: options.host.connect(), ...(options.host.transport ?? {}) });
     this._upstream = Boolean(options.host.upstream);
-    const live = new LiveHostClient(this._port.port);
+    const live = new LiveHostClient(this._port.port, this.userId);
     this._port.beforePost = () => live.flush();
+    live.onHost = (clearId) => this.heardClear(clearId);
     this._cache = new HostCache({
       client: live,
       defaultPool: this._pool,
@@ -313,8 +325,8 @@ export class SyncedStore {
     return this._persistenceBackend.get();
   }
 
-  get syncGroups(): string[] {
-    return [...this._syncGroups];
+  get syncGroups(): SyncGroups {
+    return this._syncGroups === "all" ? "all" : [...this._syncGroups];
   }
 
   /**
@@ -376,9 +388,14 @@ export class SyncedStore {
   /**
    * Open the replica and ask the host to sync: it bootstraps or catches up, opens its one
    * upstream connection and sends its pending writes. Resolves once the host did and this tab's
-   * cache shows it; offline with a restored replica it resolves too (the host retries).
+   * cache shows it; offline with a restored replica it resolves too (the host retries). Rejects with
+   * `SavedDataError` when the saved data is another user's, or was cleared by another tab meanwhile.
    */
   async connect(): Promise<void> {
+    const client = this._cache.client;
+    // Refused, or the data was cleared: the app says that this tab goes on, with the data as it is now.
+    if (client.clearId === null) this._hostInit = this._localRestore = null;
+    client.clearId = this._clearing ?? this._heardClearId;
     const restored = this.restoreLocal();
     if (!this._upstream) {
       await restored;
@@ -387,8 +404,42 @@ export class SyncedStore {
     // The connect request goes out at once, ahead of live queries mounted right after this
     // call (a first bootstrap holds them, RFC 0004 section 6.8).
     const connected = this.hostConnect(restored);
+    connected.catch(() => {});
     await restored;
     return connected;
+  }
+
+  /** The own clear that waits for the host. */
+  private _clearing: string | null = null;
+  /** The last clear the host named. */
+  private _heardClearId: string | undefined;
+
+  /** The host's saved data is as of the clear `id`: another tab may have cleared it (`LiveHostClient.clearId`). */
+  private heardClear(id: string | undefined): void {
+    if (id === undefined) return;
+    this._heardClearId = id;
+    const client = this._cache.client;
+    if (id === client.clearId || client.clearId === null || this._clearing) return;
+    // A host that keeps nothing on disk does not know of the clears before it.
+    if (client.clearId === undefined || id === "") client.setClearId(id, false);
+    else this.forgetSaved();
+  }
+
+  /** The host refused what this tab asked as of the clear `clearId`: it takes no part until the app connects it again. */
+  private refused(err: unknown, clearId: string | null | undefined): void {
+    if (err instanceof SavedDataError && this._cache.client.clearId === clearId) this.forgetSaved();
+  }
+
+  /** The host's saved data is gone; it loads nothing before this tab connects again. */
+  private forgetSaved(): void {
+    this._cache.client.setClearId(null, true);
+    this._restored = false;
+    this._files?.forgetToken();
+    this._hostSlices.clear();
+    this._hostOnline = false;
+    this._port.goOffline();
+    for (const name of this._hostOverlays) this._cache.dropView(name);
+    this._hostOverlays.clear();
   }
 
   /**
@@ -405,8 +456,8 @@ export class SyncedStore {
    * Update this client's authorized sync groups (e.g. after team/project removal). The host
    * syncs the union of its tabs' groups and purges rows outside it.
    */
-  async setSyncGroups(nextGroups: string[]): Promise<number> {
-    const syncGroups = [...checkedSyncGroups(nextGroups)];
+  async setSyncGroups(syncGroups: SyncGroups): Promise<number> {
+    checkedSyncGroups(syncGroups);
     this._syncGroups = syncGroups;
     await this.hostInit();
     const n = (await this.hostSync({ kind: "setSyncGroups", syncGroups })) as number;
@@ -417,7 +468,8 @@ export class SyncedStore {
   /** Revoke specific sync groups and purge all cached & persisted rows belonging only to them. */
   revokeSyncGroups(removedGroups: string[]): Promise<number> {
     const removed = new Set(removedGroups);
-    return this.setSyncGroups(this._syncGroups.filter((g) => !removed.has(g)));
+    const held = this._syncGroups === "all" ? this._hostSync?.syncGroups ?? [] : this._syncGroups;
+    return this.setSyncGroups(held === "all" ? [] : held.filter((g) => !removed.has(g)));
   }
 
   /**
@@ -432,10 +484,23 @@ export class SyncedStore {
     return n;
   }
 
-  /** Clear the host's replica, its pending writes included (e.g. on sign-out or a DevTools reset). */
+  /**
+   * Clear the host's replica, its unsent writes and drafts included, whoever's they are, and close its
+   * connection. No tab loads or saves anything until the app calls its `connect()`, and the user of the
+   * first one that does owns the data from then on (e.g. on sign-out or a DevTools reset).
+   */
   async clearPersistence(): Promise<void> {
-    await this.hostRequest({ type: "clearOpfs" });
-    this._hostSlices.clear();
+    const clearId = generateId();
+    this.forgetSaved();
+    this._clearing = clearId;
+    try {
+      await this._port.request({ type: "clearOpfs", clearId, schemaJson: JSON.stringify(this.schema), dbName: this._hostDbName });
+    } finally {
+      if (this._clearing === clearId) {
+        this._clearing = null;
+        this._heardClearId = clearId;
+      }
+    }
     await this._cache.client.sync();
   }
 
@@ -459,7 +524,7 @@ export class SyncedStore {
       headSeq: this.headSeq,
       partitionSeqs: this.partitionSeqs,
       pendingCount: this._pendingCount.get(),
-      syncGroups: [...this._syncGroups],
+      syncGroups: this.syncGroups,
       activeSubscriptions: this._activeSubscriptions.size,
       hydratedModels,
     };
@@ -503,30 +568,31 @@ export class SyncedStore {
    * (R2 segments + hot rows), not just the locally hydrated ones. Cursors are
    * interchangeable with local `query()` cursors for the same spec.
    */
-  async remoteQuery(spec: QuerySpec): Promise<QueryResult & { headSeq: number }> {
-    this.requireRemote("remoteQuery");
-    return (await this._port.remote("remoteQuery", spec, { schemaVersion: this.schemaVersion })) as QueryResult & { headSeq: number };
+  async remoteQuery(spec: QuerySpec): Promise<QueryResult & AnswerHead> {
+    await this.requireRemote("remoteQuery");
+    return (await this._port.remote("remoteQuery", spec, { schemaVersion: this.schemaVersion })) as QueryResult & AnswerHead;
   }
 
   /** Grouped aggregate (`spec.aggregate`) computed on the server. */
-  async remoteAggregate(spec: QuerySpec): Promise<AggregateResult & { headSeq: number }> {
-    this.requireRemote("remoteAggregate");
-    return (await this._port.remote("remoteAggregate", spec, { schemaVersion: this.schemaVersion })) as AggregateResult & { headSeq: number };
+  async remoteAggregate(spec: QuerySpec): Promise<AggregateResult & AnswerHead> {
+    await this.requireRemote("remoteAggregate");
+    return (await this._port.remote("remoteAggregate", spec, { schemaVersion: this.schemaVersion })) as AggregateResult & AnswerHead;
   }
 
   /** Server planner report for `spec` (`analyze: true` also executes it there). */
   async remoteExplain(spec: QuerySpec, opts?: { analyze?: boolean }): Promise<ExplainReport & { headSeq: number }> {
-    this.requireRemote("remoteExplain");
+    await this.requireRemote("remoteExplain");
     return (await this._port.remote("remoteExplain", spec, {
       analyze: opts?.analyze ?? false,
       schemaVersion: this.schemaVersion,
     })) as ExplainReport & { headSeq: number };
   }
 
-  private requireRemote(method: "remoteQuery" | "remoteAggregate" | "remoteExplain"): void {
+  private async requireRemote(method: "remoteQuery" | "remoteAggregate" | "remoteExplain"): Promise<void> {
     if (!this._upstream) {
       throw new Error(`SyncedStore.${method}() requires a transport: its host has no upstream`);
     }
+    await this.hostInit();
   }
 
   /** @internal Planner report from the host's engine. */
@@ -946,13 +1012,16 @@ export class SyncedStore {
   /** Open the host's engine with this store's schema (once; the host answers at once when open). */
   private hostInit(resumed = false): Promise<{ headSeq: number; hasSnapshot: boolean }> {
     const port = this._port;
+    const { clearId } = this._cache.client;
     this._hostInit ??= (async () => {
-      const init = (await port.request({ type: "init", schemaJson: JSON.stringify(this.schema), dbName: this._hostDbName, ...(resumed && { resumed }) })) as {
+      const init = (await port.request({ type: "init", schemaJson: JSON.stringify(this.schema), dbName: this._hostDbName, userId: this.userId, ...(clearId !== undefined && { clearId }), ...(resumed && { resumed }) })) as {
         headSeq: number;
         hasSnapshot: boolean;
+        clearId: string;
         opfs?: boolean;
         schemaVersion?: number;
       };
+      this.heardClear(init.clearId);
       if (init.schemaVersion !== undefined && init.schemaVersion !== this.schemaVersion) {
         // Another version of the app runs the host (RFC 0004 section 8.1).
         const info = {
@@ -969,7 +1038,8 @@ export class SyncedStore {
       return init;
     })();
     const attempt = this._hostInit;
-    attempt.catch(() => {
+    attempt.catch((err: unknown) => {
+      this.refused(err, clearId);
       if (this._hostInit === attempt) this._hostInit = null;
     });
     return attempt;
@@ -977,13 +1047,10 @@ export class SyncedStore {
 
   /** The host's cursor, pending writes and slice markers. */
   private async refreshHostState(): Promise<void> {
-    const st = (await this._port.request({ type: "syncState" })) as { headSeq: number; pending: number; slicesJson: string };
+    const st = (await this._port.request({ type: "syncState" })) as { headSeq: number; pending: number; slices: SavedSlice[] };
     this.applyHostStatus(st);
     // Slices the host has (restored, or another tab's): this tab reads them without a fetch.
-    // (Not the ones it holds only in part, `rows`: a query of those is the server's to answer.)
-    for (const sl of JSON.parse(st.slicesJson || "[]") as Array<SliceKey & { rows?: string }>) {
-      if (!sl.rows) this._hostSlices.set(this.sliceKey(sl.model, sl.indexName, sl.keyValue), { model: sl.model, indexName: sl.indexName, keyValue: sl.keyValue });
-    }
+    for (const [model, indexName, keyValue] of st.slices) this.markSlice(model, indexName, keyValue);
   }
 
   private applyHostStatus(st: LiveHostStatus): void {
@@ -997,6 +1064,7 @@ export class SyncedStore {
 
   /** The host's sync loop status: cursors, durable watermark, upgrade notice. */
   private applySyncStatus(st: HostSyncStatus): void {
+    this.heardClear(st.clearId);
     if (st.databaseHandedOver && !this._hostSync?.databaseHandedOver) this._onDatabaseHandedOver?.(st.databaseHandedOver.to);
     this._hostSync = st;
     for (const check of this.scopeWaiters) check();
@@ -1060,10 +1128,11 @@ export class SyncedStore {
    */
   private async hostConnect(restored?: Promise<boolean>): Promise<void> {
     this._hostOnline = true;
+    const { clearId } = this._cache.client;
     try {
       const st = (await this.hostSync({
         kind: "connect",
-        params: { clientId: this.clientId, userId: this.userId, syncGroups: this._syncGroups, schemaVersion: this.schemaVersion },
+        params: { clientId: this.clientId, userId: this.userId, syncGroups: this._syncGroups, schemaVersion: this.schemaVersion, ...(clearId != null && { clearId }) },
       })) as HostSyncStatus;
       this.applySyncStatus(st);
       await this._cache.client.sync();
@@ -1073,6 +1142,8 @@ export class SyncedStore {
         this._onUpgradeRequired?.(err.info);
         throw err;
       }
+      this.refused(err, clearId);
+      if (err instanceof SavedDataError) throw err;
       await restored?.catch(() => false);
       if (!this._restored) throw err;
     }
@@ -1262,27 +1333,25 @@ export class SyncedStore {
   _rebindHost(port?: SharedPortLike): void {
     if (port) this._port.rebind(port);
     this._hostInit = null;
+    this._clearing = null;
     // The new host knows nothing of this tab's sync. It hears first that this tab shows rows of
     // the replica (`resumed`), so it removes none as it opens. It is asked to connect before the live
     // queries are sent again, so a new host with an empty replica holds them for its bootstrap
-    // (the views keep their screen, RFC 0004 section 6.8); then the tab's slices.
-    const slices = [...this._hostSlices.values()];
+    // (the views keep their screen, RFC 0004 section 6.8); then the tab's slices. Not when the
+    // saved data was cleared since this tab connected: the app connects it.
     const cache = this._cache;
     // What was queued for the old host would reach the new one before that; `rebind` sends it again.
     cache.client.dropQueued();
     const opened = this.hostInit(true);
     if (!this._hostOnline) cache.client.rebind(port);
+    const rebound = !this._hostOnline;
     void (async () => {
-      if (!this._hostOnline) {
-        await opened;
-        if (slices.length > 0) await this.hostSync({ kind: "loadPartial", slices });
-        return;
-      }
-      await opened.catch(() => {});
-      const connected = this.hostConnect();
-      for (const [scopeKey, count] of this.leases) for (let i = 0; i < count; i++) void this.hostSync({ kind: "attachScope", scopeKey });
-      cache.client.rebind(port);
-      if (slices.length > 0) await this.hostSync({ kind: "loadPartial", slices });
+      const open = await opened.then(() => true, () => false);
+      const connected = open && this._hostOnline ? this.hostConnect() : undefined;
+      if (connected) for (const [scopeKey, count] of this.leases) for (let i = 0; i < count; i++) void this.hostSync({ kind: "attachScope", scopeKey });
+      if (!rebound) cache.client.rebind(port);
+      const slices = [...this._hostSlices.values()];
+      if (open && slices.length > 0) await this.hostSync({ kind: "loadPartial", slices });
       await connected;
     })().catch(() => {});
   }

@@ -35,7 +35,8 @@ test "an answer is written in SBW1 as its value would be" {
         b.events.record(History { event: event.clone(), groups: .Some(EventGroups { after: ["g"] }) })
         b.events.record(History { event: event.clone() })
         b.rejected = [("r","no")]
-        b.evicted = [syncbase.core.RowKey { model: "M", id: "2" }]
+        b.evicted = [(syncbase.core.RowKey { model: "M", id: "2" },7)]
+        b.sync_groups = .Some(["g","h"])
         b.acked = ["z"]
         b.prev_seq = .Some(8)
         let o = Out.message(binary)
@@ -44,6 +45,7 @@ test "an answer is written in SBW1 as its value would be" {
     }
     assert texts[1] == emit(parse_json(texts[0])?,true)
     assert to_json(parse_body(texts[1],true)?) == std.text.from_utf8_lossy(texts[0])
+    assert std.text.from_utf8_lossy(texts[0]).ends_with(",\"evictedKeys\":[{\"model\":\"M\",\"id\":\"2\",\"seq\":7}],\"ackedClientEventIds\":[\"z\"],\"syncGroups\":[\"g\",\"h\"]}")
 }
 
 test "typed filters and compound partial keys" {

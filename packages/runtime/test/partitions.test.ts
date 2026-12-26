@@ -64,17 +64,16 @@ async function workspace(resolver: PartitionResolver) {
   const received: PendingMutation[] = [];
   const { transport, emit } = emittingTransport();
   let online = true;
-  Object.assign(transport, { repairsOnConnect: true });
   transport.connect = async params => {
-    await params.repair!(await server.getHeadSeq(groups));
+    await params.repair!(params.syncGroups as string[], await server.getHeadSeq(groups));
     await params.drained!();
   };
   transport.fetchBootstrap = async allowed => {
-    const boot = await reader.readBootstrap("ws", groups, allowed, await server.readHotRows(allowed));
+    const boot = await reader.readBootstrap("ws", groups, allowed as string[], await server.readHotRows(allowed as string[]));
     return { ...boot, rows: boot.rows.filter(r => r.key.model === "Task") };
   };
-  transport.fetchPartial = req => reader.readPartial({ ...req, workspaceId: "ws", partitionIds: groups, schema, tail: (m, pids) => server.readTail(m, pids) });
-  transport.fetchDelta = (after, allowed, opts) => server.readDelta(after, allowed, opts);
+  transport.fetchPartial = req => reader.readPartial({ ...req, syncGroups: req.syncGroups as string[], workspaceId: "ws", partitionIds: groups, schema, tail: (m, pids) => server.readTail(m, pids) });
+  transport.fetchDelta = (after, allowed, opts) => server.readDelta(after, allowed as string[], opts);
   transport.sendMutations = async mutations => {
     if (!online) return false;
     received.push(...mutations);
@@ -85,7 +84,7 @@ async function workspace(resolver: PartitionResolver) {
     const rejects: StoreReject[] = [];
     const host = createInProcessHost({ models: [Task, Card], wasm: hostWasm, transport, commands, dbName: "split",
       partitions: resolver, ...opts, opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 } });
-    const store = new SyncedStore({ models: [Task, Card], host, syncGroups: groups, onReject: r => void rejects.push(r),
+    const store = new SyncedStore({ userId: "u", models: [Task, Card], host, syncGroups: groups, onReject: r => void rejects.push(r),
       ...(opts.schemaVersion && { schemaVersion: opts.schemaVersion }) });
     return { store, host: host.host, rejects,
       async settled() { await host.settled(); await store.settled(); await host.settled(); },

@@ -138,6 +138,39 @@ fn a_job_whose_save_landed_but_reported_a_failure_keeps_its_objects() {
     }
 }
 
+/// The rows a reload fetched are in the store or not, whatever the save reports.
+#[test]
+fn a_reload_whose_save_reported_a_failure_can_be_opened_and_tried_again() {
+    for lands in [false, true] {
+        let disk = Disk::default();
+        let mut e = disk.open();
+        e.commit_authoritative(None, put("a", "old")).unwrap();
+        e.flush_l0().unwrap();
+        let snapshot = |e: &mut Engine| {
+            let mut load = e.begin_load(SharedWal::default());
+            let mut row = RowState::default();
+            syncbase_core::mutation::apply_primitive_op(&mut row, 5, &put("b", "new")).unwrap();
+            load.complete(Default::default(), 5, Default::default()).unwrap();
+            load.hydrate_partial_rows(vec![(RowKey::new("Issue", rid("b")), row)]).unwrap();
+            load
+        };
+        let fault = if lands { &disk.wal.0.save_lands_then_fails } else { &disk.wal.0.save_fails };
+        fault.store(true, Ordering::SeqCst);
+        let load = snapshot(&mut e);
+        e.finish_load(load).expect_err("the save reports a failure");
+        assert_eq!((title(&e, "a"), title(&e, "b")), (Some(Value::String("old".into())), None));
+        let again = disk.open();
+        let (gone, there) = if lands { ("a", ("b", "new")) } else { ("b", ("a", "old")) };
+        assert_eq!((title(&again, gone), title(&again, there.0)), (None, Some(Value::String(there.1.into()))));
+
+        let load = snapshot(&mut e);
+        e.finish_load(load).unwrap();
+        drop(e);
+        let again = disk.open();
+        assert_eq!((title(&again, "a"), title(&again, "b")), (None, Some(Value::String("new".into()))));
+    }
+}
+
 /// The bytes of a segment that holds one row, as a host downloads it.
 fn segment_with(id: &str, name: &str) -> Vec<u8> {
     let objects = Arc::new(MemoryObjectStore::new());
@@ -205,7 +238,9 @@ fn a_write_that_failed_but_is_in_the_log_blocks_writes_until_the_store_is_opened
             ..Default::default()
         };
         e.apply_server_batch(&batch).expect_err("its number is taken");
-        e.replace_replica(Vec::new(), 9, Default::default(), Default::default()).expect_err("the log would add to it");
+        let mut load = e.begin_load(SharedWal::default());
+        load.complete(Default::default(), 9, Default::default()).unwrap();
+        e.finish_load(load).expect_err("the log would add to it");
         // Local writes, reads and jobs go on.
         e.apply_local("l1", put("d", "four")).unwrap();
         e.flush_l0().unwrap();

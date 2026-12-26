@@ -81,6 +81,8 @@ differs is a bug.
 - Rust finds the footer of a segment by the manifest and checks it against the checksum there. Blood
   mostly uses the copy of both at the end of the segment, so it can open a store whose manifest
   has another checksum by damage. The footer itself is checked in both.
+- A scan skips a segment by the range of keys that the manifest gives for it. With damage to that
+  range it can miss rows that Rust, which looks at the blocks, still finds.
 - Integers at the end of the 64-bit range are checked more strictly.
 
 **Storage**
@@ -95,7 +97,7 @@ differs is a bug.
   of that is damaged or cannot be read, the read can fail in Rust and not in Blood.
 - A store of files writes the new manifest beside the old one before it syncs the log, and puts it
   in place after. Rust writes it after the sync. A crash in between leaves a `manifest.json%t` file,
-  which nothing reads.
+  which nothing reads. An unsent write (`wal/pending`) goes in place the same way.
 
 **Error texts**
 

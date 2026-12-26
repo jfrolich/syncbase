@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -176,9 +177,20 @@ pub struct PendingMutation {
     /// show it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition: Option<String>,
+    /// The room the write goes to instead of the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_key: Option<String>,
     /// Rows a command in `op` changed here that `op` does not name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rows: Vec<RowKey>,
+}
+
+/// An unconfirmed write the engine gave up, and why.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DroppedWrite {
+    #[serde(flatten)]
+    pub write: PendingMutation,
+    pub error: String,
 }
 
 /// How to find the partition of a write to a model whose writes must name one: the partition
@@ -199,6 +211,7 @@ pub struct LocalWrite {
     pub op: MutationOp,
     pub partition: Option<String>,
     pub route: Option<Route>,
+    pub scope_key: Option<String>,
     /// The number the write had when it was first applied (a saved write put back): it takes its
     /// old place among the pending writes. `None`: a new write, after all others.
     pub local_seq: Option<u64>,
@@ -207,33 +220,34 @@ pub struct LocalWrite {
 impl LocalWrite {
     /// A write as a host sends it: a `MutationOp`, with beside its fields `route` when it must
     /// name its partition, or the `partition` and `localSeq` it was given when it was first
-    /// applied.
+    /// applied, and the `scopeKey` of a room's write.
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Routed {
             route: Option<Route>,
             partition: Option<String>,
+            scope_key: Option<String>,
             local_seq: Option<u64>,
         }
         let op = serde_json::from_str(json)?;
-        if !["\"route\"", "\"partition\"", "\"localSeq\""].iter().any(|name| json.contains(name)) {
+        if !["\"route\"", "\"partition\"", "\"scopeKey\"", "\"localSeq\""].iter().any(|name| json.contains(name)) {
             return Ok(Self::from(op));
         }
-        let Routed { route, partition, local_seq } = serde_json::from_str(json)?;
-        Ok(Self { op, partition, route, local_seq })
+        let Routed { route, partition, scope_key, local_seq } = serde_json::from_str(json)?;
+        Ok(Self { op, partition, route, scope_key, local_seq })
     }
 }
 
 impl From<MutationOp> for LocalWrite {
     fn from(op: MutationOp) -> Self {
-        Self { op, partition: None, route: None, local_seq: None }
+        Self { op, partition: None, route: None, scope_key: None, local_seq: None }
     }
 }
 
 impl From<PendingMutation> for LocalWrite {
     fn from(p: PendingMutation) -> Self {
-        Self { op: p.op, partition: p.partition, route: None, local_seq: None }
+        Self { op: p.op, partition: p.partition, route: None, scope_key: p.scope_key, local_seq: None }
     }
 }
 
@@ -403,9 +417,9 @@ pub trait CommandHandler: Send + Sync {
 }
 
 /// Registry of named semantic commands.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct CommandRegistry {
-    handlers: BTreeMap<String, Box<dyn CommandHandler>>,
+    handlers: BTreeMap<String, Arc<dyn CommandHandler>>,
 }
 
 impl CommandRegistry {
@@ -414,7 +428,7 @@ impl CommandRegistry {
     }
 
     pub fn register(&mut self, name: impl Into<String>, handler: impl CommandHandler + 'static) {
-        self.handlers.insert(name.into(), Box::new(handler));
+        self.handlers.insert(name.into(), Arc::new(handler));
     }
 
     pub fn contains(&self, name: &str) -> bool {

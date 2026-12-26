@@ -508,6 +508,7 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     let (_, d) = call(&mut conn, "GET", "/sync/delta?lastSeq=0", "ua", "a", json!(null)).await;
     assert_eq!(event_ids(&d), vec!["i1", "pub"]);
     assert_eq!(keys(d.get("evictedKeys")), vec!["i1"]);
+    assert_eq!(num(arr(d.get("evictedKeys"))[0].get("seq")), 4.0);
     // A row moved back in is not evicted any more.
     call(&mut conn, "POST", "/sync/mutate", "admin", "a,b", json!({"mutations": [
         {"clientEventId": "c5", "op": {"op": "patch", "model": "Issue", "id": "i1", "fields": {}, "syncGroups": ["a"]}},
@@ -602,6 +603,8 @@ fn commit_req(groups: &[&str], muts: Vec<(&str, serde_json::Value)>) -> CommitRe
     CommitRequest {
         user_id: "u".into(),
         sync_groups: groups.iter().map(|g| g.to_string()).collect(),
+        failed: None,
+        answered: true,
         mutations: muts
             .into_iter()
             .map(|(cid, op)| Mutation {
@@ -621,7 +624,7 @@ fn seqs(d: &syncbase_server::workspace::Delta) -> Vec<u64> {
 }
 
 fn evicted(d: &syncbase_server::workspace::Delta) -> Vec<String> {
-    d.evicted.iter().map(|k| name_of(&k.id)).collect()
+    d.evicted.iter().map(|(k, _)| name_of(&k.id)).collect()
 }
 
 // Same seven-event history and page boundaries as manifest-and-packs.test.ts.
@@ -813,6 +816,29 @@ async fn a_catch_up_from_the_log_gives_a_row_that_moved_in_whole() {
         }
         ws.close();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_read_answer_names_the_groups_it_covers() {
+    let dir = TempDir::new("named-groups");
+    let (server, addr) = serve(&dir.0, Options::default()).await;
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    // Those of the groups asked for that the caller has.
+    let batch = json!({"syncGroups": ["a", "c"], "requests": [{"model": "Issue", "indexName": "teamId", "keyValue": "a", "syncGroups": ["a", "c"]}]});
+    let count = json!({"syncGroups": ["a", "c"], "spec": {"model": "Issue", "aggregate": {"groups": [], "measures": [{"name": "n", "kind": "countAll"}]}}});
+    for (method, path, body) in [
+        ("GET", "/sync/bootstrap?syncGroups=a,c", json!(null)),
+        ("GET", "/sync/delta?lastSeq=0&syncGroups=a,c", json!(null)),
+        ("GET", "/sync/partial?model=Issue&index=teamId&value=a&syncGroups=a,c", json!(null)),
+        ("POST", "/sync/partial-batch", batch),
+        ("POST", "/sync/query", json!({"syncGroups": ["a", "c"], "spec": {"model": "Issue"}})),
+        ("POST", "/sync/aggregate", count),
+    ] {
+        let (_, answer) = call(&mut conn, method, path, "u", "a,b", body).await;
+        let answer = if path.ends_with("batch") { &arr(answer.get("results"))[0] } else { &answer };
+        assert_eq!(answer.get("syncGroups").map(to_json), Some(br#"["a"]"#.to_vec()), "{path}");
+    }
+    server.close();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1267,10 +1293,15 @@ async fn concurrent_writers_are_not_stalled_by_flushes_and_compactions() {
         Options {
             flush_rows: 100,
             compact_l0: 2,
+            // The syncs of the log are the disk's time, not the jobs'.
+            wal_fsync: false,
             ..Options::default()
         },
     )
     .unwrap();
+    // The first commit begins the log, which syncs its directory.
+    let first = json!({"op": "put", "model": "Issue", "id": "first", "fields": {"title": "", "teamId": "a", "status": "open", "priority": 0}, "syncGroups": ["a"]});
+    ws.commit(commit_req(&["a"], vec![("c-first", first)])).await.unwrap();
     let words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu ".repeat(4);
     let clients = 8;
     let each = 60;
@@ -1302,12 +1333,13 @@ async fn concurrent_writers_are_not_stalled_by_flushes_and_compactions() {
     let elapsed = started.elapsed();
     waits.sort();
     let p99 = waits[waits.len() * 99 / 100];
-    assert_eq!(ws.head_seq(), (clients * each) as u64);
+    assert_eq!(ws.head_seq(), (clients * each) as u64 + 1);
     ws.settle().unwrap();
     let state = ws.describe();
     assert!(state.contains("L1"), "flushes and a compaction ran during the writes: {state}");
     // A commit waits for at most a slice of a job, never for a whole flush or
-    // compaction (seconds here); the bound leaves room for a slow debug build.
+    // compaction (seconds here), nor for a sync of one; the bound leaves room
+    // for a slow debug build.
     assert!(p99 < Duration::from_millis(250), "p99 {p99:?}, max {:?}", waits.last());
     eprintln!(
         "{} commits in {elapsed:?}: {:.0}/s, p50 {:?}, p99 {p99:?}, max {:?}",
@@ -1319,4 +1351,53 @@ async fn concurrent_writers_are_not_stalled_by_flushes_and_compactions() {
     ws.close();
     })
     .await;
+}
+
+#[test]
+fn a_token_is_refused_for_another_user_than_the_request_names() {
+    let same = "z\u{e9} %/";
+    let token = sign_token(&json!({"sub": same, "workspaceId": "w", "syncGroups": []}), "key");
+    let bearer = format!("Bearer {token}");
+    let auth = Auth::Jwt { secret: "key".into() };
+    let ask = |auth: &Auth, head: Option<&[u8]>, param: Option<&str>| {
+        let query: Vec<_> = param.map(|p| ("user".to_string(), p.to_string())).into_iter().collect();
+        let header = |n: &str| match n {
+            "authorization" => Some(bearer.as_bytes()),
+            "x-user" => head,
+            _ => None,
+        };
+        auth.authenticate(header, &query).map(|u| u.user_id)
+    };
+    let accepted: [(Option<&[u8]>, Option<&str>); 6] = [
+        (None, None),
+        (Some(b"z%C3%A9%20%25/"), None),
+        (Some(b"z%c3%a9 %25%2f"), None),
+        (None, Some(same)),
+        // The query counts, and the header is not read beside it.
+        (Some(b"other"), Some(same)),
+        (Some(b"%"), Some(same)),
+    ];
+    for (head, param) in accepted {
+        assert_eq!(ask(&auth, head, param).as_deref(), Some(same), "{head:?} {param:?}");
+    }
+    let refused: [(Option<&[u8]>, Option<&str>); 11] = [
+        (Some(b"other"), None),
+        (Some(b""), None),
+        (Some(b"z%C3%A9%20%25/ "), None),
+        (Some(b"z%C3%20%25/"), None),
+        (Some(b"z%C3%A9%20%/"), None),
+        (Some(b"z%C3%A9%20%2"), None),
+        (Some("z\u{e9}%20%25/".as_bytes()), None),
+        (Some(b"\xff"), None),
+        (None, Some("other")),
+        (None, Some("")),
+        (Some(b"z%C3%A9%20%25/"), Some("other")),
+    ];
+    for (head, param) in refused {
+        assert_eq!(ask(&auth, head, param), None, "{head:?} {param:?}");
+    }
+    assert_eq!(ask(&Auth::Dev, Some(b"z%C3%A9%20%25/"), None).as_deref(), Some(same));
+    for head in [&b"%"[..], b"%C3", b"a%zz", b"a%+1", b"\xff"] {
+        assert_eq!(ask(&Auth::Dev, Some(head), None), None);
+    }
 }

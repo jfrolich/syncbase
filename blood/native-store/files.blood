@@ -68,6 +68,18 @@ fn publish(root: str, path: str, move staged: (str, std.os.Fd)) needs { std.sys.
     }
     sync_dir(root)?
 }
+/// Write a file that nothing names yet. `sync_file` and `sync_dir` make it durable.
+pub fn write_unsynced(path: str, data: [u8]) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch { _ => fail .Storage }
+    let written = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close_quiet(move fd)
+    if written.is_err() { std.sys.Fs.remove(path) ?? (); fail .Storage }
+}
+pub fn sync_file(path: str) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail .Storage }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable) catch { _ => fail .Storage }
+}
 pub fn replace(root: str, name: str, data: [u8]) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     let path = "$root/$name"
     publish(root, path, stage(path, data) catch { _ => fail .Storage })?

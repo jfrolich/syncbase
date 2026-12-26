@@ -28,3 +28,42 @@ fn give<T: std.Portable + std.Storable>(move value: T, key: std.hot.BoxKey<T>) -
     if p == 0 { fail Failure.Panic("no memory for another object") }
     .Number(p)
 }
+
+/// The objects in memory of an engine and of its loads, which other threads may fill at the same time:
+/// `p` is an object as the host holds them, whose lock each call takes.
+layer SharedObjects(p: u64): syncbase.core.ObjectStore needs { State } {
+    fn put(key: str, data: [u8]) fails { syncbase.core.ObjectError } { let _ = with_objects(p, { mut m => m.put(key, data) })? }
+    fn get(key: str) -> Vec<u8> fails { syncbase.core.ObjectError } { found(with_objects(p, { mut m => try m.get(key) })?)? }
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { syncbase.core.ObjectError } { found(with_objects(p, { mut m => try m.get_range(key, offset, len) })?)? }
+    fn size(key: str) -> u64 fails { syncbase.core.ObjectError } { found(with_objects(p, { mut m => try m.size(key) })?)? }
+    fn delete(key: str) fails { syncbase.core.ObjectError } { with_objects(p, { mut m => m.delete(key) })? }
+    fn list(prefix: str) -> Vec<str> fails { syncbase.core.ObjectError } { [e.key.clone() for e in with_objects(p, { mut m => m.list_after(prefix, .None, .None) })?] }
+    // Only the epoch log of a server uses these.
+    fn put_if(key: str, data: [u8], cond: syncbase.core.PutCondition) -> str fails { syncbase.core.ObjectError } { fail .Storage }
+    fn get_if_modified(key: str, if_none_match: Option<str>) -> syncbase.core.ConditionalRead fails { syncbase.core.ObjectError } { fail .Storage }
+    fn list_after(prefix: str, start_after: Option<str>, limit: Option<u64>) -> Vec<syncbase.core.ObjectEntry> fails { syncbase.core.ObjectError } { fail .Storage }
+}
+
+priv fn with_objects<R>(p: u64, f: |mut syncbase.core.MemoryObjects| -> R) -> R needs { State } fails { syncbase.core.ObjectError } {
+    if State.object_lock(p, 0) != 0 { fail .Storage }
+    let out = std.hot.with_box_mut<syncbase.core.MemoryObjects, R>(State.object_value(p), f)
+    State.object_unlock(p, 0)
+    out
+}
+priv fn found<R>(move x: Result<R, syncbase.core.ObjectError>) -> R fails { syncbase.core.ObjectError } { match move x { .Ok(r) => r, .Err(e) => fail e } }
+
+/// The log of an engine; that of a load keeps nothing.
+layer Log(load: bool): syncbase.core.WalStore needs { syncbase.core.WalStore } {
+    fn append(records: Vec<syncbase.core.WalRecord>) fails { syncbase.core.ObjectError } { if !load { syncbase.core.WalStore.append(records)? } }
+    fn append_events(events: Vec<syncbase.core.CommittedEvent>) fails { syncbase.core.ObjectError } { if !load { syncbase.core.WalStore.append_events(events)? } }
+    fn append_and_save(events: Vec<syncbase.core.CommittedEvent>, m: syncbase.core.Manifest, mut appended: bool) fails { syncbase.core.ObjectError } {
+        if load { appended = true } else { syncbase.core.WalStore.append_and_save(events, m, mut appended)? }
+    }
+    fn read_from(seq: u64) -> Vec<syncbase.core.WalRecord> fails { syncbase.core.ObjectError } { if load { [] } else { syncbase.core.WalStore.read_from(seq)? } }
+    fn trim_up_to(seq: u64) fails { syncbase.core.ObjectError } { if !load { syncbase.core.WalStore.trim_up_to(seq)? } }
+    fn load_manifest() -> syncbase.core.Manifest fails { syncbase.core.ObjectError } { if load { syncbase.core.Manifest.new() } else { syncbase.core.WalStore.load_manifest()? } }
+    fn save_manifest(m: syncbase.core.Manifest) fails { syncbase.core.ObjectError } { if !load { syncbase.core.WalStore.save_manifest(m)? } }
+    fn load_pending() -> Vec<syncbase.core.PendingMutation> fails { syncbase.core.ObjectError } { if load { [] } else { syncbase.core.WalStore.load_pending()? } }
+    fn save_pending(p: syncbase.core.PendingMutation) fails { syncbase.core.ObjectError } { if !load { syncbase.core.WalStore.save_pending(p)? } }
+    fn remove_pending(local_seq: u64) fails { syncbase.core.ObjectError } { if !load { syncbase.core.WalStore.remove_pending(local_seq)? } }
+}

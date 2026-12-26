@@ -195,6 +195,15 @@ test "after a sync that failed a workspace answers nothing" {
         provide { std.sys.Net.Live } { post.close() }
         // The second sync succeeds, and proves nothing.
         assert !good && again && frames.len() == 1 && frames[0].contains("storage error") && status == 500
+        // Nor does one after that of a job.
+        let s = Space.open("/e","w",opts)?
+        defer s.close()
+        assert put(s,"1",opts)
+        good = true
+        at = 0
+        while good && at < 1000 { at += 2; std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 }); good = (try s.keep_log(1)).is_ok() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert !good && s.failed.load(.Acquire)
     } }
 }
 test "a commit that waits for its sync fails if the writer's sync of that file did" {
@@ -237,7 +246,7 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         let (applied,_,_) = write_one(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", op: .Ok(syncbase.core.MutationOp {
             key: syncbase.core.RowKey { model: "m", id: rid(1) }, action: .Put([]) }) }] }],opts)
         // Not before the log has it.
-        assert s.point_here("m",rid(1),[],1,false).is_none() && s.no_events_after(0,false).is_some() && s.head() == 0
+        assert s.point_here("m",rid(1),[],1,false).is_none() && s.no_events_after(0,[],false).is_some() && s.head() == 0
         let .Some(done) = applied else { assert false; return }
         {
             let post = Post {}
@@ -247,8 +256,8 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         let full = std.text.from_utf8_lossy(read_call(s,user,.Point("m",rid(1)),false,opts).body)
         assert text_of(s.point_here("m",rid(1),[],1,false)) == full
         // Who missed something is for `Space.delta`; the others get what that would say.
-        assert s.no_events_after(0,false).is_none()
-        for after in 1..3u64 { assert text_of(s.no_events_after(after,false)) == std.text.from_utf8_lossy(read_call(s,user,.Delta(after,5,Slices {},std.u64.MAX),false,opts).body) }
+        assert s.no_events_after(0,[],false).is_none()
+        for after in 1..3u64 { assert text_of(s.no_events_after(after,[],false)) == std.text.from_utf8_lossy(read_call(s,user,.Delta(after,5,Slices {},std.u64.MAX),false,opts).body) }
         let all = ReadBody { spec: syncbase.core.QuerySpec { model: "m" } }
         let now = text_of(s.read_now("query",all,[],1,false))
         assert now.contains(rid(1)) && now == std.text.from_utf8_lossy(read_call(s,user,.Read("query",all.clone()),false,opts).body)
@@ -265,7 +274,7 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         let _ = read_call(s,user,.Read("query",all.clone()),false,opts)
         assert text_of(s.read_now("query",all,[],1,false)) == now
         s.failed.store(true,.Release)
-        assert s.no_events_after(1,false).is_none() && s.read_now("query",all,[],1,false).is_none()
+        assert s.no_events_after(1,[],false).is_none() && s.read_now("query",all,[],1,false).is_none()
     } }
 }
 
@@ -275,7 +284,7 @@ test "a client whose next event is gone hears so without waiting, and just as `S
     provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
         let s = Space.open("/d","w",opts)?
         defer s.close()
-        let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: ["g"] }
         let (early,late): (u64,u64) = (0,0)
         for n in 1..13u64 {
             // A new file of the log for each commit from here on.
@@ -293,7 +302,7 @@ test "a client whose next event is gone hears so without waiting, and just as `S
             let head = s.head()
             for after in 0..head+2 {
                 let full = std.text.from_utf8_lossy(read_call(s,user,.Delta(after,0,Slices {},std.u64.MAX),false,opts).body)
-                let here = s.no_events_after(after,false)
+                let here = s.no_events_after(after,user.sync_groups,false)
                 let gone = full.contains("\"rebootstrapRequired\":true")
                 // An event that only the log has is for a thread that may read it.
                 assert here.is_some() == (gone || after >= head)
@@ -302,7 +311,7 @@ test "a client whose next event is gone hears so without waiting, and just as `S
             }
         }
         assert early > 2 && late > 2
-        assert s.log.with { mut _w => s.no_events_after(0,false).is_none() }
+        assert s.log.with { mut _w => s.no_events_after(0,[],false).is_none() }
     } }
 }
 
@@ -330,6 +339,17 @@ test "a commit repeated after a flush and a restart is acknowledged, whichever w
             if more.is_none() { failed += 1 }
             if s.log.with({ mut w => w.files_after(0).is_empty() }) { emptied += 1 }
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if more.is_none() {
+                // Its objects may not be on the disk: no later slice may publish it.
+                assert s.engine.read({ e => e.job_kind().is_none() })
+                // The next flush takes what this one left, or the next process does.
+                if at % 2 == 0 {
+                    assert repeat(s,"more",opts).is_empty()
+                    force = true
+                    while s.step(opts,mut force) ?? false {}
+                    assert s.log.with({ mut w => w.files_after(0).is_empty() })
+                }
+            }
         }
         // What the log had when it was opened goes the same way.
         for last in [false,true] {
@@ -343,4 +363,119 @@ test "a commit repeated after a flush and a restart is acknowledged, whichever w
         }
     } } }
     assert failed > 5 && emptied > 40
+}
+
+test "a power loss between a slice of a job and its syncs, or amid them, loses no commit" {
+    let opts = Options { auth: .Dev, wal_fsync: true }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    let (flushed,waited): (u64,u64) = (0,0)
+    for cut in 0..14u64 { for seed in 1..5u64 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        {
+            let s = Space.open("/d","w",opts)?
+            defer s.close()
+            for id in ["a","b","c"] {
+                assert repeat(s,id,opts).is_empty()
+                assert s.log.with({ mut w => (try w.sync()).is_ok() })
+                let force = true
+                if id == "b" { while s.step(opts,mut force) ?? false {} }
+            }
+            // Every other time the slices are all there is: none of what they leave is done.
+            let force = true
+            for _ in 0..cut-cut%2 { let _ = s.step(opts,mut force) }
+            if cut % 2 == 1 {
+                provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { let _ = s.slice_when_free(opts,mut force) }
+                if s.later.with({ mut l => l.manifest.is_some() }) { waited += 1 }
+            }
+        }
+        std.sim.Disk.crash(seed)
+        let s = Space.open("/d","w",opts)?
+        defer s.close()
+        for id in ["a","b","c"] { assert repeat(s,id,opts)[0] == id }
+        assert s.head() == 3
+        if s.engine.read({ e => e.manifest.flushed_seq }) == 3 { flushed += 1 }
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+        assert std.text.from_utf8_lossy(read_call(s,user,.Bootstrap(["m"]),false,opts).body).contains(rid(1))
+    } } } }
+    assert flushed > 0 && flushed < 56 && waited > 0
+}
+
+test "after a power loss an edit is there with its id or not at all, though a flush came before the sync of the log" {
+    let opts = Options { auth: .Dev, wal_fsync: true }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    let (flushed,failed): (u64,u64) = (0,0)
+    // The second time another process flushes what the first one left in the log. From `at` 1 on a
+    // write of the flush fails. Then the power goes at once, or after the workspace went on if it can.
+    for restarted in [false,true] { for at in 0..32u64 { for seed in 1..5u64 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        if restarted {
+            let s = Space.open("/d","w",opts)?
+            defer s.close()
+            for id in ["a","b"] { assert repeat(s,id,opts).is_empty() }
+        }
+        {
+            let s = Space.open("/d","w",opts)?
+            defer s.close()
+            if !restarted { for id in ["a","b"] { assert repeat(s,id,opts).is_empty() } }
+            if at > 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 12+at, space: 0 }) }
+            let force = true
+            let more: Option<bool> = .Some(true)
+            provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
+                while (more ?? false) && s.later.with({ mut l => l.manifest.is_none() }) { more = s.slice_when_free(opts,mut force) }
+            }
+            // This edit keeps the log, so that the ids of the others are nowhere else.
+            let _ = repeat(s,"c",opts)
+            while more ?? false { more = s.step(opts,mut force) }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if more.is_none() {
+                failed += 1
+                if seed % 2 == 0 && !s.failed.load(.Acquire) { force = true; while s.step(opts,mut force) ?? false {} }
+            }
+        }
+        std.sim.Disk.crash(seed)
+        let s = Space.open("/d","w",opts)?
+        defer s.close()
+        if s.engine.read({ e => e.manifest.flushed_seq }) > 0 { flushed += 1 }
+        // Each edit has one number, however often it is sent.
+        for id in ["a","b","c"] { let _ = repeat(s,id,opts) }
+        assert s.engine.read({ e => e.head_seq() }) == 3
+    } } } } }
+    assert flushed > 100 && failed > 10
+}
+
+priv fn took(s: Space, id: str) -> bool { s.known.with { mut k => k.contains(id) } }
+test "after a write without an id failed no later write of its peer commits, also if it waits already" {
+    let opts = Options { auth: .Dev, wal_fsync: false, lanes: 1, max_group_mutations: 1 }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    let (none,lost): (u64,u64) = (0,0)
+    for named in [false,true] { for at in 1..30u64 { provide { std.sim.SimDisk, std.sys.Clock.Live, std.sys.Net.Live } { provide { std.sys.SimFs } {
+        let rt = Runtime.new("/d",opts)
+        if move rt.space("w") is .Some(s) { let_go(move s) }
+        for (peer,id) in [(1u64,"a"),(1u64,"b"),(2u64,"c"),(1u64,"d")] {
+            let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: rid(1) }, action: .Put([]) }
+            let ask = Ask { id: if named || id == "d" { .Some(.String(id.clone())) } else { .None }, binary: false }
+            rt.commit(Commit { user: User { user_id: "u", workspace_id: "w", sync_groups: [] }, mutations: [Mutation { client_event_id: id.clone(), op: .Ok(op) }] },.Peer(peer,ask))
+        }
+        rt.lanes[0].writes.close()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+        writer(rt.lanes[0],rt.post,rt.opts)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        // Which failed, in the order of the writes of each peer.
+        let failed: Vec<u64> = []
+        while move rt.post.notes.try_recv() is .Ok(n) { if n is .Failed(peer) { failed.push(peer) } }
+        let ids: Vec<str> = []
+        for id in ["a","b","c","d"] {
+            if move rt.spaces.find("w") is .Some(s) {
+                if s.with({ x => x.failed.load(.Acquire) }) { ids = ["stopped"] }
+                else if s.with({ x => took(x,id) }) { ids.push(id.clone()) }
+                let_go(move s)
+            }
+        }
+        rt.close()
+        if ids == ["a","b","c","d"] { none += 1; assert failed.is_empty() }
+        else if ids == ["b","c","d"] { assert named && failed.is_empty(); lost += 1 }
+        else if ids == ["c"] { assert !named && failed == [1,1]; lost += 1 }
+        else if ids == ["a","c"] { assert !named && failed == [1] }
+        else if ids == ["a","c","d"] { assert named && failed.is_empty() }
+        else { assert ids == ["a","b","d"] || ids == ["a","b","c"] || ids == ["stopped"] }
+    } } } }
+    assert none > 0 && lost > 1
 }

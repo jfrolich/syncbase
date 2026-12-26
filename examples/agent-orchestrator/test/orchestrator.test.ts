@@ -27,7 +27,7 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
   test("project -> runs -> messages/steps relations, streaming Yjs ChatMessage, ApprovalGate, and recordUsage", async () => {
     // The app's setup without a server: the engine host (with the commands) and a tab on it.
     const host = createInProcessHost({ models: ORCHESTRATOR_MODELS, lockfile, commands: ORCHESTRATOR_COMMANDS, wasm, opfsOptions: { getOpfsRoot: async () => null } });
-    const store = new SyncedStore({ models: ORCHESTRATOR_MODELS, lockfile, host });
+    const store = new SyncedStore({ userId: "u", models: ORCHESTRATOR_MODELS, lockfile, host });
     /** A query's rows reach the tab (relations read through the host's queries). */
     const load = async (q: Parameters<typeof store.preload>[0]) => {
       await store.preload(q);

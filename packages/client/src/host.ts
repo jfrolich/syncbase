@@ -146,16 +146,16 @@ export type LiveTabMessage =
   | { kind: "subscribe"; req: LiveSubscribeRequest }
   | { kind: "unsubscribe"; subId: number }
   | { kind: "read"; reqId: number; keys: RowKey[]; view?: string }
-  /** `shown`: the partition of the row the tab shows (`MutationOp.partition`). */
-  | { kind: "mutate"; localSeq: number; clientEventId: string; op: MutationOp; overlay?: string; scopeKey?: string; shown?: string }
+  /** `shown`: the partition of the row the tab shows (`MutationOp.partition`); `clearId`: `LiveHostClient.clearId`. */
+  | { kind: "mutate"; localSeq: number; clientEventId: string; op: MutationOp; overlay?: string; scopeKey?: string; shown?: string; clearId?: string | null }
   /** `reqId`: answered as a `read` once the host processed the release (rows of updates taken before it are dropped). */
   | { kind: "release"; keys: RowKey[]; view?: string; reqId?: number }
-  | { kind: "overlay"; action: "create" | "discard" | "promote"; name: string; fromOptimistic?: boolean };
+  | { kind: "overlay"; action: "create" | "discard" | "promote"; name: string; fromOptimistic?: boolean; clearId?: string | null };
 
 /** Host to tab: one per host turn per tab with something new. */
 export type LiveHostMessage =
-  /** First message of a host to a tab: `durable` when acknowledged writes survive a restart of the host. */
-  | { type: "liveHost"; durable: boolean }
+  /** First message of a host to a tab: `durable` when acknowledged writes survive a restart of the host; its `clearId`. */
+  | { type: "liveHost"; durable: boolean; clearId: string }
   /**
    * `more`: a later part of the same update follows (a large update goes out in parts,
    * RFC 0004 section 10.3); `status`: the host's sync cursor and pending writes after it.
@@ -254,6 +254,14 @@ export const viewKey = (view: string | undefined, model: string, id: string) => 
  */
 export const EAGER_DECODE_ROWS = 200;
 
+interface SentWrite {
+  localSeq: number;
+  clientEventId: string;
+  op: MutationOp;
+  overlay?: string;
+  clearId?: string | null;
+}
+
 /**
  * A tab's end of the live protocol on one port. Keeps the latest result
  * of every subscription and the rows the host sent (by view), applies
@@ -304,7 +312,7 @@ export class LiveHostClient {
   /** Rows of the earlier parts of the update in flight (`EAGER_DECODE_ROWS`). */
   private _updateRows = 0;
   /** Writes sent and not yet covered by `appliedLocalSeq`, in order (what a re-send replays). */
-  private readonly _unacked: Array<{ localSeq: number; clientEventId: string; op: MutationOp; overlay?: string }> = [];
+  private readonly _unacked: SentWrite[] = [];
   /**
    * Writes of the default view a host without durable storage acknowledged
    * and the server has not confirmed or rejected yet: a new host may not have
@@ -312,21 +320,30 @@ export class LiveHostClient {
    * write only once its `pending.sbw1` holds it, so nothing is kept for it
    * (RFC 0004 section 6.7).
    */
-  private readonly _forwarded = new Map<number, { localSeq: number; clientEventId: string; op: MutationOp; overlay?: string }>();
+  private readonly _forwarded = new Map<number, SentWrite>();
   /** The host said acknowledged writes survive its restart (`liveHost`). */
   private _durable = false;
+  /**
+   * The clear of the host's saved data that what this tab shows came after (`OpfsWorkerHost.clearId`;
+   * `undefined`: it heard of none yet). `null`: the data was cleared since, so the tab may show rows
+   * of a user who signed out, and every host refuses its writes until the app connects it again.
+   */
+  clearId: string | null | undefined;
   readonly rejects: LiveReject[] = [];
   readonly errors: string[] = [];
   updates = 0;
   /** Rows decoded so far (main-thread cost counters, `cache.ts` stats). */
   rowsDecoded = 0;
 
-  constructor(port: SharedPortLike) {
+  constructor(port: SharedPortLike, private readonly userId = "") {
     this._port = port;
     this._onMessage = (ev) => {
       const msg = ev.data as LiveHostMessage | null;
       if (!msg || typeof msg !== "object") return;
-      if (msg.type === "liveHost") this._durable = msg.durable;
+      if (msg.type === "liveHost") {
+        this._durable = msg.durable;
+        this.onHost?.(msg.clearId);
+      }
       else if (msg.type === "liveUpdate") this.apply(msg.frame, msg.more === true, msg.status, msg.ackCap);
       else if (msg.type === "liveUpdateEnd") this.apply(null, false, msg.status, msg.ackCap);
       else if (msg.type === "liveAck") {
@@ -341,6 +358,16 @@ export class LiveHostClient {
     };
     port.addEventListener("message", this._onMessage);
     port.start?.();
+  }
+
+  /** Called with the `clearId` of a host that this tab now talks to. */
+  onHost: ((clearId: string) => void) | null = null;
+
+  /** `clearId` is `id` from now on, also for the writes no host acknowledged; `stale` marks those as made before it. */
+  setClearId(id: string | null, stale: boolean): void {
+    this.clearId = id;
+    if (stale) this._forwarded.clear();
+    for (const w of this._unacked) if (stale || w.clearId === undefined) w.clearId = stale ? null : id;
   }
 
   get port(): SharedPortLike {
@@ -388,7 +415,7 @@ export class LiveHostClient {
     if (this._outbox.length === 0) return;
     const msgs = this._outbox;
     this._outbox = [];
-    this._port.postMessage({ type: "live", msgs });
+    this._port.postMessage({ type: "live", userId: this.userId, msgs });
   }
 
   subscribe(req: Omit<LiveSubscribeRequest, "subId">): number {
@@ -425,7 +452,7 @@ export class LiveHostClient {
     const clientEventId = opts.clientEventId ?? `live-${Date.now().toString(36)}-${localSeq}-${Math.random().toString(36).slice(2, 8)}`;
     const row = this.row(op.model, op.id, opts.overlay);
     const shown = row && !isRowDeleted(row) ? row.partition : undefined;
-    const w = { localSeq, clientEventId, op, ...(shown !== undefined && { shown }), ...(opts.scopeKey && { scopeKey: opts.scopeKey }), ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}) };
+    const w = { localSeq, clientEventId, op, ...(shown !== undefined && { shown }), ...(opts.scopeKey && { scopeKey: opts.scopeKey }), ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}), clearId: this.clearId };
     this._unacked.push(w);
     this.send({ kind: "mutate", ...w });
     return localSeq;
@@ -485,7 +512,7 @@ export class LiveHostClient {
   }
 
   overlay(action: "create" | "discard" | "promote", name: string, fromOptimistic = false): void {
-    this.send({ kind: "overlay", action, name, fromOptimistic });
+    this.send({ kind: "overlay", action, name, fromOptimistic, clearId: this.clearId });
   }
 
   /** Forget the messages queued for a host that was replaced. */
@@ -923,7 +950,7 @@ function hostOptions(opts: SyncbaseHostOptions & { loadWasm: SharedSyncbaseHostO
 export function createInProcessHost(opts: SyncbaseHostOptions & { wasm?: RustWasmModule }): {
   host: SharedSyncbaseHost;
   connect(): SharedPortLike;
-  connectClient(): LiveHostClient;
+  connectClient(userId?: string): LiveHostClient;
   /** Resolves once every queued host task and update delivery ran. */
   settled(): Promise<void>;
   /** The host has an upstream transport (a `SyncedStore` on it syncs). */
@@ -941,7 +968,7 @@ export function createInProcessHost(opts: SyncbaseHostOptions & { wasm?: RustWas
   return {
     host,
     connect,
-    connectClient: () => new LiveHostClient(connect()),
+    connectClient: (userId) => new LiveHostClient(connect(), userId),
     // Tabs post their live messages at the end of a turn (`LiveHostClient.send`), and the port
     // delivers them a microtask later: those reach the host before it is asked whether it settled.
     settled: async () => {

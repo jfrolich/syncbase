@@ -250,17 +250,22 @@ const finalizer = typeof FinalizationRegistry === "undefined" ? { register() {},
 function release(held) {
   start();
   call(held.freeOp, held.id);
-  if (held.commands) for (const h of held.commands.values()) handlers.delete(h);
-  if (held.store !== undefined) stores.delete(held.store);
+  leave(held.shared);
+}
+/** An engine and its loads have their objects and commands together, until the last of them goes. */
+function leave(shared) {
+  if (shared === undefined || --shared.users > 0) return;
+  for (const h of shared.commands.values()) handlers.delete(h);
+  stores.delete(shared.store);
 }
 
 /** An object of the module. `__wbg_ptr` is 0 once it is freed. */
 class Handle {
   /** @param {number} freeOp @param {number} id */
-  __hold(freeOp, id, more) {
+  __hold(freeOp, id, shared) {
     this.__wbg_ptr = id + 1;
     this.__busy = false;
-    this.__held = more === undefined ? { freeOp, id } : { freeOp, id, store: more, commands: undefined };
+    this.__held = { freeOp, id, shared };
     finalizer.register(this, this.__held, this);
   }
   /** Its number, for a call that works with it. */
@@ -276,13 +281,17 @@ class Handle {
   __run(op) {
     return call(op, this.__id(), undefined, this)[0];
   }
-  free() {
+  /** JS gives the object up: what is left to free of it. */
+  __take() {
     const ptr = this.__wbg_ptr;
     this.__wbg_ptr = 0;
     finalizer.unregister(this);
     if (ptr === 0) throw new Error("null pointer passed to rust");
     if (this.__busy) throw new Error("attempted to take ownership of Rust value while it was borrowed");
-    release(this.__held);
+    return this.__held;
+  }
+  free() {
+    release(this.__take());
   }
 }
 if (Symbol.dispose) Handle.prototype[Symbol.dispose] = Handle.prototype.free;
@@ -459,6 +468,14 @@ export class WasmEngine extends Handle {
     start(); addStr(batch_json); addOpt(completions, addBytes);
     return this.__run(110);
   }
+  beginLoad() {
+    start();
+    const id = this.__run(300);
+    const load = Object.create(WasmEngine.prototype);
+    this.__held.shared.users += 1;
+    load.__hold(99, id, this.__held.shared);
+    return load;
+  }
   beginHydrate(rows, head_seq) {
     start(); addOpt(head_seq, addU64); addBytes(rows);
     this.__run(113);
@@ -467,9 +484,17 @@ export class WasmEngine extends Handle {
     start(); addStr(batch_json);
     this.__run(112);
   }
+  checkRead(token) {
+    start(); addU64(token);
+    return this.__run(305);
+  }
   checkpointMemtable() {
     start();
     this.__run(120);
+  }
+  clear() {
+    start();
+    this.__run(303);
   }
   commitAuthoritative(client_event_id, op_json) {
     start(); addOpt(client_event_id, addStr); addStr(op_json);
@@ -478,6 +503,14 @@ export class WasmEngine extends Handle {
   compactAll(tombstone_watermark) {
     start(); addU64(tombstone_watermark);
     return this.__run(131);
+  }
+  complete(groups_json) {
+    start(); addStr(groups_json);
+    this.__run(313);
+  }
+  confirmGroups(given_json) {
+    start(); addStr(given_json);
+    return this.__run(320);
   }
   countIndex(model, index_name, key_value, filter_json) {
     start(); addByte(0); addStr(model); addStr(index_name); addStr(key_value); addOpt(filter_json, addStr);
@@ -491,13 +524,41 @@ export class WasmEngine extends Handle {
     start(); addByte(0); addStr(spec_json); addOpt(filter_json, addStr);
     return this.__run(161);
   }
+  coverSlice(model, index, key) {
+    start(); addStr(model); addStr(index); addStr(key);
+    this.__run(316);
+  }
+  coverage() {
+    start();
+    return this.__run(306);
+  }
+  coversGroups(given_json) {
+    start(); addStr(given_json);
+    return this.__run(322);
+  }
   createOverlay(name, from_optimistic) {
     start(); addStr(name); addFlag(from_optimistic);
     this.__run(137);
   }
+  cursors() {
+    start();
+    return this.__run(309);
+  }
+  discardLoad() {
+    start();
+    try {
+      call(302, this.__id());
+    } finally {
+      leave(this.__take().shared);
+    }
+  }
   discardOverlay(name) {
     start(); addStr(name);
     return this.__run(139);
+  }
+  dropSlices(slices_json) {
+    start(); addStr(slices_json);
+    this.__run(318);
   }
   dueJob() {
     start();
@@ -522,12 +583,22 @@ export class WasmEngine extends Handle {
   exportObject(key) {
     start(); addStr(key);
     this.__id();
-    const data = objectsOf(this.__held.store).get(key);
+    const data = objectsOf(this.__held.shared.store).get(key);
     if (data === undefined) throw `object not found: ${key}`;
     return data.slice();
   }
   exportSegment(segment_id) {
     return this.exportObject(segment_id);
+  }
+  finishLoad(load) {
+    assertClass(load, WasmEngine);
+    const held = load.__take();
+    try {
+      start(); addU32(held.id);
+      this.__run(301);
+    } finally {
+      leave(held.shared);
+    }
   }
   flushL0() {
     start();
@@ -549,9 +620,17 @@ export class WasmEngine extends Handle {
     start(); addStr(model); addStr(id);
     return this.__run(145);
   }
+  groups() {
+    start();
+    return this.__run(308);
+  }
   headSeq() {
     start();
     return this.__run(102);
+  }
+  holdsSlice(model, index, key) {
+    start(); addStr(model); addStr(index); addStr(key);
+    return this.__run(317);
   }
   hydrateRows(rows, head_seq) {
     start(); addOpt(head_seq, addU64); addBytes(rows);
@@ -565,13 +644,21 @@ export class WasmEngine extends Handle {
     start(); addF64(budget_ms); addU32(max_slice);
     return this.__run(114);
   }
-  isPartialLoaded(model, index_name, key_value) {
-    start(); addStr(model); addStr(index_name); addStr(key_value);
-    return this.__run(143);
+  instantModels() {
+    start();
+    return this.__run(311);
+  }
+  isComplete() {
+    start();
+    return this.__run(310);
   }
   jobKind() {
     start();
     return this.__run(125);
+  }
+  lacksGroups(groups_json) {
+    start(); addStr(groups_json);
+    return this.__run(321);
   }
   listOverlays() {
     start();
@@ -621,6 +708,10 @@ export class WasmEngine extends Handle {
     start(); addU32(tab); addU32(req_id); addOpt(view, addStr); addStr(keys_json);
     this.__run(180);
   }
+  liveReject(tab, local_seq, client_event_id, error) {
+    start(); addU32(tab); addU64(local_seq); addStr(client_event_id); addStr(error);
+    this.__run(191);
+  }
   liveRelease(tab, view, keys_json) {
     start(); addU32(tab); addOpt(view, addStr); addStr(keys_json);
     this.__run(179);
@@ -665,13 +756,13 @@ export class WasmEngine extends Handle {
     start();
     return this.__run(108);
   }
-  markPartialLoaded(model, index_name, key_value) {
-    start(); addStr(model); addStr(index_name); addStr(key_value);
-    return this.__run(142);
-  }
   memtableRows() {
     start();
     return this.__run(129);
+  }
+  missingModels() {
+    start();
+    return this.__run(312);
   }
   constructor(schema_json) {
     super();
@@ -693,6 +784,10 @@ export class WasmEngine extends Handle {
     openEngine(engine, store, manifest_json);
     return engine;
   }
+  overlayPending(name) {
+    start(); addStr(name);
+    return this.__run(324);
+  }
   pendingClientEventIds() {
     start();
     return this.__run(136);
@@ -700,6 +795,10 @@ export class WasmEngine extends Handle {
   pendingMutations() {
     start();
     return this.__run(135);
+  }
+  pendingVersion() {
+    start();
+    return this.__run(323);
   }
   promoteOverlay(name) {
     start(); addStr(name);
@@ -717,6 +816,10 @@ export class WasmEngine extends Handle {
     start(); addByte(1); addStr(overlay); addStr(spec_json); addOpt(filter_json, addStr);
     return this.__run(160);
   }
+  readToken() {
+    start();
+    return this.__run(304);
+  }
   reclaimStep(max) {
     start(); addU32(max);
     return this.__run(128);
@@ -725,8 +828,10 @@ export class WasmEngine extends Handle {
     const h = (nextHandler = (nextHandler + 1) >>> 0);
     start(); addStr(name); addU32(h);
     this.__run(111);
-    const commands = (this.__held.commands ??= new Map());
-    handlers.delete(commands.get(name));
+    const { commands, users } = this.__held.shared;
+    // A load may still run the one that this replaces.
+    if (users > 1) commands.set(Symbol(), commands.get(name));
+    else handlers.delete(commands.get(name));
     commands.set(name, h);
     handlers.set(h, apply);
   }
@@ -734,9 +839,9 @@ export class WasmEngine extends Handle {
     start(); addStr(models_json); addStr(scope_id); addBytes(rows);
     return this.__run(117);
   }
-  resetConfirmedState() {
-    start();
-    return this.__run(134);
+  restoreCoverage(coverage_json) {
+    start(); addStr(coverage_json);
+    this.__run(307);
   }
   scanIndex(model, index_name, key_value, filter_json) {
     start(); addByte(0); addStr(model); addStr(index_name); addStr(key_value); addOpt(filter_json, addStr);
@@ -783,9 +888,17 @@ export class WasmEngine extends Handle {
     start(); addU32(bytes);
     this.__run(115);
   }
+  setCursors(cursors_json) {
+    start(); addStr(cursors_json);
+    this.__run(314);
+  }
   setDeferJobs(defer) {
     start(); addFlag(defer);
     this.__run(127);
+  }
+  setNote(note) {
+    start(); addStr(note);
+    this.__run(315);
   }
   setReplica(replica) {
     start(); addFlag(replica);
@@ -802,6 +915,10 @@ export class WasmEngine extends Handle {
   setUnlogged(unlogged) {
     start(); addFlag(unlogged);
     this.__run(104);
+  }
+  slices() {
+    start();
+    return this.__run(319);
   }
   startJob(kind, arg, keys_json) {
     start(); addStr(kind); addOpt(arg, addF64); addOpt(keys_json, addStr);
@@ -841,7 +958,7 @@ export class WasmEngine extends Handle {
 function openEngine(engine, store, manifest_json) {
   try {
     addU32(store); addOpt(manifest_json, addStr);
-    engine.__hold(99, run(98), store);
+    engine.__hold(99, run(98), { store, commands: new Map(), users: 1 });
   } catch (e) {
     stores.delete(store);
     throw e;

@@ -76,8 +76,8 @@ fn threads_share_an_engine() {
         if let Some(at) = at {
             let again = SyncbaseNativeEngine::open(schema(), Some(at)).unwrap();
             assert_eq!(again.head_seq(), (THREADS * n) as u64);
-            // Local writes are the host's to keep.
-            assert_eq!(titles(&again.scan_model("Issue".into()).unwrap()).len(), THREADS * n);
+            // The writes that no server answered are saved too.
+            assert_eq!(titles(&again.scan_model("Issue".into()).unwrap()).len(), 3 * THREADS * n);
         }
     }
 }
@@ -92,14 +92,14 @@ fn threads_share_a_replica() {
     let list = |t: usize| ReplicaSlice { model: "Issue".into(), index: "teamId".into(), key: format!("team{t}") };
     let row = |t: usize, i: usize| json!([[{ "model": "Issue", "id": rid(&format!("t{t}-{i}")) }, { "updated_seq": 1, "sync_groups": ["g"], "deleted_at": null,
         "fields": { "teamId": { "seq": 1, "value": { "kind": "Scalar", "data": { "t": "String", "v": format!("team{t}") } } } } }]]).to_string();
-    e.replace_replica("[]".into(), 0, "{}".into(), vec!["g".into()], vec![]).unwrap();
+    e.try_replace("[]".into(), 0, "{}".into(), vec!["g".into()], vec![]).unwrap();
     let (seq, n) = (Mutex::new(0u64), rounds(20));
     thread::scope(|s| for t in 0..THREADS {
         let (e, seq, list, row) = (&e, &seq, &list, &row);
         s.spawn(move || {
             let mut last = 0;
             for i in 0..n {
-                assert!(e.hydrate_slice(list(t), row(t, i)).unwrap().contains("deleted"));
+                assert!(e.hydrate_slice(Some(list(t)), row(t, i), e.read_token().unwrap()).unwrap().contains("deleted"));
                 if t % 2 == 0 {
                     let mut seq = seq.lock().unwrap();
                     *seq += 1;

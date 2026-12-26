@@ -469,7 +469,7 @@ final class SyncbaseTests: XCTestCase {
             try client.applyBatch(["events": [["seq": 6, "partitionId": "B", "op":
                 ["op": "patch", "model": "CanvasNode", "id": rid("b"), "fields": ["y": 123]]]],
                 "headSeq": 1000, "partitionSeqs": ["A": 1000, "B": 6],
-                "evictedKeys": [["model": "CanvasNode", "id": rid("lost")]]])
+                "evictedKeys": [["model": "CanvasNode", "id": rid("lost"), "partitionId": "B", "seq": 6] as [String: Any]]])
         }
         let client = try SyncbaseClient(config: config)
         XCTAssertEqual(client.partitionSeqs, ["A": 1000, "B": 6])

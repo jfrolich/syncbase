@@ -76,7 +76,7 @@ function createMemoryOpfsRoot(): {
       },
       async getFileHandle(name, opts) {
         const key = `${prefix}${name}`;
-        if (!opts?.create && !files.has(key)) throw new Error(`Not found: ${key}`);
+        if (!opts?.create && !files.has(key)) throw new DOMException(`Not found: ${key}`, "NotFoundError");
         const handle: OpfsFileHandleLike = {
           async createWritable() {
             return {
@@ -592,7 +592,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
       // Written by the host (its own queue, restored into its engine; section 6.5 of RFC 0004).
       { localSeq: 1, clientEventId: "offline-ev-1", op: { op: "put", model: "Card", id: rid("offline-1"), fields: { title: "Offline", boardId: "eng" }, syncGroups: [] }, host: true } as PendingMutation,
     ];
-    const saved = encodeWire({ schemaVersion: 1, writes: unsent });
+    const saved = encodeWire({ clearId: "", schemaVersion: 1, writes: unsent });
     opfs.files.set("syncbase-pre-v8/pending.sbw1", saved);
 
     // An older build wrote the segments: the trailer names format v7.

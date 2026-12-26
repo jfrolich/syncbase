@@ -30,8 +30,7 @@ priv fn new_engine(move schema: syncbase.core.SchemaDescriptor, store: u32, save
     needs { Js } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     provide { JsObjects(store), JsCommands, NoLog(saved), syncbase.core.BlockHost.None } {
         let e = syncbase.core.SyncbaseEngine.open(move schema)?
-        let caches = std.mem.replace(mut e.caches, syncbase.core.ReadCaches.new(0))
-        Engine { e, caches, store }
+        engine_over(move e, store)
     }
 }
 
@@ -52,23 +51,24 @@ priv fn affected_json(rows: Vec<syncbase.core.AffectedRow>) -> std.bytes.Bytes {
     w.finish_bytes()
 }
 
-priv fn pending_json(p: syncbase.core.PendingMutation) -> str {
-    let out = "{\"localSeq\":${p.local_seq},\"clientEventId\":${std.json.encode(p.client_event_id)},\"op\":${p.op.to_json()}"
-    if p.partition is .Some(name) { out.push(",\"partition\":${std.json.encode(name)}") }
-    if !p.rows.is_empty() {
-        let w = syncbase.core.JsonWriter.new()
-        syncbase.core.ToJson.write_json(p.rows, mut w)
-        out.push(",\"rows\":")
-        if (try syncbase.core.utf8(w.finish_bytes())) is .Ok(rows) { out.push(rows) }
-    }
-    out.push("}")
-    out
-}
 priv fn pending_list(pending: Vec<syncbase.core.PendingMutation>) -> str {
     let out: str = "["
     for p in pending {
         if out.len() > 1 { out.push(",") }
-        out.push(pending_json(p))
+        out.push(p.to_json())
+    }
+    out.push("]")
+    out
+}
+
+/// `DroppedWrite[]`: writes, each with why the engine gave it up.
+priv fn dropped_list(dropped: Vec<syncbase.core.DroppedWrite>) -> str {
+    let out: str = "["
+    for d in dropped {
+        if out.len() > 1 { out.push(",") }
+        let write = d.write.to_json()
+        out.push(write[0..write.len() - 1])
+        out.push(",\"error\":${std.json.encode(d.error)}}")
     }
     out.push("]")
     out
@@ -145,6 +145,7 @@ priv fn write_pending(mut w: syncbase.core.JsonWriter, p: syncbase.core.PendingM
         for k in p.rows { write_key(mut w, k) }
         w.end_array()
     }
+    if p.scope_key is .Some(name) { w.field_str("scopeKey", name) }
     w.end_object()
 }
 /// `IdClash[]`.
@@ -229,7 +230,7 @@ priv fn apply_page(mut s: Engine, batch: syncbase.core.ServerBatch, completions:
 
 /// Apply a local write (109), or one to an overlay (140), and say why it is refused.
 priv fn apply_write(mut s: Engine, id: str, data: [u8], overlay: Option<str>)
-    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.CrdtHost }
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost }
     fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     let (pending, rows) = s.live.apply_local(mut s.e, id.clone(), write_arg(data)?, mut s.caches, overlay) catch {
         syncbase.core.Error.Corrupt => {
@@ -421,7 +422,7 @@ priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
             let tab = r.word()?
             take_update(mut s, tab, arg_opt_f64(mut r)?)?
         }
-        _ => if op >= 170 { live_op(mut s, op, mut r)? } else if op >= 150 { read_op(mut s, op, mut r)? } else { rare_op(mut s, op, mut r)? }
+        _ => if op >= 300 { replica_op(mut s, op, mut r)? } else if op >= 170 { live_op(mut s, op, mut r)? } else if op >= 150 { read_op(mut s, op, mut r)? } else { rare_op(mut s, op, mut r)? }
     }
 }
 @inline(never)
@@ -429,7 +430,7 @@ priv fn rare_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
     needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.StepClock }
     fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     match op {
-        100 => put_json(s.e.stored_manifest())
+        100 => if s.e.stored_manifest() is .Some(m) { put_json(m) } else { put_none() }
         101 => put_json(s.e.stored_object_keys())
         102 => Js.put_u64(s.e.head_seq())
         103 => s.e.set_rows_only(r.flag()?)?
@@ -472,20 +473,12 @@ priv fn rare_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
         127 => s.e.set_defer_jobs(r.flag()?)
         129 => put_count(s.e.memtable_len())
         132 => {
-            let groups = strings_arg(arg(mut r)?)?
-            groups.sort()
-            groups.dedup()
+            let groups = groups_arg(mut r)?
             put_text_bytes(affected_json(s.live.purge_unauthorized_rows(mut s.e, groups, mut s.caches)?))
         }
         133 => {
             let keys = keys_arg(arg(mut r)?)?
             put_text_bytes(affected_json(s.live.evict_rows(mut s.e, keys, mut s.caches)?))
-        }
-        134 => {
-            let rows = s.e.reset_confirmed_state()?
-            s.caches.clear()
-            s.live.observe_unpredicted(s.e, mut s.caches)
-            put_text_bytes(affected_json(rows))
         }
         135 => put_text(pending_list(s.e.overlay.pending))
         136 => {
@@ -522,15 +515,13 @@ priv fn rare_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
             let (pending, rows) = s.live.promote_overlay(mut s.e, name, mut s.caches)?
             put_applied(pending, true, rows)
         }
-        142 => put_count(s.e.mark_partial_loaded(arg_text(mut r)?, arg_text(mut r)?, arg_text(mut r)?).to_u64())
-        143 => put_flag(s.e.is_partial_loaded(arg_text(mut r)?, arg_text(mut r)?, arg_text(mut r)?))
         147 => {
             let found = s.e.take_id_clashes()
             if found.is_empty() { put_none() } else { put_clashes(found) }
         }
         148 => {
             let dropped = s.e.take_dropped_writes()
-            if dropped.is_empty() { put_none() } else { put_text(pending_list(dropped)) }
+            if dropped.is_empty() { put_none() } else { put_text(dropped_list(dropped)) }
         }
         149 => {
             let models = strings_arg(arg(mut r)?)?

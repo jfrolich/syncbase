@@ -18,6 +18,7 @@ import type {
 } from "./query-types.ts";
 import { fromWireCursor } from "./query-types.ts";
 import type { SyncedStore } from "./store.ts";
+import type { AnswerHead } from "./transport.ts";
 
 export type { SortDirection } from "./query-types.ts";
 
@@ -336,13 +337,13 @@ export class SyncbaseQuery<T extends Model> {
    * Run `toSpec()` on the server (`store.remoteQuery`) over every authorized
    * row. Returns raw hits (not live models) plus the server `headSeq`.
    */
-  async remotePage(): Promise<QueryResult & { headSeq: number }> {
+  async remotePage(): Promise<QueryResult & AnswerHead> {
     this.assertRemotable("remotePage");
     return this._store.remoteQuery(this.toSpec());
   }
 
   /** Grouped aggregate over the matching rows, computed on the server. */
-  async remoteAggregate(spec: AggregateSpec): Promise<AggregateResult & { headSeq: number }> {
+  async remoteAggregate(spec: AggregateSpec): Promise<AggregateResult & AnswerHead> {
     this.assertRemotable("remoteAggregate");
     if (this._after) {
       throw new Error("SyncbaseQuery.remoteAggregate() cannot be combined with .after(cursor)");

@@ -131,15 +131,36 @@ pub fn MutationOp.parse(j: Json) -> MutationOp fails { Error } {
     MutationOp { key, action: read_action(j, tag)?, groups }
 }
 /// A write as a host sends it: a mutation, with beside its fields `route` when it must name its
-/// partition, or the `partition` and `localSeq` it was given when it was first applied.
+/// partition, or the `partition` and `localSeq` it was given when it was first applied, and the
+/// `scopeKey` of a room's write.
 pub fn LocalWrite.parse(j: Json) -> LocalWrite fails { Error } {
-    let w = LocalWrite { op: MutationOp.parse(j)?, partition: optional_string(j, "partition")? }
+    let w = LocalWrite { op: MutationOp.parse(j)?, partition: optional_string(j, "partition")?, scope_key: optional_string(j, "scopeKey")? }
     if j.lend("route")? is .Some(r) && !(r is .Null) {
         if !(r is .Object(_)) { fail .Corrupt }
         w.route = .Some(Route { partition: optional_string(r, "partition")?, data_partition: optional_string(r, "dataPartition")? })
     }
     w.local_seq = optional_count(j, "localSeq")?
     w
+}
+pub fn PendingMutation.to_json(p: PendingMutation) -> str {
+    let s = "{\"localSeq\":${p.local_seq},\"clientEventId\":${std.json.encode(p.client_event_id)},\"op\":${p.op.to_json()}"
+    if p.partition is .Some(name) { s.push(",\"partition\":${std.json.encode(name)}") }
+    if p.scope_key is .Some(name) { s.push(",\"scopeKey\":${std.json.encode(name)}") }
+    if !p.rows.is_empty() {
+        s.push(",\"rows\":[")
+        for i in 0..p.rows.len() {
+            if i > 0 { s.push(",") }
+            s.push("{\"model\":${std.json.encode(p.rows[i].model)},\"id\":${std.json.encode(p.rows[i].id)}}")
+        }
+        s.push("]")
+    }
+    s.push("}")
+    s
+}
+pub fn PendingMutation.parse(j: Json) -> PendingMutation fails { Error } {
+    PendingMutation { local_seq: j.member("localSeq")?.unsigned()?, client_event_id: j.string_field("clientEventId")?, op: MutationOp.parse(j.need("op")?)?,
+        partition: optional_string(j, "partition")?, scope_key: optional_string(j, "scopeKey")?,
+        rows: j.each("rows", true, { x => RowKey { model: x.string_field("model")?, id: x.string_field("id")? } })? }
 }
 pub fn CommittedEvent.to_json(e: CommittedEvent) -> str {
     let s = "{\"seq\":${e.seq},\"clientEventId\":"
@@ -163,7 +184,7 @@ pub fn ServerBatch.parse(j: Json) -> ServerBatch fails { Error } {
         events: j.each("events", false, { e => CommittedEvent.parse(e)? })?
         rejected: j.each("rejected", true, { x => RejectedEvent { client_event_id: x.string_field("clientEventId")?, reason: x.string_field("reason")? } })?
         evicted_keys: j.each("evictedKeys", true, { x => Eviction { key: RowKey { model: x.string_field("model")?, id: x.string_field("id")? },
-            partition_id: optional_string(x, "partitionId")?, seq: optional_count(x, "seq")? } })? }
+            partition_id: optional_string(x, "partitionId")?, seq: x.member("seq")?.unsigned()? } })? }
     if j.lend("sourceFiltered")? is .Some(x) {
         let .Bool(on) = x else { fail .Corrupt }
         b.source_filtered = on

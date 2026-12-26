@@ -61,7 +61,9 @@ test "an engine refuses a Yjs client id over 32 bits on every way in, and stores
         for a in actions[..2] {
             let r5: Option<Vec<AffectedRow>> = try e.hydrate_rows(yjs_row(a)?, .Some(7))
             assert r5.is_none()
-            let r6: Option<Vec<AffectedRow>> = try e.replace_replica(yjs_row(a)?, 7, std.BTreeMap.new<str, u64>(), Coverage {})
+            let copy = e.begin_load()?
+            let r6: Option<Vec<AffectedRow>> = provide { WalStore.None } { try copy.hydrate_partial_rows(yjs_row(a)?) }
+            copy.discard_load()
             assert r6.is_none()
             let page = ServerBatch { head_seq: 1, events: [CommittedEvent.new(1, .None, write(.Delete))] }
             let r7: Option<Vec<AffectedRow>> = try e.apply_server_page(page, yjs_row(a)?)

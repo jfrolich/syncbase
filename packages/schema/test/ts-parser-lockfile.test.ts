@@ -394,7 +394,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
 
       const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
       const host = createInProcessHost({ models: UNTYPED_MODELS, lockfile, wasm, opfsOptions: { getOpfsRoot: async () => null } });
-      const store = new SyncedStore({ models: UNTYPED_MODELS, lockfile, host, syncGroups: ["proj:p1"] });
+      const store = new SyncedStore({ userId: "u", models: UNTYPED_MODELS, lockfile, host, syncGroups: ["proj:p1"] });
 
       // The types the checker read; the decorators infer the same ones from the initializers.
       const types = (schema: typeof store.schema) => Object.fromEntries(schema.models.Run!.fields.map((x) => [x.name, x.fieldType]));
@@ -432,7 +432,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
 
       // A version beside the lockfile's is a contradiction, and a class changed since `syncbase lock` is stale.
       const blank = () => createInProcessHost({ models: UNTYPED_MODELS, lockfile, wasm, opfsOptions: { getOpfsRoot: async () => null } });
-      expect(() => new SyncedStore({ models: UNTYPED_MODELS, lockfile, schemaVersion: 4, host: blank() })).toThrow(
+      expect(() => new SyncedStore({ userId: "u", models: UNTYPED_MODELS, lockfile, schemaVersion: 4, host: blank() })).toThrow(
         "schemaVersion 4 is not the lockfile's (3)",
       );
       @model({ name: "Run", loadStrategy: "instant" })
@@ -444,7 +444,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
         @field() accessor tags: string[] = [];
         @field() accessor costCents = 0;
       }
-      expect(() => new SyncedStore({ models: [Project, RunWithCost], lockfile, host: blank() })).toThrow(
+      expect(() => new SyncedStore({ userId: "u", models: [Project, RunWithCost], lockfile, host: blank() })).toThrow(
         "Model 'Run' changed since syncbase.lock.json was written (the lockfile lacks the field 'costCents'). Run 'syncbase lock'.",
       );
       @model({ name: "Run", loadStrategy: "instant" })

@@ -400,6 +400,7 @@ test.each([true, false])("a catch-up with more subscriptions than a URL holds is
     await bob.store.connect();
     await bob.issue(rid("in"), "t1");
     await bob.issue(rid("out"), "t2");
+    await until(() => bob.store.pendingCount === 0, "both writes to be confirmed");
     const transport = new WebSocketSyncTransport({ baseUrl: url, token: "alice", userId: "alice", binary });
     const subscriptions = [subscriptionHash("Issue", "teamId", "t1"), ...Array.from({ length: 5_000 }, (_, i) => 4_000_000_000 + i)];
     const delta = await transport.fetchDelta(0, GROUPS, { subscriptions });

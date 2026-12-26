@@ -13,11 +13,12 @@ priv struct Sub {
     /// The tab keeps the result it shows (`members` names its rows) until something at least as
     /// new comes: an answer, `go_local`, or a local write that changes the result.
     keep: bool = false
-    /// Rows left with a sync group the user lost: it runs with the next update, however short.
+    /// Rows left with a sync group the user lost, or with a clear: it runs with the next update,
+    /// however short, and only then goes on keeping its result.
     lost: bool = false
 }
 /// The tab keeps an earlier result: its rows stay, and the engine does not run it.
-priv fn keeps_result(s: Sub) -> bool { s.keep || s.remote is .Waiting }
+priv fn keeps_result(s: Sub) -> bool { (s.keep || s.remote is .Waiting) && !(s.lost && shows(s)) }
 /// Whether the tab shows an earlier result, from this host or the one before it.
 priv fn shows(s: Sub) -> bool { s.keep || s.last.is_some() || s.req.shown.is_some() }
 /// Whether the server is asked for something `result` misses: rows that follow a page some rows
@@ -188,8 +189,6 @@ priv fn remote_mode(mut l: LiveTable, tab: u32, sub: u32, wait: bool) -> bool {
         if s.req.sub_id != sub || s.req.mode == .Get || s.which is .Overlay(_) { continue }
         ok = true
         if wait {
-            // One that lost rows runs with the next update, without them.
-            if s.lost { continue }
             // The count, the total and where more rows follow of a window stay the server's last.
             if s.remote is .Window(_) { s.keep = true } else { s.remote = .Waiting }
         } else if s.remote is .Local { s.remote = .LocalFirst }

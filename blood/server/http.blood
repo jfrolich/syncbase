@@ -79,11 +79,21 @@ fn upgrade_required(opts: Options, v: f64, ws: bool) -> Option<syncbase.core.Wir
 /// The answer to a request, or the commit that will answer it and whether in binary.
 enum Routed { Done(http.Outcome), Commit(User,Vec<Mutation>,bool) }
 
+/// Whether there is a line for `x-user` among these.
+priv fn names_user(lines: [u8]) -> bool {
+    let name = "x-user:"
+    for i in 0..lines.len().saturating_sub(name.len()) {
+        if (i == 0 || lines[i-1] == '\n') && std.bytes.eq_ignore_ascii_case(lines,i,i+name.len(),name) { return true }
+    }
+    false
+}
 priv fn who(opts: Options, req: http.Request) -> Option<User> needs { std.sys.Clock } {
     let headers: Vec<(str,str)> = []
     for name in ["authorization","x-user","x-groups","x-workspace"] {
         if req.header(name) is .Some(s) { headers.push((name.clone(),s.clone())) }
     }
+    // The package gives no header whose bytes are no UTF-8. To name a user so is not to name nobody.
+    if first(headers,"x-user").is_none() && names_user(req.rx.view_range(req.head.headers.off.to_u64(),(req.head.headers.off+req.head.headers.len).to_u64())) { headers.push(("x-user","%")) }
     opts.auth.authenticate(headers,query_pairs(req.query()),std.num.max(0i64,std.sys.Clock.wall().ns/1000000000).to_f64())
 }
 priv fn outdated(opts: Options, req: http.Request, query: Vec<(str,str)>) -> Option<syncbase.core.WireValue> {
@@ -156,7 +166,7 @@ fn read_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std
         if first(query,"subscriptions").is_some() || first(query,"through").is_some() { return .None }
         let after = (try std.num.parse_f64(first(query,"lastSeq")?)).ok()?
         if !after.is_finite() || after < 0.0 { return .None }
-        return answer_here(rt,req,query,{ s,_,binary => s.no_events_after(count_of(after),binary) })
+        return answer_here(rt,req,query,{ s,user,binary => s.no_events_after(count_of(after),user.sync_groups,binary) })
     }
     .None
 }

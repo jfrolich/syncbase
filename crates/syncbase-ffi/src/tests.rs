@@ -114,8 +114,13 @@ fn native_engine_persists_to_disk_across_reopen() {
     assert_eq!(e.schema_version(), 3);
     assert_eq!(
         ids(&e.scan_model("Issue".into()).unwrap()),
-        ["i1", "i2", "i3"]
+        ["i1", "i2", "i3", "i4"]
     );
+    e.lock().unwrap().apply_server_batch(&ServerBatch {
+        rejected: vec![syncbase_core::RejectedEvent { client_event_id: "c1".into(), reason: "no".into() }],
+        head_seq: 3,
+        ..Default::default()
+    }).unwrap();
     assert_eq!(
         title(&e.get("Issue".into(), rid("i3")).unwrap().unwrap()),
         "Login timeout"
@@ -800,7 +805,7 @@ fn explain_json_renders_text_and_costs_selection() {
 fn query_methods_report_errors_and_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_string_lossy().to_string();
-    let confirmed_eng = {
+    let shown_eng = {
         let e = query_engine(&path);
         let missing = e.query_in_overlay_json("nope".into(), spec_json("eng", 1), None);
         assert!(
@@ -834,22 +839,22 @@ fn query_methods_report_errors_and_survive_reopen() {
             e.query_json(zero_limit, None),
             Err(FfiError::Engine { .. })
         ));
-        // Confirmed (non-optimistic) eng issues, in query order.
+        // The eng issues with the unsent writes, in query order.
         let rows: Vec<(RowKey, RowState)> = e
             .lock()
             .unwrap()
-            .confirmed_view()
+            .view()
             .scan_model("Issue", None)
             .unwrap();
         oracle(&rows, "eng", None)
     };
-    // Optimistic and fork state are in-memory only; segments + WAL replay remain.
+    // Fork state is in memory only; segments, WAL replay and unsent writes remain.
     let e = SyncbaseNativeEngine::open(schema_json(), Some(path)).unwrap();
     assert_eq!(
         all_pages(|s| e.query_json(s, None).unwrap(), &spec_json("eng", 4)),
-        confirmed_eng
+        shown_eng
     );
-    assert!(!confirmed_eng.contains(&"q004".to_string()));
+    assert!(shown_eng.contains(&"q004".to_string()));
     assert!(matches!(
         e.explain_in_overlay_json("fork".into(), spec_json("eng", 1), None, false),
         Err(FfiError::Engine { .. })
@@ -1211,6 +1216,12 @@ fn server_batches_settle_acked_held_and_rejected_writes() {
     // An eviction that is no object is refused: a panic would end the app.
     let odd = json!({ "partitionId": "p", "events": [], "headSeq": 1, "evictedKeys": [3] });
     assert!(matches!(engine_batch_from_server(odd.to_string(), 0), Err(FfiError::InvalidJson { .. })));
+    // So is one that does not say when the row left.
+    for odd in [json!(null), json!({ "model": "CanvasNode", "id": rid("c1") }), json!({ "model": "CanvasNode", "id": rid("c1"), "seq": "13" })] {
+        let odd = json!({ "partitionId": "p", "events": [], "headSeq": 13, "evictedKeys": [odd] });
+        let odd = engine_batch_from_server(odd.to_string(), 0).unwrap().unwrap();
+        assert!(matches!(e.apply_server_batch(odd), Err(FfiError::InvalidJson { .. })));
+    }
 
     // A put without groups takes the event's groups (a replica without the row would make an ungrouped one).
     apply_server(
@@ -1609,6 +1620,59 @@ fn yrs_xml_fragment_rich_text_edits_marks_and_relative_positions() {
     let after: Json = serde_json::from_str(&b.get_xml_fragment_json("body".into()).unwrap()).unwrap();
     assert_eq!(after.as_array().unwrap().len(), 2);
     assert_eq!(after[0]["attrs"]["level"], json!(3));
+}
+
+const LISTS: &str = r#"{"models":{"Task":{"name":"Task","loadStrategy":"partial","indexes":[],"fields":[{"name":"title","fieldType":"string","indexed":false,"lazy":false},{"name":"team","fieldType":"string","indexed":true,"lazy":false}]}}}"#;
+
+fn task_rows(ids: std::ops::Range<usize>, group: &str) -> String {
+    let rows = ids.map(|i| {
+        let mut row = RowState::default();
+        let fields = [("title".to_string(), syncbase_core::Value::String("theirs".into()))].into();
+        let put = MutationOp::Put { model: "Task".into(), id: rid(&format!("t{i}")), fields, sync_groups: vec![group.into()] };
+        syncbase_core::mutation::apply_primitive_op(&mut row, i as u64 + 1, &put).unwrap();
+        (put.row_key(), row)
+    });
+    serde_json::to_string(&rows.collect::<Vec<_>>()).unwrap()
+}
+
+/// An app is killed between any two of these steps, so nothing here ends by closing the engine.
+#[test]
+fn unsent_edits_survive_a_killed_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || SyncbaseNativeEngine::open(LISTS.into(), Some(dir.path().to_str().unwrap().into())).unwrap();
+    let e = open();
+    let load = e.begin_load().unwrap();
+    load.load_snapshot(task_rows(0..ROWS_KEPT + 5, "a"), 9_000, "{}".into(), vec!["a".into()]).unwrap();
+    e.finish_load(load).unwrap();
+    // The oldest rows, which the cleanup at the next start takes, but for those with an edit.
+    let patch = json!({ "op": "patch", "model": "Task", "id": rid("t0"), "fields": { "title": { "t": "String", "v": "mine" } } });
+    e.apply_local("c1".into(), patch.to_string()).unwrap();
+    for _ in 0..2 {
+        let e = open();
+        assert!(e.is_complete().unwrap());
+        assert_eq!(e.pending_count().unwrap(), 1);
+        assert_eq!(title(&e.get("Task".into(), rid("t0")).unwrap().unwrap()), "mine");
+        assert!(e.get("Task".into(), rid("t1")).unwrap().is_none());
+        assert!(e.next_writes(0).unwrap().contains("c1"));
+    }
+    open().lock().unwrap().clear().unwrap();
+    let e = open();
+    assert!(e.pending_count().unwrap() == 0 && !e.is_complete().unwrap());
+}
+
+#[test]
+fn a_list_fetched_before_a_row_left_is_refused() {
+    let e = SyncbaseNativeEngine::open(LISTS.into(), None).unwrap();
+    let list = || Some(ReplicaSlice { model: "Task".into(), index: "team".into(), key: "eng".into() });
+    let token = e.read_token().unwrap();
+    e.purge_unauthorized_rows(vec!["a".into()]).unwrap();
+    assert!(matches!(e.hydrate_slice(list(), task_rows(0..1, "b"), token), Err(FfiError::Stale)));
+    assert!(e.get("Task".into(), rid("t0")).unwrap().is_none());
+    let load = e.begin_load().unwrap();
+    load.load_snapshot(task_rows(0..1, "b"), 1, "{}".into(), vec!["b".into()]).unwrap();
+    e.lock().unwrap().clear().unwrap();
+    assert!(matches!(e.finish_load(load), Err(FfiError::Stale)));
+    assert!(e.get("Task".into(), rid("t0")).unwrap().is_none() && !e.is_complete().unwrap());
 }
 
 /// An update of client `client` from clock `clock` on: `blocks` are the bytes after that.

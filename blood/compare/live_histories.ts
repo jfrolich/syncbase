@@ -217,7 +217,7 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
       }
       if (r.int(4) === 0) { const pid = r.pick(partitions); partitionSeqs[pid] = cursor[pid] = Math.max(partitionSeqs[pid] ?? 0, cursor[pid] ?? 0) + r.int(3); }
     }
-    const evictedKeys = r.int(2) ? undefined : some().slice(0, 2).map((id) => ({ model: r.int(6) ? "m" : "p", id, partitionId: partitionSeqs && r.int(6) ? r.pick(Object.keys(partitionSeqs)) : undefined }));
+    const evictedKeys = r.int(2) ? undefined : some().slice(0, 2).map((id) => ({ model: r.int(6) ? "m" : "p", id, partitionId: partitionSeqs && r.int(6) ? r.pick(Object.keys(partitionSeqs)) : undefined, seq: r.int(30) ? Math.max(0, (partitionSeqs ? Object.values(partitionSeqs)[0] ?? 0 : head) - r.pick([0, 0, 1])) : undefined }));
     const read = (r.int(10) ? events : [...events, { op: { model: "m", id: r.pick(ids) } }]).filter(() => r.int(2)).map((e) => keyed(e.op.model, e.op.id, row(r)));
     run("page", 58, new W().u32(1).str(json({ events, headSeq: head, rejected, partitionSeqs, evictedKeys, sourceFiltered: r.int(6) ? undefined : true })).bytes(frame(r.int(2) ? [] : read)));
   }
@@ -265,10 +265,29 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
     else page(events as { seq: number; partitionId?: string; op: { model: string; id: string } }[], rejected);
     head = Number(new DataView((pair[0]!.step(0) as Uint8Array).buffer).getBigUint64(0, true));
   }
+  /** A load that fills beside the engine, with the server's answers to writes that wait. */
+  let loading = false;
+  function loadStep() {
+    if (!loading) {
+      loading = run("beginLoad", 200, new W()) instanceof Uint8Array;
+      if (loading) run("load.complete", 512, new W().u64(r.int(8) ? head : r.int(head + 1)).u8(0).u8(1).str("g"));
+      return;
+    }
+    switch (r.int(6)) {
+      case 0: case 1: return run("load.rows", 510, new W().bytes(rows()));
+      case 2: {
+        const events = Array.from({ length: r.int(3) }, () => ({ seq: ++head, clientEventId: r.pick([...pending.slice(-3), null]), op: op() }));
+        const rejected = r.int(2) ? [] : pending.slice(-2, -1).map((clientEventId) => ({ clientEventId, reason: "no: denied" }));
+        return run("load.page", 302, new W().str(json({ events, headSeq: head, rejected })));
+      }
+      case 3: loading = false; return run("discardLoad", 203, new W());
+      default: loading = false; return run("finishLoad", 202, new W());
+    }
+  }
   for (const t of tabs) run("connect", 30, new W().u32(t));
   if (bounded) run("bound", 42, new W().u32(1).u32(1 + r.int(4)).u32(1 + r.int(3)));
   for (let i = 0, n = 30 + r.int(40); i < n; i++) {
-    switch (r.int(33)) {
+    switch (r.int(40)) {
       case 0: case 1: case 2: case 3: {
         const t = r.pick(tabs), mode = r.pick(["rows", "rows", "ids", "count", "aggregate", "get"]);
         const q = { subId: sub(), mode, spec: spec(r, ids, mode, cursors.at(-1)), ...(mode === "get" ? { ids: ids.filter(() => r.int(3) === 0) } : {}), ...(r.int(4) === 0 ? { confirmed: true } : {}),
@@ -297,6 +316,10 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
       case 29: { const groups = r.pick([["g"], ["g", "g:1"], ["h", "g:2"], ["g", "h", "g:1", "g:2", "u:é"], []]), w = tab().u8(groups.length); for (const g of groups) w.str(g); run("purge", 57, w); break; }
       case 30: rebound(r.pick(tabs)); break;
       case 31: case 32: shortPage(); break;
+      case 33: case 34: case 35: case 36: loadStep(); break;
+      case 37: { const groups = r.pick([["g"], ["g", "h"], ["q"], []]), w = new W().u8(groups.length); for (const g of groups) w.str(g); run("confirmGroups", 206, w); break; }
+      case 38: run("reject", 207, tab().u64(++writes).str(`w${writes}`).str("no: not here")); break;
+      case 39: if (r.int(3) === 0) run("clear", 205, new W()); break;
       case 22: r.int(3) ? run("unsubscribe", 33, tab().u32(sub())) : r.int(3) ? run("invalidate", 48, tab()) : run("reconnect", 30, tab()); break;
       default: run("stats", 53, tab());
     }

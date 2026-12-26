@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { autorun } from "@syncbase/reactive";
-import { setup, Session, Message, key, row } from "./scoped-helpers.ts";
-import { memoryOpfs } from "./scripted-server.ts";
+import { setup, Session, Message, key, row, schema, wasm } from "./scoped-helpers.ts";
+import { ScriptedServer, memoryOpfs } from "./scripted-server.ts";
 import { decodeRow, encodeRows } from "../src/row-codec.ts";
 import type { SyncTransport } from "../src/transport.ts";
 import { rid } from "./rid.ts";
@@ -9,7 +9,6 @@ import { rid } from "./rid.ts";
 test("a cold room repairs after both its first snapshot and a trimmed delta", async () => {
   const { socket, store, host, wait } = await setup();
   const upstream: SyncTransport = socket;
-  Object.assign(upstream, { repairsOnConnect: true });
   let boots = 0;
   const cursors: number[] = [];
   upstream.fetchBootstrap = async () => ({ headSeq: ++boots, rows: [] });
@@ -17,11 +16,43 @@ test("a cold room repairs after both its first snapshot and a trimmed delta", as
     cursors.push(after);
     return { headSeq: 3, events: [], rejected: [], rebootstrapRequired: after === 1 };
   };
-  upstream.connect = async params => { await params.repair!({ headSeq: 3 }); };
+  upstream.connect = async params => { await params.repair!(params.syncGroups as string[], { headSeq: 3 }); };
   store.attachScope(key);
   await wait("live");
   expect(cursors).toEqual([1, 2]);
   expect(host.host.opfsHost!.scopeSeqs[key]).toBe(3);
+  host.host.dispose();
+});
+
+test.each([["the room", false], ["the room and its workspace", true]])("a server that started over: %s", async (_, both) => {
+  const { store, wait, host, socket, transport } = await setup();
+  const texts = () => store.query(Message).all().map((m) => m.text).sort();
+  store.attachScope(key);
+  await wait("live");
+  const m = (await store.load(Message, row.id))!;
+  texts();
+  store.disconnect();
+  await wait("detached");
+  m.text = "unsent";
+  await m.save();
+  await store.create(Message, { sessionId: "a", text: "unsent too" }, { id: rid("own") }).save();
+  // Its log is shorter than what the replica followed, and has none of its rows.
+  const next = await setup(undefined, 2, 1, new ScriptedServer(wasm, schema), 2);
+  next.scope.commit([{ op: { op: "put", model: "Message", id: rid("new"), fields: { sessionId: "a", text: "new" }, syncGroups: [] } }]);
+  Object.assign(socket, { server: next.scope, fetchBootstrap: next.socket.fetchBootstrap });
+  next.scope.transports.add(socket);
+  if (both) {
+    Object.assign(transport, { server: next.workspace });
+    next.workspace.transports.add(transport);
+  }
+  await store.connect();
+  await wait("live");
+  expect(texts()).toEqual(["new", "unsent too"]);
+  expect(next.scope.inbox.map((w) => w.op.id)).toEqual([row.id, rid("own")]);
+  next.scope.commit([{ op: { op: "patch", model: "Message", id: rid("new"), fields: { text: "newer" } } }]);
+  await wait("live");
+  expect(texts()).toEqual(["newer", "unsent too"]);
+  next.host.host.dispose();
   host.host.dispose();
 });
 
@@ -103,7 +134,7 @@ test("optimistic delete survives migration and a snapshot that omits the hidden 
   await next.wait("live");
   expect(next.workspace.inbox).toBeEmpty();
   expect(next.scope.inbox[0]?.scopeKey).toBe(key);
-  await next.host.host.withEngine(h => h.replaceScopeConfirmed(key, encodeRows([])), { stepped: true });
+  await next.host.host.withEngine(h => h.replaceScopeConfirmed(key, encodeRows([]), 2), { stepped: true });
   next.scope.process(() => "reject");
   await next.settle();
   expect(await next.store.load(Message, rid("m"))).toBeUndefined();
@@ -131,6 +162,65 @@ test("workspace 10, scope 900 and intervening 901, workspace 11, detached parent
   workspace.commit([{ op: { op: "delete", model: "Session", id: "a" } }]);
   await wait("revoked");
   expect(await store.load(Message, rid("m"))).toBeUndefined();
+  host.host.dispose();
+});
+
+test.each(["revoke", "reconnect"])("a room whose rows went with a lost group loads them again, for the group its parent moved to (%s)", async (how) => {
+  const { workspace, socket, store, transport, wait, settle, host } = await setup(undefined, undefined, undefined, undefined, undefined, ["g1", "g2"]);
+  const move = (group: string) => workspace.commit([{ op: { op: "patch", model: "Session", id: "a", fields: {}, syncGroups: [group] } }]);
+  // The server stamps a room's rows with the groups of the parent.
+  const load = socket.fetchBootstrap;
+  socket.fetchBootstrap = async (groups) => {
+    const boot = await load(groups);
+    return { ...boot, rows: boot.rows.map((r) => ({ ...r, row: { ...r.row, syncGroups: workspace.row({ model: "Session", id: "a" })!.syncGroups } })) };
+  };
+  move("g1");
+  store.attachScope(key);
+  await wait("live");
+  move("g2");
+  await settle();
+  if (how === "revoke") transport.revoke(["g1"]);
+  else {
+    transport.drop();
+    workspace.access = new Set(["g2"]);
+    transport.restore();
+  }
+  await settle();
+  await wait("live");
+  expect((await store.load(Message, row.id))?.text).toBe("initial");
+  host.host.dispose();
+});
+
+test("a room stays closed after the server ended the user's connections, and the workspace comes back", async () => {
+  const { store, socket, transport, wait, settle, host } = await setup();
+  store.attachScope(key);
+  await wait("live");
+  const { connect } = transport.calls;
+  // The room's own `scope_revoked` can arrive later than this.
+  transport.revoke("all");
+  await wait("revoked");
+  await settle();
+  expect([transport.connected, transport.calls.connect, socket.calls.connect]).toEqual([true, connect + 1, 1]);
+  expect(store.scopeStatus(key).state).toBe("revoked");
+  host.host.dispose();
+});
+
+test("a clear also forgets which rooms the user opened", async () => {
+  const root = memoryOpfs();
+  const { store, wait, settle, host } = await setup(root);
+  const files = root as unknown as { keys(): string[]; get(k: string): Uint8Array };
+  const saved = () => files.keys().filter((k) => k.includes("manifest.json")).map((k) => new TextDecoder().decode(files.get(k))).join("");
+  const leave = store.attachScope(key);
+  await wait("live");
+  leave();
+  await wait("detached");
+  await store.flushPersistence();
+  expect(saved()).toContain(key);
+  await store.clearPersistence();
+  await store.connect();
+  await settle();
+  await store.flushPersistence();
+  expect(saved()).not.toContain(key);
   host.host.dispose();
 });
 

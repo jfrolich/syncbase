@@ -118,6 +118,13 @@ static struct object *object_new(uint64_t value, uint32_t client) {
     return o;
 }
 uint64_t sbffi_object_new(uint64_t value) { return (uint64_t)(uintptr_t)object_new(value, 0); }
+uint64_t sbffi_object_keep(uint64_t p) { return (uint64_t)(uintptr_t)sbffi_clone((void *)(uintptr_t)p); }
+void sbffi_engine_free(uint64_t p) { sbffi_free((void *)(uintptr_t)p, OP_DROP_ENGINE); }
+void sbffi_object_end(uint64_t p) {
+    struct object *o = (struct object *)(uintptr_t)p;
+    pthread_mutex_destroy(&o->lock);
+    free(o);
+}
 
 // 0 with the lock held, 1 if a call broke off while it held it, 2 in a command handler of this
 // thread if `outside` is set: the engine that called it is locked.
@@ -174,8 +181,6 @@ void sbffi_run(uint32_t op, uint64_t object, const uint64_t *n, size_t nn, const
                const uint8_t *c, size_t cn, const uint8_t *d, size_t dn, const uint8_t *e, size_t en, uint64_t *out, size_t outn);
 // The same for the box of a locked engine.
 void sbffi_get(uint64_t value, const uint8_t *model, size_t mn, const uint8_t *id, size_t in, uint64_t *out, size_t outn);
-// Whether that engine is a replica of just these groups.
-void sbffi_covers_groups(uint64_t value, const uint8_t *groups, size_t n, uint64_t *out, size_t outn);
 // The same for the box of a locked document.
 void sbffi_state_vector(uint64_t value, uint64_t *out, size_t outn);
 void sbffi_encode_diff(uint64_t value, const uint8_t *vector, size_t n, uint64_t *out, size_t outn);
@@ -246,12 +251,17 @@ static struct reply finish(uint32_t op, void *object, const struct args *x, uint
     return (struct reply){out[1], b};
 }
 
+// A call that broke off leaves its locks to the thread: those it took since `before`.
+static void unlock_all(struct object *before) {
+    while (mine.held != before) sbffi_object_unlock((uint64_t)(uintptr_t)mine.held, 1);
+}
+
 // Run `op`, consuming the arguments and a reference to `object`.
 struct reply sbffi_call(uint32_t op, void *object, const struct args *x, RustCallStatus *status) {
+    struct object *before = mine.held;
     uint64_t out[5] = {UNSET};
     sbffi_run(op, (uint64_t)(uintptr_t)object, x->n, 3, BYTES(x->a), BYTES(x->b), BYTES(x->c), BYTES(x->d), BYTES(x->e), out, 5);
-    // A call that broke off may have left the object locked.
-    if (out[0] == UNSET && object && mine.held == object) sbffi_object_unlock((uint64_t)(uintptr_t)object, 1);
+    if (out[0] == UNSET) unlock_all(before);
     return finish(op, object, x, out, status);
 }
 
@@ -267,9 +277,13 @@ RustBuffer sbffi_call_get(void *object, RustBuffer model, RustBuffer id, RustCal
         pthread_mutex_unlock(&o->lock);
         return sbffi_call(OP_GET, object, &x, status).buffer;
     }
+    struct object *before = mine.held;
     uint64_t out[5] = {UNSET, 0, 0, 0, 0};
     sbffi_get(o->value, BYTES(model), BYTES(id), out, 5);
-    if (out[0] == UNSET) poison(o);
+    if (out[0] == UNSET) {
+        unlock_all(before);
+        poison(o);
+    }
     pthread_mutex_unlock(&o->lock);
     if (out[0]) return finish(OP_GET, object, &x, out, status).buffer;
     free(model.data);
@@ -284,7 +298,6 @@ RustBuffer sbffi_call_get(void *object, RustBuffer model, RustBuffer id, RustCal
 struct reply sbffi_call_short(uint32_t op, void *object, const struct args *x, RustCallStatus *status) {
     struct object *o = object;
     struct reply r = {0, NONE};
-    uint64_t out[5] = {0};
     if (in_handler()) return sbffi_call(op, object, x, status);
     pthread_mutex_lock(&o->lock);
     int done = !o->poisoned;
@@ -298,17 +311,10 @@ struct reply sbffi_call_short(uint32_t op, void *object, const struct args *x, R
             done = o->partitions_len != 0;
             if (done) r.buffer = copied(o->partitions, o->partitions_len);
             break;
-        case OP_CONFIRM_GROUPS:
-            out[0] = UNSET;
-            sbffi_covers_groups(o->value, BYTES(x->a), out, 1);
-            if (out[0] == UNSET) poison(o);
-            done = out[0] != 0;
     }
     pthread_mutex_unlock(&o->lock);
-    if (out[0] == UNSET) return finish(op, object, x, out, status);
     if (!done) return sbffi_call(op, object, x, status);
     if (op == OP_TAKE_ID_CLASHES || op == OP_TAKE_DROPPED_WRITES) r.buffer = copied("[]", 2);
-    if (op == OP_CONFIRM_GROUPS) r.buffer = copied("{\"affected\":[],\"lacks\":false}", 29);
     if (op == OP_NEXT_WRITES) {
         static const char start[] = "{\"mutations\":[],\"rows\":[],\"through\":";
         char all[sizeof start + 21], *end = all + sizeof all, *p = end;

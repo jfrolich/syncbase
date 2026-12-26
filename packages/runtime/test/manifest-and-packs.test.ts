@@ -403,10 +403,10 @@ describe("RFC 0002 Phase 3: delta packs", () => {
     await store.put(key, encodeDeltaPack(events, { blockTargetBytes: 1 }));
     const a = await readPackEventsRange(store, key, 0, ["team:a"]);
     expect(a.events.map((e) => e.seq)).toEqual([1, 2, 3, 7]);
-    expect(a.evictedKeys).toEqual([{ model: "Issue", id: "leaves" }]);
+    expect(a.evictedKeys).toEqual([{ model: "Issue", id: "leaves", seq: 4 }]);
     const b = await readPackEventsRange(store, key, 3, ["team:b"]);
     expect(b.events.map((e) => e.seq)).toEqual([4, 5, 6]);
-    expect(b.evictedKeys).toEqual([{ model: "Issue", id: "returns" }]);
+    expect(b.evictedKeys).toEqual([{ model: "Issue", id: "returns", seq: 7 }]);
 
     // Same answer when the events are spread over several packs.
     const split = new MemoryObjectStore();
@@ -423,14 +423,14 @@ describe("RFC 0002 Phase 3: delta packs", () => {
     expect(caught.status).toBe("ok");
     if (caught.status !== "ok") throw new Error("unreachable");
     expect(caught.fold.events.map((e) => e.seq)).toEqual([1, 2, 3, 7]);
-    expect(caught.fold.evictedKeys).toEqual([{ model: "Issue", id: "leaves" }]);
+    expect(caught.fold.evictions()).toEqual([{ model: "Issue", id: "leaves", seq: 4 }]);
 
     // A public reader cannot skip a block that only restricts a formerly public row.
     const restricted = packObjectKey("workspaces/ws", 8, 8);
     await store.put(restricted, encodeDeltaPack([ev(8, "public", ["team:b"], [])]));
     const guest = await readPackEventsRange(store, restricted, 7, []);
     expect(guest.events).toEqual([]);
-    expect(guest.evictedKeys).toEqual([{ model: "Issue", id: "public" }]);
+    expect(guest.evictedKeys).toEqual([{ model: "Issue", id: "public", seq: 8 }]);
   });
 
   test("listPacksAfter starts after the cursor, and overlapping packs deliver each seq once", async () => {
@@ -753,12 +753,12 @@ describe("authorized page prefixes", () => {
     transport.connect = async p => { repair = p.repair!; };
     // A whole-model window also follows x outside the loaded slice, so
     // SQLite sends the entering patch rather than synthesizing a full put.
-    transport.fetchDelta = (after, allowed, opts) => seq.readDelta(after, allowed, {
+    transport.fetchDelta = (after, allowed, opts) => seq.readDelta(after, allowed as string[], {
       ...opts, subscriptions: [...opts?.subscriptions ?? [], modelSubscriptionHash("Issue")],
     });
     let fail = "throw";
     transport.fetchPartial = async req => {
-      const result = await edge.readPartial({ ...req, workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
+      const result = await edge.readPartial({ ...req, syncGroups: req.syncGroups as string[], workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
       if (req.indexName === "id" && req.keyValue === rid("x")) {
         if (fail === "throw") throw Error("point read failed");
         if (fail === "behind") return { ...result, rows: [], firstSeq: 3 };
@@ -777,9 +777,9 @@ describe("authorized page prefixes", () => {
     const page = await seq.commitBatch(entry("page", [patch(rid("z"), {}, ["team:b"]),
       { op: "batch", model: "Issue", id: rid("x"), ops: [patch(rid("x"), { teamId: "eng" }), patch(rid("y"), { title: "new" })] }]));
     expect(page.headSeq).toBe(5);
-    await expect(repair({ headSeq: 5 })).rejects.toThrow("point read failed");
+    await expect(repair(groups, { headSeq: 5 })).rejects.toThrow("point read failed");
     for (fail of ["behind", "stale"]) {
-      await expect(repair({ headSeq: 5 })).rejects.toThrow("missing or stale entering-row response");
+      await expect(repair(groups, { headSeq: 5 })).rejects.toThrow("missing or stale entering-row response");
       expect(first.host.opfsHost!.workspaceCursor).toBe(3);
     }
     await first.host.opfsHost!.flushL0();
@@ -794,7 +794,7 @@ describe("authorized page prefixes", () => {
     });
     fail = "";
     await reopened.host.sync.connect("tab", params);
-    await repair({ headSeq: 5 });
+    await repair(groups, { headSeq: 5 });
     const replica = reopened.host.opfsHost!;
     expect(replica.workspaceCursor).toBe(5);
     expect(decodeRow(replica.engine!.get("Issue", rid("x"))!).fields.title?.value).toBe("base");
@@ -814,20 +814,20 @@ describe("authorized page prefixes", () => {
       const { transport } = emittingTransport({ headSeq: 1 });
       let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
       transport.connect = async p => { repair = p.repair!; };
-      transport.fetchDelta = (after, allowed, opts) => seq.readDelta(after, allowed, {
+      transport.fetchDelta = (after, allowed, opts) => seq.readDelta(after, allowed as string[], {
         ...opts, limit: pageSize, subscriptions: [...opts?.subscriptions ?? [], modelSubscriptionHash("Issue")],
       });
-      transport.fetchPartial = req => edge.readPartial({ ...req, workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
+      transport.fetchPartial = req => edge.readPartial({ ...req, syncGroups: req.syncGroups as string[], workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
       const { host } = createInProcessHost({ schema: partial, wasm: hostWasm, dbName: `${how}-${pageSize}`, transport,
         opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
       await host.sync.connect("tab", { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: ["team:a"] });
       await host.sync.loadPartial([{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
       await seq.commitBatch(entry("move", [patch(rid("x"), { teamId: "eng" }), leave]));
-      await repair({ headSeq: 3 });
+      await repair(["team:a"], { headSeq: 3 });
       expect(host.opfsHost!.workspaceCursor).toBe(3);
       expect(host.opfsHost!.engine!.get("Issue", rid("x"))).toBeUndefined();
       await seq.commitBatch(entry("back", [put(rid("x"), { title: "back", teamId: "eng" }, ["team:a"])]));
-      await repair({ headSeq: 4 });
+      await repair(["team:a"], { headSeq: 4 });
       expect(decodeRow(host.opfsHost!.engine!.get("Issue", rid("x"))!).fields.title?.value).toBe("back");
       host.dispose();
     }
@@ -846,12 +846,12 @@ describe("authorized page prefixes", () => {
     const { transport } = emittingTransport({ headSeq: 9, partitionSeqs: { "team:a": 1, "team:b": 9 } });
     let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
     transport.connect = async p => { repair = p.repair!; };
-    transport.fetchDelta = (after, allowed, opts) => router.readDelta(after, allowed, {
+    transport.fetchDelta = (after, allowed, opts) => router.readDelta(after, allowed as string[], {
       ...opts, subscriptions: [...opts?.subscriptions ?? [], modelSubscriptionHash("Issue")],
     });
     const covered: unknown[] = [];
     transport.fetchPartial = async req => {
-      const result = await edge.readPartial({ ...req, workspaceId: "ws", partitionIds: ALL_GROUPS, schema: partial, tail: (model, ids) => router.readTail(model, ids) });
+      const result = await edge.readPartial({ ...req, syncGroups: req.syncGroups as string[], workspaceId: "ws", partitionIds: ALL_GROUPS, schema: partial, tail: (model, ids) => router.readTail(model, ids) });
       covered.push(result.partitionSeqs);
       return result;
     };
@@ -862,7 +862,7 @@ describe("authorized page prefixes", () => {
     await router.commitBatch(entry("enter", [at("team:a", patch(rid("x"), { teamId: "eng" }, ["team:a"]))]));
     const target = await router.getHeadSeq(ALL_GROUPS);
     await router.commitBatch(entry("leave", [at("team:a", del(rid("x")))]));
-    await repair(target);
+    await repair(ALL_GROUPS, target);
     expect(covered).toEqual([{ "team:a": 1, "team:b": 9 }, { "team:a": 3, "team:b": 9 }]);
     expect(host.opfsHost!.partitionSeqs).toEqual({ "team:a": 2, "team:b": 9 });
     expect(host.opfsHost!.engine!.get("Issue", rid("x"))).toBeUndefined();
@@ -891,7 +891,7 @@ describe("authorized page prefixes", () => {
     mirror.onWebSocketClose(socket);
     expect(seen.map(f => f.type)).toEqual(["delta", "delta"]);
     const last = seen.at(-1).batch;
-    expect(last.evictedKeys).toEqual([{ model: "Issue", id: rid("two") }]);
+    expect(last.evictedKeys).toEqual([{ model: "Issue", id: rid("two"), seq: last.headSeq }]);
     expect(last.events[0].op.ops.map((o: RowKey) => o.id)).toEqual([rid("one")]);
     const edge = new EdgeSegmentReader(store, codec);
     const fresh = await edge.readBootstrap("ws", groups, seq.readHotRows(groups));
@@ -945,7 +945,7 @@ describe("authorized page prefixes", () => {
     await store.put(key, encodeDeltaPack(moved.events));
     const page = await readPackEventsRange(store, key, 2, groups);
     expect(page.events).toEqual([]);
-    expect(page.evictedKeys).toEqual([{ model: "Issue", id: rid("secondary") }]);
+    expect(page.evictedKeys).toEqual([{ model: "Issue", id: rid("secondary"), seq: 3 }]);
   });
 
   test("1,3,2 invalidates hot coverage and HTTP falls back to the authoritative prefix", async () => {

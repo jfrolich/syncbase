@@ -42,7 +42,8 @@ export function openReplica(config: Pick<Workspace, "schema" | "schemaVersion" |
     schema, schemaVersion, transport, loadWasm,
     opfsOptions: { getOpfsRoot: async () => null },
   });
-  const client = replica.connectClient();
+  const userId = impersonateUserId || "server";
+  const client = replica.connectClient(userId);
   const port = new SharedPortClient({ port: client.port });
   port.beforePost = () => client.flush();
   const clientId = crypto.randomUUID();
@@ -57,9 +58,7 @@ export function openReplica(config: Pick<Workspace, "schema" | "schemaVersion" |
     const paged = Object.values(schema.models).filter(m => m.loadStrategy !== "instant");
     await port.updateSubscriptions(paged.map(m => modelSubscriptionHash(m.name)));
     if (closed) return;
-    await port.sync({ kind: "connect", params: { clientId, userId: impersonateUserId || "server", syncGroups: config.syncGroups ?? [], schemaVersion } });
-    // The gateway starts streaming at upgrade, so catch up across the bootstrap/upgrade gap.
-    if (!closed) replica.host.sync.onReconnect();
+    await port.sync({ kind: "connect", params: { clientId, userId, syncGroups: config.syncGroups ?? "all", schemaVersion } });
   }
   void connect().catch(error => {
     if (!closed) status({ connection: "disconnected", headSeq: 0, syncError: error instanceof Error ? error.message : String(error) });
@@ -184,7 +183,8 @@ function watchRemote<T>(transport: Transport, model: string, load: () => Promise
   const batch = transport.onServerBatch(b => {
     if (b.events.some(({ op }) => matches(op) || (op.op === "batch" && op.ops.some(matches))) || b.evictedKeys?.some(matches)) schedule();
   });
-  const reconnect = transport.onReconnect?.(refresh);
+  // The session opens once connected, so this is a reconnect: the batches in between are lost.
+  const reconnect = transport.onConnectionState?.(state => { if (state === "connected") refresh(); });
   refresh();
   return () => { version++; clearTimeout(timer); batch(); reconnect?.(); };
 }

@@ -30,7 +30,7 @@ pub fn LiveTable.observe(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, aff
 // A write looks rows up in the caches of the live reader, which just read them for the probe:
 // with those of the engine, each block would be decoded and kept twice.
 priv fn write_local(mut e: SyncbaseEngine, move cid: str, move write: LocalWrite, overlay: Option<str>, mut c: ReadCaches) -> (PendingMutation,Vec<AffectedRow>)
-    needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
+    needs { ObjectStore, BlockHost, CommandHost, CrdtHost, WalStore } fails { Error, ObjectError } {
     std.mem.swap(mut c,mut e.caches)
     defer std.mem.swap(mut c,mut e.caches)
     if overlay is .Some(name) { e.apply_local_to_overlay(name,move cid,move write)? } else { e.apply_local(move cid,move write)? }
@@ -54,7 +54,7 @@ priv fn write_evicted(mut e: SyncbaseEngine, move keys: Vec<RowKey>, mut c: Read
     e.evict_rows(move keys)?
 }
 pub fn LiveTable.apply_local(mut l: LiveTable, mut e: SyncbaseEngine, move cid: str, move write: LocalWrite, mut c: ReadCaches, overlay: Option<str> = .None)
-    -> (PendingMutation,Vec<AffectedRow>) needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
+    -> (PendingMutation,Vec<AffectedRow>) needs { ObjectStore, BlockHost, CommandHost, CrdtHost, WalStore } fails { Error, ObjectError } {
     let probe = Probe { keys: .All }
     if !l.tabs.is_empty() {
         let which: LiveView = if overlay is .Some(n) { .Overlay(n.clone()) } else { .Optimistic }
@@ -81,7 +81,7 @@ priv fn unknown_command(r: CommandRegistry, op: MutationOp) -> Option<str> {
     }
 }
 pub fn LiveTable.mutate(mut l: LiveTable, mut e: SyncbaseEngine, tab: u32, seq: u64, cid: str, move write: LocalWrite, overlay: Option<str>, mut c: ReadCaches)
-    -> Option<PendingMutation> needs { ObjectStore, BlockHost, CommandHost, CrdtHost } {
+    -> Option<PendingMutation> needs { ObjectStore, BlockHost, CommandHost, CrdtHost, WalStore } {
     let dup = l.applied_ids.contains(cid) || e.pending_mutations().any({ p => p.client_event_id == cid })
     if !dup && overlay is .Some(name) && (try e.overlay_pending_mutations(name)) is .Ok(pending) {
         dup = pending.any { p => p.client_event_id == cid }
@@ -112,11 +112,18 @@ pub fn LiveTable.mutate(mut l: LiveTable, mut e: SyncbaseEngine, tab: u32, seq: 
             rejected = .Some(LiveReject { local_seq: seq, client_event_id: cid.clone(), error })
         }
     }
+    note_applied(mut l,tab,seq,move rejected)
+    out
+}
+priv fn note_applied(mut l: LiveTable, tab: u32, seq: u64, move rejected: Option<LiveReject>) {
     let t = l.tabs.remove(tab) ?? Tab {}
     t.applied = std.num.max(t.applied,seq)
     if move rejected is .Some(r) { t.rejects.push(move r) }
     l.tabs.insert(tab,move t)
-    out
+}
+/// Refuse a write of a tab.
+pub fn LiveTable.reject(mut l: LiveTable, tab: u32, seq: u64, move cid: str, move error: str) {
+    note_applied(mut l,tab,seq,.Some(LiveReject { local_seq: seq, client_event_id: move cid, error: move error }))
 }
 /// The rows of `keys` whose partition the replica holds another one for wait for a running job,
 /// which the engine would finish itself, unseen by the tabs.
@@ -158,17 +165,8 @@ pub fn LiveTable.apply_server_page(mut l: LiveTable, mut e: SyncbaseEngine, batc
         }
     }
     observe_keys(mut l,e,move p,rows,.Server,mut c)
-    for ev in batch.events {
-        if ev.client_event_id is .Some(cid) && l.origin.remove(cid) is .Some(pair) && l.tabs.remove(pair.0) is .Some(t) {
-            t.confirmed.push(pair.1); l.tabs.insert(pair.0,move t)
-        }
-    }
-    for rej in batch.rejected {
-        if l.origin.remove(rej.client_event_id) is .Some(pair) && l.tabs.remove(pair.0) is .Some(t) {
-            t.rejects.push(LiveReject { local_seq: pair.1, client_event_id: rej.client_event_id.clone(), error: rej.reason.clone() })
-            l.tabs.insert(pair.0,move t)
-        }
-    }
+    for ev in batch.events { if ev.client_event_id is .Some(cid) { settle(mut l,cid,.None) } }
+    for rej in batch.rejected { settle(mut l,rej.client_event_id,.Some(rej.reason.clone())) }
     rows
 }
 pub fn LiveTable.hydrate_rows(mut l: LiveTable, mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>, head: Option<u64>, mut c: ReadCaches) -> Vec<AffectedRow>
@@ -198,7 +196,7 @@ pub fn LiveTable.evict_rows(mut l: LiveTable, mut e: SyncbaseEngine, move keys: 
     out
 }
 pub fn LiveTable.promote_overlay(mut l: LiveTable, mut e: SyncbaseEngine, name: str, mut c: ReadCaches) -> (Vec<PendingMutation>,Vec<AffectedRow>)
-    needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
+    needs { ObjectStore, BlockHost, CommandHost, CrdtHost, WalStore } fails { Error, ObjectError } {
     if l.tabs.is_empty() { return write_promoted(mut e,name,mut c)? }
     let set: Vec<RowKey> = []
     let known = predict_pending(e,e.overlay_pending_mutations(name)?,.Overlay(name.clone()),mut set,mut c)
@@ -217,7 +215,7 @@ priv fn step_with(mut e: SyncbaseEngine, mut budget: StepBudget, mut c: ReadCach
     e.step_job(mut budget)?
 }
 priv fn write_promoted(mut e: SyncbaseEngine, name: str, mut c: ReadCaches) -> (Vec<PendingMutation>,Vec<AffectedRow>)
-    needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
+    needs { ObjectStore, BlockHost, CommandHost, CrdtHost, WalStore } fails { Error, ObjectError } {
     std.mem.swap(mut c,mut e.caches)
     defer std.mem.swap(mut c,mut e.caches)
     e.promote_overlay(name)?
@@ -257,21 +255,69 @@ pub fn LiveTable.finish_job(mut l: LiveTable, mut e: SyncbaseEngine, mut c: Read
 /// with the next update.
 pub fn LiveTable.purge_unauthorized_rows(mut l: LiveTable, mut e: SyncbaseEngine, move groups: Vec<str>, mut c: ReadCaches) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
+    lose_rows(mut l,groups,false)
+    let out = write_purged(mut e,move groups,mut c)?
+    l.observe_unpredicted(e,mut c)
+    out
+}
+/// `SyncbaseEngine.confirm_groups`; only one that takes rows out runs every query again.
+pub fn LiveTable.confirm_groups(mut l: LiveTable, mut e: SyncbaseEngine, move given: Vec<str>, mut c: ReadCaches) -> bool
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError, QueryError } {
+    let lacks = e.lacks_groups(given)
+    if e.outlives(given,mut c)? { let _ = l.purge_unauthorized_rows(mut e,move given,mut c)? }
+    lacks
+}
+/// Show the rows of a load's `copy` (`SyncbaseEngine.finish_load`).
+pub fn LiveTable.finish_load(mut l: LiveTable, mut e: SyncbaseEngine, move copy: SyncbaseEngine, mut c: ReadCaches)
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Stale, Error, ObjectError, StoreError } {
+    let settled = write_load(mut e,move copy,mut c)?
+    l.observe_unpredicted(e,mut c)
+    for cid in move settled.confirmed.to_vec_cloned() { settle(mut l,cid,.None) }
+    for r in settled.rejected { settle(mut l,r.client_event_id,.Some(r.reason.clone())) }
+}
+priv fn write_load(mut e: SyncbaseEngine, move copy: SyncbaseEngine, mut c: ReadCaches) -> Settled
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Stale, Error, ObjectError, StoreError } {
+    std.mem.swap(mut c,mut e.caches)
+    defer std.mem.swap(mut c,mut e.caches)
+    e.finish_load(move copy)?
+}
+/// Forget everything saved (`SyncbaseEngine.clear`); every result empties with the next update.
+pub fn LiveTable.clear(mut l: LiveTable, mut e: SyncbaseEngine, mut c: ReadCaches) -> Vec<AffectedRow>
+    needs { ObjectStore, BlockHost, CommandHost, WalStore } fails { Error, ObjectError, StoreError } {
+    lose_rows(mut l,[],true)
+    let out = write_cleared(mut e,mut c)?
+    l.observe_unpredicted(e,mut c)
+    out
+}
+priv fn write_cleared(mut e: SyncbaseEngine, mut c: ReadCaches) -> Vec<AffectedRow>
+    needs { ObjectStore, BlockHost, CommandHost, WalStore } fails { Error, ObjectError, StoreError } {
+    std.mem.swap(mut c,mut e.caches)
+    defer std.mem.swap(mut c,mut e.caches)
+    e.clear()?
+}
+/// The engine is about to take rows out that no view may keep: those of none of the groups `kept`,
+/// or `all`. Rows of the server's answers go with them.
+priv fn lose_rows(mut l: LiveTable, kept: Vec<str>, all: bool) {
     for tab in l.tabs.keys_cloned() {
         let .Some(t) = l.tabs.remove(tab) else { continue }
-        let gone = false
-        t.remote_rows.for_each { _,r => if !r.groups.is_empty() && !r.groups.any({ g => groups.contains(g) }) { gone = true } }
+        let lost = false
+        t.remote_rows.for_each { _,r => if all || (!r.groups.is_empty() && !r.groups.any({ g => kept.contains(g) })) { lost = true } }
         for s in mut t.subs {
             s.lost = true
             // The rows of a server's answer are not the engine's to take out.
-            if gone && s.remote is .Answered(_) { s.remote = .Waiting }
+            if lost && s.remote is .Answered(_) { s.remote = .Waiting }
         }
         prune_remote(mut t)
         l.tabs.insert(tab,move t)
     }
-    let out = write_purged(mut e,move groups,mut c)?
-    l.observe_unpredicted(e,mut c)
-    out
+}
+/// Tell the tab that made the write `cid` that the server confirmed it, or refused it with `error`.
+priv fn settle(mut l: LiveTable, cid: str, move error: Option<str>) {
+    let .Some(from) = l.origin.remove(cid) else { return }
+    let .Some(t) = l.tabs.remove(from.0) else { return }
+    if move error is .Some(why) { t.rejects.push(LiveReject { local_seq: from.1, client_event_id: cid.clone(), error: why }) }
+    else { t.confirmed.push(from.1) }
+    l.tabs.insert(from.0,move t)
 }
 priv fn write_purged(mut e: SyncbaseEngine, move groups: Vec<str>, mut c: ReadCaches) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {

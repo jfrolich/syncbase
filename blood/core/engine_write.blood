@@ -107,14 +107,17 @@ priv fn hydration_over(rows: Vec<(RowKey,RowState)>, mem: MemStack, m: Manifest,
     hydration_bases(mem,rows,{ key => flushed_lookup(m,t,mut c,key,mut broken) })?
 }
 
+priv fn rebase_default(mut e: SyncbaseEngine, done: std.BTreeSet<str>) -> Vec<RowKey>
+    needs { ObjectStore, BlockHost, CommandHost } fails { Error, ObjectError } {
+    if e.overlay.pending.is_empty() && e.overlay.materialized.is_empty() { return [] }
+    let ov = std.mem.replace(mut e.overlay,OptimisticOverlay.new())
+    let keys = rebase_one(mut e,mut ov,done) catch { err => { e.overlay = move ov; fail err } }
+    e.overlay = move ov
+    keys
+}
 priv fn rebase_overlays(mut e: SyncbaseEngine, mut touched: Vec<RowKey>, done: std.BTreeSet<str>)
     needs { ObjectStore, BlockHost, CommandHost } fails { Error, ObjectError } {
-    if !e.overlay.pending.is_empty() || !e.overlay.materialized.is_empty() {
-        let ov = std.mem.replace(mut e.overlay,OptimisticOverlay.new())
-        let keys = rebase_one(mut e,mut ov,done) catch { err => { e.overlay = move ov; fail err } }
-        e.overlay = move ov
-        for key in move keys { touched.push(move key) }
-    }
+    for key in move rebase_default(mut e,done)? { touched.push(move key) }
     for name in move e.named.keys_cloned() {
         let .Some(ov) = e.named.remove(name) else { fail Error.Corrupt }
         let _ = rebase_one(mut e,mut ov,done) catch { err => { let _ = e.named.insert(move name,move ov); fail err } }
@@ -156,12 +159,18 @@ pub fn SyncbaseEngine.write_refusal(e: SyncbaseEngine, write: LocalWrite, which:
     .None
 }
 
+/// Apply a local write to the optimistic view, and save it. One that cannot be saved is not applied.
 pub fn SyncbaseEngine.apply_local(mut e: SyncbaseEngine, move id: str, move write: LocalWrite) -> (PendingMutation,Vec<AffectedRow>)
-    needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
     e.finish_replay()?
     let ov = std.mem.replace(mut e.overlay,OptimisticOverlay.new())
     let pair = push_engine(mut e,mut ov,move id,move write) catch { err => { e.overlay = move ov; fail err } }
     e.overlay = move ov
+    WalStore.save_pending(pair.0) catch { err => {
+        let _ = e.overlay.drop_pending_where({ p => p.local_seq == pair.0.local_seq })
+        let _ = rebase_default(mut e,std.BTreeSet.new<str>())?
+        fail err
+    } }
     (move pair.0,affected_rows(mut e,.None,move pair.1)?)
 }
 
@@ -175,7 +184,7 @@ pub fn SyncbaseEngine.apply_local_to_overlay(mut e: SyncbaseEngine, name: str, m
 }
 
 pub fn SyncbaseEngine.promote_overlay(mut e: SyncbaseEngine, name: str) -> (Vec<PendingMutation>,Vec<AffectedRow>)
-    needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
     e.finish_replay()?
     let .Some(ov) = e.named.get_view(name) else { fail Error.Corrupt }
     let next = e.overlay.clone()
@@ -183,9 +192,15 @@ pub fn SyncbaseEngine.promote_overlay(mut e: SyncbaseEngine, name: str) -> (Vec<
     let promoted: Vec<PendingMutation> = []
     for p in ov.pending.clone() {
         if e.overlay.pending.any({ q => q.client_event_id == p.client_event_id }) { continue }
-        let pair = push_engine(mut e,mut next,p.client_event_id.clone(),LocalWrite { op: p.op.clone(), partition: p.partition.clone() })?
+        let pair = push_engine(mut e,mut next,p.client_event_id.clone(),LocalWrite { op: p.op.clone(), partition: p.partition.clone(), scope_key: p.scope_key.clone() })?
         promoted.push(move pair.0)
         for key in move pair.1 { touched.push(move key) }
+    }
+    for i in 0..promoted.len() {
+        WalStore.save_pending(promoted[i]) catch { err => {
+            for j in 0..i { let _ = (try WalStore.remove_pending(promoted[j].local_seq)).is_ok() }
+            fail err
+        } }
     }
     e.overlay = move next
     let _ = e.named.remove(name)
@@ -214,6 +229,7 @@ priv fn hydrate_decoded(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>
     e.finish_replay()?
     for (key,row) in rows { if !CrdtHost.accepts_row(e.schema,key.model,row) { fail Error.Corrupt } }
     let given = rows.len()
+    if !e.evicted.is_empty() { rows.retain { pair => !e.taken(pair.0,pair.1) } }
     let clashes = Clashes {}
     let (merging,replacing) = settle_clashes(mut e,move rows,mut clashes)?
     let whole: Option<[u8]> = if merging.len() == given { frame } else { .None }
@@ -221,7 +237,7 @@ priv fn hydrate_decoded(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>
     if !replacing.is_empty() {
         e.finish_jobs()?
         let cursors: Option<(u64,std.BTreeMap<str,u64>)> = if advance { .Some(cursors_with(e.manifest,replacing)) } else { .None }
-        for row in move publish_rows(mut e,[],move replacing,move cursors,.None)? { extra.push(move row.key) }
+        for row in move publish_rows(mut e,[],move replacing,move cursors)? { extra.push(move row.key) }
     }
     e.clashes.report(move clashes)
     let broken: Option<ObjectError> = .None

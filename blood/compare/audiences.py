@@ -1,8 +1,8 @@
 """Run in blood/: python compare/audiences.py BLOOD_SERVER RUST_SERVER [--rounds N] [--seed N].
 Both servers get the same writes and the same readers: rows that move between groups and slices,
 batches over several rows, refused writes, sockets with a part of the groups and of the slices, and
-catch-ups in pages. Every answer, every live frame and every byte of the logs must be the same,
-also after each server has opened the directory of the other.
+catch-ups in pages, over HTTP and sockets, in JSON and SBW1. Every byte of an answer, every live
+frame and every byte of the logs must be the same, also after each server has opened the directory of the other.
 """
 import argparse
 import collections
@@ -23,8 +23,8 @@ parser.add_argument('--rounds', type=int, default=40)
 parser.add_argument('--seed', type=int, default=1)
 opts = parser.parse_args()
 sys.argv = [sys.argv[0], opts.blood, opts.rust]
-from faults import Peer, Server  # noqa: E402
-from rows import rid, with_names, with_rids  # noqa: E402
+from faults import Peer, Server, decoded, encoded  # noqa: E402
+from rows import covered, rid, with_names, with_rids  # noqa: E402
 
 rng = random.Random(opts.seed)
 counts = collections.Counter()
@@ -91,6 +91,11 @@ def some(items, least=0):
     return sorted(rng.sample(list(items), rng.randint(least, len(items))))
 
 
+def ask_groups():
+    """What a request says of groups: nothing, that it wants none, or some, also those the caller has not."""
+    return rng.choice([{}, dict(syncGroups=rng.sample('abcz', rng.randint(0, 4)))])
+
+
 def primitive(depth=0):
     model = rng.choice(['Issue', 'Issue', 'Issue', 'Team', 'Own'])
     op = dict(model=model, id=f'{model[0].lower()}{rng.randrange(6)}')
@@ -143,15 +148,18 @@ class Both:
         args = ['--delta-retain', str(rng.choice([1, 20, 50000])), '--flush-rows', '1000000']
         self.servers = [Server(exe, self.root/str(i), *args, descriptor=SCHEMA) for i, exe in enumerate(self.exes)]
         self.peers = []
-        for groups in ['a', 'b,c', 'a,b,c', 'c', 'z']:
+        for groups in ['a', 'b,c', 'a,b,c', 'c,a', 'z']:
             hello = dict(type='hello', lastSeq=self.head(), schemaVersion=1, ackId=rng.choice([1, 'x']),
                          subscriptions=[] if rng.random() < .3 else [MARK]+some(SLICES, 1))
-            if rng.random() < .5:
-                hello['syncGroups'] = some(GROUPS)
+            hello.update(ask_groups())
             pair = [Peer(s, groups, after=0, groups=groups) for s in self.servers]
             for p in pair:
-                p.send(**hello)
-            self.same('hello', [p.until('hello_ack') for p in pair])
+                if groups == 'b,c':  # and so it hears all in SBW1
+                    p.frame(encoded(hello), op=2)
+                else:
+                    p.send(**hello)
+            ack = self.same('hello', [p.until('hello_ack') for p in pair])
+            assert ack['syncGroups'] == covered(groups.split(','), hello.get('syncGroups')), ack
             self.peers.append(pair)
 
     def close(self):
@@ -172,23 +180,61 @@ class Both:
         self.exes.reverse()
 
     def same(self, what, answers):
-        a, b = answers
+        a, b = [json.dumps(x, default=repr) for x in answers]  # with the order of the fields
         if a != b:
             blood = self.exes.index(opts.blood)
-            raise AssertionError(f'{what}\n blood {json.dumps(answers[blood])[:3000]}\n rust  {json.dumps(answers[1-blood])[:3000]}')
-        return a
+            raise AssertionError(f'{what}\n blood {(a, b)[blood][:3000]}\n rust  {(a, b)[1-blood][:3000]}')
+        return answers[0]
 
     def ask(self, method, route, body=None, groups='a,b,c'):
-        answers = []
+        answers, mime = [], rng.choice(['application/json', 'application/x-syncbase-bin'])
         for s in self.servers:
             c = http.client.HTTPConnection('127.0.0.1', s.port, timeout=20)
-            c.request(method, route, None if body is None else json.dumps(with_rids(body)), {'x-user': 'u', 'x-groups': groups, 'content-type': 'application/json'})
+            c.request(method, route, None if body is None else json.dumps(with_rids(body)), {'x-user': 'u', 'x-groups': groups, 'content-type': 'application/json', 'accept': mime})
             r = c.getresponse()
-            raw = r.read()
-            text = r.headers.get('content-type') != 'application/json'
-            answers.append([r.status, raw.decode() if text else with_names(json.loads(raw))])
+            answers.append([r.status, r.headers.get('content-type'), r.read()])
             c.close()
-        return self.same((method, route, groups, body), answers)
+        status, kind, raw = self.same((method, route, groups, body), answers)
+        counts['answers in SBW1'] += kind == 'application/x-syncbase-bin'
+        return [status, raw.decode() if kind == 'text/plain' else decoded(raw) if kind != 'application/json' else with_names(json.loads(raw))]
+
+    def covers(self, answer, groups, asked):
+        """The groups that an answer names."""
+        status, r = answer
+        want = covered(groups.split(','), asked.get('syncGroups'))
+        assert status == 200 and r['syncGroups'] == want, (groups, asked, r)
+        counts['answers for fewer groups' if len(want) < len(groups.split(',')) else 'answers for all groups'] += 1
+        return r
+
+    def over_sockets(self, groups, messages):
+        """The same messages in JSON and in SBW1. A delta without an id is answered as a live one."""
+        for binary in (False, True):
+            asked = ask_groups()
+            hello = dict(type='hello', lastSeq=0, schemaVersion=1, subscriptions=[], **asked)
+            pair = [Peer(s, 'reader', groups=groups) for s in self.servers]
+            for p in pair:
+                p.frame(encoded(hello), op=2) if binary else p.send(**hello)
+                assert p.until('hello_ack')
+            mine = ','.join(covered(groups.split(','), asked.get('syncGroups')))
+            for message in messages:
+                heard = []
+                for p in pair:
+                    p.frame(encoded(message), op=2) if binary else p.send(**message)
+                    op, raw = p.read()
+                    while b'awareness' in raw[:40]:  # of the sockets before this one
+                        op, raw = p.read()
+                    heard.append([op, raw])
+                op, raw = self.same(('socket', groups, asked, message), heard)
+                r = decoded(raw) if binary else with_names(json.loads(raw))
+                assert (op == 130) == binary and r['type'] == ('result' if 'id' in message else 'delta'), r
+                r = r['result' if 'id' in message else 'batch']
+                # A delta is for the groups of the socket, a query can name fewer.
+                want = covered([g for g in mine.split(',') if g], message.get('syncGroups') if message['type'] != 'delta' else None)
+                assert r.get('syncGroups') == (None if message['type'] == 'explain' else want), (groups, asked, message, r)
+                counts['answers on sockets'] += 1
+                counts['evicted, on request'] += len(r.get('evictedKeys', []))
+            for p in pair:
+                p.__exit__()
 
     def head(self):
         return self.ask('GET', '/sync/delta?lastSeq=9007199254740991')[1]['headSeq']
@@ -266,43 +312,53 @@ class Both:
     def catch_up(self):
         head = self.head()
         after, limit = max(0, head-rng.choice([0, 3, 30, 300, 5000])), rng.choice([0, 0, 1, 7])
-        groups, method = rng.choice(['a', 'b', 'a,c', 'a,b,c', 'z']), rng.choice(['GET', 'POST'])
+        groups, method = rng.choice(['a', 'b', 'c,a', 'a,b,c', 'z']), rng.choice(['GET', 'POST'])
         subs = [] if rng.random() < .3 else some(SLICES, 1)
         query = dict(lastSeq=after, limit=limit)
         if rng.random() < .3:
             query['through'] = json.dumps(dict(headSeq=rng.randint(after, head+3)))
-        body = {}
-        narrow = some(GROUPS) if rng.random() < .4 else None
+        body, asked = {}, ask_groups()
         if method == 'GET':
-            query['subscriptions'] = rng.choice(['{}', '[{}]']).format(','.join(map(str, subs)))
-            if narrow is not None:
-                query['syncGroups'] = ','.join(narrow)
+            if subs or rng.random() < .5:
+                query['subscriptions'] = rng.choice(['{}', '[{}]']).format(','.join(map(str, subs)))
+            if asked:
+                query['syncGroups'] = ','.join(asked['syncGroups'])
         else:
-            body = dict(subscriptions=subs)
-            if narrow is not None:
-                body['syncGroups'] = narrow
+            body = dict(subscriptions=subs, **asked)
         for _ in range(50):
-            status, r = self.ask(method, '/sync/delta?'+urllib.parse.urlencode(query), None if method == 'GET' else body, groups)
-            assert status == 200, r
+            r = self.covers(self.ask(method, '/sync/delta?'+urllib.parse.urlencode(query), None if method == 'GET' else body, groups), groups, asked)
             counts['pages'] += 1
             counts['bootstraps forced'] += r['rebootstrapRequired']
             counts['pages with evictions'] += 'evictedKeys' in r
-            if not r['hasMore']:
+            for k in r.get('evictedKeys', []):
+                assert query['lastSeq'] < k['seq'] <= r['headSeq'], r
+            if query['lastSeq'] == r['headSeq'] or not (r['hasMore'] or rng.random() < .3):  # or once more, with nothing to hear
                 break
             query['lastSeq'] = r['headSeq']
 
     def read(self):
-        groups = rng.choice(['a', 'b,c', 'a,b,c', 'z'])
-        named = rng.choice([{}, dict(syncGroups=some(GROUPS))])
-        self.ask('POST', '/sync/bootstrap', dict(models=['Team', 'Issue', 'Own'], **named), groups)
-        self.ask('GET', '/sync/bootstrap'+('?syncGroups='+','.join(named['syncGroups']) if named else ''), None, groups)
-        self.ask('GET', '/sync/partial?model=Issue&index=team&value=t1'+('&syncGroups='+','.join(named['syncGroups']) if named else ''), None, groups)
-        self.ask('POST', '/sync/query', dict(spec=dict(model='Issue', sort=[dict(field='_id')]), **named), groups)
-        r = self.ask('POST', '/sync/aggregate', dict(spec=dict(model='Issue', aggregate=dict(measures=[dict(kind='countAll', name='n')])), **named), groups)
-        assert r[0] == 200, r
-        requests = [dict(model='Issue', indexName='team', keyValue=v, **rng.choice([{}, dict(syncGroups=some(GROUPS))])) for v in ('t1', 't2')]
-        self.ask('POST', '/sync/partial-batch', dict(requests=requests, **named), groups)
-        counts['reads'] += 6
+        groups, named, head = rng.choice(['a', 'c,b', 'a,b,c', 'z']), ask_groups(), self.head()
+        param = '&syncGroups='+','.join(named['syncGroups']) if named else ''
+        query = dict(spec=dict(model='Issue', sort=[dict(field='_id')]), **named)
+        count = dict(spec=dict(model='Issue', aggregate=dict(measures=[dict(kind='countAll', name='n')])), **named)
+        slices = [dict(model='Issue', indexName='team', keyValue='t1', **more) for more in ({}, dict(limit=1))]
+        for method, route, body in [
+                ('POST', 'bootstrap', dict(models=['Team', 'Issue', 'Own'], **named)), ('GET', 'bootstrap?models=Issue'+param, None),
+                ('GET', 'partial?model=Issue&index=team&value=t1'+param, None), ('GET', f'partial?model=Issue&index=id&value={rid("i1")}'+param, None),
+                # With nothing to hear, all, and as much as a page.
+                *(('GET', f'delta?lastSeq={at}'+param, None) for at in (head, 0, f'{max(0, head-9)}&limit=2')),
+                *(('POST', 'partial', dict(s, **named)) for s in slices), ('POST', 'query', query), ('POST', 'aggregate', count)]:
+            self.covers(self.ask(method, '/sync/'+route, body, groups), groups, named)
+        # A POST names its groups in the body only.
+        self.covers(self.ask('POST', '/sync/query?syncGroups=a', dict(spec=query['spec']), groups), groups, {})
+        assert 'syncGroups' not in self.ask('POST', '/sync/explain', query, groups)[1]
+        requests = [dict(model='Issue', indexName='team', keyValue=v, **ask_groups()) for v in ('t1', 't2', 't1')]
+        status, r = self.ask('POST', '/sync/partial-batch', dict(requests=requests, **named), groups)
+        have = covered(groups.split(','), named.get('syncGroups'))
+        assert status == 200 and [x['syncGroups'] for x in r['results']] == [covered(have, x.get('syncGroups')) for x in requests], (groups, named, requests, r)
+        counts['reads'] += 14
+        self.over_sockets(groups, [dict(type='delta', id=1, lastSeq=max(0, head-30)), dict(type='delta', lastSeq=max(0, head-30)), dict(type='delta', lastSeq=head),
+                                   dict(query, type='query', id='q'), dict(count, type='aggregate', id=2), dict(query, type='explain', id=3)])
 
 
 def refused_names(both):

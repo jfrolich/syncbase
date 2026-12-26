@@ -90,7 +90,7 @@ beforeAll(async () => {
 /** A store on its own in-process host, with rows 0..23 confirmed (as a server batch). */
 async function makeStore() {
   const host = createInProcessHost({ models: [Issue], wasm: wasmMod, opfsOptions: { getOpfsRoot: async () => null } });
-  const store = new SyncedStore({ models: [Issue], host });
+  const store = new SyncedStore({ userId: "u", models: [Issue], host });
   await store.restoreLocal();
   let seq = 0;
   const server = async (ops: MutationOp[]) => {
@@ -431,7 +431,7 @@ describe("SyncbaseQuery over a host-backed SyncedStore", () => {
       },
     }));
     const transport: SyncTransport = {
-      async connect() {},
+      connect: async ({ repair, syncGroups }) => repair?.(syncGroups as string[]),
       disconnect() {},
       async fetchBootstrap() {
         return { rows: [], headSeq: 0 };
@@ -455,7 +455,7 @@ describe("SyncbaseQuery over a host-backed SyncedStore", () => {
       },
     };
     const host = createInProcessHost({ models: [Note], wasm: wasmMod, transport, opfsOptions: { getOpfsRoot: async () => null } });
-    const store = new SyncedStore({ models: [Note], host });
+    const store = new SyncedStore({ userId: "u", models: [Note], host });
     await store.connect();
     const q = () => store.query(Note).where("teamId", "eng").orderBy("rank", "desc");
     let thrown: unknown;

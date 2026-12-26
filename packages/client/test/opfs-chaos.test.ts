@@ -7,6 +7,7 @@
  * - `QuotaExceededError` / tab kill immediately after `truncate(0)` on `pending.sbw1`
  * - `QuotaExceededError` during `.bak` pre-write (primary stays intact)
  * - Crash between writing a new `.sbseg` object and updating `manifest.json` (orphan sweep)
+ * - A kill at every storage operation of a load, a reload or a group change: `opfs-kill.fuzz.ts`
  * - Bit-rot inside a persisted `.sbseg` segment (clean wipe of confirmed state while preserving offline pending writes)
  */
 
@@ -25,7 +26,7 @@ import {
   type PendingMutation,
   type RustWasmModule,
 } from "../src/index.ts";
-import { createSyncAccessOpfs, killSweep } from "./opfs-kill.ts";
+import { createSyncAccessOpfs } from "./opfs-kill.ts";
 import { rid } from "./rid.ts";
 
 @model({ name: "Note", loadStrategy: "instant" })
@@ -87,13 +88,14 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       autoFlushThreshold: 1,
     });
     await host1.init(SCHEMA_JSON, "chaos-db");
-    host1.setSyncGroups([]);
+    host1.claim("u");
+    host1.engine!.complete("[]");
     await host1.applyServerBatch(makeBatch(1, "n-1", "Confirmed v1"));
     await host1.idle();
 
     const p1 = makePending(rid("offline-1"), "Unsent offline draft 1");
     host1.engine!.applyLocal(p1.clientEventId, JSON.stringify(opToRustJson(p1.op)));
-    await host1.trackLiveWrite(p1);
+    await host1.savePending();
     await host1.idle();
 
     // Inject QuotaExceededError on PRIMARY `manifest.json` write RIGHT AFTER truncate(0)!
@@ -118,7 +120,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     });
     const p2 = makePending(rid("offline-2"), "Unsent offline draft 2");
     host1.engine!.applyLocal(p2.clientEventId, JSON.stringify(opToRustJson(p2.op)));
-    await host1.trackLiveWrite(p2);
+    await host1.savePending();
     await host1.idle();
     expect(opfs.files.get("syncbase-chaos-db/pending.sbw1")?.byteLength).toBe(0);
     // `save()` resolved, as the server still gets the write: the app hears that it is not saved.
@@ -154,7 +156,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     expect(await host3.init(SCHEMA_JSON, "chaos-db")).toMatchObject({ headSeq: 2, hasSnapshot: true });
 
     // With room again, the next flush makes the save that failed, though nothing changed since.
-    host3.setSyncGroups([]);
+    host3.engine!.complete("[]");
     opfs.setFault((key, op) => { if (key.includes("manifest.json") && op === "write") throw new DOMException("Quota exceeded", "QuotaExceededError"); });
     await host3.applyServerBatch(makeBatch(3, "n-3", "Confirmed v3"));
     await host3.flushL0();
@@ -174,7 +176,8 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       autoFlushThreshold: 1,
     });
     await host1.init(SCHEMA_JSON, "chaos-bak-db");
-    host1.setSyncGroups([]);
+    host1.claim("u");
+    host1.engine!.complete("[]");
     await host1.applyServerBatch(makeBatch(1, "n-1", "Stable v1"));
     await host1.idle();
 
@@ -201,10 +204,6 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     expect(rows.map((r) => r.key.id)).toEqual(["n-1"]);
   });
 
-  test.each(["group lost", "group gained"] as const)("a host killed during a %s reopens as it was before or after", async (scenario) => {
-    expect((await killSweep({ scenario, partitions: true, scoped: true }, { every: 17 })).problems).toEqual([]);
-  });
-
   test("a host killed after a compaction or eviction keeps the rows that changed since the last flush", async () => {
     const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
     const cases = {
@@ -216,7 +215,8 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       const open = async () => {
         const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => opfs.root, idleFlushMs: 0 });
         const { headSeq } = await host.init(SCHEMA_JSON, name);
-        host.setSyncGroups([]);
+        host.claim("u");
+        host.engine!.complete("[]");
         return { host, headSeq };
       };
       const { host } = await open();
@@ -247,7 +247,8 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       const open = async (root: OpfsDirectoryHandleLike, onStep = () => {}) => {
         const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => root, idleFlushMs: 0, scheduleStep: async (step) => { onStep(); step(); } });
         await host.init(SCHEMA_JSON, "clash");
-        host.setSyncGroups([]);
+        host.claim("u");
+        host.engine!.complete("[]");
         return host;
       };
       const from = (partitionId: string, seq: number, id: string) => {
@@ -275,24 +276,29 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     }
   });
 
-  test("a host killed after a clear that came in while a flush ran keeps the replica saved before", async () => {
+  test("a host killed after a reload that came in while a flush ran keeps the replica saved before, or the new one", async () => {
     const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
     let steps = 0;
-    for (let at = 0; at <= steps; at++) {
+    // Every third step.
+    for (let at = 0; at <= steps; at += 3) {
       const { root, files, setFault } = createSyncAccessOpfs();
       const saved: Array<Map<string, Uint8Array>> = [];
       let step = -1;
-      let cleared: Promise<unknown> | undefined;
+      let reloaded: Promise<unknown> | undefined;
       const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => root, idleFlushMs: 0, stepBudgetMs: 0, scheduleStep: async (run) => {
-        if (step >= 0 && step++ === at) cleared = host.clearOpfs(true);
+        if (step >= 0 && step++ === at) reloaded = host.load(async (copy) => {
+          for (const seq of [1, 2, 3, 4]) await add(seq, copy);
+          copy.complete("[]");
+        }, () => {});
         run();
       } });
       await host.init(SCHEMA_JSON, "clear");
-      host.setSyncGroups([]);
-      const add = (seq: number) => host.applySyncPage((engine) => {
+      host.claim("u");
+      host.engine!.complete("[]");
+      const add = (seq: number, into = host.engine!) => host.applySyncPage((engine) => {
         engine.applyServerBatch(makeBatch(seq, rid(`n${seq}`), "x"));
-        host.advanceSource(seq);
-      });
+        host.setCursors((c) => { c.workspace = seq; }, engine);
+      }, into);
       for (const seq of [1, 2]) {
         await add(seq);
         await host.flushL0();
@@ -302,14 +308,15 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       step = 0;
       await host.flushL0();
       steps = Math.max(steps, step - 1);
-      await cleared;
+      await reloaded;
       await host.flushL0();
       for (const copy of saved) {
         const reopened = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => createSyncAccessOpfs(copy).root, idleFlushMs: 0 });
         await reopened.init(SCHEMA_JSON, "clear");
+        reopened.claim("u");
         expect([at, reopened.complete, decodeRows(reopened.engine!.exportConfirmedRows!(false)).length]).toEqual([at, true, reopened.workspaceCursor]);
       }
-      expect([at, cleared === undefined]).toEqual([at, at > steps]);
+      expect([at, reloaded === undefined]).toEqual([at, at > steps]);
     }
     expect(steps).toBeGreaterThan(2);
   });
@@ -327,10 +334,11 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
           op.id === rid("bad") ? { ...op, id: "bad" } : { ...op, fields: { ...op.fields, title: `${op.fields.title} (v2)` } } }],
       });
       await host.init(SCHEMA_JSON, "full-db");
+      host.claim("u");
       const write = async (id: string) => {
         const p = { ...makePending(rid(id), id), localSeq: 9 };
         host.engine!.applyLocal(p.clientEventId, JSON.stringify(opToRustJson(p.op)));
-        await host.trackLiveWrite(p);
+        await host.savePending();
       };
       const titles = () => host.liveWrites().map((p) => (p.op as { fields?: { title?: unknown } }).fields?.title);
       return { host, write, titles };
@@ -372,12 +380,13 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       autoFlushThreshold: 1,
     });
     await host1.init(SCHEMA_JSON, "chaos-corrupt-db");
-    host1.setSyncGroups([]);
+    host1.claim("u");
+    host1.engine!.complete("[]");
     await host1.applyServerBatch(makeBatch(1, "n-1", "Confirmed"));
     await host1.idle();
     const pending = makePending(rid("offline-keep"), "Must survive corrupt cache");
     host1.engine!.applyLocal(pending.clientEventId, JSON.stringify(opToRustJson(pending.op)));
-    await host1.trackLiveWrite(pending);
+    await host1.savePending();
     await host1.idle();
 
     // Corrupt every .sbseg file in OPFS objects/

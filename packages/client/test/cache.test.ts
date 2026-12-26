@@ -56,7 +56,7 @@ function setup(opts: { maxCachedModels?: number; liveUpdateBudgetMs?: number } =
     ...(opts.liveUpdateBudgetMs !== undefined ? { liveUpdateBudgetMs: opts.liveUpdateBudgetMs } : {}),
   });
   const store = new SyncedStore({
-    models: [Issue, Doc],
+    userId: "u", models: [Issue, Doc],
     host,
     ...(opts.maxCachedModels !== undefined ? { maxCachedModels: opts.maxCachedModels } : {}),
   });
@@ -69,13 +69,7 @@ function setup(opts: { maxCachedModels?: number; liveUpdateBudgetMs?: number } =
     const events = ops.map((op, i) => ({ seq: ++seq, clientEventId: confirms[i] ?? null, op: opToRustJson(op) }));
     const opfs = host.host.opfsHost!;
     const batchJson = JSON.stringify({ events, rejected, headSeq: seq });
-    const held = opfs.ingestsInSteps(batchJson.length);
-    if (held) opfs.beginReplace();
-    try {
-      await opfs.applyServerBatch(batchJson);
-    } finally {
-      if (held) opfs.endReplace();
-    }
+    await opfs.asOneChange(() => opfs.applyServerBatch(batchJson));
     await settle();
   };
   const settle = async () => {

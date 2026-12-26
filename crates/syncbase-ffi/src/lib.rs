@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use syncbase_core::{
-    schema::LoadStrategy, CommandOpIR, Coverage, CommittedEvent, ConditionalGetResult, Manifest, MemoryObjectStore, MemoryWalStore,
-    LocalWrite, MutationOp, ObjectEntry, ObjectStore, PutCondition, QuerySpec, ReadView, RowKey, RowState,
+    schema::LoadStrategy, CommandOpIR, LocalWrite, MemoryObjectStore, MemoryWalStore,
+    MutationOp, ObjectStore, QuerySpec, ReadView, RowKey, RowState,
     SchemaDescriptor, ServerBatch, SyncFilter, SyncbaseEngine, WalStore,
 };
 
@@ -50,6 +50,9 @@ pub enum FfiError {
     /// Malformed or unmergeable `yrs` update / state vector.
     #[error("yrs error: {msg}")]
     Yrs { msg: String },
+    /// Rows left the replica while these were fetched: fetch them again.
+    #[error("the saved data changed while the rows were fetched")]
+    Stale,
     /// A previous call panicked while holding the engine lock.
     #[error("engine lock poisoned")]
     Poisoned,
@@ -58,6 +61,7 @@ pub enum FfiError {
 impl From<syncbase_core::Error> for FfiError {
     fn from(e: syncbase_core::Error) -> Self {
         match e {
+            syncbase_core::Error::Stale => FfiError::Stale,
             syncbase_core::Error::Yjs(e) => FfiError::Yrs { msg: e.to_string() },
             e => FfiError::Engine { msg: e.to_string() },
         }
@@ -141,75 +145,8 @@ fn explain_view<O: ObjectStore>(
 // Storage backends
 // ---------------------------------------------------------------------------
 
-/// Object store chosen at `open` time: durable files or in-memory.
-struct AnyObjectStore(Box<dyn ObjectStore>);
-
-impl ObjectStore for AnyObjectStore {
-    fn put(&self, key: &str, data: Vec<u8>) -> syncbase_core::Result<()> {
-        self.0.put(key, data)
-    }
-    fn get(&self, key: &str) -> syncbase_core::Result<Vec<u8>> {
-        self.0.get(key)
-    }
-    fn get_range(&self, key: &str, offset: u64, len: usize) -> syncbase_core::Result<Vec<u8>> {
-        self.0.get_range(key, offset, len)
-    }
-    fn len(&self, key: &str) -> syncbase_core::Result<u64> {
-        self.0.len(key)
-    }
-    fn delete(&self, key: &str) -> syncbase_core::Result<()> {
-        self.0.delete(key)
-    }
-    fn list_prefix(&self, prefix: &str) -> syncbase_core::Result<Vec<String>> {
-        self.0.list_prefix(prefix)
-    }
-    fn put_if(
-        &self,
-        key: &str,
-        data: Vec<u8>,
-        cond: PutCondition,
-    ) -> syncbase_core::Result<String> {
-        self.0.put_if(key, data, cond)
-    }
-    fn get_if_modified(
-        &self,
-        key: &str,
-        if_none_match: Option<&str>,
-    ) -> syncbase_core::Result<ConditionalGetResult> {
-        self.0.get_if_modified(key, if_none_match)
-    }
-    fn list_prefix_after(
-        &self,
-        prefix: &str,
-        start_after: Option<&str>,
-        limit: Option<usize>,
-    ) -> syncbase_core::Result<Vec<ObjectEntry>> {
-        self.0.list_prefix_after(prefix, start_after, limit)
-    }
-}
-
-/// WAL + manifest store chosen at `open` time: durable files or in-memory.
-struct AnyWalStore(Box<dyn WalStore>);
-
-impl WalStore for AnyWalStore {
-    fn append(&self, events: &[CommittedEvent]) -> syncbase_core::Result<()> {
-        self.0.append(events)
-    }
-    fn read_from(&self, after_seq: u64) -> syncbase_core::Result<Vec<CommittedEvent>> {
-        self.0.read_from(after_seq)
-    }
-    fn trim_up_to(&self, seq: u64) -> syncbase_core::Result<()> {
-        self.0.trim_up_to(seq)
-    }
-    fn load_manifest(&self) -> syncbase_core::Result<Manifest> {
-        self.0.load_manifest()
-    }
-    fn save_manifest(&self, manifest: &Manifest) -> syncbase_core::Result<()> {
-        self.0.save_manifest(manifest)
-    }
-}
-
-type Engine = SyncbaseEngine<AnyObjectStore, AnyWalStore>;
+/// The stores are chosen at `open` time: durable files or in memory.
+type Engine = SyncbaseEngine<Arc<dyn ObjectStore>, Box<dyn WalStore>>;
 
 // ---------------------------------------------------------------------------
 // SyncbaseNativeEngine
@@ -244,6 +181,8 @@ impl ReplicaSlice {
 /// (`LISTS_KEPT` and `ROWS_KEPT` of the browser host).
 const LISTS_KEPT: usize = 200;
 const ROWS_KEPT: usize = 1_000;
+/// Rows of one step of `load_snapshot`.
+const LOAD_ROWS: usize = 500;
 
 /// A server refuses the writes of a message after this many.
 const MAX_MESSAGE_WRITES: usize = 500;
@@ -292,20 +231,20 @@ impl SyncbaseNativeEngine {
     ) -> FfiResult<Arc<Self>> {
         let commands = commands::app_commands(commands_json.as_deref(), &handled, handler)?;
         let schema: SchemaDescriptor = serde_json::from_str(&schema_json)?;
-        let (objects, wal): (Box<dyn ObjectStore>, Box<dyn WalStore>) = match storage_dir {
+        let (objects, wal): (Arc<dyn ObjectStore>, Box<dyn WalStore>) = match storage_dir {
             Some(dir) => {
                 let root = std::path::PathBuf::from(dir);
                 (
-                    Box::new(syncbase_core::FsObjectStore::open(root.join("objects"))?),
+                    Arc::new(syncbase_core::FsObjectStore::open(root.join("objects"))?),
                     Box::new(syncbase_core::FsWalStore::open(root.join("wal"))?),
                 )
             }
             None => (
-                Box::new(MemoryObjectStore::new()),
+                Arc::new(MemoryObjectStore::new()),
                 Box::new(MemoryWalStore::new()),
             ),
         };
-        let mut engine = SyncbaseEngine::open(schema, AnyObjectStore(objects), AnyWalStore(wal))?;
+        let mut engine = SyncbaseEngine::open(schema, objects, wal)?;
         // A log can hold commands: its replay ends before anything looks at the rows.
         for (name, command) in commands {
             engine.register_command(name, command);
@@ -328,7 +267,8 @@ impl SyncbaseNativeEngine {
         self.lock().map(|e| e.schema_version()).unwrap_or(1)
     }
 
-    /// Persist a new schema version in the manifest.
+    /// Save the app's schema version. A new one asks for a bootstrap, and drops the pending writes
+    /// of the old one (`take_dropped_writes`).
     pub fn set_schema_version(&self, version: u32) -> FfiResult<()> {
         Ok(self.lock()?.set_schema_version(version)?)
     }
@@ -390,7 +330,15 @@ impl SyncbaseNativeEngine {
         to_json(&self.lock()?.take_id_clashes())
     }
 
-    /// Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+    /// Forget everything saved: the rows, what they cover, the drafts and the pending writes, which
+    /// `take_dropped_writes` reports. A load that runs ends as `Stale`.
+    pub fn clear(&self) -> FfiResult<()> {
+        self.lock()?.clear()?;
+        Ok(())
+    }
+
+    /// Unconfirmed writes dropped since the last call (with a row the user lost, by a clear, or by a
+    /// new schema version): `PendingMutation[]`, each with the reason in `error`.
     pub fn take_dropped_writes(&self) -> FfiResult<String> {
         to_json(&self.lock()?.take_dropped_writes())
     }
@@ -399,26 +347,72 @@ impl SyncbaseNativeEngine {
         to_json(&self.lock()?.manifest().partition_seqs)
     }
 
-    /// Replace every confirmed row with a bootstrap's, in one step: `rows_json` holds its rows and
-    /// those of `slices`, `groups` are the sync groups it covers. Returns `AffectedRow[]`.
-    pub fn replace_replica(
+    /// Start a load: an empty engine beside this one's rows, to fill with [`Self::load_snapshot`],
+    /// `hydrate_slice` and `apply_server_batch` while this one goes on, and then to show with
+    /// [`Self::finish_load`]. Begin it before fetching.
+    pub fn begin_load(&self) -> FfiResult<Arc<Self>> {
+        let copy = self.lock()?.begin_load(Box::new(MemoryWalStore::new()));
+        Ok(Arc::new(Self { inner: Mutex::new(copy) }))
+    }
+
+    /// Put a bootstrap in a load's engine. `groups` are the sync groups it covers.
+    pub fn load_snapshot(
         &self,
         rows_json: String,
         head_seq: u64,
         partitions_json: String,
         groups: Vec<String>,
-        slices: Vec<ReplicaSlice>,
-    ) -> FfiResult<String> {
-        let rows = serde_json::from_str(&rows_json)?;
+    ) -> FfiResult<()> {
+        let rows: Vec<_> = serde_json::from_str(&rows_json)?;
         let partitions = serde_json::from_str(&partitions_json)?;
-        let coverage = Coverage { groups: Some(groups.into_iter().collect()), slices: slices.into_iter().map(ReplicaSlice::key).collect() };
-        to_json(&self.lock()?.replace_replica(rows, head_seq, partitions, coverage)?)
+        let mut load = self.lock()?;
+        // First, so that the segments written on the way are as of `head_seq`. Nobody reads a load.
+        load.complete(groups.into_iter().collect(), head_seq, partitions)?;
+        let mut rows = rows.into_iter();
+        loop {
+            let step: Vec<(RowKey, RowState)> = rows.by_ref().take(LOAD_ROWS).collect();
+            if step.is_empty() {
+                return Ok(());
+            }
+            load.hydrate_partial_rows(step)?;
+        }
     }
 
-    /// Whether the replica is a whole bootstrap of this schema version. Until then the client
-    /// fetches one, whatever `head_seq` says.
+    /// Show and save the rows of `load` instead of this engine's, in one step; pending writes stay.
+    /// `Stale` when what it fetched may not go in any more (as for `hydrate_slice`): load again.
+    pub fn finish_load(&self, load: Arc<Self>) -> FfiResult<()> {
+        let copy = {
+            let mut load = load.lock()?;
+            // The slow part, while this engine still answers.
+            load.flush_l0()?;
+            let empty = load.begin_load(Box::new(MemoryWalStore::new()));
+            std::mem::replace(&mut *load, empty)
+        };
+        self.lock()?.finish_load(copy)?;
+        Ok(())
+    }
+
+    /// Whether the replica is a whole bootstrap with every instant model of this schema. Until then
+    /// the client fetches one, whatever `head_seq` says.
     pub fn is_complete(&self) -> FfiResult<bool> {
-        Ok(self.lock()?.manifest().coverage.groups.is_some())
+        Ok(self.lock()?.is_complete())
+    }
+
+    /// The models a bootstrap brings whole.
+    pub fn instant_models(&self) -> FfiResult<Vec<String>> {
+        Ok(self.lock()?.instant_models().cloned().collect())
+    }
+
+    /// Whether an answer of the server for the sync groups `given` covers every group the replica
+    /// holds. One that covers fewer must not go in: connect again, and the hello tells whether the
+    /// user lost a group.
+    pub fn covers_groups(&self, given: Vec<String>) -> FfiResult<bool> {
+        Ok(self.lock()?.covers_groups(&given.into_iter().collect()))
+    }
+
+    /// Take before fetching rows, and give back with them.
+    pub fn read_token(&self) -> FfiResult<u64> {
+        Ok(self.lock()?.read_token())
     }
 
     /// The lists the replica holds whole and, by `id`, its other rows of partial models: what the
@@ -427,17 +421,26 @@ impl SyncbaseNativeEngine {
         Ok(self.lock()?.held_slices()?.into_iter().map(|(model, index, key)| ReplicaSlice { model, index, key }).collect())
     }
 
-    /// Merge the rows of `slice`, which the replica holds whole from here on. Returns `AffectedRow[]`.
-    pub fn hydrate_slice(&self, slice: ReplicaSlice, rows_json: String) -> FfiResult<String> {
+    /// Merge the rows of `slice`, which the replica holds whole from here on, or those of a query
+    /// (`None`), without those the server took away meanwhile. `Stale` when they were fetched before
+    /// a clear, a purge, an eviction by the app or a load: fetch again. Returns `AffectedRow[]`.
+    pub fn hydrate_slice(&self, slice: Option<ReplicaSlice>, rows_json: String, token: u64) -> FfiResult<String> {
         let rows = serde_json::from_str(&rows_json)?;
-        to_json(&self.lock()?.hydrate_slice(slice.key(), rows)?)
+        let mut engine = self.lock()?;
+        engine.check_read(token)?;
+        let affected = engine.hydrate_partial_rows(rows)?;
+        // `id` names a row, no list.
+        if let Some(slice) = slice.filter(|s| s.index != "id") {
+            engine.cover_slice(slice.key())?;
+        }
+        to_json(&affected)
     }
 
-    /// The server said which of the sync groups asked for the user has: the rows of the others go.
-    /// Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica has
-    /// no rows of one of them yet.
-    pub fn confirm_groups(&self, groups: Vec<String>) -> FfiResult<String> {
-        let (affected, lacks) = self.lock()?.confirm_groups(&groups.into_iter().collect())?;
+    /// The server said which of the sync groups asked for the user has (`given`): the rows of the others
+    /// go. Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica
+    /// is not complete or has no rows of one of them yet.
+    pub fn confirm_groups(&self, given: Vec<String>) -> FfiResult<String> {
+        let (affected, lacks) = self.lock()?.confirm_groups(&given.into_iter().collect())?;
         to_json(&serde_json::json!({ "affected": affected, "lacks": lacks }))
     }
 

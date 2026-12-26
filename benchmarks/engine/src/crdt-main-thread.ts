@@ -103,7 +103,7 @@ async function run(size: number) {
     },
     removeEventListener: (t, l) => raw.removeEventListener(t, wrapped.get(l) ?? l),
   };
-  const store = new SyncedStore({ models: [Page], host: { connect: () => port, dbName: "crdt-bench", upstream: true } });
+  const store = new SyncedStore({ userId: "bench", models: [Page], host: { connect: () => port, dbName: "crdt-bench", upstream: true } });
   const settle = async () => {
     for (let i = 0; i < 3; i++) {
       await host.settled();

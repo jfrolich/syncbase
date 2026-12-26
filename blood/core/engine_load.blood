@@ -1,0 +1,162 @@
+namespace syncbase.core
+
+// A reload fills an engine of its own beside the rows shown, and then takes their place in one step.
+
+/// The saved data changed while rows were fetched: they may bring one back, so fetch them again.
+pub struct Stale {}
+
+/// Of the copy that a reload fills.
+priv struct Load {
+    /// The other engine's `read_token` when it began.
+    token: u64
+    settled: Settled = Settled {}
+}
+
+/// Object numbers a load has to itself.
+priv const LOAD_NUMBERS: u64 = 1 << 20
+/// Rows the server took away that an engine remembers for the answers on their way.
+priv const EVICTED_KEPT: u64 = 10_000
+
+/// A token for rows about to be fetched, given back with them (`check_read`).
+pub fn SyncbaseEngine.read_token(e: SyncbaseEngine) -> u64 { e.token }
+
+/// Whether rows fetched since `token` may go in, and a load begun then may finish. Not after a clear, a
+/// purge, an eviction by the app or another load, or when the server took away more rows than the
+/// engine remembers. Those it remembers stay out by themselves (`taken`).
+pub fn SyncbaseEngine.check_read(e: SyncbaseEngine, token: u64) -> bool { token == e.token }
+
+/// Whether `row` is an answer's version of a row from before the server took it away. The event that did
+/// changed the row, so a version from after it, of another list or back again, is as new.
+fn SyncbaseEngine.taken(e: SyncbaseEngine, key: RowKey, row: RowState) -> bool {
+    if e.evicted.is_empty() { return false }
+    let at = e.evicted.seek((key.clone(),.None))
+    while !e.evicted.at_end(at) && e.evicted.key(at).0 == key {
+        if row.updated < e.evicted.value(at) && !row.is_foreign(e.evicted.key(at).1) { return true }
+        at = e.evicted.next(at)
+    }
+    false
+}
+
+fn SyncbaseEngine.expire_reads(mut e: SyncbaseEngine) {
+    e.token += 1
+    e.evicted.clear()
+}
+
+/// Forget everything saved: the rows, what they cover, the drafts and the pending writes. Only the last
+/// `take_dropped_writes` reports: a draft was not to be sent yet.
+pub fn SyncbaseEngine.clear(mut e: SyncbaseEngine) -> Vec<AffectedRow>
+    needs { ObjectStore, BlockHost, WalStore, CommandHost } fails { Error, ObjectError, StoreError } {
+    e.named.clear()
+    drop_pending(mut e,"the app cleared its saved data before the server confirmed the write")?
+    e.reset_confirmed_state()?
+}
+
+/// Forget the pending writes. The caller builds the overlay again.
+priv fn drop_pending(mut e: SyncbaseEngine, error: str) needs { WalStore } fails { ObjectError } {
+    for p in e.overlay.pending { WalStore.remove_pending(p.local_seq)? }
+    for write in move e.overlay.drop_pending_where({ _ => true }) { e.dropped.push(DroppedWrite { write: move write, error: error.clone() }) }
+}
+
+/// Remove the pending writes `done` from the store.
+fn SyncbaseEngine.forget_saved(e: SyncbaseEngine, done: std.BTreeSet<str>) needs { WalStore } fails { ObjectError } {
+    if done.is_empty() { return }
+    for p in e.overlay.pending { if done.contains(p.client_event_id) { WalStore.remove_pending(p.local_seq)? } }
+}
+
+/// Start a load beside the rows this engine shows: an empty engine over the same objects, which takes the
+/// server's rows in as many steps as the caller likes and is then given to `finish_load`, or to
+/// `discard_load`. Nothing of it is saved: call it with `WalStore.None`.
+pub fn SyncbaseEngine.begin_load(mut e: SyncbaseEngine) -> SyncbaseEngine fails { Error } {
+    let manifest = Manifest.new()
+    manifest.generation = e.manifest.generation
+    manifest.schema_version = e.manifest.schema_version
+    manifest.replica = e.manifest.replica
+    // Its objects lie beside this engine's: it numbers them from a block of its own.
+    let first = e.next_segment_num
+    if first >= std.u64.MAX-LOAD_NUMBERS { fail .Corrupt }
+    e.next_segment_num += LOAD_NUMBERS
+    let copy = SyncbaseEngine { schema: e.schema.clone(), manifest, caches: ReadCaches.new(), transformer: e.transformer, commands: e.commands.clone(),
+        crdts: e.crdts.clone(), next_segment_num: first, deleted: SortedMap.new<str,DocSet64>(), unlogged: true, defer_jobs: e.defer_jobs,
+        load: .Some(Load { token: e.token }) }
+    copy.memtable.set_rows_only(e.memtable.rows_only(),e.schema)?
+    copy
+}
+
+/// Show the rows of `copy` instead of this engine's, in one step and one save of the manifest. Pending
+/// writes and drafts stay, without those that the copy's pages settled, which are returned. `Stale` when
+/// what it fetched may not go in any more (`check_read`).
+pub fn SyncbaseEngine.finish_load(mut e: SyncbaseEngine, move copy: SyncbaseEngine) -> Settled
+    needs { ObjectStore, BlockHost, WalStore, CommandHost, CrdtHost } fails { Stale, Error, ObjectError, StoreError } {
+    let .Some(load) = copy.load.take() else { fail Stale {} }
+    if !e.check_read(load.token) { copy.discard_load(); fail Stale {} }
+    let settled = move load.settled
+    let done = settled.confirmed.clone()
+    for r in settled.rejected { let _ = done.insert(r.client_event_id.clone()) }
+    publish_load(mut e,mut copy,done) catch { err => { copy.discard_load(); fail err } }
+    e.abandon_job()
+    let old = std.mem.replace(mut e.manifest,move copy.manifest)
+    e.garbage.push(.Layer(std.mem.replace(mut e.memtable,move copy.memtable).into_garbage()))
+    e.garbage.push(.Bases(move std.mem.replace(mut e.bases,move copy.bases).entries))
+    if move std.mem.replace(mut e.frozen,move copy.frozen) is .Some(boxed) {
+        let f = boxed.take()
+        e.garbage.push(.Layer(f.mem.into_garbage()))
+        e.garbage.push(.Bases(move f.bases.entries))
+    }
+    e.garbage.push(.Segments([s.id.clone() for s in old.segments]))
+    for g in move copy.garbage { e.garbage.push(move g) }
+    let objects = [r.object.clone() for r in old.replay]
+    for run in old.index.runs { for f in run.files { objects.push(index_object_key(f.id)) } }
+    delete_objects(objects)
+    // The reclaim of an old segment looks its footer up here.
+    e.caches.footers.absorb(move copy.caches.footers)
+    e.deleted = move copy.deleted
+    e.job = move copy.job
+    e.checkpoint = .None
+    e.followup = move copy.followup
+    e.replay_logged = 0
+    e.unreplayed = .None
+    e.stored = move copy.stored
+    e.next_segment_num = std.num.max(e.next_segment_num,copy.next_segment_num)
+    e.clashes.report(move copy.clashes)
+    e.expire_reads()
+    let touched: Vec<RowKey> = []
+    rebase_overlays(mut e,mut touched,done)?
+    run_due_jobs(mut e)?
+    settled
+}
+
+/// Save `copy` as this engine's state. After a failure nothing in memory changed.
+priv fn publish_load(mut e: SyncbaseEngine, mut copy: SyncbaseEngine, done: std.BTreeSet<str>)
+    needs { ObjectStore, BlockHost, WalStore, CommandHost, CrdtHost } fails { Error, ObjectError, StoreError } {
+    if copy.manifest.coverage.note.is_empty() { copy.manifest.coverage.note = e.manifest.coverage.note.clone() }
+    if e.unlogged {
+        copy.manifest.generation = std.num.max(copy.manifest.generation,e.manifest.generation)+1
+        return
+    }
+    // An event that only the log has would replay over the new rows at the next open.
+    check_log(e)?
+    provide { WalStore.None } { let _ = copy.flush_l0()? }
+    copy.manifest.generation = std.num.max(copy.manifest.generation,e.manifest.generation)+1
+    e.forget_saved(done)?
+    if e.manifest.head_seq > copy.manifest.flushed_seq {
+        // The WAL holds events after the snapshot, some perhaps of rows the user lost: a reopen must not
+        // put them over it, so they go to an object that leaves with the old rows.
+        e.checkpoint_memtable()?
+        copy.manifest.generation = std.num.max(copy.manifest.generation,e.manifest.generation+1)
+    }
+    let written = copy.stored_object_keys()
+    e.save_files(copy.manifest,mut written) catch { err => {
+        // It may have landed: what it names stays.
+        if written.is_empty() { copy.manifest = Manifest.new() }
+        fail err
+    } }
+    // What a crash leaves of it is older than the snapshot, and trimmed by the next flush.
+    let _ = (try WalStore.trim_up_to(copy.manifest.flushed_seq)).is_ok()
+}
+
+/// Delete what the copy of a load that does not finish wrote.
+pub fn SyncbaseEngine.discard_load(move e: SyncbaseEngine) needs { ObjectStore } {
+    e.abandon_job()
+    delete_objects(e.stored_object_keys())
+    delete_objects(e.objects_pending_release())
+}

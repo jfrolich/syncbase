@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 
-from rows import path as route_path, rid, with_names, with_rids
+from rows import covered, path as route_path, rid, with_names, with_rids
 
 blood, rust = sys.argv[1:3]
 probe = Path(rust).with_name('syncbase-server-probe')
@@ -97,7 +97,7 @@ def contract(exe, d):
         # Its writer gets the event as it is, and who gains the row all of it.
         assert write(mutation('4', 'a', 'patch', ['b']))['events'][0]['op']['op'] == 'patch'
         assert request('delta', dict(lastSeq=2), groups='b')['events'][0]['op']['op'] == 'put'
-        assert request('delta', groups='a')['evictedKeys'] == [dict(model='Team', id='a')]
+        assert request('delta', groups='a')['evictedKeys'] == [dict(model='Team', id='a', seq=3)]
         assert request('delta', {'limit': 1})['hasMore']
         assert request('bootstrap', groups='a')['rows'] == []
         assert write(mutation('5', 'b', 'delete'))['headSeq'] == 4
@@ -206,7 +206,7 @@ def authentication(exe, directory):
             r = c.getresponse()
             assert r.status == status, (r.status, r.read())
             r.read()
-            with peer(port, 'c','a', token=token, status=101 if status == 200 else 401) as session:
+            with peer(port, 'u1','a', token=token, status=101 if status == 200 else 401) as session:
                 if session:
                     send, recv = session
                     send(type='ping',id=9)
@@ -282,7 +282,7 @@ def reads(exe, directory):
         spec = dict(model='Issue',filter=dict(type='eq',field='status',value='open'))
         x = req('explain',dict(spec=spec, analyze=True),'a')
         assert x['done'] and x['counts']['rowsReturned'] == 1 and x['headSeq'] == 5
-        assert x['text'].startswith('explain Issue (analyzed)')
+        assert x['text'].startswith('explain Issue (analyzed)') and 'syncGroups' not in x
         with peer(port,'reader','a') as (send, recv):
             send(type='query',id=1,spec=spec)
             assert [h['id'] for h in recv()['result']['hits']] == ['i1']
@@ -340,8 +340,18 @@ def wire(exe, directory):
 
         b = json.loads(post('mutate',fixture('body')))
         assert b['headSeq'] == 2 and len(b['events']) == 2 and b['rejected'][0]['clientEventId'] == 'c3'
-        for route, body in [('query',fixture('spec')),('aggregate',fixture('narrowed')),('delta',b'{"lastSeq":0,"limit":1}')]:
+        slices = [dict(model='Issue',indexName='teamId',keyValue='a',**named) for named in ({},dict(syncGroups=['b','c']),dict(syncGroups=[]))]
+        asked = [('query',fixture('spec')),('aggregate',fixture('narrowed')),('delta',b'{"lastSeq":0,"limit":1}')]
+        asked += [(route,json.dumps(dict(body,syncGroups=['c','b'])).encode()) for route, body in [
+            ('query',json.loads(fixture('spec'))),('delta',{}),('delta',dict(lastSeq=2)),('bootstrap',{}),('partial',slices[0]),('partial',dict(slices[0],limit=1)),('partial-batch',dict(requests=slices))]]
+        for route, body in asked:
             raw = post(route,body)
+            named = [r['syncGroups'] for r in json.loads(raw).get('results',[json.loads(raw)])]
+            wanted = json.loads(body).get('syncGroups')
+            if route == 'partial-batch':
+                assert named == [['b'],['b'],[]], named
+            else:
+                assert named == [covered(['a','b'],wanted)], (route,named)
             # Round-trip SBW1, not JSON: reparsing the JSON score with
             # serde_json can change its low bit. Compare both raw formats
             # across the servers separately below.
@@ -350,7 +360,7 @@ def wire(exe, directory):
             path.write_bytes(frame)
             assert subprocess.check_output([probe,'wire',path,'','1']) == frame
             assert subprocess.check_output([probe,'unwire',path,'','1']) == raw
-            if route == 'query':
+            if route == 'query' and wanted is None:
                 q = json.loads(raw)
                 assert q['total'] == 2 and q['hasNext'] and q['hits'][0]['id'] == rid('i2') and q['nextCursor']
         assert b'requires spec.aggregate' in post('aggregate',b'{"spec":{"model":"Issue"}}',status=400)
@@ -426,7 +436,8 @@ def history(exe, other, directory):
         batch = call(port,'delta',dict(lastSeq=after), group)
         assert batch['rebootstrapRequired'] == bootstrap
         assert [e['seq'] for e in batch['events']] == expected
-        assert [k['id'] for k in batch.get('evictedKeys',[])] == (['r1'] if evicted else [])
+        assert [(k['id'],k['seq']) for k in batch.get('evictedKeys',[])] == ([('r1',6)] if evicted else [])
+        assert batch['syncGroups'] == [group]
         assert batch['headSeq'] == (7 if expected == [7] else 6)
         counts['history'] += 1
 
@@ -478,7 +489,7 @@ def live(exe, directory):
             assert receiver()['batch']['prevSeq'] == 2 and sender()['batch']['headSeq'] == 3
             send(type='mutate', mutations=[mutation('m4','x1','patch',['b'])])
             b = receiver()['batch']
-            assert (b['events'],b['headSeq'],b['evictedKeys']) == ([],4,[dict(model='Team',id='x1')])
+            assert (b['events'],b['headSeq'],b['evictedKeys']) == ([],4,[dict(model='Team',id='x1',seq=4)])
             assert sender()['batch']['events'][0]['op']['op'] == 'put'
             reply(type='mutate', mutations=[mutation('m5','x4',groups=['b'])])
             b = receiver()['batch']

@@ -10,6 +10,7 @@ import {
   type QueryResult,
   type QuerySpec,
   type RejectedEvent,
+  type Eviction,
   type RowKey,
   type RowState,
   type SchemaDescriptor,
@@ -273,7 +274,7 @@ export class PartitionedWorkspaceSequencer {
     const partitions = [...new Set(this.resolver.partitionsForUser(syncGroups))];
     const partitionSeqs = Object.fromEntries(partitions.map(pid => [pid, options.partitionSeqs ? options.partitionSeqs[pid] ?? 0 : afterSeq]));
     const events: CommittedEvent[] = [];
-    const evictedKeys: NonNullable<ServerBatch["evictedKeys"]> = [];
+    const evictedKeys: Eviction[] = [];
     const behind: string[] = [];
     let hasMore = false;
     for (const pid of partitions) {
@@ -287,7 +288,7 @@ export class PartitionedWorkspaceSequencer {
         limit: options.limit ? options.limit - events.length : undefined,
         subscriptions: options.subscriptions, through: end === undefined ? undefined : { headSeq: end },
       });
-      if (batch.rebootstrapRequired || batch.evictedKeys?.some(k => k.seq === undefined)) { behind.push(pid); continue; }
+      if (batch.rebootstrapRequired) { behind.push(pid); continue; }
       partitionSeqs[pid] = batch.partitionSeqs?.[pid] ?? batch.headSeq;
       for (const ev of batch.events) events.push(ev.partitionId ? ev : { ...ev, partitionId: pid });
       for (const key of batch.evictedKeys ?? []) evictedKeys.push({ ...key, partitionId: pid });

@@ -486,7 +486,7 @@ mod engine {
     use super::*;
     use std::collections::BTreeSet;
     use syncbase_core::{
-        subscription_hash, MigrationIR, MigrationStepIR, SegmentBuilder, WalStore,
+        MigrationIR, MigrationStepIR, SegmentBuilder, WalStore,
     };
 
     fn todo_schema(field: &str) -> SchemaDescriptor {
@@ -550,20 +550,9 @@ mod engine {
     }
 
     #[test]
-    fn accessors_and_partial_load_tracking() {
+    fn schema_and_its_version() {
         let mut e = engine();
         assert!(e.schema().get_model("Todo").is_some());
-        assert!(e.loaded_subscription_hashes().is_empty());
-        assert!(!e.is_partial_loaded("Todo", "teamId", "t1"));
-        let h = e.mark_partial_loaded("Todo", "teamId", "t1");
-        assert_eq!(h, subscription_hash("Todo", "teamId", "t1"));
-        let h2 = e.mark_partial_loaded("Todo", "teamId", "t2");
-        assert!(e.is_partial_loaded("Todo", "teamId", "t1"));
-        assert!(!e.is_partial_loaded("Todo", "teamId", "t3"));
-        let mut want = vec![h, h2];
-        want.sort_unstable();
-        assert_eq!(e.loaded_subscription_hashes(), want);
-
         e.set_schema_version(4).unwrap();
         assert_eq!(e.schema_version(), 4);
         assert_eq!(e.wal().load_manifest().unwrap().schema_version, 4);

@@ -31,7 +31,7 @@ class Task extends Model {
 /** A store on an in-process engine host (RFC 0004): reads come from its cache. */
 function hostStore(syncGroups: string[]): SyncedStore {
   const host = createInProcessHost({ models: [Task], wasm, opfsOptions: { getOpfsRoot: async () => null } });
-  return new SyncedStore({ models: [Task], host, syncGroups });
+  return new SyncedStore({ userId: "u", models: [Task], host, syncGroups });
 }
 
 /** Read once (subscribes), wait for the host's answers, read again from the cache. */
@@ -103,7 +103,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
 
     // v1: the host bootstraps the row and saves its replica.
     const hostV1 = open(1);
-    const storeV1 = new SyncedStore({ models: [Task], host: hostV1, schemaVersion: 1, syncGroups: ["team:eng"] });
+    const storeV1 = new SyncedStore({ userId: "u", models: [Task], host: hostV1, schemaVersion: 1, syncGroups: ["team:eng"] });
     await storeV1.connect();
     expect((await storeV1.load(Task, rid("t1")))?.status).toBe("open");
     await hostV1.host.opfsHost!.flushL0();
@@ -130,11 +130,11 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
 
     // v2, offline: the host migrates the replica as it opens it; the tab reads it at once.
     const hostV2 = open(2, [migrateOpenToTodo], false);
-    const storeV2 = new SyncedStore({ models: [Task], host: hostV2, schemaVersion: 2, syncGroups: ["team:eng"] });
+    const storeV2 = new SyncedStore({ userId: "u", models: [Task], host: hostV2, schemaVersion: 2, syncGroups: ["team:eng"] });
     expect((await storeV2.load(Task, rid("t1")))?.status).toBe("todo");
     expect(hostV2.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "migrated" });
     // A tab of the old version is refused by the new host.
-    const oldTab = new SyncedStore({ models: [Task], host: hostV2, schemaVersion: 1, syncGroups: ["team:eng"] });
+    const oldTab = new SyncedStore({ userId: "u", models: [Task], host: hostV2, schemaVersion: 1, syncGroups: ["team:eng"] });
     await expect(oldTab.connect()).rejects.toBeInstanceOf(UpgradeRequiredError);
     expect(oldTab.upgradeRequired?.serverSchemaVersion).toBe(2);
     oldTab.dispose();
@@ -144,7 +144,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
 
     // The migrated replica was saved at v2: reopening v2 needs no migration.
     const hostV2b = open(2, [migrateOpenToTodo], false);
-    const storeV2b = new SyncedStore({ models: [Task], host: hostV2b, schemaVersion: 2 });
+    const storeV2b = new SyncedStore({ userId: "u", models: [Task], host: hostV2b, schemaVersion: 2 });
     expect((await storeV2b.load(Task, rid("t1")))?.status).toBe("todo");
     expect(hostV2b.host.opfsHost!.openedReplica).toEqual({ savedVersion: 2, outcome: "same" });
     storeV2b.dispose();
@@ -152,7 +152,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
 
     // Downgrade to v1 without a migration path: the replica is discarded, not misread.
     const hostDown = open(1, undefined, false);
-    const storeDown = new SyncedStore({ models: [Task], host: hostDown, schemaVersion: 1 });
+    const storeDown = new SyncedStore({ userId: "u", models: [Task], host: hostDown, schemaVersion: 1 });
     expect(await storeDown.load(Task, rid("t1"))).toBeUndefined();
     expect(hostDown.host.opfsHost!.openedReplica).toEqual({ savedVersion: 2, outcome: "discarded" });
     storeDown.dispose();
@@ -205,7 +205,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
 
     // The old build bootstraps, saves its replica, then goes offline with one unsent write.
     const online = open([CardV1], true);
-    const first = new SyncedStore({ models: [CardV1], host: online, syncGroups: ["team:eng"] });
+    const first = new SyncedStore({ userId: "u", models: [CardV1], host: online, syncGroups: ["team:eng"] });
     await first.connect();
     expect((await first.load(CardV1, "c2"))?.status).toBe("done");
     await online.host.opfsHost!.flushL0();
@@ -213,7 +213,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     online.host.dispose();
 
     const offline = open([CardV1], false);
-    const second = new SyncedStore({ models: [CardV1], host: offline, syncGroups: ["team:eng"] });
+    const second = new SyncedStore({ userId: "u", models: [CardV1], host: offline, syncGroups: ["team:eng"] });
     const c1 = await second.load(CardV1, rid("c1"));
     expect(offline.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "same" });
     c1!.status = "done";
@@ -224,7 +224,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
 
     // The new build opens that replica offline.
     const host = open([Card, Label], false);
-    const store = new SyncedStore({ models: [Card, Label], host, syncGroups: ["team:eng"] });
+    const store = new SyncedStore({ userId: "u", models: [Card, Label], host, syncGroups: ["team:eng"] });
     const read = async <T,>(f: () => T): Promise<T> => {
       f();
       await settle(host, store);
@@ -246,7 +246,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
 
     // Saved under the new schema now: the next open takes it as it is.
     const again = open([Card, Label], false);
-    const last = new SyncedStore({ models: [Card, Label], host: again, syncGroups: ["team:eng"] });
+    const last = new SyncedStore({ userId: "u", models: [Card, Label], host: again, syncGroups: ["team:eng"] });
     await last.load(Card, rid("c1"));
     expect(again.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "same" });
     expect(ids(await (async () => {
@@ -269,7 +269,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     await writable.write(new TextEncoder().encode(JSON.stringify(manifest)));
     await writable.close();
     const legacy = open([Card, Label], false);
-    const legacyStore = new SyncedStore({ models: [Card, Label], host: legacy, syncGroups: ["team:eng"] });
+    const legacyStore = new SyncedStore({ userId: "u", models: [Card, Label], host: legacy, syncGroups: ["team:eng"] });
     expect((await legacyStore.load(Card, "c2"))?.rank).toBe(5);
     expect(legacy.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "rebuilt" });
     legacyStore.dispose();

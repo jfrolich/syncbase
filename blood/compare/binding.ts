@@ -22,7 +22,7 @@ const field = (name: string, fieldType: string, more = {}) => ({ name, fieldType
 const SCHEMA = JSON.stringify({ models: Object.fromEntries(["m", "p"].map((name) => [name, { name, fields: [field("title", "string", { indexed: true, fullText: true }), field("n", "number"), field("c", "crdt", { crdtCodec: "pn_counter" })] }])) });
 
 /** Texts of refusals that hosts show or test. Of other failures only that they fail must be the same. */
-const NAMED = /^(validation error: (invalid (row ID|CRDT field|write)|duplicate_id|partition_required|unexpected completion|missing event|event outside|ambiguous evic|missing evic|eviction outside|a \w+ job|a frozen|command on)|unknown command|unknown model|overlay |no ingest|an ingest)/;
+const NAMED = /^(validation error: (invalid (row ID|CRDT field|write)|duplicate_id|partition_required|unexpected completion|missing event|event outside|ambiguous evic|missing evic|eviction outside|a \w+ job|a frozen|command on)|unknown command|unknown model|overlay |no ingest|an ingest|stale: )/;
 type Outcome = { value: unknown } | { thrown: string };
 function outcome(run: () => unknown): Outcome {
   try { return { value: run() }; } catch (e) { return { thrown: typeof e === "string" ? e : `${(e as Error).name}: ${(e as Error).message}` }; }
@@ -44,10 +44,12 @@ function history(seed: number) {
   const r = rng(seed ^ 0x6d2b79f5), ids = ["a", "b", "c", "d"].map(rid), partitions = ["p0", "p1", "é"], log: string[] = [];
   const pair = both.map((m) => new m.WasmEngine(SCHEMA));
   const cursor: Record<string, number> = {}, tab = 1;
-  let n = 0, head = 0, given = "";
-  function call(name: string, run: (e: rust.WasmEngine) => unknown, form = said): Outcome {
+  let n = 0, head = 0, given = "", load: rust.WasmEngine[] | undefined, token = 0n;
+  /** A load, and its engine, work on after the other is freed, as they do in Rust. */
+  const free = () => { const all = r.int(2) ? [...pair, ...(load ?? [])] : [...(load ?? []), ...pair]; for (const e of all) e.free(); };
+  function call(name: string, run: (e: rust.WasmEngine, i: number) => unknown, form = said, on = pair): Outcome {
     log.push(name);
-    const [a, b] = pair.map((e) => outcome(() => run(e)));
+    const [a, b] = on.map((e, i) => outcome(() => run(e, i)));
     const texts = [a!, b!].map((x) => ("thrown" in x ? x.thrown : "an answer")).join("\n  ");
     same(`binding history ${seed}: ${name} after ${log.slice(-12).join(" ")}\n  ${texts}\n  given ${given.slice(0, 1500)}`, form(a!), form(b!));
     const answered = "value" in a! && a.value !== undefined;
@@ -78,15 +80,43 @@ function history(seed: number) {
       partitionSeqs = {};
       for (const e of events) { const pid = r.int(9) ? (e.partitionId ??= r.pick(partitions)) : e.partitionId; if (pid) { e.seq = (cursor[pid] = (cursor[pid] ?? 0) + 1); partitionSeqs[pid] = e.seq + r.pick([0, 0, 0, 1, -1]); } }
     }
-    const evictedKeys = r.int(3) ? undefined : some().slice(0, 2).map((id) => ({ model: "m", id, partitionId: r.pick([undefined, ...partitions]), seq: r.pick([undefined, head, head + 3]) }));
+    const evictedKeys = r.int(3) ? undefined : some().slice(0, 2).map((id) => ({ model: "m", id, partitionId: r.pick([undefined, ...partitions]), seq: r.int(20) ? r.pick([Math.max(0, head - 2), head, head, head + 3]) : undefined }));
     const read = events.filter(() => r.int(2)).map((e) => keyed(e.op.model as string, r.int(9) ? (e.op.id as string) : ids[0]!, row(r, partitions)));
     return { json: shaped({ events, headSeq: head, rejected: r.int(4) ? undefined : [{ clientEventId: `w${n}`, reason: "no: denied" }], partitionSeqs, evictedKeys, sourceFiltered: r.pick([undefined, true]) }),
       completions: r.pick([undefined, null, frame(read), frame([]), new Uint8Array(0), rows()]) };
   }
+  const some3 = () => r.pick([["m", "title", "word"], ["p", "title", "é"], ["m", "gone", "x"], ["m", "id", ids[0]!]] as [string, string, string][]);
+  const groups = () => JSON.stringify(r.pick([["g"], ["h", "g", "g"], ["g:1"], []]));
+  const cursors = () => ({ workspace: r.int(9), partitions: { p1: 3, é: r.int(4) }, scopes: r.pick([{}, { "r:1": 2 }]) });
+  /** What an engine, or a load, says it holds. */
+  function covered(on = pair, of = "") {
+    const g = groups(), slice = some3();
+    call(`${of}covered`, (e) => JSON.stringify([e.coverage(), e.groups(), e.cursors(), e.slices(), e.isComplete(), e.instantModels(), e.missingModels(), e.lacksGroups(g), e.coversGroups(g), e.holdsSlice(...slice), e.pendingVersion(), String(e.readToken())]), said, on);
+    call(`${of}storedManifestJson`, (e) => e.storedManifestJson()?.replace(/"(byteSize|offset|crc32|length)":\d+/g, ""), said, on);
+  }
+  function cover(on = pair, of = "") {
+    const g = shaped(JSON.parse(groups())), c = shaped(cursors()), slice = some3(), gone = shaped([some3(), some3()]);
+    r.pick([() => call(`${of}complete`, (e) => e.complete(g), said, on), () => call(`${of}setCursors`, (e) => e.setCursors(c), said, on), () => call(`${of}setNote`, (e) => e.setNote("né"), said, on),
+      () => call(`${of}coverSlice`, (e) => e.coverSlice(...slice), said, on), () => call(`${of}dropSlices`, (e) => e.dropSlices(gone), said, on)])();
+  }
+  /** A step of a load beside the engine. */
+  function loadStep() {
+    if (!load) { call("beginLoad", (e, i) => { (load ??= [])[i] = e.beginLoad(); }); if (r.int(3)) { const g = groups(); call("load.complete", (e) => e.complete(g), said, load); } return; }
+    const on = load;
+    switch (r.int(7)) {
+      case 0: { const x = rows(); return call("load.hydrateRows", (e) => e.hydrateRows(x, BigInt(head)), said, on); }
+      case 1: { const x = batch(); return call("load.applyServerBatch", (e) => e.applyServerBatch(x.json, x.completions), said, on); }
+      case 2: return call("load.flushL0", (e) => (e.flushL0() === undefined ? undefined : "a segment"), said, on);
+      case 3: return cover(on, "load.");
+      case 4: call("load.exportConfirmedRows", (e) => e.exportConfirmedRows(true), said, on); return covered(on, "load.");
+      case 5: load = undefined; return call("discardLoad", (e) => e.discardLoad(), said, on);
+      default: load = undefined; return call("finishLoad", (e, i) => e.finishLoad(on[i]!));
+    }
+  }
   if (r.int(2)) for (const e of pair) e.setReplica(true);
   if (r.int(4) === 0) for (const e of pair) e.setUnlogged(true);
   for (; n < 40; n++) {
-    switch (r.int(19)) {
+    switch (r.int(27)) {
       case 0: case 1: { const x = write(); call("applyLocal", (e) => e.applyLocal(`w${n}`, x)); break; }
       case 2: { const x = write(); call("applyLocalToOverlay", (e) => e.applyLocalToOverlay("d", `w${n}`, x)); break; }
       case 3: { const x = write(), to = r.pick([undefined, undefined, null, "d"]); call("liveMutate", (e) => e.liveMutate(tab, BigInt(n), `w${n}`, x, to)); break; }
@@ -108,14 +138,23 @@ function history(seed: number) {
         if (r.int(2)) call("liveUnanswered", (e) => e.liveUnanswered(tab, id));
         break;
       }
+      case 18: case 19: case 20: case 21: loadStep(); break;
+      case 22: cover(); break;
+      case 23: { const g = groups(); call("confirmGroups", (e) => e.confirmGroups(g)); break; }
+      case 24: { const x = shaped({ groups: r.pick([null, ["g"]]), instant: ["m"], slices: [some3()], cursors: r.pick([undefined, cursors()]), note: "n" }); call("restoreCoverage", (e) => e.restoreCoverage(x)); break; }
+      case 25: r.int(3) ? call("liveReject", (e) => e.liveReject(tab, BigInt(n), `w${n}`, "no: not here")) : call("clear", (e) => e.clear()); break;
       default: call("flushL0", (e) => (e.flushL0() === undefined ? undefined : "a segment"));
     }
     call("pendingMutations", (e) => e.pendingMutations());
+    call("checkRead", (e) => e.checkRead(token));
+    if (r.int(4) === 0) token = pair[0]!.readToken();
+    if (r.int(4) === 0) covered();
+    if (r.int(6) === 0) call("overlayPending", (e) => e.overlayPending("d"));
     if (r.int(2)) call("liveTakeUpdate", (e) => e.liveTakeUpdate(tab), update);
     if (r.int(4) === 0) call("exportConfirmedRows", (e) => e.exportConfirmedRows(true));
   }
   const confirmed = pair[0]!.exportConfirmedRows(true);
-  for (const e of pair) e.free();
+  free();
   clientRows(seed, confirmed);
 }
 

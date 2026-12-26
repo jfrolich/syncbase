@@ -28,7 +28,7 @@
 //! the client catches up through `/sync/delta`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -215,6 +215,7 @@ pub fn upgrade(
             last_sent: last_seq.max(0.0) as u64,
             joined: 0,
             asked: 0,
+            failed: Arc::default(),
             lagged: false,
         };
         run(stream, ws, hub, conn).await;
@@ -250,6 +251,8 @@ struct Conn {
     joined: u64,
     /// Mutations without their answer.
     asked: usize,
+    /// [`CommitRequest::failed`].
+    failed: Arc<AtomicBool>,
     /// Commit groups were missed: the next one is replaced by a catch-up nudge.
     lagged: bool,
 }
@@ -549,7 +552,7 @@ async fn on_message(
             Step::Send(Vec::new())
         }
         "mutate" => {
-            let req = match http::commit_request(&c.user, &msg) {
+            let mut req = match http::commit_request(&c.user, &msg) {
                 Ok(r) => r,
                 Err(e) => {
                     return Step::Send(
@@ -559,11 +562,17 @@ async fn on_message(
                 }
             };
             c.asked += 1;
+            req.failed = Some(c.failed.clone());
+            req.answered = id.is_some();
             let ws = ws.clone();
             let out = out.clone();
             let (sender_groups, subscriptions) = (c.user.sync_groups.clone(), c.subscriptions.clone());
+            // Queued here: of two tasks the later may run first, and the client's writes have an order.
+            let commit = ws.commit(req);
             tokio::spawn(async move {
-                let result = ws.commit(req).await;
+                let result = commit.await;
+                // The workspace stays open until its commit is done.
+                drop(ws);
                 let frames = match (result, id) {
                     (Ok(o), Some(id)) => {
                         vec![result_frame(binary, &id, |e| value::mutate_result(e, &o))]
@@ -609,9 +618,13 @@ async fn on_message(
                         }
                         f
                     }
+                    // Nothing tells the client which writes failed: it sends them again.
                     (Err(e), None) => {
                         http::internal(e);
-                        Vec::new()
+                        vec![Message::Close(Some(CloseFrame {
+                            code: CloseCode::Restart,
+                            reason: "commit failed".into(),
+                        }))]
                     }
                 };
                 let _ = out.send(frames);
@@ -630,13 +643,13 @@ async fn on_message(
                 u64::MAX,
             );
             sent(match (result, id) {
-                (Ok(d), Some(id)) => result_frame(binary, &id, |e| value::delta(e, &d)),
+                (Ok(d), Some(id)) => result_frame(binary, &id, |e| value::delta(e, &d, groups)),
                 (Ok(d), None) => frame(binary, |e| {
                     e.obj(2);
                     e.key("type");
                     e.str("delta");
                     e.key("batch");
-                    value::delta(e, &d);
+                    value::delta(e, &d, groups);
                     e.end();
                 }),
                 (Err((status, e)), Some(id)) => error_frame(binary, &id, status, &e),

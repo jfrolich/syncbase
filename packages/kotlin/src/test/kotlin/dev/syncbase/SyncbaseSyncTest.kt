@@ -9,6 +9,7 @@ import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.syncbase_ffi.FfiException
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.file.Files
@@ -46,10 +47,12 @@ class SyncbaseSyncTest {
 
         fun client(
             user: String,
-            groups: List<String> = listOf("team:a", "team:b"),
+            groups: List<String>? = listOf("team:a", "team:b"),
             storageDir: String? = null,
             version: UInt = this.version,
             paths: MutableList<String> = mutableListOf(),
+            /** Runs with the path of each answer before the client gets it. */
+            answered: (String) -> Unit = {},
         ): SyncbaseClient = SyncbaseClient(
             SyncbaseClientConfig(
                 baseUrl = made.getString("url"),
@@ -63,7 +66,7 @@ class SyncbaseSyncTest {
             ),
             OkHttpClient.Builder().addInterceptor {
                 paths.add(it.request().url.encodedPath)
-                it.proceed(it.request())
+                it.proceed(it.request()).also { answer -> answered(answer.request.url.encodedPath) }
             }.build(),
         ).also { clients.add(it) }
     }
@@ -112,7 +115,6 @@ class SyncbaseSyncTest {
         }
 
         val refused = ann.update("Task", early, mapOf("title" to "forbidden"))
-        assertEquals("forbidden", ann.value("Task", early, "title"))
         until("the server refuses it") { ann.rejections.value.isNotEmpty() }
         assertEquals(listOf(SyncbaseRejection(refused, "forbidden title")), ann.rejections.value)
         assertEquals("renamed", ann.value("Task", early, "title"))
@@ -220,6 +222,134 @@ class SyncbaseSyncTest {
         }
     }
 
+    @Test
+    fun `an edit made before the app was killed is sent when it runs again`() = sync {
+        val dir = Files.createTempDirectory("syncbase-kotlin-killed-").toFile()
+        try {
+            val ann = client("ann")
+            ann.connect()
+            val task = ann.task("old")
+            until("confirmed") { ann.pendingCount.value == 0 }
+            val bob = client("bob", storageDir = dir.path)
+            bob.connect()
+            bob.disconnect()
+            bob.update("Task", task, mapOf("title" to "by bob"))
+            bob.runCommand("vote", "Task", task, 2)
+            // `bob` is not closed: a killed app closes nothing.
+            val again = client("bob", storageDir = dir.path)
+            assertEquals(2, again.pendingCount.value)
+            assertEquals("by bob", again.value("Task", task, "title"))
+            again.connect()
+            until("ann has both") { ann.value("Task", task, "title") == "by bob" && ann.value("Task", task, "votes") == 2 }
+            until("confirmed") { again.pendingCount.value == 0 }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `clear and a new schema version drop unsent edits and report them`() = sync {
+        val dir = Files.createTempDirectory("syncbase-kotlin-cleared-").toFile()
+        try {
+            var answered: (String) -> Unit = {}
+            val bob = client("bob", storageDir = dir.path, answered = { answered(it) })
+            val task = bob.task("saved")
+            val card = bob.card("saved", "todo")
+            bob.connect()
+            until("confirmed") { bob.pendingCount.value == 0 }
+            bob.loadSlice("Card", "list", "todo")
+            bob.disconnect()
+            val unsent = bob.update("Task", task, mapOf("title" to "unsent"))
+            bob.createOverlay("draft", fromOptimistic = true)
+            // The clear comes while the rows of a list are on their way.
+            answered = { runBlocking { bob.clear() } }
+            assertContains(assertFailsWith<IOException> { bob.loadSlice("Card", "list", "done") }.message!!, "connect before")
+            answered = {}
+            assertContains(assertFailsWith<IOException> { bob.loadSlice("Card", "list", "todo") }.message!!, "connect before")
+            assertEquals(listOf(unsent), bob.rejections.value.map { it.clientEventId })
+            assertEquals(emptyList(), bob.listOverlays(), "the draft held the unsent edit")
+            assertNull(bob.row("Task", task))
+
+            // The next user of the device, on the same directory.
+            val carol = client("carol", storageDir = dir.path)
+            assertEquals(0, carol.pendingCount.value)
+            assertNull(carol.row("Task", task))
+            carol.connect()
+            assertEquals("saved", carol.value("Task", task, "title"))
+            assertNull(carol.row("Card", card), "the list of the last user")
+            carol.disconnect()
+            val old = carol.update("Task", task, mapOf("title" to "of version 2"))
+            val updated = client("carol", storageDir = dir.path, version = 3u)
+            assertEquals(0, updated.pendingCount.value)
+            assertEquals(listOf(old), updated.rejections.value.map { it.clientEventId })
+            assertEquals("saved", updated.value("Task", task, "title"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `what a client saved is only for its user, until it is cleared`() = sync {
+        val dir = Files.createTempDirectory("syncbase-kotlin-users-").toFile()
+        try {
+            val name = "zoë+1 100%"
+            val zoe = client(name, storageDir = dir.path)
+            zoe.connect()
+            val task = zoe.task("saved")
+            until("confirmed") { zoe.pendingCount.value == 0 }
+            zoe.disconnect()
+            zoe.update("Task", task, mapOf("title" to "unsent"))
+            assertContains(assertFailsWith<SyncbaseOtherUserException> { client("carol", storageDir = dir.path) }.message!!, "clear")
+            assertEquals(1, client(name, storageDir = dir.path).pendingCount.value)
+
+            // Cleared for the refused user, without a client.
+            SyncbaseClient.clear(dir.path)
+            val carol = client("carol", storageDir = dir.path)
+            assertEquals(listOf(0, 0), listOf(carol.count("Task"), carol.pendingCount.value))
+            carol.connect()
+            assertEquals("saved", carol.value("Task", task, "title"))
+
+            // Cleared by the client itself: it saves nothing before it connects, and not once the next user came.
+            carol.clear()
+            assertFailsWith<IllegalStateException> { carol.task("nobody's") }
+            client("dan", storageDir = dir.path).task("of dan")
+            assertFailsWith<SyncbaseOtherUserException> { carol.connect() }
+            assertFailsWith<IllegalStateException> { carol.task("nobody's") }
+            assertEquals(1, client("dan", storageDir = dir.path).pendingCount.value)
+
+            // The app was killed after it deleted the owner, before the rest.
+            java.io.File(dir, "owner").delete()
+            assertEquals(0, client("eve", storageDir = dir.path).pendingCount.value)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun answered(kind: String) = sync(kind) {
+        val ann = client("ann")
+        ann.connect()
+        val bob = client("bob")
+        bob.connect()
+        val hidden = id().also { ann.create("Card", it, mapOf("title" to "hidden", "list" to "todo", "home" to "p2"), listOf("team:b")) }
+        until("confirmed") { ann.pendingCount.value == 0 }
+        control("groups?user=bob&groups=team:a&once=partial-batch")
+        bob.loadSlice("Card", "list", "todo")
+        assertNotNull(bob.row("Card", hidden))
+
+        bob.disconnect()
+        val missed = ann.task("missed", group = "team:b", home = "p2")
+        until("confirmed") { ann.pendingCount.value == 0 }
+        control("groups?user=bob&groups=team:a&once=delta")
+        bob.connect()
+        assertNotNull(bob.row("Task", missed))
+    }
+
+    @Test
+    fun `an answer that covers fewer groups than the connection is not used`() = answered("standalone")
+
+    @Test
+    fun `an answer that covers fewer groups than the connection is not used, with partitions`() = answered("partitioned")
+
     private fun reopened(kind: String) = sync(kind) {
         val dir = Files.createTempDirectory("syncbase-kotlin-groups-").toFile()
         try {
@@ -321,6 +451,32 @@ class SyncbaseSyncTest {
         until("bob sees the change") { bob.value("Card", own, "title") == "ann's" }
     }
 
+    private fun allGroups(kind: String) = sync(kind) {
+        val ann = client("ann")
+        val every = client("bob", groups = null)
+        val public = client("carl", groups = emptyList())
+        val open = id()
+        ann.create("Task", open, mapOf("title" to "for everyone", "home" to "p1"), emptyList())
+        ann.task("a")
+        ann.connect()
+        until("confirmed") { ann.pendingCount.value == 0 }
+        every.connect()
+        public.connect()
+        val later = ann.task("b", group = "team:b", home = "p2")
+        until("a client that names no groups follows all the user has") { every.row("Task", later) != null }
+        assertEquals(3, every.count("Task"))
+        assertEquals(1, public.count("Task"))
+        assertNotNull(public.row("Task", open))
+        control("revoke?user=bob&group=team:b")
+        until("the rows of a group taken away leave") { every.count("Task") == 2 }
+    }
+
+    @Test
+    fun `a client that names no groups syncs all the user has, and one that asks for none the public rows`() = allGroups("standalone")
+
+    @Test
+    fun `a client that names no groups syncs all the user has, with partitions`() = allGroups("partitioned")
+
     @Test
     fun `rows leave with the groups that gave access to them`() = sync {
         val ann = client("ann")
@@ -339,6 +495,11 @@ class SyncbaseSyncTest {
         control("revoke?user=carl&group=team:b")
         until("the rows of a group taken away leave") { bob.count("Task") == 0 }
         assertEquals(2, ann.count("Task"))
+        control("disconnect?user=ann")
+        until("all rows leave") { ann.count("Task") == 0 }
+        until("the server still accepts ann: they come back") { ann.count("Task") == 2 }
+        control("disconnect?user=ann&refuse=1")
+        until("the server refuses ann") { ann.count("Task") == 0 && ann.lastError.value.toString().contains("401") }
     }
 
     @Test

@@ -179,6 +179,8 @@ protocol LiveQueryRefreshing: AnyObject {
     func refresh(loaded: Bool)
     /// Ask the server again; what is shown stays until it answers.
     func askAgain()
+    /// The replica was cleared: forget what the server answered.
+    func forget()
 }
 
 /// The result of a query, kept current as synced data changes: what
@@ -244,6 +246,13 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
         generation += 1
         cursor = nil
         ask(grown: nil)
+    }
+
+    func forget() {
+        generation += 1
+        cursor = nil
+        remoteTotal = nil
+        isLoading = false
     }
 
     private func ask(grown: SyncbaseQuery?) {

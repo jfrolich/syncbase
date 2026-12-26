@@ -13,6 +13,7 @@ import {
   answerDeclarativeRead,
   createWasmSegmentCodec,
   readInstantBootstrap,
+  namedUser,
 } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import lockfile from "../syncbase.lock.json";
@@ -106,7 +107,7 @@ const server = Bun.serve<WsData>({
     // Served directly under the launcher's prefix (`/docs/...`, `/docs/r/<room>/...`) too.
     url.pathname = url.pathname.replace(/^\/docs(\/r\/[^/]+)?(?=\/|$)/, "") || "/";
     // Demo identity: `?user=` (or `x-user`). A real deployment reads it from a signed token.
-    const userId = url.searchParams.get("user") ?? req.headers.get("x-user") ?? "alice";
+    const userId = namedUser(req) ?? "alice";
     const syncGroups = docsGroupsFor(userId);
 
     if (url.pathname === "/sync/ws") {

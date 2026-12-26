@@ -133,7 +133,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     room.revoked = [];
     await host.revokeAccess(env, { workspaceId: "w", userId: "alice" });
     expect([alice.closed, bob.closed]).toEqual([true, false]);
-    expect(JSON.parse(alice.sent.at(-1)!)).toEqual({ type: "revoke", removedGroups: ["team:b"] });
+    expect(JSON.parse(alice.sent.at(-1)!)).toEqual({ type: "revoke", removedGroups: "all" });
     expect(room.revoked).toEqual([JSON.stringify(["w", "session:1"]), ["alice", undefined]]);
   });
 

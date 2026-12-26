@@ -40,7 +40,6 @@ need more than 512 KB of stack for its deepest input: set `SYNCBASE_FFI_STACK_KB
    back. `get`, which apps call most, and the state vector and the diffs of a document have
    shorter exports of their own, `sbffi_get`, `sbffi_state_vector` and `sbffi_encode_diff`: for them
    `boundary.c` holds the lock.
-   So has the question whether `confirmGroups` has anything to do (`sbffi_covers_groups`).
 3. `sbffi_call` frees the arguments, lets go of the reference that the host made for the call, and
    writes the status.
 
@@ -58,6 +57,9 @@ Rust does. It enters Blood only if there is more to tell.
 A trap ends only the export. `sbffi_call` then reports status 2 with the trap's text, as Rust
 reports a panic, and the object is lost: an engine answers `Poisoned` from then on, and a document
 an internal error. Its memory is not given back. A stack overflow, or a signal, ends the process.
+
+The engine of a load (`beginLoad`) is an object like any other, which another thread may fill meanwhile.
+It holds the engine it is for, whose stores and command handler it uses, and it keeps no log.
 
 `boundary.c` also has the header that the host's pointer leads to: a count of references, a lock,
 and whether the object is lost.

@@ -58,7 +58,7 @@ use crate::codec::BinWriter;
 use crate::engine::{JobStep, StepBudget, SyncbaseEngine, TailView};
 use crate::error::{Error, Result};
 use crate::mutation::{LocalWrite, PendingMutation};
-use crate::protocol::{AffectedRow, ServerBatch, SyncFilter};
+use crate::protocol::{AffectedRow, RejectedEvent, ServerBatch, SyncFilter};
 use crate::query::ast::{FilterExpr, QueryCursor, QuerySpec};
 use crate::query::exec::{
     allows_sync_filter, compare_sort_tuples, eval_filter_in, extract_sort_values,
@@ -547,14 +547,15 @@ struct Sub {
     /// The tab keeps the result it shows (`members` names its rows) until something at least as
     /// new comes: an answer, [`LiveTable::go_local`], or a local write that changes the result.
     keep: bool,
-    /// Rows left with a sync group the user lost: it runs with the next update, however short.
+    /// Rows left with a sync group the user lost, or with a clear: it runs with the next update,
+    /// however short, and only then goes on keeping its result.
     lost: bool,
 }
 
 impl Sub {
     /// The tab keeps an earlier result: its rows stay, and the engine does not run it.
     fn holds(&self) -> bool {
-        self.keep || self.remote == Remote::Waiting
+        (self.keep || self.remote == Remote::Waiting) && !(self.lost && self.shows())
     }
 
     /// Whether the tab shows an earlier result, from this host or the one before it.
@@ -1015,8 +1016,6 @@ impl LiveTable {
             return false;
         }
         match s.remote {
-            // It runs with the next update, without the rows the user lost.
-            _ if s.lost => {}
             // Its count, its total and where more rows follow stay the server's last.
             Remote::Window(_) => s.keep = true,
             _ => s.remote = Remote::Waiting,
@@ -1131,6 +1130,10 @@ impl LiveTable {
         // membership would miss them (a comment the tab wrote, absent until the
         // query runs locally). The query waits for the replica instead.
         if s.view == LiveView::Optimistic && e.has_pending_on_model(s.model()) {
+            return false;
+        }
+        // The page is shown as it is, so it is asked for again without the row.
+        if rows.iter().any(|(k, row)| e.taken(k, row)) {
             return false;
         }
         let was_waiting = s.holds();
@@ -1636,10 +1639,10 @@ impl LiveTable {
                     .map(|(p, _)| Some(p)),
             }
         };
-        let t = self.tabs.entry(tab).or_default();
-        t.applied_local_seq = t.applied_local_seq.max(local_seq);
         match res {
             Ok(p) => {
+                let t = self.tabs.entry(tab).or_default();
+                t.applied_local_seq = t.applied_local_seq.max(local_seq);
                 if p.is_some() {
                     if overlay.is_none() {
                         self.origin
@@ -1650,14 +1653,17 @@ impl LiveTable {
                 p
             }
             Err(err) => {
-                t.rejects.push(LiveReject {
-                    local_seq,
-                    client_event_id: client_event_id.to_string(),
-                    error: err.to_string(),
-                });
+                self.reject(tab, local_seq, client_event_id, err.to_string());
                 None
             }
         }
+    }
+
+    /// Refuse a write of a tab.
+    pub fn reject(&mut self, tab: TabId, local_seq: u64, client_event_id: &str, error: String) {
+        let t = self.tabs.entry(tab).or_default();
+        t.applied_local_seq = t.applied_local_seq.max(local_seq);
+        t.rejects.push(LiveReject { local_seq, client_event_id: client_event_id.to_string(), error });
     }
 
     pub fn apply_local<O: ObjectStore, W: WalStore>(
@@ -1751,14 +1757,20 @@ impl LiveTable {
             }
         }
         self.observe_change(e, probe, &affected, Change::Server);
-        for ev in &batch.events {
-            if let Some((tab, local_seq)) = ev.client_event_id.as_ref().and_then(|cid| self.origin.remove(cid)) {
+        self.settle(batch.events.iter().filter_map(|ev| ev.client_event_id.as_ref()), &batch.rejected);
+        Ok(affected)
+    }
+
+    /// Tell the tabs which of their writes the server answered.
+    fn settle<'a>(&mut self, confirmed: impl Iterator<Item = &'a String>, rejected: &[RejectedEvent]) {
+        for cid in confirmed {
+            if let Some((tab, local_seq)) = self.origin.remove(cid) {
                 if let Some(t) = self.tabs.get_mut(&tab) {
                     t.confirmed.push(local_seq);
                 }
             }
         }
-        for rej in &batch.rejected {
+        for rej in rejected {
             if let Some((tab, local_seq)) = self.origin.remove(&rej.client_event_id) {
                 if let Some(t) = self.tabs.get_mut(&tab) {
                     t.rejects.push(LiveReject {
@@ -1769,7 +1781,24 @@ impl LiveTable {
                 }
             }
         }
-        Ok(affected)
+    }
+
+    /// Show the rows of a load's `copy` ([`SyncbaseEngine::finish_load`]).
+    pub fn finish_load<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        copy: SyncbaseEngine<O, W>,
+    ) -> Result<()> {
+        let settled = self.apply_unpredicted(e, |e| e.finish_load(copy))?;
+        self.settle(settled.confirmed.iter(), &settled.rejected);
+        Ok(())
+    }
+
+    /// Forget everything saved ([`SyncbaseEngine::clear`]); every result empties with the next
+    /// update.
+    pub fn clear<O: ObjectStore, W: WalStore>(&mut self, e: &mut SyncbaseEngine<O, W>) -> Result<Vec<AffectedRow>> {
+        self.lose_rows(|_| true);
+        self.apply_unpredicted(e, |e| e.clear())
     }
 
     pub fn hydrate_rows<O: ObjectStore, W: WalStore>(
@@ -1896,8 +1925,28 @@ impl LiveTable {
         e: &mut SyncbaseEngine<O, W>,
         allowed: &BTreeSet<String>,
     ) -> Result<Vec<AffectedRow>> {
+        self.lose_rows(|r| !r.sync_groups.is_empty() && r.sync_groups.is_disjoint(allowed));
+        self.apply_unpredicted(e, |e| e.purge_unauthorized_rows(allowed))
+    }
+
+    /// [`SyncbaseEngine::confirm_groups`]; only one that takes rows out runs every query again.
+    pub fn confirm_groups<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        given: &BTreeSet<String>,
+    ) -> Result<bool> {
+        let lacks = e.lacks_groups(given);
+        if e.outlives(given)? {
+            self.purge_unauthorized_rows(e, given)?;
+        }
+        Ok(lacks)
+    }
+
+    /// The engine is about to take rows out that no view may keep; `gone` tells which rows of the
+    /// server's answers go with them.
+    fn lose_rows(&mut self, gone: impl Fn(&RowState) -> bool) {
         for t in self.tabs.values_mut() {
-            let lost = t.remote_rows.values().any(|r| !r.sync_groups.is_empty() && r.sync_groups.is_disjoint(allowed));
+            let lost = t.remote_rows.values().any(&gone);
             for s in t.subs.values_mut() {
                 s.lost = true;
                 // The rows of a server's answer are not the engine's to take out.
@@ -1907,7 +1956,6 @@ impl LiveTable {
             }
             t.prune_remote();
         }
-        self.apply_unpredicted(e, |e| e.purge_unauthorized_rows(allowed))
     }
 
     /// A write whose rows are not predicted (purge, reset, import,

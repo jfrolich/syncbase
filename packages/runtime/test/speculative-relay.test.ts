@@ -9,6 +9,7 @@ import { describe, expect, test } from "bun:test";
 import { autorun } from "@syncbase/reactive";
 import {
   Model,
+  type ConnectionState,
   type PendingMutation,
   type RustWasmModule,
   createInProcessHost,
@@ -142,7 +143,7 @@ function reviveBatch(raw: string | ArrayBuffer | Uint8Array): { type: string; ba
 /** A client on a socket of whichever owner `server.current` points at. */
 function makeClient(server: { current: Owner; r2: R2BucketLike }, userId: string) {
   const batchListeners = new Set<(b: ServerBatch) => void>();
-  const reconnectListeners = new Set<() => void>();
+  const stateListeners = new Set<(state: ConnectionState) => void>();
   const received: ServerBatch[] = [];
   let online = false;
   let attachment: unknown = null;
@@ -162,7 +163,8 @@ function makeClient(server: { current: Owner; r2: R2BucketLike }, userId: string
     },
     deserializeAttachment: () => attachment,
   };
-  const attach = () => {
+  const state = (s: ConnectionState) => stateListeners.forEach((l) => l(s));
+  const attach = async () => {
     attachedTo = server.current;
     attachedTo.fanout.acceptClient(ws, {
       clientId: params!.clientId,
@@ -172,11 +174,14 @@ function makeClient(server: { current: Owner; r2: R2BucketLike }, userId: string
       lastSentSeq: params!.lastSeq,
     });
     online = true;
+    await params!.repair!(GROUPS);
+    await params!.drained!();
+    state("connected");
   };
   const transport: SyncTransport = {
     connect: async (p) => {
       params = p;
-      attach();
+      await attach();
     },
     disconnect: () => {
       online = false;
@@ -191,21 +196,21 @@ function makeClient(server: { current: Owner; r2: R2BucketLike }, userId: string
     updateSubscriptions: async () => {},
     fetchBootstrap: async (groups) => {
       const seq = server.current.sequencer;
-      const hot = await seq.withDurableSnapshot(() => seq.readHotRows(groups));
-      const boot = await new EdgeSegmentReader(server.r2, codec).readBootstrap(WS, groups, hot);
+      const hot = await seq.withDurableSnapshot(() => seq.readHotRows(groups as string[]));
+      const boot = await new EdgeSegmentReader(server.r2, codec).readBootstrap(WS, groups as string[], hot);
       return { rows: boot.rows, headSeq: boot.headSeq };
     },
     fetchPartial: async () => ({ rows: [], firstSeq: 0 }),
-    fetchDelta: (lastSeq, groups, opts) => server.current.sequencer.readDelta(lastSeq, groups, opts),
+    fetchDelta: (lastSeq, groups, opts) => server.current.sequencer.readDelta(lastSeq, groups as string[], opts),
     sendAwareness: () => {},
     onServerBatch: (l) => {
       batchListeners.add(l);
       return () => batchListeners.delete(l);
     },
     onAwareness: () => () => {},
-    onReconnect: (l) => {
-      reconnectListeners.add(l);
-      return () => reconnectListeners.delete(l);
+    onConnectionState: (l) => {
+      stateListeners.add(l);
+      return () => stateListeners.delete(l);
     },
   };
   // A host-backed store (RFC 0004 Phase 2b): the host runs the sync loop and the speculative relay.
@@ -228,12 +233,10 @@ function makeClient(server: { current: Owner; r2: R2BucketLike }, userId: string
       online = false;
       attachedTo?.fanout.onWebSocketClose(ws);
       attachedTo = null;
+      state("disconnected");
     },
     /** Reconnect to the current owner, as `WebSocketSyncTransport` does after a backoff. */
-    reconnect() {
-      attach();
-      for (const l of reconnectListeners) l();
-    },
+    reconnect: () => void attach(),
     texts(): string[] {
       return store
         .all(Note)

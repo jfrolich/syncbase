@@ -6,7 +6,9 @@
  * `home` names, `p1` or `p2`) start an empty workspace: `{ id, url, schemaJson }`. `POST /:id/cut`
  * closes its sockets, `/:id/flush` moves the log to segments (a client behind it must bootstrap
  * again), `/:id/revoke?user=&group=` takes a group away, `/:id/groups?user=&groups=` sets the
- * groups a user has from the next request on, without telling the ones connected.
+ * groups a user has from the next request on, without telling the ones connected; with `&once=`
+ * only for the next request whose path ends so. `/:id/disconnect?user=` ends a user's connections;
+ * with `&refuse=1` the server refuses the user from then on.
  *
  * A standalone workspace has a room for each `Chat`, with its `Line` rows. The command `ask`
  * on a line starts a job that streams `He`, `Hell` and commits `Hello` once `/:id/finish` is
@@ -20,6 +22,7 @@ import { Model, buildSchemaDescriptor, defineCommand, field, model } from "@sync
 import {
   type AuthenticatedUser, type BeforeWriteHook, type HibernatableWebSocket, MemoryObjectStore, type PartitionResolver, PartitionedWorkspaceSequencer,
   WorkspaceFanout, WorkspaceSequencer, createSyncbaseWorker, defineOutboxHandler, defineServerCommand, objectStoreAsR2Bucket,
+  namedUser,
 } from "@syncbase/runtime";
 import { createStandaloneSyncbaseServer, openDiskSqlite } from "@syncbase/node";
 
@@ -66,15 +69,18 @@ const resolver: PartitionResolver = {
   partitionsForUser: () => PARTITIONS,
 };
 /** The groups of each user, when not both teams. */
-type Members = Map<string, string[]>;
-/** `outsider` is unknown. */
+type Members = Map<string, string[]> & { once?: { user: string; path: string; groups: string[] }; refused?: string };
+/** `outsider` is unknown, and so is a name that did not arrive as the client has it. */
+const NAMES = /^([\w-]+|zoë\+1 100%)$/;
 const authenticator = (members: Members) => (req: Request): AuthenticatedUser | null => {
   const query = new URL(req.url).searchParams;
-  const userId = query.get("user") ?? req.headers.get("x-user");
+  const userId = namedUser(req);
   const until = (query.get("token") ?? req.headers.get("authorization") ?? "").split("until:")[1];
   const expiresAt = until ? Number(until) : undefined;
-  if (!userId || userId === "outsider" || (expiresAt && expiresAt <= Date.now())) return null;
-  return { workspaceId: "ws", userId, syncGroups: members.get(userId) ?? GROUPS, expiresAt };
+  if (!userId || !NAMES.test(userId) || userId === "outsider" || userId === members.refused || (expiresAt && expiresAt <= Date.now())) return null;
+  const once = members.once?.user === userId && new URL(req.url).pathname.endsWith(members.once.path) ? members.once.groups : undefined;
+  if (once) members.once = undefined;
+  return { workspaceId: "ws", userId, syncGroups: once ?? members.get(userId) ?? GROUPS, expiresAt };
 };
 
 interface Workspace { url: string; members: Members; fanout(): WorkspaceFanout; flush(): Promise<unknown>; close(): void;
@@ -136,9 +142,10 @@ async function partitioned(): Promise<Workspace> {
     hostname: "127.0.0.1", port: 0,
     fetch(req, srv) {
       const url = new URL(req.url);
-      const auth = authenticate(req);
-      if (url.pathname !== "/sync/ws" || !auth) return worker.fetch(req, null);
-      const syncGroups = auth.syncGroups.filter(g => url.searchParams.get("syncGroups")?.split(",").includes(g));
+      const auth = url.pathname === "/sync/ws" && authenticate(req);
+      if (!auth) return worker.fetch(req, null);
+      const asked = url.searchParams.get("syncGroups")?.split(",");
+      const syncGroups = auth.syncGroups.filter(g => !asked || asked.includes(g));
       if (srv.upgrade(req, { data: { auth: { ...auth, syncGroups }, clientId: url.searchParams.get("clientId")! } })) return;
       return new Response(null, { status: 400 });
     },
@@ -172,7 +179,16 @@ const control = Bun.serve({
     if (action === "cut") workspace.fanout().closeAllSockets();
     else if (action === "flush") await workspace.flush();
     else if (action === "revoke") await workspace.fanout().revokeSyncGroups(url.searchParams.get("user")!, [url.searchParams.get("group")!]);
-    else if (action === "groups") workspace.members.set(url.searchParams.get("user")!, url.searchParams.get("groups")!.split(",").filter(Boolean));
+    else if (action === "disconnect") {
+      const user = url.searchParams.get("user")!;
+      if (url.searchParams.has("refuse")) workspace.members.refused = user;
+      workspace.fanout().disconnectUser(user);
+    }
+    else if (action === "groups") {
+      const user = url.searchParams.get("user")!, groups = url.searchParams.get("groups")!.split(",").filter(Boolean), path = url.searchParams.get("once");
+      if (path) workspace.members.once = { user, path, groups };
+      else workspace.members.set(user, groups);
+    }
     else if (action === "finish") workspace.finish!();
     else if (action === "reset") await workspace.reset!();
     else if (action === "close") workspace.closeRoom!(url.searchParams.get("user")!, url.searchParams.get("room")!);

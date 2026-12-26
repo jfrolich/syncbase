@@ -23,6 +23,8 @@ pub struct OptimisticOverlay {
     next_local_seq: u64,
     pending: Vec<PendingMutation>,
     layer: MemLayer,
+    /// Changes with `pending`.
+    version: u64,
 }
 
 impl OptimisticOverlay {
@@ -31,11 +33,25 @@ impl OptimisticOverlay {
             next_local_seq: 1,
             pending: Vec::new(),
             layer: MemLayer::new(),
+            version: 0,
         }
     }
 
     pub fn pending(&self) -> &[PendingMutation] {
         &self.pending
+    }
+
+    /// Changes with every write that joins or leaves [`Self::pending`].
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Put saved writes back, in the order of their numbers. The next `rebase` shows them.
+    pub fn restore(&mut self, mut saved: Vec<PendingMutation>) {
+        saved.sort_by_key(|p| p.local_seq);
+        self.next_local_seq = saved.last().map_or(1, |p| p.local_seq + 1);
+        self.pending = saved;
+        self.version += 1;
     }
 
     pub fn pending_len(&self) -> usize {
@@ -60,6 +76,7 @@ impl OptimisticOverlay {
     pub fn drop_pending_where(&mut self, pred: impl Fn(&PendingMutation) -> bool) -> Vec<PendingMutation> {
         let (dropped, kept) = std::mem::take(&mut self.pending).into_iter().partition(pred);
         self.pending = kept;
+        self.version += u64::from(!dropped.is_empty());
         dropped
     }
 
@@ -93,7 +110,7 @@ impl OptimisticOverlay {
     where
         F: Fn(&RowKey) -> Result<Option<RowState>>,
     {
-        let LocalWrite { op, mut partition, route, local_seq } = write.into();
+        let LocalWrite { op, mut partition, route, scope_key, local_seq } = write.into();
         let local_seq = local_seq.unwrap_or(self.next_local_seq);
         if let Some(reason) = write_error(schema, &op) {
             return Err(Error::Validation(reason));
@@ -125,6 +142,7 @@ impl OptimisticOverlay {
             client_event_id,
             op,
             partition,
+            scope_key,
             rows: Vec::new(),
         };
         let eff_seq = confirmed_head_seq.saturating_add(local_seq);
@@ -147,6 +165,7 @@ impl OptimisticOverlay {
             touched
         };
         self.next_local_seq = self.next_local_seq.max(local_seq.saturating_add(1));
+        self.version += 1;
         Ok((pending, touched))
     }
 
@@ -182,6 +201,7 @@ impl OptimisticOverlay {
 
         let (layer, written) = replay(&remaining, confirmed_head_seq, schema, commands, &base_lookup)?;
         touched.extend(written);
+        self.version += u64::from(remaining.len() < self.pending.len());
         self.pending = remaining;
         self.layer = layer;
         Ok(touched)

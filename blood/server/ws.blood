@@ -8,7 +8,7 @@ priv const FRAME_EVENTS: u64 = 500
 priv const MOST_ASKED: u64 = 64
 /// A peer that takes none of its bytes for this long is gone.
 priv const PATIENCE_NS: u64 = 60000000000
-priv const MOST_SOCKETS: u64 = 8192
+const MOST_SOCKETS: u64 = 8192
 
 /// RFC 9110 (section 15.5.22): a 426 names the protocol to upgrade to. The HTTP package writes the
 /// headers that do so only in the answer to an upgrade, which has no text here and ends the
@@ -104,6 +104,7 @@ fn answer_frames(kind: str, ask: Ask, a: Answer) -> Vec<u8> {
     let frames = std.bytes.Bytes.new()
     let o = Out.message(ask.binary)
     if a.status != 200 {
+        // A write that is not well-formed. For one that failed see `Reply.refuse`.
         if kind == "mutate" && ask.id is .None { return [] }
         o.object(4)
         o.key("type"); o.text("error")
@@ -309,7 +310,7 @@ priv fn pump(mut c: Crowd, i: u64, rt: Runtime, reading: bool, now: u64) -> bool
 struct Published { workspace_id: str, head: u64, records: Vec<History> }
 
 /// A frame of a commit group that a peer got. Most peers get the same.
-priv struct Sent { binary: bool, prev: u64, head: u64, picks: Vec<Pick>, evicted: Vec<syncbase.core.RowKey>, frame: std.bytes.Bytes }
+priv struct Sent { binary: bool, prev: u64, head: u64, picks: Vec<Pick>, evicted: Vec<(syncbase.core.RowKey,u64)>, frame: std.bytes.Bytes }
 priv const MOST_SENT: u64 = 8
 
 priv fn publish(mut s: Socket, p: Published, mut sent: Vec<Sent>) {
@@ -407,7 +408,7 @@ priv fn on_note(mut c: Crowd, rt: Runtime, n: Note) {
         }
         return
     }
-    let id = match n { .Joined(x,_) | .Light(x,_) | .Ready(x,_) | .Frames(x,_) | .Committed(x,_) => x, .Published(_) => 0 }
+    let id = match n { .Joined(x,_) | .Light(x,_) | .Ready(x,_) | .Frames(x,_) | .Committed(x,_) | .Failed(x) => x, .Published(_) => 0 }
     let .Some(i) = c.at.get_cloned(id) else { return }
     match n {
         .Joined(_,head) => {
@@ -416,8 +417,10 @@ priv fn on_note(mut c: Crowd, rt: Runtime, n: Note) {
         }
         .Light(_,msg) => on_light(mut c,i,rt,msg)
         .Ready(_,asked) => { c.list[i].busy = false; if !asked { c.list[i].asked -= 1 } }
-        .Frames(_,data) => c.list[i].tx.push_bytes(data)
-        .Committed(_,data) => { c.list[i].asked -= 1; c.list[i].tx.push_bytes(data) }
+        // Nothing follows a close.
+        .Frames(_,data) => if !c.list[i].closing { c.list[i].tx.push_bytes(data) }
+        .Committed(_,data) => { c.list[i].asked -= 1; if !c.list[i].closing { c.list[i].tx.push_bytes(data) } }
+        .Failed(_) => { c.list[i].asked -= 1; if !c.list[i].closing { end(mut c.list[i],1012,"commit failed") } }
         .Published(_) => {}
     }
     c.hot.push(id)

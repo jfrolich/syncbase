@@ -23,13 +23,13 @@ mod inv;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use syncbase_core::codec::BinWriter;
 use syncbase_core::mutation::apply_primitive_op;
 use syncbase_core::{
-    CommittedEvent, Coverage, Error, FieldSchema, FieldType, LoadStrategy, Manifest, MemoryObjectStore,
-    MemoryWalStore, MigrationIR, MigrationStepIR, ModelSchema, MutationOp, ObjectStore, Result,
+    CommittedEvent, Error, FieldSchema, FieldType, LoadStrategy, Manifest, MemoryObjectStore,
+    MemoryWalStore, MigrationIR, MigrationStepIR, ModelSchema, MutationOp, ObjectStore, PendingMutation, Result,
     RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch,
     SyncbaseEngine, Value, WalStore,
 };
@@ -63,6 +63,7 @@ impl Faults {
     }
 }
 
+#[derive(Clone)]
 struct FaultyObjectStore {
     inner: Arc<MemoryObjectStore>,
     faults: Arc<Faults>,
@@ -93,6 +94,7 @@ impl ObjectStore for FaultyObjectStore {
 
 struct FaultyWalStore {
     inner: Arc<MemoryWalStore>,
+    pending: Pending,
     faults: Arc<Faults>,
 }
 
@@ -115,14 +117,29 @@ impl WalStore for FaultyWalStore {
         self.faults.write()?;
         self.inner.save_manifest(manifest)
     }
+    fn load_pending(&self) -> Result<Vec<PendingMutation>> {
+        Ok(self.pending.lock().unwrap().values().cloned().collect())
+    }
+    fn save_pending(&self, write: &PendingMutation) -> Result<()> {
+        self.faults.write()?;
+        self.pending.lock().unwrap().insert(write.local_seq, write.clone());
+        Ok(())
+    }
+    fn remove_pending(&self, local_seq: u64) -> Result<()> {
+        self.faults.write()?;
+        self.pending.lock().unwrap().remove(&local_seq);
+        Ok(())
+    }
 }
 
 type Engine = SyncbaseEngine<FaultyObjectStore, FaultyWalStore>;
+type Pending = Arc<Mutex<BTreeMap<u64, PendingMutation>>>;
 
 #[derive(Clone, Default)]
 struct Disk {
     objects: Arc<MemoryObjectStore>,
     wal: Arc<MemoryWalStore>,
+    pending: Pending,
 }
 
 impl Disk {
@@ -136,6 +153,7 @@ impl Disk {
             },
             FaultyWalStore {
                 inner: self.wal.clone(),
+                pending: self.pending.clone(),
                 faults: faults.clone(),
             },
         )
@@ -484,21 +502,28 @@ fn acknowledged_commits_survive_any_following_crash() {
 /// covers: never a mix, or rows without the groups and lists that say what they are.
 #[test]
 fn a_replaced_replica_is_the_old_one_or_the_new_one_after_a_crash() {
-    let slice = |key: &str| ("Todo".to_string(), "teamId".to_string(), key.to_string());
-    let covers = |groups: &[&str], slices: &[&str]| Coverage {
-        groups: Some(groups.iter().map(|g| g.to_string()).collect()),
-        slices: slices.iter().map(|s| slice(s)).collect(),
+    let load = |e: &mut Engine, rows, head, groups: &[&str], list: &str| {
+        let wal = FaultyWalStore { inner: Default::default(), pending: Default::default(), faults: Default::default() };
+        let mut copy = e.begin_load(wal);
+        let slice = ("Todo".to_string(), "teamId".to_string(), list.to_string());
+        let filled = copy.complete(groups.iter().map(|g| g.to_string()).collect(), head, BTreeMap::new());
+        if let Err(err) = filled.and_then(|()| copy.hydrate_partial_rows(rows)).and_then(|_| copy.cover_slice(slice)) {
+            copy.discard_load();
+            return Err(err);
+        }
+        e.finish_load(copy)
     };
     let prepare = |disk: &Disk| {
         let (mut e, _) = disk.open(None);
         e.set_replica(true).unwrap();
-        e.replace_replica(vec![seed("h1", 3, "g:hr"), seed("t1", 4, "g:eng")], 5, BTreeMap::new(), covers(&["g:hr", "g:eng"], &["g:hr"])).unwrap();
+        load(&mut e, vec![seed("h1", 3, "g:hr"), seed("t1", 4, "g:eng")], 5, &["g:hr", "g:eng"], "g:hr").unwrap();
         e.flush_l0().unwrap();
-        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(6, None, put("t2", "wal", "g:eng"))], head_seq: 6, ..Default::default() }).unwrap();
+        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(10, None, put("t2", "wal", "g:eng"))], head_seq: 10, ..Default::default() }).unwrap();
     };
     // `s1` is of the list, read after the bootstrap: the head must stay 9, or event 10 is skipped.
+    // The WAL is ahead of the snapshot: event 10 must not come back over it.
     let replace = |e: &mut Engine| {
-        e.replace_replica(vec![seed("t1", 8, "g:eng"), seed("s1", 12, "g:ops")], 9, BTreeMap::new(), covers(&["g:eng", "g:ops"], &["g:ops"]))
+        load(e, vec![seed("t1", 8, "g:eng"), seed("s1", 12, "g:ops")], 9, &["g:eng", "g:ops"], "g:ops")
     };
     let seen = |e: &Engine| (state(e), e.manifest().coverage.clone());
     let probe = Disk::default();
@@ -523,25 +548,131 @@ fn a_replaced_replica_is_the_old_one_or_the_new_one_after_a_crash() {
     }
 }
 
-/// A server that started over has a lower head: the replica takes it, and the events after it. A
-/// crash leaves the old replica, the new one, or an empty one that covers nothing.
+/// An edit is saved with the call that makes it, and forgotten before the rows that contain it are
+/// saved: killed at any write, a client sends each edit until the server's answer is in, and one the
+/// replica already has never again. A clear that did not finish drops some of them, and no row comes
+/// back without its replica being incomplete.
 #[test]
-fn a_replica_follows_a_server_that_started_over() {
-    let covers = || Coverage { groups: Some(["g:eng".to_string()].into()), slices: vec![] };
+fn an_unsent_edit_survives_a_crash_until_the_server_answers_it() {
+    const T1: &str = "00000000-0000-4000-8000-000000000001";
+    const N1: &str = "00000000-0000-4000-8000-000000000002";
+    let ids = |e: &Engine| e.pending_mutations().iter().map(|p| (p.local_seq, p.client_event_id.clone())).collect::<Vec<_>>();
+    let edits = [(1, "a".to_string()), (2, "b".to_string()), (3, "c".to_string())];
     let prepare = |disk: &Disk| {
         let (mut e, _) = disk.open(None);
         e.set_replica(true).unwrap();
-        e.replace_replica(vec![seed("old", 4, "g:eng")], 5, BTreeMap::new(), covers()).unwrap();
-        e.flush_l0().unwrap();
-        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(6, None, put("late", "wal", "g:eng"))], head_seq: 6, ..Default::default() }).unwrap();
+        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(1, None, put(T1, "one", "g:eng"))], head_seq: 1, ..Default::default() }).unwrap();
+        e.complete(["g:eng".to_string()].into(), 1, BTreeMap::new()).unwrap();
+        e.apply_local("a", patch(T1, "a")).unwrap();
+        e.apply_local("b", patch(T1, "b")).unwrap();
+        e.create_overlay("draft", false).unwrap();
+        e.apply_local_to_overlay("draft", "c", put(N1, "c", "g:eng")).unwrap();
+        e.promote_overlay("draft").unwrap();
     };
-    let replace = |e: &mut Engine| e.replace_replica(vec![seed("new", 1, "g:eng")], 1, BTreeMap::new(), covers());
+    let answer = |e: &mut Engine| {
+        let events = vec![CommittedEvent::new(2, Some("a".into()), patch(T1, "a"))];
+        let rejected = vec![syncbase_core::RejectedEvent { client_event_id: "c".into(), reason: "no".into() }];
+        e.apply_server_batch(&ServerBatch { events, rejected, head_seq: 2, ..Default::default() }).map(drop)
+    };
+    type Step<'a> = &'a dyn Fn(&mut Engine) -> Result<()>;
+    let steps: [Step; 3] =
+        [&answer, &|e| e.clear().map(drop), &|e| e.apply_local("d", patch(T1, "d")).map(drop)];
+    for (i, step) in steps.into_iter().enumerate() {
+        for k in 0..40 {
+            let disk = Disk::default();
+            prepare(&disk);
+            let (mut e, faults) = disk.open(Some(k));
+            assert_eq!(ids(&e), edits);
+            let done = step(&mut e).is_ok();
+            let writes = faults.writes.load(Ordering::SeqCst);
+            if i == 2 && !done {
+                assert_eq!(ids(&e), edits, "an edit that was not saved is not made");
+            }
+            drop(e);
+            let (e, _) = disk.open(None);
+            let (left, title) = (ids(&e), e.get("Todo", T1).unwrap().map(|r| r.scalar_field("title").cloned()));
+            let ctx = format!("step {i}, crash at write {k} (done: {done}): {left:?}");
+            match (i, done) {
+                (0, true) => assert_eq!(left, edits[1..2], "{ctx}"),
+                (0, false) => assert!(left.contains(&edits[1]) && (e.head_seq() < 2 || left == edits[1..2]), "{ctx}"),
+                (1, true) => assert!(left.is_empty() && title.is_none() && !e.is_complete(), "{ctx}"),
+                (1, false) => assert!(left.iter().all(|w| edits.contains(w)) && (title.is_some() || !e.is_complete()), "{ctx}"),
+                (_, true) => assert_eq!(left.last(), Some(&(4, "d".to_string())), "{ctx}"),
+                _ => assert_eq!(left, edits, "{ctx}"),
+            }
+            if i != 1 {
+                let shown = left.iter().rev().find(|(_, id)| id != "c").unwrap();
+                assert_eq!(title, Some(Some(Value::String(shown.1.clone()))), "{ctx}");
+            }
+            if done && k > writes {
+                break;
+            }
+        }
+    }
+}
+
+/// The storage refuses one write of a clear, and the app goes on without a retry: an edit that the
+/// clear dropped is not shown over the rows of a later migration.
+#[test]
+fn an_edit_that_a_failed_clear_dropped_does_not_stay_on_the_screen() {
+    const T1: &str = "00000000-0000-4000-8000-000000000001";
+    let mut dropped = 0;
+    for k in 0.. {
+        let disk = Disk::default();
+        let (mut e, _) = disk.open(None);
+        for title in ["one", "two"] {
+            e.commit_authoritative(None, put(T1, title, "g:eng")).unwrap();
+            e.flush_l0().unwrap();
+        }
+        e.apply_local("a", patch(T1, "mine")).unwrap();
+        drop(e);
+        let (mut e, faults) = disk.open(Some(k));
+        if e.clear().is_ok() {
+            break;
+        }
+        faults.crashed.store(false, Ordering::SeqCst);
+        e.compact_all_with_migrations(schema(), 1, &[], 0, None).unwrap();
+        if let Some(row) = e.get("Todo", T1).unwrap().filter(|_| e.pending_mutations().is_empty()) {
+            assert_eq!(row.scalar_field("title"), Some(&Value::String("two".into())), "write {k} failed");
+            dropped += 1;
+        }
+    }
+    assert!(dropped > 0);
+}
+
+/// A server that started over has a lower head: the replica takes it, and the events after it. A
+/// crash leaves the old replica or the new one, and what the old one remembers (its log, evictions,
+/// tokens) keeps no new row out. Unsent edits stay.
+#[test]
+fn a_replica_follows_a_server_that_started_over() {
+    const NEW: &str = "00000000-0000-4000-8000-000000000001";
+    const NEXT: &str = "00000000-0000-4000-8000-000000000002";
+    const OLD: &str = "00000000-0000-4000-8000-000000000003";
+    const LATE: &str = "00000000-0000-4000-8000-000000000004";
+    const MINE: &str = "00000000-0000-4000-8000-000000000005";
+    let load = |e: &mut Engine, rows, head| {
+        let wal = FaultyWalStore { inner: Default::default(), pending: Default::default(), faults: Default::default() };
+        let mut copy = e.begin_load(wal);
+        if let Err(err) = copy.complete(["g:eng".to_string()].into(), head, BTreeMap::new()).and_then(|()| copy.hydrate_partial_rows(rows)) {
+            copy.discard_load();
+            return Err(err);
+        }
+        e.finish_load(copy)
+    };
+    let prepare = |disk: &Disk| {
+        let (mut e, _) = disk.open(None);
+        e.set_replica(true).unwrap();
+        load(&mut e, vec![seed(OLD, 4, "g:eng"), seed(NEW, 4, "g:eng")], 5).unwrap();
+        e.flush_l0().unwrap();
+        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(6, None, put(LATE, "wal", "g:eng"))], head_seq: 6, ..Default::default() }).unwrap();
+        e.apply_local("mine", put(MINE, "mine", "g:eng")).unwrap();
+    };
+    let replace = |e: &mut Engine| load(e, vec![seed(NEW, 1, "g:eng")], 1);
     let ids = |e: &Engine| state(e).rows.into_iter().map(|(k, _)| k.id).collect::<Vec<_>>();
     let probe = Disk::default();
     prepare(&probe);
     let (mut e, faults) = probe.open(None);
-    let affected = replace(&mut e).unwrap();
-    assert_eq!(affected.iter().map(|a| (a.key.id.as_str(), a.deleted)).collect::<Vec<_>>(), [("late", true), ("new", false), ("old", true)]);
+    replace(&mut e).unwrap();
     for k in 0..=faults.writes.load(Ordering::SeqCst) {
         let disk = Disk::default();
         prepare(&disk);
@@ -549,18 +680,28 @@ fn a_replica_follows_a_server_that_started_over() {
         let done = replace(&mut e).is_ok();
         drop(e);
         let (mut e, _) = disk.open(None);
-        let covered = e.manifest().coverage.groups.is_some();
-        match (e.head_seq(), covered) {
-            (1, true) => assert_eq!(ids(&e), ["new"]),
-            (6, true) => assert!(!done && ids(&e) == ["late", "old"], "crash at write {k}"),
-            (_, false) => assert!(!done && ids(&e).is_empty(), "crash at write {k}"),
-            (head, true) => panic!("crash at write {k}: head {head}"),
+        assert!(e.is_complete());
+        match e.head_seq() {
+            1 => assert_eq!(ids(&e), [NEW], "crash at write {k}"),
+            head => assert!(!done && head == 6 && ids(&e) == [NEW, OLD, LATE], "crash at write {k}: head {head}"),
         }
+        // The old server took the new row away, late in its life.
+        let gone = syncbase_core::protocol::Eviction { key: RowKey::new("Todo", NEW), partition_id: None, seq: 90 };
+        e.apply_server_batch(&ServerBatch { evicted_keys: vec![gone], head_seq: 100, ..Default::default() }).unwrap();
+        let token = e.read_token();
         replace(&mut e).unwrap();
-        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(2, None, put("next", "wal", "g:eng"))], head_seq: 2, ..Default::default() }).unwrap();
-        drop(e);
-        let (e, _) = disk.open(None);
-        assert_eq!((e.head_seq(), ids(&e)), (2, vec!["new".to_string(), "next".to_string()]), "crash at write {k}");
+        assert!(e.check_read(token).is_err(), "rows of the old server are on their way");
+        e.hydrate_partial_rows(vec![seed(NEW, 1, "g:eng")]).unwrap();
+        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(2, None, put(NEXT, "wal", "g:eng"))], head_seq: 2, ..Default::default() }).unwrap();
+        for again in [false, true] {
+            if again {
+                drop(e);
+                e = disk.open(None).0;
+            }
+            assert_eq!((e.head_seq(), ids(&e)), (2, vec![NEW.to_string(), NEXT.to_string()]), "crash at write {k}");
+            assert_eq!(e.pending_mutations().iter().map(|p| p.client_event_id.as_str()).collect::<Vec<_>>(), ["mine"]);
+            assert!(e.get("Todo", MINE).unwrap().is_some());
+        }
     }
 }
 

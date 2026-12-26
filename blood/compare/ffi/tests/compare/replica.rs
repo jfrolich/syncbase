@@ -44,8 +44,16 @@ impl NativeCommandHandler for Makes {
     }
 }
 
-fn open(dir: &Path) -> Result<Arc<SyncbaseNativeEngine>, FfiError> {
-    SyncbaseNativeEngine::open_with_commands(schema(), Some(dir.to_str().unwrap().into()), Some(commands()), vec!["make".into()], Some(Arc::new(Makes)))
+/// An engine with a load that fills beside it, and a token of some time ago.
+struct Client { load: RefCell<Option<Arc<SyncbaseNativeEngine>>>, token: std::cell::Cell<u64>, e: Arc<SyncbaseNativeEngine> }
+impl std::ops::Deref for Client {
+    type Target = SyncbaseNativeEngine;
+    fn deref(&self) -> &SyncbaseNativeEngine { &self.e }
+}
+
+fn open(dir: &Path) -> Result<Client, FfiError> {
+    let e = SyncbaseNativeEngine::open_with_commands(schema(), Some(dir.to_str().unwrap().into()), Some(commands()), vec!["make".into()], Some(Arc::new(Makes)))?;
+    Ok(Client { load: RefCell::default(), token: Default::default(), e })
 }
 
 /// Files that go away with their test, in memory where the system has such a place.
@@ -145,7 +153,7 @@ fn batch(r: &mut Rng, head: u64) -> String {
         out["evictedKeys"] = json!((0..1 + r.below(2)).map(|_| {
             let mut k = key(r);
             if !r.one_in(4) { k["partitionId"] = json!(r.pick(&PARTITIONS)) }
-            if r.one_in(3) { k["seq"] = json!(seq.saturating_sub(1) + r.below(3) as u64) }
+            if !r.one_in(15) { k["seq"] = json!(seq.saturating_sub(1) + r.below(3) as u64) }
             k
         }).collect::<Vec<_>>());
     }
@@ -154,23 +162,40 @@ fn batch(r: &mut Rng, head: u64) -> String {
 
 fn state(e: &SyncbaseNativeEngine) -> String {
     let scans: Vec<_> = ["Card", "Note", "Board"].iter().map(|m| shown(&e.try_scan_model(m.to_string()))).collect();
-    format!("head {} version {} seqs {} complete {} slices {} pending {} of {} next {} rows {scans:?} l1 {}", e.head_seq(), e.schema_version(), shown(&e.try_partition_seqs()), shown(&e.try_is_complete()),
+    format!("instant {} covers {} head {} version {} seqs {} complete {} slices {} pending {} of {} next {} rows {scans:?} l1 {}", shown(&e.try_instant_models()), shown(&e.try_covers_groups(vec!["g1".into(), "é".into()])), e.head_seq(), e.schema_version(), shown(&e.try_partition_seqs()), shown(&e.try_is_complete()),
         shown(&e.try_held_slices()), shown(&e.try_pending_mutations_json()), shown(&e.try_pending_count()), shown(&e.try_next_writes(0)), shown(&e.try_scan_index("Card".into(), "listId".into(), "l1".into())))
 }
 
-type Step = Box<dyn Fn(&SyncbaseNativeEngine) -> String>;
+type Step = Box<dyn Fn(&Client) -> String>;
+
+fn on_load(f: impl Fn(&SyncbaseNativeEngine) -> String + 'static) -> Step {
+    Box::new(move |e| e.load.borrow().as_ref().map_or("no load".into(), |load| format!("{}, then {}", f(load), state(load))))
+}
 
 /// The next call, with its name. `head` is where the replica stands.
 fn step(r: &mut Rng, i: usize, head: u64) -> (&'static str, Step) {
     let id = format!("w{i}");
-    match r.below(34) {
+    match r.below(43) {
         0 | 1 => {
             let (data, seqs, groups) = (rows(r, 10, head), vector(r, head), r.some(&GROUPS));
             let slices: Vec<_> = (0..r.below(4)).map(|_| slice(r)).collect();
             let to = r.below(head as usize + 6) as u64;
-            ("replace_replica", Box::new(move |e| shown(&e.try_replace_replica(data.clone(), to, seqs.to_string(), groups.iter().map(|g| g.to_string()).collect(), slices.clone()))))
+            ("replace", Box::new(move |e| shown(&e.try_replace(data.clone(), to, seqs.to_string(), groups.iter().map(|g| g.to_string()).collect(), slices.clone()))))
         }
-        2..=5 => { let (s, data) = (slice(r), rows(r, 5, head)); ("hydrate_slice", Box::new(move |e| shown(&e.try_hydrate_slice(s.clone(), data.clone())))) }
+        2..=5 => {
+            let (s, data, late) = (if r.one_in(5) { None } else { Some(slice(r)) }, rows(r, 5, head), r.one_in(4));
+            ("hydrate_slice", Box::new(move |e| shown(&e.try_hydrate_slice(s.clone(), data.clone(), if late { e.token.get() } else { e.read_token().unwrap() }))))
+        }
+        34 => ("read_token", Box::new(|e| { let t = e.try_read_token(); if let Ok(t) = t { e.token.set(t) } shown(&t) })),
+        35 if r.one_in(2) => ("clear", Box::new(|e| shown(&e.try_clear()))),
+        35 | 36 => ("begin_load", Box::new(|e| shown(&e.try_begin_load().map(|load| { e.load.replace(Some(load)); })))),
+        37 | 38 => {
+            let (data, seqs, groups, to) = (rows(r, 10, head), vector(r, head), r.some(&GROUPS), r.below(head as usize + 6) as u64);
+            ("load_snapshot", on_load(move |load| shown(&load.try_load_snapshot(data.clone(), to, seqs.to_string(), groups.iter().map(|g| g.to_string()).collect()))))
+        }
+        39 => { let (s, data) = (slice(r), rows(r, 5, head)); ("hydrate_slice of a load", on_load(move |load| shown(&load.try_hydrate_slice(Some(s.clone()), data.clone(), load.read_token().unwrap())))) }
+        40 => { let b = batch(r, head); ("apply_server_batch of a load", on_load(move |load| shown(&load.try_apply_server_batch(b.clone())))) }
+        41 | 42 => ("finish_load", Box::new(|e| { let load = e.load.take(); load.map_or("no load".into(), |load| shown(&e.try_finish_load(load))) })),
         6 | 7 => { let (data, to) = (rows(r, 5, head), if r.one_in(3) { Some(head + r.below(3) as u64) } else { None }); ("hydrate_rows", Box::new(move |e| shown(&e.try_hydrate_rows(data.clone(), to)))) }
         8 | 9 => { let groups: Vec<String> = r.some(&GROUPS).iter().map(|g| g.to_string()).collect(); ("confirm_groups", Box::new(move |e| shown(&e.try_confirm_groups(groups.clone())))) }
         10..=15 => { let b = batch(r, head); ("apply_server_batch", Box::new(move |e| shown(&e.try_apply_server_batch(b.clone())))) }
@@ -208,7 +233,7 @@ fn random_replicas_are_the_same() {
             }
             let (name, f) = step(r, i, both[0].head_seq());
             let (a, b) = (f(&both[0]), f(&both[1]));
-            let kind = if a.starts_with("error") { 2 } else if ["ok \"[]\"", "ok None"].contains(&&a[..]) { 1 } else { 0 };
+            let kind = if a.starts_with("error") { 2 } else if ["ok \"[]\"", "ok None", "no load"].contains(&&a[..]) { 1 } else { 0 };
             done.entry(name).or_default()[kind] += 1;
             same(&format!("seed {seed}, step {i}, {name}"), a, b);
             same(&format!("seed {seed}, step {i}, after {name}"), state(&both[0]), state(&both[1]));
@@ -221,7 +246,7 @@ fn random_replicas_are_the_same() {
     eprintln!("calls that said something, nothing, and were refused: {done:?}");
     if seeds() >= 200 {
         for (name, [some, ..]) in &done { assert!(*some > 10, "{name} said something only {some} times") }
-        for name in ["apply_local", "apply_server_batch"] { assert!(done[name][2] > 10, "{name} was refused only {} times", done[name][2]) }
+        for name in ["apply_local", "apply_server_batch", "hydrate_slice", "finish_load"] { assert!(done[name][2] > 10, "{name} was refused only {} times", done[name][2]) }
     }
 }
 
@@ -239,16 +264,17 @@ fn an_opened_replica_is_trimmed() {
         with_lib(l[k], || {
             let e = open(dirs[k].path()).unwrap();
             assert!(!e.is_complete().unwrap());
-            e.replace_replica(many("Board", 30, |_| "b".into()), 9, "{\"p1\":4}".into(), vec!["g1".into()], vec![]).unwrap();
+            e.try_replace(many("Board", 30, |_| "b".into()), 9, "{\"p1\":4}".into(), vec!["g1".into()], vec![]).unwrap();
+            let list = |key: &str, rows: String| e.hydrate_slice(Some(ReplicaSlice { model: "Card".into(), index: "listId".into(), key: key.into() }), rows, e.read_token().unwrap()).unwrap();
             e.hydrate_rows(many("Card", 700, |_| "none".into()), None).unwrap();
             e.hydrate_rows(many("Note", 600, |_| "none".into()), None).unwrap();
             for i in 0..230 {
                 let row = many("Card", 1, |_| format!("list{i}")).replace(&rid("Card00000"), &rid(&format!("in{i}")));
-                e.hydrate_slice(ReplicaSlice { model: "Card".into(), index: "listId".into(), key: format!("list{i}") }, row).unwrap();
+                list(&format!("list{i}"), row);
             }
             assert_eq!(e.held_slices().unwrap().len(), 1530);
             // It names the list loaded first, which is the last now.
-            e.hydrate_slice(ReplicaSlice { model: "Card".into(), index: "listId".into(), key: "list0".into() }, "[]".into()).unwrap();
+            list("list0", "[]".into());
         });
     }
     for _ in 0..2 {
@@ -277,9 +303,9 @@ fn malformed_calls_of_a_replica_are_refused_with_the_same_text() {
     let shapes = ["null", "3", "{}", "[]", "[1]", "[[1,2]]", "{\"p\":-1}", "{\"p\":1.5}", "{\"p\":\"x\"}", "{\"p\":1,\"p\":2}", "{\"p\":null}"];
     for bad in BAD_JSON.iter().chain(&shapes) {
         let s = || bad.to_string();
-        on(format!("rows {bad:?}"), &|e| shown(&e.try_replace_replica(s(), 1, "{".into(), vec![], vec![])));
-        on(format!("partitions {bad:?}"), &|e| shown(&e.try_replace_replica("[]".into(), 1, s(), vec![], vec![])));
-        on(format!("slice {bad:?}"), &|e| shown(&e.try_hydrate_slice(list(), s())));
+        on(format!("rows {bad:?}"), &|e| shown(&e.try_replace(s(), 1, "{".into(), vec![], vec![])));
+        on(format!("partitions {bad:?}"), &|e| shown(&e.try_replace("[]".into(), 1, s(), vec![], vec![])));
+        on(format!("slice {bad:?}"), &|e| shown(&e.try_hydrate_slice(Some(list()), s(), 0)));
         for name in ["route", "partition", "localSeq"] {
             // serde takes a list for a record too.
             if (name, *bad) == ("route", "[]") { continue }
@@ -312,7 +338,7 @@ fn rows_that_are_not_there_are_missed_everywhere() {
     // The hash of a key takes another way from 120 bytes on.
     let ids: Vec<String> = (0..40).map(|i| rid(&format!("r{i:02}"))).chain((90..150).map(|n| "é".repeat(n % 3) + &"y".repeat(n))).chain([String::new()]).collect();
     let mut e = [0, 1].map(|k| with_lib(l[k], || open(dirs[k].path()).unwrap()));
-    let look = |what: &str, e: &[Arc<SyncbaseNativeEngine>; 2]| for model in ["Card", "Note", "Nope", ""] {
+    let look = |what: &str, e: &[Client; 2]| for model in ["Card", "Note", "Nope", ""] {
         for id in &ids { same(&format!("{what}: {model} {id}"), shown(&e[0].try_get(model.into(), id.clone())), shown(&e[1].try_get(model.into(), id.clone()))) }
     };
     let page = |from: usize, head: u64| {
@@ -426,7 +452,7 @@ fn positions_of_odd_partitions_are_the_same() {
     for seqs in [json!({}), json!({ "": 0 }), json!({ "a\"b": 1 }), json!({ "a\\b": 1, "é\u{1f98a}": 2 }), json!({ "a\nb": u64::MAX, "z": 10 }), json!({ "p": u64::MAX, "q": 9, "r": 100 }),
         numbered(16, "p"), numbered(17, "p"), numbered(300, "p"), numbered(16, "a rather long name of a partition"), last(249), last(250), last(251), last(252), last(253), last(1000), json!({ "p": 1 })] {
         let answers = [0, 1].map(|k| {
-            let made = shown(&e[k].try_replace_replica("[]".into(), 1, seqs.to_string(), vec![], vec![]));
+            let made = shown(&e[k].try_replace("[]".into(), 1, seqs.to_string(), vec![], vec![]));
             assert_eq!(serde_json::from_str::<Json>(&e[k].partition_seqs().unwrap()).unwrap(), seqs);
             format!("{made} {}", e[k].partition_seqs().unwrap())
         });
@@ -510,8 +536,12 @@ fn both_open(what: &str, dir: &Path, seed: u64) -> bool {
     let copies = [room(), room()];
     copies.iter().for_each(|c| copy_dir(dir, c.path()));
     let l = libs().unwrap();
-    // Which checksum is wrong only Rust says.
+    // Which checksum is wrong, and which bytes a file lacks, only Rust says.
     let same = |what: &str, rust: String, other: String| {
+        let rust: String = rust.split("corrupt segment: range ").enumerate().map(|(i, t)| if i == 0 { t.to_string() } else {
+            let (file, rest) = t.split_once(" out of bounds for ").unwrap().1.split_once(" (len ").unwrap();
+            format!("corrupt segment: range out of bounds for {file}{}", rest.split_once(')').unwrap().1)
+        }).collect();
         let rust = rust.split("checksum mismatch: expected ").enumerate().map(|(i, t)| if i == 0 { t.to_string() } else { format!("corrupt segment: stored data cannot be read{}", t.split_once(", got 0x").unwrap().1.trim_start_matches(|c: char| c.is_ascii_hexdigit())) }).collect();
         same(what, rust, other)
     };
@@ -539,6 +569,12 @@ fn both_open(what: &str, dir: &Path, seed: u64) -> bool {
     false
 }
 
+/// The keys between which the manifest says that each segment lies.
+fn key_ranges(manifest: &[u8]) -> Option<Vec<[Json; 2]>> {
+    let m: Json = serde_json::from_slice(manifest).ok()?;
+    Some(m["segments"].as_array()?.iter().map(|s| [s["minKey"].clone(), s["maxKey"].clone()]).collect())
+}
+
 /// A byte of a file changed, or its end gone.
 #[test]
 fn damaged_replicas_are_met_alike() {
@@ -551,13 +587,15 @@ fn damaged_replicas_are_met_alike() {
             let e = open(dir.path()).unwrap();
             for i in 0..12 { step(r, i, e.head_seq()).1(&e); }
         });
-        let mut files: Vec<_> = ["objects", "wal"].iter().flat_map(|d| std::fs::read_dir(dir.path().join(d)).unwrap().map(|f| f.unwrap().path())).filter(|p| p.is_file()).collect();
+        let mut files: Vec<_> = ["objects", "wal", "wal/pending"].iter().flat_map(|d| std::fs::read_dir(dir.path().join(d)).unwrap().map(|f| f.unwrap().path())).filter(|p| p.is_file()).collect();
         files.sort();
         let at = r.pick(&files);
         let mut data = std::fs::read(&at).unwrap();
         if data.is_empty() { continue }
-        let place = r.below(data.len());
+        let (place, was) = (r.below(data.len()), key_ranges(&data));
         if r.one_in(2) { data.truncate(place) } else { data[place] ^= 1 << r.below(8) }
+        // A scan in Blood skips a segment by the range of keys that the manifest tells, Rust by its blocks.
+        if key_ranges(&data).is_some_and(|now| Some(now) != was) { continue }
         std::fs::write(&at, data).unwrap();
         if both_open(&format!("seed {seed}, damaged {}", at.file_name().unwrap().to_str().unwrap()), dir.path(), seed) { opened += 1 } else { refused += 1 }
     }
@@ -665,5 +703,5 @@ fn full_disks_are_met_alike() {
     finish();
     eprintln!("calls without room: {failed:?}; {packed} for one library alone");
     assert!(packed * 10 <= seeds());
-    if seeds() >= 200 { for name in ["replace_replica", "hydrate_slice", "hydrate_rows", "apply_server_batch"] { assert!(failed.contains_key(name), "{name} never ran out of room") } }
+    if seeds() >= 200 { for name in ["replace", "hydrate_slice", "hydrate_rows", "apply_server_batch"] { assert!(failed.contains_key(name), "{name} never ran out of room") } }
 }

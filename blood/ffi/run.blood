@@ -46,10 +46,6 @@ pub fn get(this: u64, model: [u8], id: [u8], mut out: [u64]) {
     } }
 }
 
-/// Whether the replica covers just these groups, which clients ask each time they connect.
-@export("sbffi_covers_groups")
-pub fn covers(this: u64, groups: [u8], mut out: [u64]) { out[0] = if covers_groups(this, groups) { 1 } else { 0 } }
-
 /// The state vector of a document, and what a peer lacks, which apps ask for with each message to a
 /// peer, in the same way.
 @export("sbffi_state_vector")

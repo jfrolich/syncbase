@@ -24,6 +24,7 @@ import { stampScopeDelta, type ScopeAuthorization, type ScopedRoomClient } from 
 import { scopeStoragePrefix, scopeTombstoneKey } from "./object-store.ts";
 import { EdgeIndexCaches, IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
 import { readInstantBootstrap } from "./bootstrap.ts";
+import { asNamed } from "./auth.ts";
 import { requestedSyncGroups, resolveEffectiveGroups, validSyncGroups } from "./sync-groups.ts";
 export { requestedSyncGroups, resolveEffectiveGroups, resolveEffectiveGroups as narrowSyncGroups } from "./sync-groups.ts";
 import { handleFileRequest, isFileRequest, syncPreflight } from "./files.ts";
@@ -232,7 +233,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       const url = new URL(request.url);
       const files = isFileRequest(url.pathname);
       if (files && request.method === "OPTIONS") return syncPreflight();
-      const identity = await config.authenticate(request, env);
+      const identity = asNamed(request, await config.authenticate(request, env));
       if (files) {
         return handleFileRequest(request, url, identity, config.getR2(env), {
           maxFileBytes: config.maxFileBytes,
@@ -343,7 +344,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         if (url.pathname === "/sync/bootstrap" && request.method === "GET") {
           const hot = room ? await room.readScopeHotRows() : [];
           const result = await reader.readScopeBootstrap(auth.workspaceId, hot, scopeGroups);
-          return wireOrJsonResponse({ ...result, partitionSeqs: { [`$scope:${scopeKey}`]: result.headSeq } }, wantsBinary);
+          return wireOrJsonResponse({ ...result, partitionSeqs: { [`$scope:${scopeKey}`]: result.headSeq }, syncGroups: auth.syncGroups }, wantsBinary);
         }
         if (url.pathname === "/sync/delta" && (request.method === "GET" || request.method === "POST")) {
           const after = Number(url.searchParams.get("lastSeq") ?? 0);
@@ -355,7 +356,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             delta = await readDeltaFromPacksAt({ r2, packStore, prefix: reader.prefix(auth.workspaceId), levelsCache }, after, undefined,
               { limit, through, hotTail: (n, remaining) => room!.readScopeDelta(n, { limit: remaining, through }) });
           }
-          return wireOrJsonResponse(stampScopeDelta(delta, scopeKey, acl), wantsBinary);
+          return wireOrJsonResponse(withGroups(stampScopeDelta(delta, scopeKey, acl), auth.syncGroups), wantsBinary);
         }
       }
       const validModel = (name: string, query = false) => {
@@ -432,16 +433,16 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         limit?: number;
         cursor?: QueryCursor;
       }) => {
+        const syncGroups = resolveEffectiveGroups(auth.syncGroups, r.syncGroups, auth.allSyncGroups);
         if (scopeKey) return reader.readPartial({ ...r, workspaceId: auth.workspaceId, schema: config.schema, syncGroups: undefined, tail }).then(result => {
           for (const item of result.rows) item.row.syncGroups = scopeGroups!;
-          return result;
+          return withGroups(result, syncGroups);
         });
-        const syncGroups = resolveEffectiveGroups(auth.syncGroups, r.syncGroups, auth.allSyncGroups);
         const partitions = config.resolvePartitions?.({ ...auth, syncGroups });
         const base = { ...r, schema: config.schema, syncGroups, tail };
-        return partitions && partitions.length > 0
+        return (partitions && partitions.length > 0
           ? partReader.readPartial({ ...base, workspaceId: auth.workspaceId, partitionIds: partitions })
-          : reader.readPartial({ ...base, ...heldRoot(), workspaceId: auth.workspaceId });
+          : reader.readPartial({ ...base, ...heldRoot(), workspaceId: auth.workspaceId })).then(result => withGroups(result, syncGroups));
       };
 
       if (url.pathname === "/sync/ws") {
@@ -553,7 +554,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         if (queryOnly && !config.resolveQueryOnlyPartitions) {
           return wireOrJsonResponse({ error: "query-only model requires resolveQueryOnlyPartitions" }, wantsBinary, 400);
         }
-        return await queryResponse(wantsBinary, async () => {
+        const answer = async (): Promise<object> => {
           const base = {
             workspaceId: auth.workspaceId,
             schema: config.schema,
@@ -592,6 +593,10 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
               : new JsonText(await reader.readDeclarativeAggregateJson(own));
           }
           return await reader.readDeclarativeExplain({ ...own, analyze });
+        };
+        return await queryResponse(wantsBinary, async () => {
+          const result = await answer();
+          return url.pathname === "/sync/explain" ? result : withGroups(result, syncGroups);
         });
       }
 
@@ -600,11 +605,12 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         const options = await deltaOptions(url, request);
         if (!options) return new Response("Invalid delta options", { status: 400 });
         const { limit, partitionSeqs, subscriptions, through } = options;
+        const page = (batch: ServerBatch) => wireOrJsonResponse(withGroups(batch, auth.syncGroups), wantsBinary);
         // An owner certifies the handshake cut and the set of authorized partitions.
         if (!through && !partitionSeqs && !config.resolvePartitions && config.getFanout) {
           const fanout = config.getFanout(env, auth.workspaceId, shardKey);
           const mirror = await fanout.readDelta?.(afterSeq, auth.syncGroups, options);
-          if (mirror?.hit && mirror.batch) return wireOrJsonResponse(mirror.batch, wantsBinary);
+          if (mirror?.hit && mirror.batch) return page(mirror.batch);
         }
         const seq = config.getSequencer(env, auth.workspaceId);
         const delta = await seq.readDelta(afterSeq, auth.syncGroups, options);
@@ -618,11 +624,11 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             subscriptions, through,
             hotTail: (flushedSeq, remaining) => seq.readDelta(flushedSeq, auth.syncGroups, { subscriptions, through, limit: remaining }),
           });
-          if (!packed.rebootstrapRequired) return wireOrJsonResponse(packed, wantsBinary);
+          if (!packed.rebootstrapRequired) return page(packed);
         }
         const behind = delta.rebootstrapPartitions ?? [];
         // Cross-partition tails have already folded their evictions. Only concatenate whole pages.
-        if (partitioned && (limit || through)) return wireOrJsonResponse(delta, wantsBinary);
+        if (partitioned && (limit || through)) return page(delta);
         if (delta.rebootstrapRequired && packStore && config.packCatchUp !== false && partitioned && behind.length > 0) {
           // Partitioned: catch each partition that fell behind up from its own
           // packs, and keep what the other partitions answered. One partition
@@ -673,10 +679,10 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
               hasMore: delta.hasMore === true,
               ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
             };
-            return wireOrJsonResponse(merged, wantsBinary);
+            return page(merged);
           }
         }
-        return wireOrJsonResponse(delta, wantsBinary);
+        return page(delta);
       }
 
       if (url.pathname === "/sync/mutate" && request.method === "POST") {
@@ -804,14 +810,15 @@ export async function answerDeclarativeRead(
     const body = await readDeclarativeBody(request);
     if (!Object.hasOwn(opts.schema.models, body.spec.model)) throw new Error(`unknown model: ${body.spec.model}`);
     if (aggregate && !body.spec.aggregate) throw new Error("invalid query: POST /sync/aggregate requires spec.aggregate");
+    const syncGroups = resolveEffectiveGroups(opts.syncGroups, body.syncGroups);
     const base = {
       workspaceId: opts.workspaceId,
       schema: opts.schema,
       spec: body.spec,
-      syncGroups: resolveEffectiveGroups(opts.syncGroups, body.syncGroups),
+      syncGroups,
       ...(opts.tail ? { tail: opts.tail } : {}),
     };
-    return { status: 200, payload: aggregate ? await opts.reader.readDeclarativeAggregate(base) : await opts.reader.readDeclarativeQuery(base) };
+    return { status: 200, payload: withGroups(aggregate ? await opts.reader.readDeclarativeAggregate(base) : await opts.reader.readDeclarativeQuery(base), syncGroups) };
   } catch (err) {
     if (err instanceof DeclarativeQueryError && !err.clientError) throw err;
     if (err instanceof IndexBuildingError || err instanceof IndexReadRetryError) throw err;
@@ -850,6 +857,21 @@ class JsonText {
 /** An `SBW1` response body written already (`encodeWire`). */
 class WireBytes {
   constructor(readonly bytes: Uint8Array<ArrayBuffer>) {}
+}
+
+/** An answer to a read, with the sync groups it covers (RFC 0007). */
+export function withGroups<T extends object>(answer: T, syncGroups: readonly string[]): T & { syncGroups?: string[] } {
+  if (answer instanceof JsonText) return new JsonText(`${answer.text.slice(0, -1)},"syncGroups":${JSON.stringify(syncGroups)}}`) as unknown as T;
+  if (answer instanceof WireBytes) {
+    // `SBW1` counts an object's fields in front of it (byte 5, below 128 here), so one more goes at its end.
+    const field = encodeWire({ syncGroups }).subarray(6);
+    const bytes = new Uint8Array(answer.bytes.length + field.length);
+    bytes.set(answer.bytes);
+    bytes.set(field, answer.bytes.length);
+    bytes[5]!++;
+    return new WireBytes(bytes) as unknown as T;
+  }
+  return { ...answer, syncGroups: [...syncGroups] };
 }
 
 function wireOrJsonResponse(payload: unknown, binary: boolean, status = 200): Response {

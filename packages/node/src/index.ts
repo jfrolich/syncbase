@@ -34,6 +34,8 @@ import {
   deltaOptions,
   requestedSyncGroups,
   resolveEffectiveGroups,
+  asNamed,
+  withGroups,
   type HibernatableWebSocket,
   OBJECT_STORE_BRAND,
   type ObjectStoreBody,
@@ -592,7 +594,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         return auth ? options.http(req, auth) : new Response("Unauthorized", { status: 401 });
       }
       if (url.pathname.startsWith("/sync/") || url.pathname === "/api/compact") {
-        const auth = await options.authenticate(req);
+        const auth = asNamed(req, await options.authenticate(req));
         if (isFileRequest(url.pathname)) {
           return handleFileRequest(req, url, auth, r2, options);
         }
@@ -634,7 +636,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         if (url.pathname === "/sync/delta") {
           const options = await deltaOptions(url, req);
           if (!options) return new Response("Invalid delta options", { status: 400 });
-          return respond(req, await sequencer.readDelta(Number(url.searchParams.get("lastSeq")), syncGroups, options));
+          return respond(req, withGroups(await sequencer.readDelta(Number(url.searchParams.get("lastSeq")), syncGroups, options), syncGroups));
         }
 
         if (url.pathname === "/api/compact" && req.method === "POST") {
