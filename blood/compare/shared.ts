@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 
-export { arg, Engine, EMPTY, files, frame, IDS, issueId, In, issueRow, rid, type Json, jsonText, keyed, MODELS, rng, type Rng, row, same, transforms, utf8, W, value };
+export { arg, Engine, EMPTY, files, frame, IDS, issueId, In, issueRow, rid, type Json, jsonText, keyed, MODELS, reclaimedEarlier, rng, type Rng, row, same, transforms, utf8, W, value };
 
 const arg = (name: string, fallback?: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -380,6 +380,11 @@ function issueRow(r: Rng, i: number, seq: number): Uint8Array {
 }
 
 const show = (x: unknown) => (x instanceof Uint8Array ? `${x.length} bytes ${Buffer.from(x).toString("hex").slice(0, 400)}` : String(x));
+/** Whether only Blood says that a call to reclaim (21) left nothing: its layers have fewer parts to free. */
+function reclaimedEarlier(code: number, rust: unknown, blood: unknown) {
+  return code === 21 && rust instanceof Uint8Array && blood instanceof Uint8Array && rust[0] === 0 && blood[0] === 1;
+}
+
 function same(what: string, a: unknown, b: unknown) {
   const eq = a instanceof Uint8Array && b instanceof Uint8Array ? Buffer.compare(a, b) === 0 : a === b;
   if (eq) return;

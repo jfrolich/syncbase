@@ -1,5 +1,5 @@
 /** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 [--live no]: without live queries */
-import { arg, Engine, frame as rowsFrame, keyed, rid, rng, type Rng, row, same, W } from "./shared";
+import { arg, Engine, frame as rowsFrame, keyed, reclaimedEarlier, rid, rng, type Rng, row, same, W } from "./shared";
 import { misshapen, routed } from "./programs";
 import { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, refusedSave, oddPages, refusedLoads, reusedImport, startedOver } from "./histories";
 import { liveHistories, manyRemote, manyWritten, repeatedKey, repeatedResult, unknownInBatch } from "./live_histories";
@@ -82,7 +82,8 @@ function history(seed: number, r: Rng) {
       try { return instance.step(code, input.done()); }
       finally { delete e.beforeWrite; delete e.afterWrite; }
     });
-    same(label,answer[0],answer[1]);
+    if (reclaimedEarlier(code,answer[0],answer[1])) count("reclaimedEarlier");
+    else same(label,answer[0],answer[1]);
     same(`${label} write order`,JSON.stringify(writes[0]),JSON.stringify(writes[1]));
     if (fault>0 && fault<=writes[0]!.length) count(`fail:${writes[0]![fault-1]!.startsWith("@") ? writes[0]![fault-1] : "object"}`);
     count(name + (typeof answer[0]==="number" ? ":error" : ""));

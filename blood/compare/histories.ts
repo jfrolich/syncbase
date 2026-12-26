@@ -1,7 +1,7 @@
 /** Histories of whole engines that `engine.ts` runs beside its own: calls that hosts make less
  * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
 import { misshapen, routed } from "./programs";
-import { type Engine, files, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
+import { type Engine, files, frame, keyed, reclaimedEarlier, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 
 export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, oddPages, refusedSave, refusedLoads, reusedImport, startedOver };
 
@@ -126,13 +126,15 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     });
     // Blood refuses some damaged segments that Rust reads: those that contradict themselves.
     if (name.startsWith("import~") && got[0] instanceof Uint8Array && got[1] === -1) { count("wide:stricter"); return null; }
-    // Blood's jobs read blocks again that Rust finds in its cache.
+    // Blood's jobs read blocks again that Rust finds in its cache. And where both fail, one can have come
+    // further, such as to the end of the job that ran before: Rust opens some segments earlier.
     // A timed step tells in its answer that it failed.
     const failedStep = name === "timed!read" && got.every((x) => x instanceof Uint8Array) && (got[0] as Uint8Array)[0] === 1 && (got[1] as Uint8Array)[0] === 0;
-    if (failedStep || name.endsWith("!read") && got[1] === -2 && (got[0] !== -2 || writes[0]!.length > writes[1]!.length)) { count("wide:uncached"); return null; }
+    if (failedStep || name.endsWith("!read") && got[1] === -2 && (got[0] !== -2 || writes[0]!.length !== writes[1]!.length)) { count("wide:uncached"); return null; }
     // And of a damaged segment that opened, Blood finds these rows without decoding all of each.
     if (kind === "damage" && /^(uncovered|heldSlices|trim)/.test(name) && got[0] === -1 && got[1] instanceof Uint8Array && log.some((x) => /~(seg|imp)/.test(x))) { count("wide:laxer"); return null; }
-    same(unlike("answer"), got[0], got[1]);
+    if (reclaimedEarlier(code, got[0], got[1])) count("wide:reclaimedEarlier");
+    else same(unlike("answer"), got[0], got[1]);
     // After a failed read the counters in the names of files can differ: the engines had come as far, but not by the same reads.
     const names = writes.map((w) => (kind === "reads" ? JSON.stringify(w).replace(/-\d{6}-/g, "-") : JSON.stringify(w)));
     same(unlike("writes"), names[0], names[1]);
