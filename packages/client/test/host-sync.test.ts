@@ -5,7 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { autorun } from "@syncbase/reactive";
 import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
-import { ScriptedServer, memoryOpfs } from "./scripted-server.ts";
+import { ScriptedServer, killable, memoryOpfs } from "./scripted-server.ts";
 import {
   Model,
   SyncedStore,
@@ -1855,6 +1855,54 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     all.dispose();
     one.dispose();
     h.host.dispose();
+  });
+
+  test("a new host on saved data older than the screen: a list keeps the rows of a group that data lacks until they are loaded", async () => {
+    @model({ name: "Note", loadStrategy: "partial" })
+    class Note extends Model {
+      @field({ indexed: true }) accessor issueId = "";
+      @field() accessor text = "";
+    }
+    const srv = new ScriptedServer(wasm, buildSchemaDescriptor([Issue, Note]), [], { access: ["g:1", "g:2"] });
+    const note = (id: string, group: string) => ({ op: { op: "put", model: "Note", id: rid(id), fields: { issueId: rid(group), text: id }, syncGroups: [group] } as MutationOp });
+    srv.commit([put(rid("x"), "g:1"), note("one", "g:1"), note("two", "g:2")]);
+    const opfs = memoryOpfs(), first = killable(opfs);
+    const h1 = open(srv, first.root, { schema: srv.schema });
+    const a = new SyncedStore({ userId: "u", models: [Issue, Note], host: { connect: () => h1.connect(), dbName: "reopen", upstream: true }, syncGroups: ["g:1"] });
+    await a.connect();
+    await settle(h1, [a]);
+    await h1.host.opfsHost!.flushL0();
+    first.kill();
+    // From here on nothing is saved: the next host finds the data of a tab that had one group.
+    await a.setSyncGroups(["g:1", "g:2"]);
+    const shown: string[][] = [];
+    const stop = autorun(() => {
+      try {
+        shown.push(a.query(Note).where("issueId", rid("g:2")).orderBy("id").limit(5).page({ suspend: true }).items.map((n) => n.text));
+      } catch {
+        // pending
+      }
+    });
+    await settle(h1, [a]);
+    const one = (await a.load(Note, rid("one")))!;
+    expect(shown).toEqual([["two"]]);
+    srv.down = true;
+    for (const t of srv.transports) t.drop();
+    one.text = "edited";
+    void one.save();
+    h1.host.dispose();
+    // The edited row is not in the saved data, so the new host asks for it before the hello, and finds the log trimmed.
+    srv.down = false;
+    srv.commit([put(rid("y"), "g:1")]);
+    srv.trimmedBelow = srv.seq;
+    const h2 = open(srv, opfs, { schema: srv.schema });
+    a._rebindHost(h2.connect());
+    await settle(h2, [a]);
+    expect(h2.host.opfsHost!.syncGroups).toEqual(["g:1", "g:2"]);
+    expect(shown.filter((rows) => rows.join() !== "two")).toEqual([]);
+    stop();
+    a.dispose();
+    h2.host.dispose();
   });
 
   test("a group the user gets between a hello and the reload after it: its later rows come", async () => {
