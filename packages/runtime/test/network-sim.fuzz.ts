@@ -217,11 +217,19 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
   let sequencer!: WorkspaceSequencer;
   let fanout!: WorkspaceFanout;
 
-  const makeSequencer = () =>
-    new WorkspaceSequencer({
+  // Ends the running sequencer, as the process of a Durable Object does: what it still had to do never happens.
+  let kill = () => {};
+  const makeSequencer = () => {
+    let dead = false;
+    kill = () => { dead = true; };
+    const alive = <A extends unknown[], R>(run: (...args: A) => R) => (...args: A) => {
+      if (dead) throw new Error("the sequencer was restarted");
+      return run(...args);
+    };
+    return new WorkspaceSequencer({
       workspaceId: "ws-sim",
       schema: simSchema,
-      sql,
+      sql: { exec: alive(sql.exec), transactionSync: alive(sql.transactionSync!) } as SqlStorageLike,
       r2,
       wasm,
       commands: [upvoteCmd],
@@ -235,6 +243,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
         },
       ],
     });
+  };
 
   sequencer = makeSequencer();
   await sequencer.ensureInitialized();
@@ -272,12 +281,16 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
     const state = (s: ConnectionState) => stateListeners.forEach((l) => l(s));
     let params: Parameters<SyncTransport["connect"]>[0];
     const drop = () => {
+      if (!nodes[i]!.online) return;
       nodes[i]!.online = false;
       fanout.onWebSocketClose(ws);
       state("disconnected");
     };
     const open = async (lastSentSeq: number) => {
       nodes[i]!.online = true;
+      // A connection has an object of its own, as on every server.
+      const socket: HibernatableWebSocket = { ...connection, close: () => { if (ws === socket) drop(); } };
+      nodes[i]!.ws = ws = socket;
       fanout.acceptClient(ws, {
         clientId: params.clientId,
         userId: params.userId,
@@ -291,13 +304,13 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
     };
 
     let attachment: unknown = null;
-    const ws: HibernatableWebSocket = {
+    const connection: HibernatableWebSocket = {
       send: (raw) => {
         const node = nodes[i]!;
         if (!node.online) return; // dropped while disconnected
         const msg = reviveMsg(raw);
-        // Fault injection: drop (~15%), duplicate (~12%), delay (0..3 ticks)
-        if (msg.type === "delta" && rng.chance(0.15)) {
+        // Fault injection: drop (~15%, not in the quiescence phase), duplicate (~12%), delay (0..3 ticks)
+        if (msg.type === "delta" && tick <= 40 && rng.chance(0.15)) {
           return; // dropped frame! prevSeq gap detection must recover!
         }
         const delay = rng.int(0, 3);
@@ -312,6 +325,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       },
       deserializeAttachment: () => attachment,
     };
+    let ws = connection;
 
     const transport: SyncTransport = {
       connect: (p) => {
@@ -547,13 +561,12 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       if (node.online) node.drop();
       else void node.open(node.tab.headSeq);
     } else if (action === 7) {
-      // Sequencer DO restart from SQLite + R2: drain the outgoing instance
-      // before the replacement reads SQLite so no background commit races the swap.
-      const prev = sequencer;
-      const next = makeSequencer();
-      sequencer = next;
-      await prev.waitForBackgroundWork();
-      await next.ensureInitialized();
+      // Sequencer DO restart from SQLite + R2, with no flush half done. A write on its way to the
+      // old instance fails, and its client connects and sends it again.
+      await sequencer.waitForBackgroundWork();
+      kill();
+      sequencer = makeSequencer();
+      await sequencer.ensureInitialized();
     } else if (action === 8) {
       // Fan-out DO hibernation (preserves socket attachment incl. lastSentSeq) or crash/restart (clients reconnect).
       const isCrash = rng.chance(0.5);
