@@ -1519,6 +1519,8 @@ class SyncWorld extends CacheWorld {
     this.hostFloor = this.answers.length;
     for (const d of this.host?.host.opfsHost?.droppedWrites ?? []) if (d.clientEventId) this.reportedBefore.add(d.clientEventId);
     await super.open();
+    const rows = [...this.hostRows()].map(([key, row]) => [...key.split("\u0000"), commentRow(row)] as [string, string, CommentRow]);
+    this.since.opened.push({ groups: this.host.host.opfsHost!.syncGroups ?? [], comments: new Map(rows.flatMap(([model, id, c]) => (model === "Comment" ? [[id, c]] : []))) });
     // Rows a step evicts on its own (Phase 1's `evict` and `jobStart`): no longer the server's state here.
     const e = this.wasmEngine;
     const evictRows = e.evictRows!.bind(e);
@@ -1943,17 +1945,10 @@ class SyncWorld extends CacheWorld {
         this.trimLog();
         t.restore();
         for (let i = r.int(12); i > 0; i--) await new Promise((res) => setTimeout(res, 0));
-        const had = [...access];
         if (r.chance(0.5)) this.changeAccess();
         this.srv.commit(this.serverWrites(1 + r.int(2)));
         await this.killHost();
         for (let i = 0; i < this.stores.length; i++) this.stores[i]!._rebindHost(this.connectStore(i));
-        if (had.some((g) => !access.has(g))) {
-          // A known limit: the new host's replica is older than the screen and cannot tell which of
-          // its rows were of the lost group, so all of them leave until the bootstrap brings them.
-          await this.settleAll();
-          for (const m of this.mounts) m.checked = m.values.length - 1;
-        }
         break;
       }
       case "queriesHang": {
@@ -2607,23 +2602,29 @@ class SyncWorld extends CacheWorld {
   /**
    * What could be on a tab's screen since the client last had everything the server had: the
    * comments the server had then, its events since, and the tabs' own writes. And the groups the
-   * client was given since it was last connected (`given`: those of `srv.givenGroups` before it).
+   * client was given since it was last connected (`given`: those of `srv.givenGroups` before it),
+   * and what the saved data of each host that opened since then held.
    */
-  private since = { log: 0, comments: new Map<string, CommentRow>(), writes: [] as MutationOp[], groups: [[]] as string[][], given: 0 };
+  private since = { log: 0, comments: new Map<string, CommentRow>(), writes: [] as MutationOp[], groups: [[]] as string[][], given: 0, opened: [] as Array<{ groups: string[]; comments: Map<string, CommentRow> }> };
 
   /**
    * Whether a list of comments (of one issue, or all) was empty by rights at some moment since
    * then: nothing in it that the server had, the user could read and no tab had deleted or moved.
    * Rows of a lost group leave before those of a new one come, so only the groups the user had all
    * the time count. A client may be behind, so they go with any commit since; and each partition
-   * has its own cursor, so each may be as of another commit.
+   * has its own cursor, so each may be as of another commit. The saved data of a new host may be
+   * older than the screen: once it loses a group, the host cannot tell which rows it does not hold
+   * were of that group, so all of those leave.
    */
   private couldBeEmpty(issue: string | undefined): boolean {
-    const { log, comments, writes, groups, given } = this.since;
-    const kept = [...groups, ...this.srv.givenGroups.slice(given)].reduce((a, b) => a.filter((g) => b.includes(g)));
+    const { log, comments, writes, groups, given, opened } = this.since;
+    const since = this.srv.givenGroups.slice(given);
+    const kept = [...groups, ...since].reduce((a, b) => a.filter((g) => b.includes(g)));
+    const lost = opened.filter((o) => o.groups.some((g) => since.some((gs) => !gs.includes(g))));
     const inList = (c: CommentRow) => c.issueId !== undefined && (issue === undefined || c.issueId === issue);
     const takenOut = (id: string) => writes.some((w) => w.id === id && (w.op === "delete" || (w.op === "put" && !inList({ issueId: w.fields.issueId as string, groups: [] }))));
-    const shown = (id: string, c: CommentRow) => inList(c) && (c.groups.length === 0 || c.groups.some((g) => kept.includes(g))) && !takenOut(id);
+    const readable = (c: CommentRow | undefined) => c !== undefined && inList(c) && (c.groups.length === 0 || c.groups.some((g) => kept.includes(g)));
+    const shown = (id: string, c: CommentRow) => readable(c) && !takenOut(id) && lost.every((o) => readable(o.comments.get(id)));
     return (this.srv.partitions ?? [undefined]).every((partition) => {
       const rows = new Set([...comments].filter(([id, c]) => this.srv.partitionOf({ model: "Comment", id }) === partition && shown(id, c)).map(([id]) => id));
       return rows.size === 0 || this.srv.log.slice(log).some(({ op, partitionId }, i) => {
@@ -2661,7 +2662,7 @@ class SyncWorld extends CacheWorld {
       }
     }
     if (!this.transport!.connected || !this.host.host.caughtUp) return;
-    this.since = { ...this.since, groups: [this.transport!.groups], given: this.srv.givenGroups.length };
+    this.since = { ...this.since, groups: [this.transport!.groups], given: this.srv.givenGroups.length, opened: [] };
     if (!this.isDelivered()) return;
     const waiting = new Set((JSON.parse(this.wasmEngine.pendingMutations!()) as Array<{ op: { model: string; id: string } }>).flatMap(({ op }) => (op.model === "Comment" ? [op.id] : [])));
     this.since = {
