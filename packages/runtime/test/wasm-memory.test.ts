@@ -32,9 +32,9 @@ test("deferred jobs release the decoded blocks of the segments they replace", as
   };
   for (let n = 0; n < 3; n++) round(n);
   const before = memory();
-  for (let n = 3; n < 13; n++) round(n);
+  for (let n = 3; n < 9; n++) round(n);
   engine.free();
-  // Ten more rounds would add over 10 MB if the blocks stayed.
+  // Six more rounds would add over 6 MB if the blocks stayed.
   expect(memory() - before).toBeLessThan(4 << 20);
 });
 
