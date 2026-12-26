@@ -118,7 +118,8 @@ export interface OpfsWorkerHostOptions {
    *
    * This is called when the holder does not hand it over (a build from before hand-overs, or a
    * host that hangs: no answer within a second). The host then runs without the saved replica
-   * for as long as it lives: it loads from the server as on a first visit, and saves nothing.
+   * for as long as it lives: it loads from the server as on a first visit, saves nothing, and
+   * `clear` throws, because the other host still has everything.
    */
   onDatabaseUnavailable?: () => void;
   /**
@@ -217,6 +218,9 @@ export interface DroppedWrite {
 }
 
 const MAX_NOTICES = 100;
+
+/** Why a clear failed while another host has the replica open. */
+const KEPT_BY_OTHER = "the saved data was not deleted: a tab with another version of the app has it open. Close that tab, reload this one and clear again";
 
 /** Holds the `Owner`. */
 const OWNER_FILE = "owner.json";
@@ -392,6 +396,8 @@ export class OpfsWorkerHost {
   private readonly _databaseLock?: { locks: WebLocksLike; createChannel: (name: string) => BroadcastChannelLike; ackMs?: number };
   /** The replica locks this host asked for, by name, and the outcome: asked once each. */
   private readonly _databaseLocks = new Map<string, Promise<LockOutcome>>();
+  /** Another host has the replica open, so this one cannot delete it. */
+  private _keptByOther = false;
   /** The replica came from a host that was running: its tabs may still show rows of it. */
   tookOver = false;
   private readonly _trace?: HostTrace;
@@ -898,11 +904,13 @@ export class OpfsWorkerHost {
     })]);
     const error = this._saveErrors.get("writes");
     if (error !== undefined) throw new Error(`the unsent writes were not deleted: ${error}`);
+    if (this._keptByOther) throw new Error(KEPT_BY_OTHER);
   }
 
   /** `clear` for saved data that `init` could not read. `init` opens what is left of it: nothing. */
   async clearUnread(dbName: string, clearId: string): Promise<void> {
     const dirs = await this.openOpfs(dbName);
+    if (this._keptByOther) throw new Error(KEPT_BY_OTHER);
     if (!dirs) return;
     this._clearId = clearId;
     this._userId = this._savedOwner = null;
@@ -1443,10 +1451,12 @@ export class OpfsWorkerHost {
       throw err;
     });
     if (!root) return null;
-    const clean = dbName.replace(/[^a-zA-Z0-9._-]/g, "_");
+    // Two names never give one folder, or one user would open the saved data of another.
+    const clean = encodeURIComponent(dbName);
     if (!this._customRoot || this._databaseLock) {
       const lock = await this.holdDatabaseLock(`syncbase-db:${clean}`);
       if (!lock.held) {
+        this._keptByOther = true;
         if (lock.deniedBy !== undefined && this._onDatabaseTakeover) {
           // A newer build already holds the replica and declined takeover: hand our tabs over to it.
           await this._onDatabaseTakeover(lock.deniedBy);

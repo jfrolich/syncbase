@@ -90,7 +90,8 @@ export interface HostSyncStatus {
   /**
    * The host of another build of the app (an older worker whose tabs are still open) keeps the
    * local database and did not hand it over (`OpfsWorkerHostOptions.onDatabaseUnavailable`):
-   * this host runs without it. It loaded from the server and saves nothing.
+   * this host runs without it. It loaded from the server and saves nothing, and
+   * `clearPersistence()` rejects.
    */
   localDatabaseUnavailable?: boolean;
   /**

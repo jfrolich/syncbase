@@ -425,7 +425,7 @@ A refused store may call it too, for example after the app asked whether to dele
 
 A wipe takes every tab offline and empties it, and deletes edits that were not sent. Nothing loads until a tab calls `connect()`, and the user of that tab then owns the new copy. Every other tab stays out until the app calls its `connect()` too. Until then its queries and loads by id wait, its writes are refused (`onReject`), and whatever else it asks rejects with the code `"cleared"`, also a `connect()`, a load or a `remoteQuery` it started before the wipe. Once another user owns the copy, the code is `"other-user"`.
 
-`clearPersistence()` rejects when the browser does not delete a file or save that the data was wiped. Call it again.
+`clearPersistence()` rejects when the browser does not delete a file or save that the data was wiped. Call it again. It also rejects when an open tab with another version of the app keeps the copy (`hostSyncStatus.localDatabaseUnavailable`), because the copy is still there: ask the user to close that tab and reload.
 
 ### When the browser cannot read the copy
 

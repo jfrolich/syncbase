@@ -331,6 +331,8 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     // The other build's replica is not touched, and the timed-out lock request was aborted (no leaked waiter).
     expect([...opfs.files.keys()]).toEqual([]);
     expect(env.held.get("syncbase-db:kept-db")?.length).toBe(0);
+    // The app must not believe that everything is wiped: the other build still has it.
+    await expect(newTab.clearPersistence()).rejects.toThrow("a tab with another version of the app has it open");
     letGo();
     await Bun.sleep(0);
     // Releasing the old holder does not let the timed-out memory-only host steal the lock later.

@@ -591,6 +591,19 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
   };
   const pending = (host: ReturnType<typeof open>) => (JSON.parse(host.host.opfsHost!.engine!.pendingMutations!()) as Array<{ op: { id: string; fields?: Record<string, unknown> } }>).map((p) => p.op);
 
+  test("two database names never share one folder, whatever characters they have", async () => {
+    const srv = new ScriptedServer(wasm, schema), opfs = memoryOpfs();
+    for (const userId of ["李雷", "王芳"]) {
+      const dbName = `app:${userId}`, h = open(srv, opfs, { dbName }), port = h.connect();
+      const s = new SyncedStore({ userId, models: [Issue], host: { connect: () => port, dbName, upstream: true }, syncGroups: ["g:1"] });
+      await s.connect();
+      // Writes who owns the folder. With one folder for both, the next user is refused.
+      await s.flushPersistence();
+      s.dispose();
+      h.host.dispose();
+    }
+  });
+
   test("an identical shrink waits for the first one to be saved; a save that fails is reported, keeps the tab online, and the next one makes up for it", async () => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put(rid("x"), "A"), put(rid("y"), "B")]);
