@@ -313,6 +313,9 @@ class SyncbaseClient(
     @Volatile
     private var opening: CompletableDeferred<Unit>? = null
 
+    /** Held by a [clear], and by a [connect] while it takes the `storageDir`. */
+    private val owning = Mutex()
+
     /** [clear] ran and no [connect] since: nothing loads. */
     @Volatile
     private var cleared = false
@@ -382,8 +385,12 @@ class SyncbaseClient(
         }
         try {
             previous?.cancelAndJoin()
-            if (cleared) config.storageDir?.let { claim(it, config.userId) }
-            cleared = false
+            owning.withLock {
+                // A clear, a disconnect or another connect came meanwhile: the folder is not this one's to take.
+                if (synchronized(this) { connection !== next }) throw IOException("disconnected")
+                if (cleared) config.storageDir?.let { claim(it, config.userId) }
+                cleared = false
+            }
             next.start()
             next.invokeOnCompletion { opened.completeExceptionally(IOException("disconnected")) }
             opened.await()
@@ -406,9 +413,9 @@ class SyncbaseClient(
     /**
      * Forget everything saved, for example when the user signs out: the rows and the unsent writes,
      * which [rejections] reports. The client is offline after it, and loads and writes nothing until
-     * [connect]. Another user may open the `storageDir` now.
+     * [connect]. Another user may open the `storageDir` now. A [connect] made meanwhile waits for it.
      */
-    suspend fun clear() {
+    suspend fun clear() = owning.withLock {
         val open = synchronized(this) { connection.also { disconnect() } }
         open?.join()
         cleared = true

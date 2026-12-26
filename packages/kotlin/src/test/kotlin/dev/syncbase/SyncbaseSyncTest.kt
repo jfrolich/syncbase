@@ -1,7 +1,11 @@
 package dev.syncbase
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -9,17 +13,20 @@ import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.syncbase_ffi.FfiException
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -194,6 +201,36 @@ class SyncbaseSyncTest {
         until("both have both") { listOf(ann, bob).all { it.row("Task", a) != null && it.row("Task", b) != null && it.pendingCount.value == 0 } }
         assertEquals(SyncbaseConnectionState.CONNECTED, ann.connectionState.value)
         assertNull(ann.lastError.value)
+    }
+
+    @Test
+    fun `a connect that meets a clear waits for it, or ends with it`() = sync {
+        val dir = Files.createTempDirectory("syncbase-kotlin-sync-").toFile()
+        try {
+            val bob = client("bob", storageDir = dir.path)
+            repeat(20) { run ->
+                coroutineScope {
+                    bob.connect()
+                    // Every IO thread is busy, so the clear is not done when the app connects again.
+                    val hold = CountDownLatch(1)
+                    val busy = List(64) { launch(Dispatchers.IO) { hold.await() } }
+                    val clear = launch(start = CoroutineStart.UNDISPATCHED) { bob.clear() }
+                    val connect = launch(start = CoroutineStart.UNDISPATCHED) { bob.connect() }
+                    hold.countDown()
+                    joinAll(clear, connect, *busy.toTypedArray())
+                    assertEquals("bob", File(dir, "owner").readText())
+
+                    // A connect from before the clear must not take the folder again.
+                    val late = async(Dispatchers.Default, CoroutineStart.UNDISPATCHED) { runCatching { bob.connect() } }
+                    delay(run % 8L)
+                    bob.clear()
+                    late.await()
+                    assertFalse(File(dir, "owner").exists())
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test

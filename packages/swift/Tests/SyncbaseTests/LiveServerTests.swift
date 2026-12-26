@@ -459,6 +459,37 @@ final class LiveServerTests: XCTestCase {
         XCTAssertEqual(theirs.rowCount("Line"), 0)
     }
 
+    func testAConnectThatMeetsAClearWaitsForItOrEndsWithIt() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let owner = dir.appendingPathComponent("owner")
+        let made = try await workspace()
+        let ann = try client(made, "ann")
+        let task = id()
+        try ann.create("Task", id: task, fields: ["title": "kept"], syncGroups: ["team:a"])
+        try await ann.connect()
+        try await until("confirmed") { ann.pendingCount == 0 }
+        let bob = try client(made, "bob", storage: dir)
+        let rooms = try (0 ..< 3).map { _ in try bob.openRoom("chat:\(id())") }
+        for _ in 0 ..< 20 {
+            try await bob.connect()
+            let clear = Task { try await bob.clear() }
+            await Task.yield()
+            try await bob.connect()
+            try await clear.value
+            XCTAssertEqual(try String(contentsOf: owner, encoding: .utf8), "bob")
+            XCTAssertNotNil(bob.row("Task", task))
+            try await until("the rooms are open again") { rooms.allSatisfy { $0.connectionState == .connected } }
+
+            // A connect from before the clear must not take the folder again.
+            let late = Task { try? await bob.connect() }
+            await Task.yield()
+            try await bob.clear()
+            await late.value
+            XCTAssertFalse(FileManager.default.fileExists(atPath: owner.path))
+        }
+    }
+
     func testAUserWhoseConnectionsEndedGetsTheRowsBackIfTheServerStillAcceptsThem() async throws {
         let made = try await workspace(), ann = try client(made, "ann"), bob = try client(made, "bob", groups: nil)
         try ann.create("Task", id: id(), fields: ["title": "t"], syncGroups: ["team:a"])

@@ -362,6 +362,8 @@ public final class SyncbaseClient {
     @ObservationIgnored private var generation = 0
     /// `clear()` ran and no `connect()` since: nothing loads.
     @ObservationIgnored private var cleared = false
+    /// Done once every `clear()` so far is.
+    @ObservationIgnored private var clearing: Task<Void, Never> = Task {}
     @ObservationIgnored private var initialLoad: Task<Void, Error>?
     @ObservationIgnored private var handshake: Task<Void, Error>?
     /// The sync groups the open connection's hello named.
@@ -464,9 +466,17 @@ public final class SyncbaseClient {
     /// replica's head), then stay connected over the WebSocket.
     public func connect() async throws {
         disconnect()
-        if cleared, let dir = config.storageDirectory { try Self.claim(dir, for: config.userId) }
-        cleared = false
         let attempt = generation
+        if cleared {
+            setState(.connecting)
+            await clearing.value
+            guard generation == attempt else { return }
+            do { if let dir = config.storageDirectory { try Self.claim(dir, for: config.userId) } } catch {
+                setState(.disconnected)
+                throw error
+            }
+        }
+        cleared = false
         isDisposed = false
         setState(.connecting)
         for room in rooms.values { room.client.stayConnected() }
@@ -522,20 +532,26 @@ public final class SyncbaseClient {
     /// Forget everything saved, for example when the user signs out: the rows, the unsent writes,
     /// which `rejections` reports, those of the open rooms, and the token from `tokenProvider`.
     /// The client is offline after it, and loads and writes nothing until `connect()`. Another user
-    /// may open the `storageDirectory` now.
+    /// may open the `storageDirectory` now. A `connect()` made meanwhile waits for it.
     public func clear() async throws {
         disconnect()
         cleared = true
         tokens.forget()
-        if let dir = config.storageDirectory { try Self.remove("owner", in: dir) }
-        for room in rooms.values { try await room.client.clear() }
-        let box = engineBox
-        try await Task.detached { try box.engine.clear() }.value
-        slices = []
-        followed = []
-        windows = []
-        for live in liveQueries { live.query?.forget() }
-        changed(partialModels.union(instantModels), loaded: true)
+        let earlier = clearing
+        let run = Task {
+            await earlier.value
+            if let dir = config.storageDirectory { try Self.remove("owner", in: dir) }
+            for room in rooms.values { try await room.client.clear() }
+            let box = engineBox
+            try await Task.detached { try box.engine.clear() }.value
+            slices = []
+            followed = []
+            windows = []
+            for live in liveQueries { live.query?.forget() }
+            changed(partialModels.union(instantModels), loaded: true)
+        }
+        clearing = Task { _ = await run.result }
+        try await run.value
     }
 
     /// Delete everything a client saved in `storageDirectory`, whoever's it is, so that any user may
