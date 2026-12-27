@@ -134,6 +134,15 @@ describe("Rust syncbase-core parity with TypeScript (SBW1, built-in CRDTs, Schem
     expect(footer.data_blocks.length).toBeGreaterThan(1);
     expect(footer.data_blocks.every((b: { compressed: boolean }) => b.compressed)).toBe(true);
 
+    // The filter has 32 blocks: a wrong block or bit loses keys.
+    const { seed, lanes } = JSON.parse(wasm.decodeSegmentFooter(bytes).replace(/"seed":(\d+)/, '"seed":"$1"')).key_bloom;
+    const mayContain = (id: string, of: number[] | Uint32Array = Uint32Array.from(lanes)) => wasm.bloomMayContainKey(of, BigInt(seed), "Issue", id);
+    const ids = rows.map(([key]) => (key as { id: string }).id);
+    expect(lanes).toHaveLength(256);
+    expect(ids.filter((id) => !mayContain(id) || !mayContain(id, lanes))).toEqual([]);
+    expect(ids.filter((id) => mayContain(`${id}x`))).toEqual([]);
+    expect([[], lanes.slice(0, 7)].map((of) => mayContain(ids[0]!, of))).toEqual([false, false]);
+
     const block = footer.data_blocks[0];
     const decoded = JSON.parse(
       wasm.decodeDataBlockBytes(bytes.subarray(block.offset, block.offset + block.len), block.crc32, true),

@@ -87,7 +87,19 @@ pub fn Bloom.encoded_len(keys: u64) -> u64 { 12 + bloom_blocks(keys) * 32 }
 
 pub fn Bloom.blocks(b: Bloom) -> u64 { b.lanes.len() / 32 }
 
-priv fn Bloom.locate(b: Bloom, hash: u64) -> u64 { (((hash >> 32) * b.blocks()) >> 32) * 32 }
+priv fn Bloom.locate(b: Bloom, hash: u64) -> u64 { block_of(hash, b.blocks()) * 32 }
+
+@inline(always)
+priv fn block_of(hash: u64, blocks: u64) -> u64 { ((hash >> 32) * blocks) >> 32 }
+
+/// Where a filter with `seed` and `blocks` blocks has `key`, for a caller that keeps the lanes itself:
+/// the block, and the bits that are all set in its eight lanes if the key was inserted.
+pub fn bloom_place(seed: u64, blocks: u64, key: KeyRef) -> (u64, [u32; 8]) {
+    let hash = Bloom { seed }.hash_parts(key)
+    let bits: [u32; 8] = [0; 8]
+    for i in 0..8 { bits[i] = 1 << (hash.to_u32().wrapping_mul(SALTS[i]) >> 27) }
+    (block_of(hash, blocks), bits)
+}
 
 pub fn Bloom.insert_hash(mut b: Bloom, hash: u64) {
     if b.lanes.is_empty() { b.lanes = Vec.filled(32, 0) }

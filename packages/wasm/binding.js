@@ -1130,9 +1130,12 @@ export class WasmTail extends Handle {
 }
 
 export function bloomMayContainKey(lanes, seed, model, id) {
-  const words = Uint32Array.from(lanes);
-  start(); addU64(seed); addStr(model); addStr(id); addBytes(new Uint8Array(words.buffer));
-  return run(7);
+  if (lanes.length === 0 || lanes.length % 8 !== 0) return false;
+  start(); addU64(seed); addStr(model); addStr(id); addU32(lanes.length / 8);
+  const [block, bits] = call(7, 0);
+  const view = new DataView(bits.buffer);
+  for (let i = 0; i < 8; i++) if ((~lanes[8 * block + i] & view.getUint32(4 * i, true)) !== 0) return false;
+  return true;
 }
 
 export function buildSegmentFromRows(schema_json, rows_json, segment_id, level, block_size) {

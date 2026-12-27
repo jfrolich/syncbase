@@ -126,21 +126,16 @@ priv fn segment_footer_bytes(mut r: syncbase.core.Input) needs { Js } fails { Re
 
 priv fn put_text_bytes(b: [u8]) needs { Js } { Js.put(0, b) }
 
-/// Seed, model, id, and the lanes as little-endian bytes.
+/// Seed, model, id and the number of blocks. A filter grows with its segment, and a lookup reads
+/// 32 bytes of it, so the lanes stay with JS.
 priv fn bloom_probe(mut r: syncbase.core.Input) needs { Js } fails { syncbase.core.Error } {
     let seed = r.long()?
     let key = syncbase.core.RowKey { model: arg_text(mut r)?, id: arg_text(mut r)? }
-    let lanes = arg(mut r)?
-    if lanes.len() < 32 || lanes.len() % 32 != 0 {
-        put_flag(false)
-        return
-    }
-    let raw = std.bytes.Bytes.new()
-    raw.push_u64_le(seed)
-    raw.push_u32_le((lanes.len() / 32).to_u32())
-    raw.push_bytes(lanes)
-    let b = syncbase.core.Input.new(raw)
-    put_flag(b.bloom()?.may_contain(key))
+    let (block, bits) = syncbase.core.bloom_place(seed, r.word()?.to_u64(), syncbase.core.KeyRef.of(key))
+    put_count(block)
+    let out = std.bytes.Bytes.new()
+    for lane in bits { out.push_u32_le(lane) }
+    put_bytes(out)
 }
 
 priv fn write_block(b: syncbase.core.Block, mut w: syncbase.core.JsonWriter) fails { syncbase.core.Error } {
