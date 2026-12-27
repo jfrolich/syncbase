@@ -290,6 +290,8 @@ interface OutboxHandler<Payload = unknown> {
   classifyError?(error: unknown): FailureDisposition;
   run(job: OutboxJob<Payload>, ctx: OutboxContext): Promise<OutboxRunOutcome | void>;
   onInterrupted?(job: OutboxJob<Payload>, ctx: OutboxContext): Promise<OutboxRunOutcome | void>;
+  onDead?(job: OutboxJob<Payload>, source: Pick<OutboxContext, "workspaceId" | "scopeKey" | "scopeId">):
+    Pick<OutboxWrite, "mutations" | "command"> | void;
 }
 ```
 
@@ -308,6 +310,10 @@ Handlers receive a **job-bound** **`OutboxContext`** — never an unfenced syste
 ### Explicit one-way settlement
 
 The first durable settlement (`commitAndAck`, `ack`, `nack`, or `deadLetter`) wins. Any subsequent settlement call or returned `OutboxRunOutcome` (or throw after a durable `ack`) cannot reopen a completed job and is reported to `onReport` as handler misuse rather than job failure. Returning `undefined` without having settled the job is treated as a retryable error (`outbox_unsettled`), never a silent ack.
+
+### Death of a job
+
+However a job dies, the runner calls `onDead` with the dead record and commits the returned write in the transaction that stores that record. Application state that waits for the job, such as a running turn, therefore ends with it. `onDead` is synchronous and can run again when that transaction fails. If it throws or its write is rejected, the job still dies, without the write. `onReport` receives that reason and every death.
 
 ### Honest `replay: "safe" | "unsafe"` semantics
 

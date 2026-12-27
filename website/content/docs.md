@@ -841,13 +841,27 @@ The handler reads its source through `ctx.getRow` and `ctx.query`. Call `ctx.hea
 
 In a room, call `await ctx.stream("Message", id, "text", draft, expectedBaseSeq)` with the full draft string to preview an existing row. Save the row's original `updatedSeq` and pass it as `expectedBaseSeq` across retries. The owner checks it under the commit lock and rejects a mismatch with `stream_closed` before sending anything. If you omit this argument or reread the version on retry, a delayed job can preview on a row that another command already cancelled. Commit the final value or cancellation to that row. A private ack alone leaves the row unchanged.
 
-Keep operation IDs stable across attempts. The terminal default is `terminal`. A matching receipt recovers the original result even after expiry. Changed input yields `receipt_conflict`; a stale attempt without a receipt gets `LeaseLostError`. Rejected writes throw. The first settlement wins. Call `ack`, `nack` or `deadLetter` on the context, or return an `ack`, `nack` or `dead` outcome. Returning nothing without settling retries as `outbox_unsettled`. The optional `onReport` hook receives misuse after settlement.
+Keep operation IDs stable across attempts. The terminal default is `terminal`. A matching receipt recovers the original result even after expiry. Changed input yields `receipt_conflict`; a stale attempt without a receipt gets `LeaseLostError`. Rejected writes throw. The first settlement wins. Call `ack`, `nack` or `deadLetter` on the context, or return an `ack`, `nack` or `dead` outcome. Returning nothing without settling retries as `outbox_unsettled`. The optional `onReport` hook receives misuse after settlement and every job that becomes a dead letter, as `outbox_dead: <topic>: <lastError>` with the thrown error as its `cause`.
 
 Each job starts with three counters at zero:
 
 - `leaseEpoch` increases on every claim, including reclaims. Stream previews use it to order drafts across handler invocations.
 - `attempts` counts failures settled with a nack. The runner dead-letters the job at `maxAttempts` (default 5). Retry delays start at one second and double after each counted failure up to 60 seconds.
 - `restarts` counts expired leases. The runner dead-letters the job at `restartLimit` (default 5). A graceful drain leaves all three counters unchanged until the next claim.
+
+**Define `onDead` when a row waits for the job.** The runner calls it when it gives up on a job, for any reason: `maxAttempts`, `restartLimit`, a permanent error, a `dead` outcome or an interrupted job without `onInterrupted`. The write it returns commits in the same transaction that makes the job a dead letter, so the row cannot stay "running" after its job died.
+
+```ts
+defineOutboxHandler<{ turnId: string }>({
+  topic: "turn",
+  run: runTurn,
+  onDead: job => ({
+    command: { name: "failTurn", id: job.payload.turnId, payload: { error: job.lastError } },
+  }),
+});
+```
+
+`onDead(job, { workspaceId, scopeKey, scopeId })` is synchronous and returns a command, primitive mutations or nothing. It can run more than once for one death, so keep side effects out of it; the command can emit a new job for them. If it throws or its write is rejected, `onReport` receives the reason and the job still becomes a dead letter, without the write. A replayed dead letter that dies again calls it again.
 
 Use `ctx.nack({ deliverAt, countAttempt: false })` to honor a provider's retry deadline. Neither this deferral nor an ambiguous handoff to `onInterrupted` uses a failure retry or increases backoff.
 

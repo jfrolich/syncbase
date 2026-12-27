@@ -77,6 +77,12 @@ export interface OutboxHandler<Payload = unknown> {
   classifyError?(error: unknown): FailureDisposition;
   run(job: OutboxJob<Payload>, ctx: OutboxContext): Promise<OutboxRunOutcome | void>;
   onInterrupted?(job: OutboxJob<Payload>, ctx: OutboxContext): Promise<OutboxRunOutcome | void>;
+  /**
+   * The runner gave up on this job. The returned write commits in the same transaction that makes the job a
+   * dead letter. If the write is rejected or this throws, `onReport` receives the reason and the job still dies.
+   */
+  onDead?(job: OutboxJob<Payload>, source: Pick<OutboxContext, "workspaceId" | "scopeKey" | "scopeId">):
+    Pick<OutboxWrite, "mutations" | "command"> | void;
 }
 
 export function defineOutboxHandler<T = unknown>(handler: OutboxHandler<T>): OutboxHandler<T> {

@@ -1550,8 +1550,9 @@ export class WorkspaceSequencer {
 
   private async commitOutbox(tx: OutboxTransaction) {
     const { command, mutations = [] } = tx.write ?? {};
-    if (command && mutations.length) throw new Error("choose command or mutations");
-    if (mutations.some(op => op.op === "batch" || op.op === "command")) throw new Error("expected primitive mutations");
+    const reject = (reason: string): ServerBatch => ({ events: [], rejected: [{ clientEventId: "", reason }], headSeq: this.durableSeq });
+    if (command && mutations.length) return reject("choose command or mutations");
+    if (!Array.isArray(mutations) || mutations.some(op => !op || op.op === "batch" || op.op === "command")) return reject("expected primitive mutations");
     const ops = [...mutations];
     if (command) {
       const def = this._commitCtx.serverCommands?.get(command.name);
@@ -1573,7 +1574,6 @@ export class WorkspaceSequencer {
       return replay;
     }
     tx?.verify?.();
-    if (tx?.write?.command && !ctx.serverCommands?.has(tx.write.command.name)) throw new Error("unknown server command");
     // Only explicitly speculative sources publish provisional events.
     if (this._speculativeRelay) return planTransaction(ctx, entries, position, this._receipts, false);
     const stage = new OutboxStage(this._jobs, position, this.options.outbox);

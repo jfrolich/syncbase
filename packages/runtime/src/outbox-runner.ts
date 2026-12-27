@@ -137,22 +137,53 @@ export class OutboxRunner {
       lastError: dead ? "restart_limit" : job.lastError, updatedAt: Date.now() };
   }
 
+  /** Commits a failed attempt. `next` checks the lease and runs again under the commit lock. */
+  private async settle(handler: OutboxHandler | undefined, next: () => StoredJob, cause?: unknown) {
+    const job = next();
+    const tx: OutboxTransaction = { verify: next, stage: stage => void stage.changes.set(job.id, next()) };
+    if (job.status !== "dead") return void await this.source.transact(tx);
+    const { workspaceId, scopeKey } = this.source;
+    let write: OutboxWrite | undefined;
+    try {
+      write = structuredClone(handler?.onDead?.(structuredClone(job),
+        { workspaceId, scopeKey, scopeId: scopeKey && parseScopeKey(scopeKey).id }) || undefined);
+      JSON.stringify(write); // Throws for a value that storage cannot save, such as a BigInt.
+    } catch (err) {
+      write = undefined;
+      this.report(err, job.id);
+    }
+    const rejected = write && (await this.source.transact({ ...tx, write, terminal: true })).rejected[0];
+    if (rejected) this.report(new Error(`onDead rejected: ${rejected.reason}`), job.id);
+    if (!write || rejected) await this.source.transact(tx);
+    this.report(new Error(`outbox_dead: ${job.topic}: ${job.lastError ?? "no error given"}`, { cause }), job.id);
+  }
+
   private async pump() {
     if (this.missingAt <= Date.now()) this.missingAt = Date.now() + 300000;
     while (!this.stopped && !this.draining) {
       let claimed: StoredJob | undefined;
-      const reclaimed: StoredJob[] = [];
-      if (this.schedule().next > Date.now()) return;
+      const { next, expired } = this.schedule();
+      if (next > Date.now()) return;
+      for (const job of expired) {
+        try {
+          await this.settle(this.handler(job), () => {
+            const current = this.source.jobs.get(job.id);
+            if (this.draining || this.stopped || current?.leaseToken !== job.leaseToken ||
+                current.leaseExpiresAt > Date.now()) throw new LeaseLostError();
+            return this.recover(current, false);
+          });
+        } catch (err) {
+          if (err instanceof LeaseLostError) continue;
+          throw err;
+        }
+        this.active.get(job.leaseToken)?.controller.abort();
+        this.active.delete(job.leaseToken);
+      }
       // Select again under the source commit lock. A heartbeat or settlement can win the race.
       await this.source.transact({ stage: stage => {
         if (this.draining || this.stopped) return;
         const { candidate, expired } = this.schedule();
-        if (expired.length) {
-          for (const job of expired) {
-            stage.changes.set(job.id, this.recover(job, false));
-            reclaimed.push(job);
-          }
-        } else if (candidate) {
+        if (candidate && !expired.length) {
           const h = this.handler(candidate)!;
           const now = Date.now();
           claimed = { ...candidate, status: "running", leaseEpoch: candidate.leaseEpoch + 1, leaseToken: crypto.randomUUID(),
@@ -161,10 +192,6 @@ export class OutboxRunner {
           stage.changes.set(candidate.id, claimed);
         }
       } });
-      for (const job of reclaimed) {
-        this.active.get(job.leaseToken)?.controller.abort();
-        this.active.delete(job.leaseToken);
-      }
       if (claimed && !this.stopped) {
         const job = claimed;
         if (this.source.jobs.get(job.id)?.leaseToken !== job.leaseToken || job.leaseExpiresAt <= Date.now()) continue;
@@ -174,7 +201,7 @@ export class OutboxRunner {
         const task = this.invoke(job, this.handler(job)!, controller.signal).catch(err => this.report(err, job.id))
           .finally(() => { this.active.delete(job.leaseToken); this.changed(); });
         this.source.waitUntil?.(task);
-      } else if (!reclaimed.length) return;
+      } else if (!expired.length) return;
     }
   }
 
@@ -189,22 +216,23 @@ export class OutboxRunner {
     let settled = false;
     let streamSeq = 0;
     const misuse = () => this.report(new Error("outbox_already_settled"), job.id);
-    const finish = async (outcome: OutboxRunOutcome, ambiguous = false) => {
+    const finish = async (outcome: OutboxRunOutcome, ambiguous = false, cause?: unknown) => {
       if (settled) return misuse();
-      await this.source.transact({ verify: lease, stage: stage => {
+      if (outcome.kind === "ack") {
+        await this.source.transact({ verify: lease, stage: stage => void stage.changes.set(job.id, done(lease(), stage.position)) });
+      } else await this.settle(h, () => {
         const current = lease();
         const now = Date.now();
-        if (outcome.kind === "ack") return void stage.changes.set(job.id, done(current, stage.position));
         const counted = outcome.kind === "nack" && outcome.countAttempt !== false;
         const attempts = current.attempts + Number(counted);
         const dead = outcome.kind === "dead" || (counted && attempts >= (h.maxAttempts ?? 5));
         const delay = Math.min(h.backoffMaxMs ?? 60000, (h.backoffBaseMs ?? 1000) * 2 ** current.attempts);
         const deliverAt = outcome.kind === "nack" ? outcome.deliverAt ?? now + delay : now;
         if (!Number.isSafeInteger(deliverAt)) throw new Error("invalid deliverAt");
-        stage.changes.set(job.id, { ...current, attempts, status: dead ? "dead" : "pending",
+        return { ...current, attempts, status: dead ? "dead" : "pending",
           interrupted: job.interrupted || ambiguous, deliverAt, updatedAt: now, leaseExpiresAt: 0, leaseToken: "",
-          lastError: outcome.error && truncateError(outcome.error, this.options?.maxLastErrorBytes) });
-      } });
+          lastError: outcome.error && truncateError(outcome.error, this.options?.maxLastErrorBytes) };
+      }, cause);
       settled = true;
     };
     const commit = async (write: OutboxWrite, terminal: boolean) => {
@@ -258,9 +286,9 @@ export class OutboxRunner {
       if (err instanceof LeaseLostError || this.stopped || this.draining) return;
       const error = err instanceof Error ? err.message : String(err);
       const kind = h.classifyError?.(err) ?? (job.replay === "unsafe" ? "ambiguous" : "retry");
-      if (kind === "permanent") await ctx.deadLetter(error);
+      if (kind === "permanent") await finish({ kind: "dead", error }, false, err);
       else if (kind === "ambiguous" && !job.interrupted) await finish({ kind: "nack", deliverAt: Date.now(), error, countAttempt: false }, true);
-      else await ctx.nack({ error });
+      else await finish({ kind: "nack", error }, false, err);
     }
   }
 

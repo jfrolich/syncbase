@@ -278,6 +278,63 @@ test("unsettled, ambiguous and permanent failures; authorized dead letter replay
   expect((await list(seq)).find(j => j.id === "a")).toMatchObject({ status: "done", payload: null });
 });
 
+for (const reason of ["error", "restarts"]) test(`onDead commits with the death of a job after ${reason}`, async () => {
+  const sql = bunSqlite(), reports: Error[] = [], dead: unknown[] = [], cause = new Error("boom");
+  const { handler } = hold({ maxAttempts: 1, restartLimit: 1, onDead(job, source) {
+    dead.push([job.status, job.lastError, job.payload, source.workspaceId]);
+    return { command: { name: "send", id: rid("i"), payload: { write: true, emits: [emit("cleanup", { topic: "later" })] } } };
+  } });
+  const seq = local([reason === "error" ? { ...handler, async run() { throw cause; } } : handler],
+    { onReport: err => { reports.push(err as Error); } }, sql);
+  await seq.commitBatch(send("start", [emit("1")]));
+  await seq.outboxRunner.wake();
+  if (reason === "restarts") {
+    try {
+      setSystemTime(new Date(Date.now() + 120000));
+      await seq.outboxRunner.wake();
+    } finally { setSystemTime(); }
+  }
+  const lastError = reason === "error" ? "boom" : "restart_limit";
+  while (!reports.length) await Bun.sleep(1);
+  expect(dead).toEqual([["dead", lastError, { a: 1, b: 2 }, "ws"]]);
+  expect(reports.map(String)).toEqual([`Error: outbox_dead: mail: ${lastError}`]);
+  expect(reports[0]!.cause).toBe(reason === "error" ? cause : undefined);
+  // The start, the claim, and one transaction for the death with its row change and new job.
+  expect(seq.commitPosition).toBe(3);
+  const reopened = local([], {}, sql);
+  await reopened.ensureInitialized();
+  expect((await reopened.getAuthoritativeRow("Issue", rid("i")))?.fields.votes?.value).toBe(7);
+  expect(await list(reopened)).toMatchObject([{ id: "1", status: "dead", lastError }, { id: "cleanup", status: "pending" }]);
+});
+
+test("a failing onDead is reported, changes nothing, and never keeps a job alive or blocks others", async () => {
+  const broken: Record<string, [OutboxHandler["onDead"], string]> = {
+    throws: [() => { throw new Error("bug"); }, "bug"],
+    unknown: [() => ({ command: { name: "nope", id: rid("i"), payload: {} } }), "unknown command 'nope'"],
+    conflict: [() => ({ command: { name: "send", id: rid("i"), payload: { write: true, emits: [emit("conflict")] } } }), "outbox_id_conflict"],
+    bigint: [() => ({ mutations: [patch(rid("i"), { votes: 7n as unknown as number })] }), "BigInt"],
+    both: [() => ({ mutations: [patch(rid("i"), { votes: 7 })], command: { name: "noop", id: rid("i"), payload: {} } }), "choose command"],
+  };
+  const reports: string[] = [];
+  const { contexts, handler } = hold();
+  const seq = local([handler, ...Object.entries(broken).map(([topic, [onDead]]) => ({ ...hold({ restartLimit: 1 }).handler, topic, onDead }))],
+    { concurrency: 9, onReport: err => { reports.push(String(err)); } });
+  await seq.commitBatch(send("start", Object.keys(broken).map(topic => emit(topic, { topic }))));
+  await seq.outboxRunner.wake();
+  await seq.commitBatch(send("next", [emit("z")]));
+  try {
+    setSystemTime(new Date(Date.now() + 120000));
+    await seq.outboxRunner.wake();
+    expect(contexts).toHaveLength(1);
+    for (const [topic, [, reason]] of Object.entries(broken)) {
+      expect((await list(seq)).find(j => j.id === topic)).toMatchObject({ status: "dead", lastError: "restart_limit" });
+      const at = reports.indexOf(`Error: outbox_dead: ${topic}: restart_limit`);
+      expect(reports[at - 1]).toContain(reason);
+    }
+  } finally { setSystemTime(); }
+  expect(seq.durableSeq).toBe(0);
+});
+
 for (const mode of ["epoch", "follower"]) test(`${mode}: each private transition survives takeover at an independent WAL cut`, async () => {
   const store = new MemoryObjectStore(), prefix = "workspaces/ws";
   const { contexts, handler } = hold({ restartLimit: 10 });
