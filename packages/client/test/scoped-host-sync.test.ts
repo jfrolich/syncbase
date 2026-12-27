@@ -381,3 +381,21 @@ test("rebootstrap rebases a named overlay, promotion and optimistic delete retai
   expect(scope.inbox.map(w => w.scopeKey)).toEqual([key, key]);
   host.host.dispose();
 });
+
+test("a row looked up while its room loads shows once the room is live", async () => {
+  const { store, socket, host, wait } = await setup();
+  const boot = socket.fetchBootstrap.bind(socket);
+  const loaded = Promise.withResolvers<void>();
+  socket.fetchBootstrap = async groups => { await loaded.promise; return boot(groups); };
+  store.attachScope(key);
+  await wait("bootstrapping");
+  const seen: unknown[] = [];
+  const stop = autorun(() => { seen.push(store.get(Message, rid("m"))?.text); });
+  loaded.resolve();
+  await wait("live");
+  expect(store.get(Message, rid("m"))?.text).toBe("initial");
+  expect(seen.at(-1)).toBe("initial");
+  stop();
+  host.host.dispose();
+});
+

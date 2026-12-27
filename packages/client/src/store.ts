@@ -1228,6 +1228,8 @@ export class SyncedStore {
     if (!suspend) {
       // Re-run when rows of the model arrive.
       this._modelVersions.get(meta.name)?.get();
+      // The host sends a row only to a tab that asked for it, and a room may still be loading.
+      if (this.schema.models[meta.name]?.scope) this.pointEntry(meta.name, id).version.get();
       return undefined;
     }
     const e = this.pointEntry(meta.name, id);

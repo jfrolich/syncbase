@@ -392,7 +392,7 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | `restoreLocal(): Promise<boolean>` | Open the saved local copy without touching the network. `true` when an earlier visit left one, so the app can render from it while `connect()` catches up. `connect()` calls it itself. |
 | `flushPersistence()` / `clearPersistence()` | Force a write to disk (rejects when the browser could not save) / wipe local data, unsent edits and [drafts](#overlays) included, whoever's they are. See [Sign out and switch users](#sign-out-and-switch-users). |
 | `create(Model, fields?, { id?, syncGroups? })` | New unsaved instance bound to the store. Call `save()`. |
-| `get(Model, id)` | Synchronous lookup. Returns `undefined` if not loaded. |
+| `get(Model, id)` | Synchronous lookup. Returns `undefined` if not loaded. For a row of a [scope](#on-demand-scopes) it also asks the local engine, so a reactive read runs again, and a later call returns the row, once the scope has loaded it. |
 | `getSuspense(Model, id)` | Like `get`, but loads by id and throws the promise for `<Suspense>`. |
 | `all(Model)` | All hydrated rows of a model (reactive). |
 | `where(Model, field, value, { pageSize?, orderBy? })` | Cached `ReactiveCollection` for an indexed equality slice: a page of its rows. Registers a server subscription while watched. |
