@@ -330,6 +330,8 @@ Register the workspace `Session` model too. All models of one kind must share a 
 
 When a follower tab reloads or closes, it releases its BroadcastChannel leases on `pagehide` unless the browser keeps the page in its back/forward cache. A watched `@hasMany` collection becomes empty on revocation without suspending again. Use `useScope` to distinguish revocation from an empty session.
 
+To run a command on a row this tab has not loaded, name its scope: `store.runCommand(cmd, messageId, payload, { scopeKey: "session:<id>" })`. Without it the call rejects, because the ID alone does not say which scope the row is in.
+
 A live scope has the full authorized session. A local query without a session constraint sees only cached scopes. Use a query-only projection for organization-wide search.
 
 ## Store
@@ -400,7 +402,7 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | `aggregate(Model, spec, { filter?, overlay? }?)` | Reactive grouped aggregate over local rows; does not request missing rows itself. See [Grouped aggregates](#grouped-aggregates). |
 | `explain(Model, spec?, { analyze?, overlay? }?)` | Asynchronous local query plan; `spec` omits `model`. `analyze: true` also executes it. |
 | `remoteQuery(spec)`, `remoteAggregate(spec)`, `remoteExplain(spec, { analyze? }?)` | One-shot server reads over authorized rows. Require an upstream transport. See [Server queries and explain](#server-queries-and-explain). |
-| `runCommand(cmd, target, payload, { partition? }?)` | Run a semantic command. See [Commands](#commands). In a [split workspace](#writing-to-a-split-workspace), `partition` says where an unloaded `target` is. |
+| `runCommand(cmd, target, payload, { partition?, scopeKey? }?)` | Run a semantic command. See [Commands](#commands). In a [split workspace](#writing-to-a-split-workspace), `partition` says where an unloaded `target` is. `scopeKey` does so for a row of a [scope](#on-demand-scopes). |
 | `files.upload`, `files.download`, `files.signedUrl`, `files.delete` | Transfer files and create expiring links. See [Files](#files). |
 | `createOverlay`, `applyLocalToOverlay`, `promoteOverlay`, `discardOverlay`, `listOverlays` | Named drafts. See [Overlays](#overlays). |
 | `setAwareness(channel, bytes \| null)`, `awareness(channel)`, `pauseAwareness()`, `resumeAwareness()` | Ephemeral presence. See [Presence](#presence). |

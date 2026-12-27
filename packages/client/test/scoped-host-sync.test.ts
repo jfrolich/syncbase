@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { autorun } from "@syncbase/reactive";
-import { setup, Session, Message, key, row, schema, wasm } from "./scoped-helpers.ts";
+import { setup, Session, Message, key, row, schema, wasm, say } from "./scoped-helpers.ts";
 import { ScriptedServer, memoryOpfs } from "./scripted-server.ts";
 import { decodeRow, encodeRows } from "../src/row-codec.ts";
 import type { SyncTransport } from "../src/transport.ts";
@@ -399,3 +399,18 @@ test("a row looked up while its room loads shows once the room is live", async (
   host.host.dispose();
 });
 
+test("a command names the room of a row the tab does not hold", async () => {
+  const { store, scope, host, wait, settle } = await setup();
+  store.attachScope(key);
+  await wait("live");
+  await expect(store.runCommand(say, rid("m"), "lost")).rejects.toThrow("scope field sessionId");
+  await store.runCommand(say, rid("m"), "said", { scopeKey: key });
+  await settle();
+  expect(scope.inbox.map(w => w.scopeKey)).toEqual([key]);
+  scope.process();
+  await settle();
+  expect(scope.field("Message", rid("m"), "text")).toBe("said");
+  expect((await store.load(Message, rid("m")))?.text).toBe("said");
+  await expect(store.runCommand(say, rid("m"), "lost", { scopeKey: "session:b" })).rejects.toThrow("is not in session:b");
+  host.host.dispose();
+});

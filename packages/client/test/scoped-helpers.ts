@@ -1,5 +1,5 @@
 import { loadSyncbaseWasm } from "@syncbase/wasm";
-import { Model, SyncedStore, buildSchemaDescriptor, createInProcessHost, field, model,
+import { Model, SyncedStore, buildSchemaDescriptor, createInProcessHost, defineCommand, field, model,
   type RustWasmModule, type StreamRelayFrame } from "../src/index.ts";
 import { ScriptedServer, memoryOpfs } from "./scripted-server.ts";
 import { rid } from "./rid.ts";
@@ -13,6 +13,10 @@ export class Message extends Model {
   @field({ indexed: true }) accessor sessionId = "";
   @field() accessor text = "";
 }
+export const say = defineCommand<string>({
+  name: "say", model: "Message",
+  apply: ({ model, id, payload }) => [{ op: "patch", model, id, fields: { text: payload } }],
+});
 const models = [Session, Message];
 export const schema = buildSchemaDescriptor(models);
 export const wasm = await loadSyncbaseWasm() as unknown as RustWasmModule;
@@ -23,7 +27,7 @@ export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, e
   const workspace = new ScriptedServer(wasm, schema);
   workspace.seq = workspaceSeq - 1;
   workspace.commit([{ op: { op: "put", model: "Session", id: "a", fields: { title: "ten" }, syncGroups: [] } }]);
-  const scope = existingScope ?? new ScriptedServer(wasm, schema);
+  const scope = existingScope ?? new ScriptedServer(wasm, schema, [say]);
   if (!existingScope) scope.seq = 899;
   if (!existingScope) scope.commit([{ op: { op: "put", ...row, fields: { sessionId: "a", text: "initial" }, syncGroups: [] } }]);
   const socket = scope.transport();
@@ -39,7 +43,7 @@ export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, e
     return { rows: scope.rows(groups as string[]), headSeq: scope.seq };
   };
   const dbName = "scopes";
-  const host = createInProcessHost({ schema, wasm, transport, dbName, scopeDetachMs: 0, maxCachedScopes: limit, schemaVersion,
+  const host = createInProcessHost({ schema, wasm, transport, dbName, commands: [say], scopeDetachMs: 0, maxCachedScopes: limit, schemaVersion,
     migrations: [{ fromVersion: 1, toVersion: 2, up: row => row, upOp: op => op }],
     createScopeTransport: (_, k) => k === key ? scoped : offline.transport(), opfsOptions: { getOpfsRoot: async () => root, idleFlushMs: 0 } });
   const tab = () => new SyncedStore({ userId: "u", models, schemaVersion, host: { connect: host.connect, dbName, upstream: true }, syncGroups: groups });

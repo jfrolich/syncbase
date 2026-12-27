@@ -717,27 +717,28 @@ export class SyncedStore {
    * Run a named semantic command: the host expands it against its rows, saves it and ships it
    * to the server, so concurrent replays preserve user intent. A command with a `preview` shows
    * its field overwrites at once (RFC 0004 section 6.5). In a workspace whose writes name their
-   * partition, `opts.partition` says where `target` is when the host does not hold its row.
+   * partition, `opts.partition` says where `target` is when the host does not hold its row, and
+   * `opts.scopeKey` (`"session:<id>"`) says which room it is in when this tab does not.
    */
   async runCommand<TPayload>(
     cmd: CommandDefinition<TPayload>,
     target: Model | string,
     payload: TPayload,
-    opts?: { partition?: string },
+    opts?: { partition?: string; scopeKey?: string },
   ): Promise<void> {
     const id = typeof target === "string" ? target : target.id;
     const syncGroups = typeof target === "string" ? undefined : target.syncGroups;
     const op: MutationOp = { op: "command", name: cmd.name, model: cmd.model, id, payload, syncGroups, ...(opts?.partition !== undefined && { partition: opts.partition }) };
     const clientEventId = `${this.clientId}:${generateId()}`;
+    const scopeKey = this.sourceOf(op, undefined, opts?.scopeKey);
     if (cmd.preview) {
       const current = this._cache.row(undefined, cmd.model, id) ?? null;
       const preview = cmd.preview({ model: cmd.model, id, current, payload });
-      const scopeKey = this.sourceOf(op);
-      if (preview.some(p => this.sourceOf(p) !== scopeKey)) throw new Error("Command mixes sync sources");
+      if (preview.some(p => this.sourceOf(p, undefined, scopeKey) !== scopeKey)) throw new Error("Command mixes sync sources");
       await this._cache.write(op, { clientEventId, preview, scopeKey });
       return;
     }
-    await this._cache.write(op, { clientEventId, scopeKey: this.sourceOf(op) });
+    await this._cache.write(op, { clientEventId, scopeKey });
   }
 
   /**
@@ -926,24 +927,29 @@ export class SyncedStore {
     return this._cache.write(op, { clientEventId: `${this.clientId}:${generateId()}`, scopeKey: this.sourceOf(op) });
   }
 
-  private sourceOf(op: MutationOp, view?: string): string | undefined {
+  /** The room `op` writes to, if any. `room`: the one its rows are in, for a row this tab does not hold. */
+  private sourceOf(op: MutationOp, view?: string, room?: string): string | undefined {
     if (op.syncGroups !== undefined) checkedSyncGroups(op.syncGroups);
     const model = this.schema.models[op.model];
     const invalid = writeError(model, op);
     if (invalid) throw new Error(invalid);
     if (op.op === "batch") {
-      const sources = new Set(op.ops.map(child => this.sourceOf(child, view)));
+      const sources = new Set(op.ops.map(child => this.sourceOf(child, view, room)));
       if (sources.size !== 1) throw new Error("Batch must target one sync source");
       return sources.values().next().value;
     }
     if (model?.syncMode === "query-only") throw new Error("Cannot write a query-only model");
-    if (!model?.scope) return;
+    if (!model?.scope) {
+      if (room !== undefined) throw new Error(`${op.model} is not in ${room}`);
+      return;
+    }
     const { kind, foreignKey } = model.scope;
     const before = (this._cache.row(view, op.model, op.id) ?? this._cache.row(undefined, op.model, op.id))?.fields[foreignKey]?.value;
-    const id = "fields" in op && Object.hasOwn(op.fields, foreignKey) ? op.fields[foreignKey] : before;
+    const id = "fields" in op && Object.hasOwn(op.fields, foreignKey) ? op.fields[foreignKey] : before ?? room?.slice(room.indexOf(":") + 1);
     if (typeof id !== "string" || (before !== undefined && before !== id)) throw new Error(`Missing or changed scope field ${foreignKey}`);
     const key = `${kind}:${id}`;
     parseScopeKey(key);
+    if (room !== undefined && room !== key) throw new Error(`${op.model} '${op.id}' is not in ${room}`);
     if (this.scopeStatus(key).state === "revoked") throw new Error("scope_revoked");
     return key;
   }
