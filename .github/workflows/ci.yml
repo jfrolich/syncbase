@@ -129,9 +129,12 @@ jobs:
         working-directory: blood
       - run: blood test
         working-directory: blood
-      # The committed module must be the one that this source gives, and have the API of Rust's.
-      - name: Verify packages/wasm/pkg matches a fresh build
-        run: ./scripts/build-wasm.sh --check --strict-hash
+      # The API must be Rust's, and the committed module must have the imports, the exports and about the size
+      # of a fresh build. Not its bytes: Clang and LLD here are not those of the machine that built it.
+      - name: Verify packages/wasm/pkg against a fresh build
+        run: ./scripts/build-wasm.sh --check
+      - name: TypeScript tests on a fresh build
+        run: ./scripts/build-wasm.sh && bun run test
 
   blood-compare:
     name: Blood against Rust on random work (engine, server, native library)

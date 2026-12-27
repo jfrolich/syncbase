@@ -7,6 +7,8 @@
 #   ./scripts/build-wasm.sh --check   # rebuild to a temp dir and compare with packages/wasm/pkg
 #   ./scripts/build-wasm.sh --check --strict-hash   # also require the same .wasm bytes (or STRICT_WASM_HASH=1)
 #
+# The bytes depend on the versions of Clang and LLD too, so --strict-hash is for one machine.
+#
 # --check requires the binding to have the names, arity and types of packages/wasm-rust, and the
 # rebuilt .wasm to have the same imports and exports and a size within 5% of the one in pkg,
 # if there is one.
