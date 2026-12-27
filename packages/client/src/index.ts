@@ -20,4 +20,5 @@ export * from "./shared-syncbase-host.ts";
 export * from "./shared-syncbase-client.ts";
 export * from "./host.ts";
 export * from "./transport.ts";
+export * from "./remote-jobs.ts";
 export * from "./store.ts";

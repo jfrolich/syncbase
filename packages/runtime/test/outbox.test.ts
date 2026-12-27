@@ -166,7 +166,7 @@ test("earliest-due lanes yield to ready work; only the preexisting attempt sees 
       await ctx.nack();
       return { kind: "dead", error: "too late" };
     }
-    return handler.run(job, ctx);
+    return handler.run!(job, ctx);
   } }], { onReport: err => { if (reports.push(err) === 2) finished.resolve(); } });
   const lane = { lane: "thread", deliverAt: 1 };
   await seq.commitBatch(send("start", [emit("missing", { ...lane, topic: "later" }), emit("z", lane), emit("a", lane)]));

@@ -871,6 +871,41 @@ Use `ctx.nack({ deliverAt, countAttempt: false })` to honor a provider's retry d
 
 For detached work, persist the correlation ID before an early webhook can arrive. Model approvals as rows and resume with a command. Scoped handlers can send complete replacement summaries with `ctx.workspace.commitCommand({ idempotencyKey, name, id, payload })`. The key includes the workspace and scope. Have the parent ignore stale positions and closed sessions by returning `[]`. Close the parent first and emit a parent-owned cleanup job carrying the external handle. `destroyScope()` stops local handlers and fences writes; remote cancellation and storage cleanup can finish later.
 
+### Remote workers
+
+Let a signed-in client run a room's jobs when the work belongs on its machine, such as an agent on someone's own computer. Give the handler `remote` instead of `run`:
+
+```ts
+defineOutboxHandler<{ host: string }>({
+  topic: "local-turn", leaseMs: 30_000,
+  remote: {
+    allow: (worker, job) => worker.userId === job.payload.host,
+    commands: ["progress", "finishTurn"],
+  },
+  onDead: job => ({ command: { name: "finishTurn", id: job.id, payload: { error: job.lastError } } }),
+});
+```
+
+The server stores and leases these jobs and never runs them. A job waits until a worker claims it, however long that takes. The worker does:
+
+```ts
+import { RemoteJobClient } from "@syncbase/client";
+
+const jobs = new RemoteJobClient({ baseUrl, token, userId });
+const job = await jobs.claim("session:<id>", "local-turn"); // null when none is ready
+if (job) {
+  await job.stream("Message", messageId, "text", draft, updatedSeq);
+  await job.commit("step-1", { name: "progress", id, payload });
+  await job.commitAndAck({ name: "finishTurn", id, payload });
+}
+```
+
+`claim` returns the first ready job of the topic that `allow` accepts, one per lane. There is no push: claim when a synced row shows that work waits, and after a reconnect. Remote jobs do not count toward `concurrency`.
+
+`RemoteJob` sends heartbeats by itself and retries a commit or settlement while the lease holds. Its `signal` aborts with the reason `"aborted"` when a command ends the lane through `abortLanes`, which the worker hears on its next call, or `"lost"` when the lease is gone. After `"aborted"` it still holds the lease, so it can save what it has. `close()` lets go without settling.
+
+**`commands` is what a worker can do with the server's trust.** They run as trusted commands, `internalOnly` ones too, so check their payload as you would a client's. Primitive mutations are refused. `allow` is asked again on every call. Restarts, `maxAttempts`, `restartLimit`, receipts and `onDead` work as for any handler. `remote` works in rooms only.
+
 ### Outbox recovery and administration
 
 Cloudflare shares one alarm per source across flushing, search, deletion and work. No fourth Durable Object is needed. If SQLite commits but the owner cannot apply the transaction in memory, Cloudflare keeps a fallback alarm and aborts the object. Standalone Bun closes the failed owner's sockets and replaces it. At startup it resumes the scopes with unfinished work. It reports a scope database it cannot open through `onReport` and retries it every 30 seconds, without holding back the others. In-flight maintenance cannot publish SQLite state for a failed or retired owner. SQLite head updates never move backward. On open, the owner raises a stale head to the highest surviving WAL sequence. Standalone startup discovers pending jobs, running leases and unfinished scope deletions from SQLite, even when a deleted room has no jobs.
@@ -1182,7 +1217,7 @@ Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow }` and
 
 `authorizeScope(auth, scopeKey, env)` must check that the parent still exists and the caller can open it. Return `{ allowed: true, acl: { aclSeq, syncGroups }, readOnly?, cold? }` or `{ allowed: false }`. Increment `aclSeq` for every access change and send `updateScopeAcl` to the owner. Empty groups **deny everyone** unless `public: true`. The owner checks the current ACL instead of the groups stored on historical rows. Set `cold: true` only when the hot log has flushed: bootstrap, partial and query reads then use object storage alone.
 
-`createSyncbaseWorker` takes `getScopeRoom` and `upgradeToScope` for a `ScopedSyncRoom` per workspace and key. Forward WebSocket events and alarms to the room. The scoped route prefix is `/sync/scopes/${encodeURIComponent(scopeKey)}` with `/ws`, `/bootstrap`, `/delta`, `/mutate`, `/partial`, `/partial-batch`, `/query`, `/aggregate` and `/explain`. `WebSocketSyncTransport` accepts it as `syncPathPrefix`. A limited delta with `hasMore` covers only the returned events. `scope_revoked` or close codes 4403 and 4410 stop retries. `deleteScope` fences the owner, records an external tombstone (HTTP 410), emits the terminal search delete, then sweeps after a 15-minute grace period by default.
+`createSyncbaseWorker` takes `getScopeRoom` and `upgradeToScope` for a `ScopedSyncRoom` per workspace and key. Forward WebSocket events and alarms to the room. The scoped route prefix is `/sync/scopes/${encodeURIComponent(scopeKey)}` with `/ws`, `/bootstrap`, `/delta`, `/mutate`, `/partial`, `/partial-batch`, `/query`, `/aggregate`, `/explain` and `/jobs` (see [Remote workers](#remote-workers)). `WebSocketSyncTransport` accepts it as `syncPathPrefix`. A limited delta with `hasMore` covers only the returned events. `scope_revoked` or close codes 4403 and 4410 stop retries. `deleteScope` fences the owner, records an external tombstone (HTTP 410), emits the terminal search delete, then sweeps after a 15-minute grace period by default.
 
 Host protocol 3 keeps older tabs from rebinding to a SharedWorker that uses the new preview format. Reload those tabs. Room, workspace and partition cursors remain separate. A host discards an OPFS replica saved in another layout, takes fresh snapshots and reapplies the pending local edits.
 

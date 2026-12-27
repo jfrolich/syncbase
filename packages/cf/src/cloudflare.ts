@@ -267,6 +267,7 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
     updateScopeAcl(acl: ScopeAcl) { return this.#alarm.admit(() => this.#room.updateScopeAcl(acl)); }
     getHeadSeq() { return this.#room.getHeadSeq(); }
     submitMutations(entry: CommitBatchEntry) { return this.#room.submitMutations(entry); }
+    remoteJob(...args: Parameters<ScopedSyncRoom["remoteJob"]>) { return this.#alarm.admit(() => this.#room.remoteJob(...args)); }
     readScopeHotRows(model?: string) { return this.#room.readScopeHotRows(model); }
     readScopeDelta(after: number, opts?: DeltaOptions) { return this.#room.readScopeDelta(after, opts); }
     readScopeTail(model: string) { return this.#room.readScopeTail(model); }

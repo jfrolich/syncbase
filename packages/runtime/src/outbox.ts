@@ -65,6 +65,19 @@ export interface OutboxContext {
   readonly workspace?: { commitCommand(command: WorkspaceCommand): Promise<ServerBatch> };
 }
 
+export interface OutboxWorker { userId: string; syncGroups: string[] }
+
+/**
+ * Jobs that a signed-in client runs instead of the server, such as an agent on someone's own computer.
+ * The worker holds the same lease as a handler here, and settles through the job route of its room.
+ */
+export interface RemoteJobs<Payload = unknown> {
+  /** Whether this user may claim the job. Asked again on every call about it. */
+  allow(worker: OutboxWorker, job: OutboxJob<Payload>): boolean;
+  /** The commands a worker may commit. They run trusted, `internalOnly` ones too. */
+  commands: readonly string[];
+}
+
 export interface OutboxHandler<Payload = unknown> {
   topic: string;
   version?: number;
@@ -75,7 +88,10 @@ export interface OutboxHandler<Payload = unknown> {
   backoffMaxMs?: number;
   replay?: "safe" | "unsafe";
   classifyError?(error: unknown): FailureDisposition;
-  run(job: OutboxJob<Payload>, ctx: OutboxContext): Promise<OutboxRunOutcome | void>;
+  /** Required, unless the job is `remote`. */
+  run?(job: OutboxJob<Payload>, ctx: OutboxContext): Promise<OutboxRunOutcome | void>;
+  /** A client runs these jobs. The server only leases them and counts restarts. Rooms only. */
+  remote?: RemoteJobs<Payload>;
   onInterrupted?(job: OutboxJob<Payload>, ctx: OutboxContext): Promise<OutboxRunOutcome | void>;
   /**
    * The runner gave up on this job. The returned write commits in the same transaction that makes the job a
@@ -121,7 +137,7 @@ export async function fingerprint(input: unknown): Promise<string> {
 }
 
 // Terminal records retain the logical fingerprint instead of the provider payload.
-export interface StoredJob extends OutboxJob { digest: string; donePosition?: number }
+export interface StoredJob extends OutboxJob { digest: string; donePosition?: number; aborted?: boolean; /** The lease a worker outside the server settled with. */ settledWith?: string }
 /** Without `prune`, only receipts that no job owns are dropped. */
 export type OutboxWalOp = { job: StoredJob } | { prune?: string; receiptKeys: string[] };
 
@@ -210,6 +226,11 @@ export class OutboxStage {
       this.ordinal += additions.size;
     }
     for (const lane of lanes) this.abortLanes.add(lane);
+    // A worker elsewhere has no signal to abort: it hears on its next call.
+    const remote = (job: StoredJob) => this.options?.handlers.some(h => h.remote && h.topic === job.topic && (h.version ?? 1) === job.version);
+    if (lanes.length) for (const job of [...this.merged()]) {
+      if (job.status === "running" && job.lane && lanes.includes(job.lane) && !job.aborted && remote(job)) this.changes.set(job.id, { ...job, aborted: true });
+    }
   }
 
   finish(receipts: ReadonlyMap<string, CommandReceipt>, staged: CommandReceipt[]): OutboxWalOp[] {

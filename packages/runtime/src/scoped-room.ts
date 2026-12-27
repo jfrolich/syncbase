@@ -1,4 +1,5 @@
-import { parseScopeKey, type RowKey, type RowState, type ServerBatch, type StreamRelayFrame, type SyncHead } from "@syncbase/client";
+import { LeaseLostError, type OutboxWorker } from "./outbox.ts";
+import { parseScopeKey, type RemoteJobAnswer, type RemoteJobRequest, type RowKey, type RowState, type ServerBatch, type StreamRelayFrame, type SyncHead } from "@syncbase/client";
 import type { DurableObjectStateLike, HibernatableWebSocket } from "./bindings.ts";
 import { scopeAclAllows, stampScopeOp, type CommitBatchEntry, type ScopeAcl } from "./commit-pipeline.ts";
 import { WorkspaceFanout, type SocketAttachment } from "./fanout.ts";
@@ -25,6 +26,7 @@ export interface ScopedRoomClient extends ScopeReadTarget {
   isDeleted(): Promise<boolean>;
   updateScopeAcl(acl: ScopeAcl): Promise<ScopeAcl>;
   submitMutations(entry: CommitBatchEntry): Promise<ServerBatch>;
+  remoteJob?(worker: OutboxWorker, request: RemoteJobRequest): Promise<RemoteJobAnswer | { error: string }>;
   destroyScope(gracePeriodMs?: number): Promise<{ closedSockets: number; finalSeq: number }>;
   finishDeletion(sink?: SearchProjectionSink): Promise<void>;
 }
@@ -186,6 +188,14 @@ export class ScopedSyncRoom implements ScopedRoomClient {
   async submitMutations(entry: CommitBatchEntry) {
     await this.active();
     return this.fanout.submitMutations(entry);
+  }
+  /** A call of a worker outside the server about one of this room's jobs. */
+  async remoteJob(worker: OutboxWorker, request: RemoteJobRequest): Promise<RemoteJobAnswer | { error: string }> {
+    await this.active();
+    // An error's class does not survive a call between objects.
+    try { return await this.outboxRunner.remote(worker, request); } catch (err) {
+      return { error: err instanceof LeaseLostError ? "lease_lost" : err instanceof Error ? err.message : String(err) };
+    }
   }
   commitBatch(entry: CommitBatchEntry) { return this.commitMultiUserBatch([entry]); }
   async commitMultiUserBatch(entries: CommitBatchEntry[]) {

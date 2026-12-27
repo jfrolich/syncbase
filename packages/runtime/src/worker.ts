@@ -1,3 +1,4 @@
+import type { RemoteJobRequest } from "@syncbase/client";
 import {
   type DeclarativeMigration,
   type MigrationRegistry,
@@ -263,7 +264,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         1,
         Math.min(serverSchemaVersion, config.minClientSchemaVersion ?? 1),
       );
-      const match = /^\/sync\/scopes\/([^/]+)\/(ws|bootstrap|delta|mutate|partial|partial-batch|query|aggregate|explain)$/.exec(url.pathname);
+      const match = /^\/sync\/scopes\/([^/]+)\/(ws|bootstrap|delta|mutate|partial|partial-batch|query|aggregate|explain|jobs)$/.exec(url.pathname);
       let scopeKey: string | undefined;
       let scopeKind: string | undefined;
       if (match) {
@@ -343,6 +344,16 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           return config.upgradeToScope?.(request, env, auth, scopeKey, acl, !!access.readOnly) ?? new Response("Scope upgrade unavailable", { status: 404 });
         }
         if (url.pathname === "/sync/mutate" && access.readOnly) return new Response("Forbidden", { status: 403 });
+        if (url.pathname === "/sync/jobs") {
+          if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+          if (access.readOnly) return new Response("Forbidden", { status: 403 });
+          if (!room?.remoteJob) return new Response("Not Found", { status: 404 });
+          const body = await request.json().catch(() => null) as RemoteJobRequest | null;
+          if (!body || typeof body !== "object") return new Response("Invalid job request", { status: 400 });
+          const answer = await room.remoteJob({ userId: auth.userId, syncGroups: auth.syncGroups }, body);
+          const error = "error" in answer ? answer.error : "";
+          return Response.json(answer, { status: !error ? 200 : error === "forbidden" ? 403 : error === "lease_lost" ? 409 : 400 });
+        }
         if (url.pathname === "/sync/bootstrap" && request.method === "GET") {
           // The ID before the rows, as in `readInstantBootstrap`.
           const ids = room ? await dataIdsOf(() => room!.getHeadSeq()) : {};

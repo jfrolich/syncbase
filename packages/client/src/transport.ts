@@ -142,7 +142,8 @@ export type AuthToken = string | (() => string | Promise<string>);
 
 const TOKEN_TIMEOUT_MS = 10_000;
 
-class TokenSource {
+/** @internal */
+export class TokenSource {
   private current?: string;
   private asking?: Promise<string>;
   /** A connection opened with `current`: the next one needs a new token. */
@@ -192,7 +193,8 @@ class TokenSource {
   }
 }
 
-function httpAuthHeaders(token?: string, userId?: string): Record<string, string> {
+/** @internal */
+export function httpAuthHeaders(token?: string, userId?: string): Record<string, string> {
   const headers: Record<string, string> = {};
   if (token) headers.authorization = `Bearer ${token}`;
   if (userId) headers["x-user"] = encodeURIComponent(userId);

@@ -1,7 +1,7 @@
-import { isRowDeleted, parseScopeKey, type ServerBatch, type StreamRelayFrame } from "@syncbase/client";
+import { isRowDeleted, parseScopeKey, type RemoteJobAnswer, type RemoteJobRequest, type ServerBatch, type StreamRelayFrame } from "@syncbase/client";
 import { encodeTuple, fingerprint, LeaseLostError, truncateError, type OutboxContext, type OutboxFilter,
   type OutboxHandler, type OutboxOptions, type OutboxRunOutcome, type OutboxStage, type OutboxWrite,
-  type StoredJob, type WorkspaceCommand } from "./outbox.ts";
+  type OutboxWorker, type StoredJob, type WorkspaceCommand } from "./outbox.ts";
 
 export interface OutboxTransaction {
   write?: OutboxWrite;
@@ -34,7 +34,7 @@ function order(a: StoredJob, b: StoredJob) {
 
 function done(job: StoredJob, donePosition: number): StoredJob {
   return { ...job, status: "done", payload: null, lastError: undefined, donePosition, updatedAt: Date.now(),
-    leaseToken: "", leaseExpiresAt: 0, interrupted: false };
+    leaseToken: "", leaseExpiresAt: 0, interrupted: false, aborted: undefined };
 }
 
 function accepted(result: ServerBatch) {
@@ -61,7 +61,7 @@ export class OutboxRunner {
       if (registered.has(key)) throw new Error(`duplicate outbox handler: ${key}`);
       registered.add(key);
       if (!h.topic || !Number.isSafeInteger(h.version ?? 1) || !Number.isSafeInteger(h.leaseMs ?? 60000) ||
-          (h.leaseMs ?? 60000) <= 0) throw new Error("invalid outbox handler");
+          (h.leaseMs ?? 60000) <= 0 || !h.run === !h.remote || (h.remote && (h.onInterrupted || h.classifyError))) throw new Error("invalid outbox handler");
     }
   }
 
@@ -82,13 +82,14 @@ export class OutboxRunner {
       if (job.status === "running") {
         if (job.leaseExpiresAt <= now) expired.push(job);
         else {
-          running++;
+          if (!this.handler(job)?.remote) running++;
           if (job.lane) lanes.add(job.lane);
         }
         next = Math.min(next, job.leaseExpiresAt);
       } else if (job.status === "pending") {
         if (job.deliverAt > now) next = Math.min(next, job.deliverAt);
         else if (!this.handler(job)) next = Math.min(next, this.missingAt || now);
+        else if (this.handler(job)!.remote) continue; // Waits for a worker to claim it.
         else ready.push(job);
       }
     }
@@ -133,7 +134,7 @@ export class OutboxRunner {
     const restarts = job.restarts + (drain ? 0 : 1);
     const dead = !drain && restarts >= (handler?.restartLimit ?? 5);
     return { ...job, status: dead ? "dead" : "pending", interrupted: job.interrupted || unsafe,
-      replay: unsafe ? "unsafe" : "safe", restarts, leaseToken: "", leaseExpiresAt: 0,
+      replay: unsafe ? "unsafe" : "safe", restarts, leaseToken: "", leaseExpiresAt: 0, aborted: undefined,
       lastError: dead ? "restart_limit" : job.lastError, updatedAt: Date.now() };
   }
 
@@ -205,7 +206,8 @@ export class OutboxRunner {
     }
   }
 
-  private async invoke(job: StoredJob, h: OutboxHandler, signal: AbortSignal) {
+  /** What an attempt may do while it holds the job's lease. */
+  private attempt(job: StoredJob, h: OutboxHandler, signal: AbortSignal, streamed = 0) {
     const { workspaceId, scopeKey } = this.source;
     const lease = () => {
       const current = this.source.jobs.get(job.id);
@@ -213,13 +215,14 @@ export class OutboxRunner {
           current.leaseExpiresAt <= Date.now()) throw new LeaseLostError();
       return current;
     };
+    const settle = (current: StoredJob, position: number) => ({ ...done(current, position), ...(h.remote && { settledWith: job.leaseToken }) });
     let settled = false;
-    let streamSeq = 0;
+    let streamSeq = streamed;
     const misuse = () => this.report(new Error("outbox_already_settled"), job.id);
     const finish = async (outcome: OutboxRunOutcome, ambiguous = false, cause?: unknown) => {
       if (settled) return misuse();
       if (outcome.kind === "ack") {
-        await this.source.transact({ verify: lease, stage: stage => void stage.changes.set(job.id, done(lease(), stage.position)) });
+        await this.source.transact({ verify: lease, stage: stage => void stage.changes.set(job.id, settle(lease(), stage.position)) });
       } else await this.settle(h, () => {
         const current = lease();
         const now = Date.now();
@@ -230,7 +233,7 @@ export class OutboxRunner {
         const deliverAt = outcome.kind === "nack" ? outcome.deliverAt ?? now + delay : now;
         if (!Number.isSafeInteger(deliverAt)) throw new Error("invalid deliverAt");
         return { ...current, attempts, status: dead ? "dead" : "pending",
-          interrupted: job.interrupted || ambiguous, deliverAt, updatedAt: now, leaseExpiresAt: 0, leaseToken: "",
+          interrupted: job.interrupted || ambiguous, deliverAt, updatedAt: now, leaseExpiresAt: 0, leaseToken: "", aborted: undefined,
           lastError: outcome.error && truncateError(outcome.error, this.options?.maxLastErrorBytes) };
       }, cause);
       settled = true;
@@ -244,7 +247,7 @@ export class OutboxRunner {
       const hash = await fingerprint({ terminal, mutations: copy.mutations, command: copy.command });
       const result = accepted(await this.source.transact({ write: copy, terminal, verify: lease,
         receipt: { key, fingerprint: hash, jobId: job.id },
-        stage: stage => { if (terminal) stage.changes.set(job.id, done(lease(), stage.position)); } }));
+        stage: stage => { if (terminal) stage.changes.set(job.id, settle(lease(), stage.position)); } }));
       if (terminal) settled = true;
       return result;
     };
@@ -275,14 +278,67 @@ export class OutboxRunner {
         return accepted(await request);
       } } : undefined,
     };
+    return { ctx, finish, misuse, settled: () => settled };
+  }
+
+  /** One call of a worker outside the server. The lease is checked by whatever it does. */
+  async remote(worker: OutboxWorker, request: RemoteJobRequest): Promise<RemoteJobAnswer> {
+    if (this.stopped || this.draining) throw new LeaseLostError();
+    if (request.action === "claim") return { job: await this.claim(worker, request.topic, request.version ?? 1) };
+    const job = this.source.jobs.get(request.id), h = job && this.handler(job);
+    // A settled job has no payload to judge by. Whoever settled it may ask again: its commit finds the receipt.
+    if (!h?.remote || !(job!.status === "done" ? job!.settledWith === request.leaseToken : h.remote.allow(worker, structuredClone(job!)))) throw new Error("forbidden");
+    const held = { ...job!, leaseToken: request.leaseToken };
+    const signal = new AbortController().signal;
+    const { ctx } = this.attempt(held, h, signal, request.action === "stream" ? request.streamSeq - 1 : 0);
+    let batch: ServerBatch | undefined;
+    switch (request.action) {
+      case "heartbeat": await ctx.heartbeat(); break;
+      case "ack": await ctx.ack(); break;
+      case "nack": await ctx.nack(request); break;
+      case "deadLetter": await ctx.deadLetter(request.error); break;
+      case "stream": await ctx.stream(request.model, request.row, request.field, request.value, request.expectedBaseSeq); break;
+      case "commit": case "commitAndAck": {
+        const { action, operationId, command } = request;
+        if (!command || !h.remote.commands.includes(command.name)) throw new Error("forbidden");
+        batch = action === "commit" ? await ctx.commit({ operationId, command }) : await ctx.commitAndAck({ operationId, command });
+        break;
+      }
+      default: throw new Error("invalid job action");
+    }
+    return { aborted: !!this.source.jobs.get(request.id)?.aborted, ...(batch && { batch }) };
+  }
+
+  /** Leases the first job of a topic that this worker may run. */
+  private async claim(worker: OutboxWorker, topic: string, version: number) {
+    await this.pumping?.catch(() => {}); // Leases that ran out go back first.
+    let claimed: StoredJob | undefined;
+    await this.source.transact({ stage: stage => {
+      const now = Date.now();
+      if (this.stopped || this.draining) return;
+      const jobs = [...this.source.jobs.values()];
+      const lanes = new Set(jobs.filter(j => j.status === "running" && j.lane).map(j => j.lane));
+      const job = jobs.filter(j => j.status === "pending" && j.topic === topic && j.version === version && j.deliverAt <= now && !(j.lane && lanes.has(j.lane)))
+        .sort(order).find(j => this.handler(j)?.remote?.allow(worker, structuredClone(j)));
+      if (!job) return;
+      const h = this.handler(job)!;
+      claimed = { ...job, status: "running", leaseEpoch: job.leaseEpoch + 1, leaseToken: crypto.randomUUID(), aborted: undefined,
+        leaseExpiresAt: now + (h.leaseMs ?? 60000), updatedAt: now, replay: job.replay === "unsafe" ? "unsafe" : h.replay ?? "safe" };
+      stage.changes.set(job.id, claimed);
+    } });
+    return claimed ? structuredClone(claimed) : null;
+  }
+
+  private async invoke(job: StoredJob, h: OutboxHandler, signal: AbortSignal) {
+    const { ctx, finish, misuse, settled } = this.attempt(job, h, signal);
     try {
       if (job.interrupted && !h.onInterrupted) return await ctx.deadLetter("interrupted_unhandled");
-      const result = await (job.interrupted ? h.onInterrupted! : h.run)(structuredClone(job), ctx);
-      if (settled) { if (result) misuse(); return; }
+      const result = await (job.interrupted ? h.onInterrupted! : h.run!)(structuredClone(job), ctx);
+      if (settled()) { if (result) misuse(); return; }
       if (result) await finish(result);
       else await ctx.nack({ error: "outbox_unsettled" });
     } catch (err) {
-      if (settled) return misuse();
+      if (settled()) return misuse();
       if (err instanceof LeaseLostError || this.stopped || this.draining) return;
       const error = err instanceof Error ? err.message : String(err);
       const kind = h.classifyError?.(err) ?? (job.replay === "unsafe" ? "ambiguous" : "retry");
