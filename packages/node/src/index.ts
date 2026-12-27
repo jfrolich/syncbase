@@ -368,6 +368,8 @@ export interface StandaloneServerOptions extends ReceiptRetention {
   policies?: Record<string, import("@syncbase/runtime").ModelWritePolicy>;
   crdtCompactors?: Record<string, CrdtMergeFn>;
   flushThresholdEvents?: number;
+  /** Compact the rows and the search index after a flush leaves enough segments. Default: only when asked. */
+  autoCompaction?: import("@syncbase/runtime").WorkspaceSequencerOptions["autoCompaction"];
   rateLimitPerSec?: number;
   onMetric?: (ev: SyncbaseMetricEvent) => void;
   /** Optional static frontend directory (`dist/`) to serve on the same port. */
@@ -449,6 +451,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     beforeWrite: options.beforeWrite,
     crdtCompactors: options.crdtCompactors,
     flushThresholdEvents: options.flushThresholdEvents ?? 100,
+    autoCompaction: options.autoCompaction,
     rateLimitPerSec: options.rateLimitPerSec,
     onMetric: options.onMetric,
     fanoutTargets: [
@@ -470,7 +473,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     }
     return db.sql;
   }
-  const common = { ...versions, schema, workspaceId: options.workspaceId, r2, segmentCodec: codec, flushThresholdEvents: options.flushThresholdEvents };
+  const common = { ...versions, schema, workspaceId: options.workspaceId, r2, segmentCodec: codec, flushThresholdEvents: options.flushThresholdEvents, autoCompaction: options.autoCompaction };
   function scopeRoom(scopeKey: string, acl: ScopeAcl) {
     let room = rooms.get(scopeKey);
     if (!room) {

@@ -14,10 +14,12 @@ import {
   model,
 } from "@syncbase/client";
 import { transportStore } from "../../client/test/transport-store.ts";
-import { createJwtAuthenticator, createSyncbaseWorker, signSyncbaseToken } from "@syncbase/runtime";
+import { MemoryObjectStore, createJwtAuthenticator, createSyncbaseWorker, signSyncbaseToken } from "@syncbase/runtime";
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
 import { startCluster, until } from "./cluster-suite.ts";
 import { rid } from "../../client/test/rid.ts";
+import { acl, scoped } from "../../runtime/test/scope-helpers.ts";
+import { entry } from "../../runtime/test/phase3-helpers.ts";
 
 @model({ name: "Memo", loadStrategy: "instant" })
 class Memo extends Model {
@@ -481,4 +483,24 @@ describe("@syncbase/node standalone self-hosted server", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+});
+
+test("autoCompaction indexes a workspace and its rooms again after a change to the models, before anything is written", async () => {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), "sb-reindex-")), objectStore = new MemoryObjectStore();
+  const open = async (indexed: boolean) => {
+    const issue = scoped.models.Issue!, models = { ...scoped.models, Issue: { ...issue, fields: issue.fields.map(f => f.name === "title" ? { ...f, indexed } : f) } };
+    return createStandaloneSyncbaseServer({ workspaceId: "org", schema: { models }, dataDir, objectStore, port: 0, autoCompaction: true,
+      authenticate: () => ({ workspaceId: "org", userId: "alice", syncGroups: acl.syncGroups }), authorizeScope: () => ({ allowed: true, acl }) });
+  };
+  let server = await open(false);
+  try {
+    const room = server.scopeRoom("session:eng", acl);
+    await room.commitBatch(entry("one", [{ op: "put", model: "Issue", id: rid("a"), fields: { teamId: "eng", title: "kept" }, syncGroups: [] }]));
+    await room.sequencer.flushL0ToR2();
+    server.close();
+    server = await open(true);
+    const ask = () => fetch(`${server.url}/sync/scopes/session%3Aeng/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "Issue" }) });
+    await until(async () => (await ask()).ok, "the index");
+    expect((await (await ask()).json() as { hits: { id: string }[] }).hits.map(h => h.id)).toEqual([rid("a")]);
+  } finally { server.close(); rmSync(dataDir, { recursive: true, force: true }); }
 });

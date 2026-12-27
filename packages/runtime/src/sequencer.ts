@@ -880,6 +880,9 @@ export class WorkspaceSequencer {
       () => {
         this._init = { status: "ready" };
         if (this._jobs.size && !this.options.outboxHost?.manualStart) this.outboxRunner.changed();
+        // The models may have changed since the index was built: queries fail until it is built again.
+        const compaction = this._autoCompaction && this.maybeAutoCompact();
+        if (compaction) this._waitUntil?.(compaction);
       },
       (err: unknown) => {
         this._init = { status: "uninitialized" };

@@ -789,6 +789,8 @@ Once a source keeps receipts it always does. Commands from before then have only
 
 Each coalesced group commits once. Commands see earlier accepted changes; a rejected command rolls back only its own changes. Other readers see the previous state until storage succeeds. An ambiguous append or failed publication stops the owner so recovery can replay durable state. `speculativeRelay` is incompatible with server commands and durable receipts. Commits serialize through the durability round trip; fan-out groups concurrent submissions to amortize it.
 
+**After a change to the models the search index has to be built again,** and queries fail with `index-building` until it is. Set `autoCompaction: true` on the app or the standalone server to build it when a workspace or room wakes, and to compact after flushes. A cluster does this by default. Without it, call `compactIndex()` yourself.
+
 SQLite adapters must provide `transactionSync`. One transaction writes the domain log (`sb_wal`), receipts (`sb_receipts`), jobs (`sb_outbox`) and source identity and clock (`sb_meta`). Standalone Bun uses `synchronous = FULL` by default. `sqliteSynchronous: "NORMAL"` opts into weaker power-loss durability.
 
 The first receipt or job moves a source from the v3 to the v4 WAL and manifest. On a cluster, the owner first consolidates the v3 history, then publishes a v4 manifest with `flushedCommitPosition` initialized to `flushedSeq`. `domainSeq` counts public events; `commitPosition` counts transactions, including commands with no row change and job transitions. Recovery stops on gaps or conflicts. The manifest publishes the domain cut and immutable `txstate` snapshot of receipts and jobs together. Only domain events reach replication clients.

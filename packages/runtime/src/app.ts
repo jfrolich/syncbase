@@ -6,7 +6,7 @@ import type { AuthenticatedUser } from "./worker.ts";
 
 export interface SyncbaseApp extends Pick<WorkspaceSequencerOptions,
   "commands" | "serverCommands" | "policies" | "beforeWrite" | "crdtCompactors" | "durableReceipts" | "receiptRetentionMs" | "maxRetainedReceipts" |
-  "schemaVersion" | "minClientSchemaVersion" | "migrations" | "outbox"> {
+  "schemaVersion" | "minClientSchemaVersion" | "migrations" | "outbox" | "autoCompaction"> {
   models?: ModelClass[];
   schema?: SchemaDescriptor;
   authorizeScope?(auth: AuthenticatedUser, key: string): ScopeAuthorization | Promise<ScopeAuthorization>;
