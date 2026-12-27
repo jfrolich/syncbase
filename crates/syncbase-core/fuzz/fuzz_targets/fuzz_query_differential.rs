@@ -201,7 +201,6 @@ fuzz_target!(|input: FuzzInput| {
     };
 
     let spec = QuerySpec {
-        model: "Task".into(),
         filter: Some(filter.clone()),
         sort: vec![SortField {
             field: "votes".into(),
@@ -214,10 +213,8 @@ fuzz_target!(|input: FuzzInput| {
         }],
         limit: Some(usize::from((input.limit % 12) + 1)),
         offset: Some(0),
-        after: None,
-        select: None,
         include_total: true,
-        aggregate: None,
+        ..QuerySpec::new("Task")
     };
 
     let got = engine
@@ -237,15 +234,11 @@ fuzz_target!(|input: FuzzInput| {
     // Metamorphic law: count(all) == count(P) + count(!P).
     let count_of = |f: FilterExpr| -> usize {
         let q = QuerySpec {
-            model: "Task".into(),
             filter: Some(f),
-            sort: vec![],
             limit: Some(1),
             offset: Some(0),
-            after: None,
-            select: None,
             include_total: true,
-            aggregate: None,
+            ..QuerySpec::new("Task")
         };
         engine
             .view()
