@@ -801,6 +801,8 @@ interface Mount {
   slice?: string;
   /** A view of the whole partial model (no slice): the replica's rows first, then the server's answer. */
   model?: boolean;
+  /** A page of so many rows: which rows follow them, only the server knows. */
+  limit?: number | null;
   /** Index of the first value of the current mount, and of the first value not checked yet. */
   since?: number;
   checked?: number;
@@ -1308,6 +1310,12 @@ class CacheWorld extends World {
         let after = 0;
         for (const v of seen.slice(1, -1)) {
           let ok = JSON.stringify(v) === JSON.stringify(prev) || JSON.stringify(v) === JSON.stringify(last);
+          // Rows of a lost sync group leave a page the server answered at once; its total, which only
+          // the server knows, follows with the next answer (RFC 0004 section 6.8, seed 7700070).
+          if (!ok && action === "revoke" && m.slice !== undefined) {
+            const [p, now, l] = [prev, v, last] as Array<{ ids?: string[]; total?: number }>;
+            ok = now!.total !== undefined && now!.total === p!.total && JSON.stringify(now!.ids) === JSON.stringify(l!.ids);
+          }
           if (!ok) {
             const at = (truths ?? []).indexOf(JSON.stringify(v), after);
             ok = at >= 0;
@@ -2426,7 +2434,7 @@ class SyncWorld extends CacheWorld {
       req: { spec, mode: kind === "count" ? "count" : "rows" },
       value: (x) => (kind === "count" ? x.count : kind === "page" ? { ids: x.ids ?? [], total: x.total } : (x.ids ?? [])),
     };
-    const m: Mount = { store: si, label: `comments-${kind}:${issue}`, read, values: [], stop: null, slice: issue, fresh: true, project: ids, query };
+    const m: Mount = { store: si, label: `comments-${kind}:${issue}`, read, values: [], stop: null, slice: issue, limit: kind === "page" ? limit : null, fresh: true, project: ids, query };
     this.mounts.push(m);
     return this.mount(si, m);
   }
@@ -2451,7 +2459,7 @@ class SyncWorld extends CacheWorld {
             return q.page({ suspend: true }).items.map((c) => [c.id, c.text]);
           }
         : () => store.query(Comment).whereExists("issueId").count({ suspend: true });
-    const m: Mount = { store: si, label: `comments-${kind}:all`, read, values: [], stop: null, model: true, fresh: true };
+    const m: Mount = { store: si, label: `comments-${kind}:all`, read, values: [], stop: null, model: true, limit: kind === "page" ? limit : null, fresh: true };
     this.mounts.push(m);
     syncStats.modelViews++;
     return this.mount(si, m);
@@ -2617,9 +2625,9 @@ class SyncWorld extends CacheWorld {
    * were of that group, so all of those leave.
    */
   private couldBeEmpty(issue: string | undefined): boolean {
-    const { log, comments, writes, groups, given, opened } = this.since;
+    const { log, comments, writes, given, opened } = this.since;
     const since = this.srv.givenGroups.slice(given);
-    const kept = [...groups, ...since].reduce((a, b) => a.filter((g) => b.includes(g)));
+    const kept = this.keptGroups();
     const lost = opened.filter((o) => o.groups.some((g) => since.some((gs) => !gs.includes(g))));
     const inList = (c: CommentRow) => c.issueId !== undefined && (issue === undefined || c.issueId === issue);
     const takenOut = (id: string) => writes.some((w) => w.id === id && (w.op === "delete" || (w.op === "put" && !inList({ issueId: w.fields.issueId as string, groups: [] }))));
@@ -2634,6 +2642,24 @@ class SyncWorld extends CacheWorld {
         else rows.delete(op.id);
         return rows.size === 0;
       });
+    });
+  }
+
+  /** The groups the user had all the time since then. */
+  private keptGroups(): string[] {
+    return [...this.since.groups, ...this.srv.givenGroups.slice(this.since.given)].reduce((a, b) => a.filter((g) => b.includes(g)));
+  }
+
+  /**
+   * Whether every row of the page `value` was of a group the user lost since then. They leave at
+   * once, and the page stays empty until the server says which rows follow them (seed 7710188).
+   */
+  private lostPage(value: unknown): boolean {
+    const kept = this.keptGroups();
+    const rows = (Array.isArray(value) ? value : (value as { rows: unknown[] }).rows) as Array<[string, string]>;
+    return rows.every(([id]) => {
+      const was = [this.since.comments.get(id), ...this.srv.log.slice(this.since.log).map(({ op }, i) => (op.id === id && op.model === "Comment" ? commentRow(this.srv.rowAfter[this.since.log + i]!) : undefined))];
+      return was.some((c) => c && c.groups.length > 0 && !c.groups.some((g) => kept.includes(g)));
     });
   }
 
@@ -2658,7 +2684,7 @@ class SyncWorld extends CacheWorld {
       for (let i = from; i + 1 < vs.length; i++) {
         const empty = vs[i] === "[]" || vs[i] === "0" || vs[i] === '{"rows":[],"total":0}' || vs[i] === '{"rows":[]}';
         if (!empty || vs[i - 1] !== vs[i + 1] || vs[i - 1] === vs[i]) continue;
-        expect(this.couldBeEmpty(m.slice), `${ctx}: view ${m.label} flickered empty: ${vs.slice(i - 1, i + 2).join(" ")}`).toBe(true);
+        expect(this.couldBeEmpty(m.slice) || (typeof m.limit === "number" && this.lostPage(m.values[i - 1])), `${ctx}: view ${m.label} flickered empty: ${vs.slice(i - 1, i + 2).join(" ")}`).toBe(true);
       }
     }
     if (!this.transport!.connected || !this.host.host.caughtUp) return;

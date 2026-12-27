@@ -459,11 +459,11 @@ describe("main-thread cache: bounds and updates in parts", () => {
     t.dispose();
   });
 
-  test("a row dropped while its release was in flight shows once the host sends it again", async () => {
+  test("rows of one commit show together when the release of one was in flight", async () => {
     // Bug (sync seed 1373118761): a result naming a row came in an update the host took before
     // it processed the tab's release of that row, so the tab dropped the row and the view's items
-    // left it out. The host sent the row again after the release with no change to the result,
-    // and the view kept showing the list without it.
+    // left it out: the view showed part of the commit until the host sent the row again (seed
+    // 7700283), or for good, as that comes with no change to the result.
     const { host, store, server, settle, put } = setup();
     await server([put(rid("a"), { status: "todo", prio: 0 })]);
     const list = store.query(Issue).where("status", "todo").orderBy("prio");
@@ -479,12 +479,14 @@ describe("main-thread cache: bounds and updates in parts", () => {
     client.send = (m) => void held.push(m);
     store.cache.client.release([{ model: "Issue", id: "x" }]);
     client.send = send;
-    await server([put("x", { status: "todo", prio: 1 })]);
+    const before = store.cache.client.updates;
+    const applied = server([put("x", { status: "todo", prio: 1 }), put("y", { status: "todo", prio: 2 })]);
+    await until(() => store.cache.client.updates > before, "the update naming `x`");
     expect(list.all().map((i) => i.id)).toEqual([rid("a")]);
     for (const m of held) send(m);
-    await settle();
-    expect(list.all().map((i) => i.id)).toEqual([rid("a"), "x"]);
-    expect(shown.at(-1)).toEqual([rid("a"), "x"]);
+    await applied;
+    expect(list.all().map((i) => i.id)).toEqual([rid("a"), "x", "y"]);
+    expect(shown.filter((ids) => ids.length > 0)).toEqual([[rid("a")], [rid("a"), "x", "y"]]);
     stop();
   });
 

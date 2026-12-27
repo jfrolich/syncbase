@@ -32,7 +32,7 @@
 import { type Signal, batch, isCapturingRender, runInTransition, signal, suspendOn } from "@syncbase/reactive";
 import { getModelMeta, type ModelClass } from "./decorators.ts";
 import type { LiveHostClient, LiveHostStatus, LiveMode, LiveResult, LiveSubscribeRequest, LiveUpdateEvent } from "./host.ts";
-import { viewKey } from "./host.ts";
+import { requestView, viewKey } from "./host.ts";
 import { DELETED_ROW, type Model, type RowSource } from "./model.ts";
 import type { QuerySpec } from "./query-types.ts";
 import { type MutationOp, type RowKey, type RowState, isRowDeleted } from "./types.ts";
@@ -154,7 +154,7 @@ export class LiveEntry {
     this.key = key;
     this.req = req;
     this.model = req.spec.model;
-    this.view = req.overlay ?? (req.confirmed ? "__confirmed" : undefined);
+    this.view = requestView(req);
     this.version = signal(0, { onWatched, onUnwatched });
   }
 

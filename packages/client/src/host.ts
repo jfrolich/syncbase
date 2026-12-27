@@ -245,6 +245,9 @@ const EMPTY_FRAME: ReturnType<typeof decodeUpdateFrame<LiveUpdateHeader>> = {
   },
 };
 
+/** The view a request reads: its overlay, the confirmed rows, or none (what the tab shows). */
+export const requestView = (req: Pick<LiveSubscribeRequest, "overlay" | "confirmed">) => req.overlay ?? (req.confirmed ? "__confirmed" : undefined);
+
 export const viewKey = (view: string | undefined, model: string, id: string) => `${view ?? ""}\u0000${model}\u0000${id}`;
 
 /**
@@ -271,7 +274,9 @@ interface SentWrite {
  * An update in parts (`more`) applies as a whole with its last part, so the
  * tab never shows some of one change without the rest (RFC 0004 section
  * 6.2). Only the first result of a subscription applies at once, with its
- * rows, when none of them is a newer version of a row the tab has.
+ * rows, when none of them is a newer version of a row the tab has. An update
+ * whose results name a row this tab is releasing waits the same way, for the
+ * update that answers the release (it brings the row).
  */
 export class LiveHostClient {
   private _port: SharedPortLike;
@@ -286,6 +291,8 @@ export class LiveHostClient {
   private readonly _heldReads: NonNullable<LiveUpdateHeader["reads"]> = [];
   private readonly _heldResults = new Map<number, LiveResult>();
   private readonly _heldRemovals = new Map<string, { view?: string; model: string; id: string }>();
+  private _heldRejects: LiveReject[] = [];
+  private _heldConfirmed: number[] = [];
   /** Rows held before a rebind, not yet sent again by the new host (dropped after its first full update). */
   private _staleRows: Map<string, HeldRow> | null = null;
   /** The read sent last by `rebind`; stale rows go once it is answered and the update is whole. */
@@ -496,7 +503,8 @@ export class LiveHostClient {
    * of no keys, answered in the first update it takes after processing it), a row of those
    * keys that arrives was sent before the host forgot it: it is dropped too, or the tab would
    * hold a row the host no longer tracks (never updated or removed again). A result that
-   * names it is re-run by the release, which sends the row again.
+   * names it is re-run by the release, which sends the row again; an update with such a
+   * result waits for that (`apply`).
    */
   release(keys: RowKey[], view?: string): void {
     const reqId = this._nextRead++;
@@ -551,6 +559,8 @@ export class LiveHostClient {
     this._heldReads.length = 0;
     this._heldResults.clear();
     this._heldRemovals.clear();
+    this._heldRejects = [];
+    this._heldConfirmed = [];
     // The new host says again whether it is durable, and counts epochs from its own start.
     this._durable = false;
     this._appliedLocalSeq = 0;
@@ -694,9 +704,17 @@ export class LiveHostClient {
     for (const l of this._listeners) l(header, ev);
   }
 
+  /** Whether a result names a row this tab is releasing (`release`). */
+  private namesReleasing(r: LiveResult): boolean {
+    const req = this._requests.get(r.subId);
+    if (!req || this._releasing.size === 0) return false;
+    const view = requestView(req);
+    return r.ids?.some((id) => this._releasing.has(viewKey(view, req.spec.model, id))) ?? false;
+  }
+
   private apply(bytes: Uint8Array | null, more: boolean, status?: LiveHostStatus, ackCap?: number): void {
     const frame = bytes ? decodeUpdateFrame<LiveUpdateHeader>(bytes) : EMPTY_FRAME;
-    const h = bytes ? frame.header : { epoch: this._epoch, appliedLocalSeq: this._appliedLocalSeq };
+    let h: LiveUpdateHeader = bytes ? frame.header : { epoch: this._epoch, appliedLocalSeq: this._appliedLocalSeq };
     if (h.epoch < this._epoch) throw new Error(`live update epoch ${h.epoch} after ${this._epoch}`);
     this._epoch = h.epoch;
     this.updates++;
@@ -711,6 +729,19 @@ export class LiveHostClient {
     for (const read of reads) {
       if (!this._releaseAcks.delete(read.reqId)) continue;
       for (const [vk, id] of this._releasing) if (id === read.reqId) this._releasing.delete(vk);
+    }
+    if (!more) {
+      const rejects = [...this._heldRejects, ...(h.rejects ?? [])];
+      const confirmed = [...this._heldConfirmed, ...(h.confirmed ?? [])];
+      // A result names a row whose release is under way: shown now, the view would lack the row
+      // until the host sent it again. The whole update waits for the one that answers the release.
+      const results = new Map(this._heldResults);
+      for (const r of h.results ?? []) results.set(r.subId, r);
+      more = [...results.values()].some((r) => this.namesReleasing(r));
+      this._heldRejects = more ? rejects : [];
+      this._heldConfirmed = more ? confirmed : [];
+      if (more) this._heldAck = Math.max(this._heldAck, Math.min(h.appliedLocalSeq, ackCap ?? Infinity));
+      else if (rejects.length > 0 || confirmed.length > 0) h = { ...h, rejects, confirmed };
     }
     const show = (vk: string, { held, ref, gone }: HeldPart): void => {
       this._rows.set(vk, held);
@@ -760,8 +791,8 @@ export class LiveHostClient {
       if (!req) continue;
       this._unanswered.delete(r.subId);
       this._heldResults.set(r.subId, r);
-      if (!more || this._results.has(r.subId)) continue;
-      const view = req.overlay ?? (req.confirmed ? "__confirmed" : undefined);
+      if (!more || this._results.has(r.subId) || this.namesReleasing(r)) continue;
+      const view = requestView(req);
       const parts = (r.ids ?? []).flatMap((id): Array<[string, HeldPart]> => {
         const vk = viewKey(view, req.spec.model, id);
         const part = this._heldRows.get(vk);
