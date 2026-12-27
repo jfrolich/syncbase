@@ -1,12 +1,12 @@
 # syncbase Design
 
-`syncbase` is a local-first, real-time sync database library combining a custom Rust segment storage engine (inspired by Linear's Postindex and SlateDB) with a Linear-style TypeScript client API, custom React Suspense reactivity, and a Cloudflare Durable Objects + R2 server runtime.
+`syncbase` is a local-first, real-time sync database library combining a custom segment storage engine written in Blood (inspired by Linear's Postindex and SlateDB) with a Linear-style TypeScript client API, custom React Suspense reactivity, and a Cloudflare Durable Objects + R2 server runtime.
 
 ## Architecture
 
 ```
 Browser (Main Thread, per tab)        Browser (SharedWorker / leader's Worker): engine host
-  TS Model Classes (@model/@field)  ◀─▶  syncbase-wasm (Rust), one for every tab
+  TS Model Classes (@model/@field)  ◀─▶  @syncbase/wasm (engine), one for every tab
   Cache of rows & live query results      ├─ Confirmed state (OPFS segments + WAL)
   Patch layer of unacknowledged writes    ├─ Optimistic overlay (discard + replay)
   Custom Reactive Core + Suspense         ├─ Live queries, commands, migrations
@@ -22,7 +22,7 @@ Cloudflare Edge
     ├─ Sync-group & FNV-1a subscription filtering
     ├─ Ephemeral awareness relay
     ├─ Cross-user adaptive write batching (`commitMultiUserBatch` + HTTP `/sync/mutate` coalescing)
-    └─ Hot-tail delta & hot-row mirror in a rows-only Rust engine (offloads `/sync/delta` & hot overlays from Sequencer DO)
+    └─ Hot-tail delta & hot-row mirror in a rows-only engine (offloads `/sync/delta` & hot overlays from Sequencer DO)
          │
          ▼
   Sequencer DO (1 per workspace, or sharded via `PartitionedWorkspaceSequencer` with vector-clock `partitionSeqs`)
@@ -34,7 +34,7 @@ Cloudflare Edge
 
 ## Core Primitives
 
-### 1. Rust Storage Engine (`crates/syncbase-core`, `crates/syncbase-wasm`)
+### 1. Storage Engine (`blood/core`, `blood/wasm`; the Rust reference is in `crates/`)
 - **Immutable block-based segments (`SBSEG001`)**:
   - Data blocks sorted by `(model_id, row_id)` storing per-field `(seq, Value)` LWW entries, tombstones, sync groups, and CRDT states (`checkpoint` + appended `pending_updates`). Since segment v8 a row key is stored as the length it shares with the previous key of its block and the rest of its id; the model is written once per run of rows.
   - Posting-list index blocks for secondary/FK indexes `(model, index, key) -> [row_id]` and sync-group routing `sync_group -> [row_id]`.
@@ -45,7 +45,7 @@ Cloudflare Edge
   - Local writes append to `pending_mutations` and materialize into an in-memory overlay on top of confirmed state.
   - On `apply_server_batch`: drop overlay → apply server events in `seq` order → remove pending items confirmed (or rejected) by `client_event_id` → replay remaining pending items into a fresh overlay (re-running semantic commands against updated authoritative state and commutatively merging CRDT updates) → return touched `(model, id, changed_fields)`.
 - **Storage traits**: `ObjectStore` (immutable segment blobs + range reads) and `WalStore` (hot WAL + manifest), keeping the core engine independent of Cloudflare so standalone Tokio + S3/NVMe or `workers-rs` backends can plug in later.
-- **Block transformer** (`BlockTransformer`, `SyncbaseEngine::open_with_block_transformer`): a Rust embedder can transform every stored block and footer of `SBSEG001` segments and `SBIDX001` index files (after LZ4 on write, before it on read), for encryption at rest. Each call names the block's kind, object key and offset, which an authenticated cipher binds as associated data. The default stores blocks unchanged. The manifest, the WAL and replay objects are not covered, and the WASM and FFI builds expose no transformer.
+- **Block transformer** (`BlockHost` and `Transformer` in `blood/core/transform.blood`, Rust's `BlockTransformer`): a program that embeds `syncbase.core` can transform every stored block and footer of `SBSEG001` segments and `SBIDX001` index files (after LZ4 on write, before it on read), for encryption at rest. Each call names the block's kind, object key and offset, which an authenticated cipher binds as associated data. The default stores blocks unchanged. The manifest, the WAL and replay objects are not covered, and the WASM and FFI builds expose no transformer.
 
 ### 2. Data Model & Mutations
 - **Per-field LWW CRUD**: `todo.title = "Ship"; await todo.save()` emits a field-level `Patch` diff; concurrent edits to disjoint fields merge automatically.
@@ -53,7 +53,7 @@ Cloudflare Edge
 - **First-class CRDT fields**: `@crdtField(codec)` stores opaque binary CRDT state + commutative `CrdtUpdate` binary deltas (never LWW-overwritten). Any CRDT library (Yjs, Loro, Automerge, or custom) plugs in via `CrdtCodec<TDoc>`. Collaborative cursors/selection flow through Fan-out DO ephemeral awareness channels without hitting the Sequencer.
 
 ### 3. Client SDK & Reactivity (`packages/reactive`, `packages/client`, `packages/react`)
-- **Engine host, cache on the main thread** ([RFC 0004](docs/rfcs/0004-main-thread-cache.md)): the Rust engine runs only in an engine host (`serveSyncbaseHost` in a SharedWorker or the Web-Locks leader tab's worker; `createInProcessHost` in Bun, Node, SSR and tests), which owns storage, the upstream transport, commands and migrations. A `SyncedStore` always takes a `host` and keeps a cache of the rows and live query results its tabs read plus a patch layer of writes the host has not processed; there is no engine, query executor or merge code on the main thread.
+- **Engine host, cache on the main thread** ([RFC 0004](docs/rfcs/0004-main-thread-cache.md)): the engine runs only in an engine host (`serveSyncbaseHost` in a SharedWorker or the Web-Locks leader tab's worker; `createInProcessHost` in Bun, Node, SSR and tests), which owns storage, the upstream transport, commands and migrations. A `SyncedStore` always takes a `host` and keeps a cache of the rows and live query results its tabs read plus a patch layer of writes the host has not processed; there is no engine, query executor or merge code on the main thread.
 - **Stage 3 decorators**: `@model`, `@field`, `@belongsTo`, `@hasMany`, `@crdtField` supporting both native `accessor` fields and standard class fields, with runtime schema extraction (no codegen).
 - **Custom reactive core** (zero external signal libraries): `Signal`, `Computed`, `Reaction`, `batch`, `untrack`, with `onWatched`/`onUnwatched` lifecycle hooks driving subscription refcounting and LRU collection dehydration.
 - **React 19 bindings with Suspense & zero `observer()`**: hooks (`useModel`, `useCollection`, `useQuery`, `useReactive`, `useCrdt`, `useAwareness`) built on `useState` + `startTransition` + `useLayoutEffect` dependency commits and tracking snapshot `Proxy` instances with per-row `===` structural sharing for `React.memo`. Reading fields, `@belongsTo`, `@hasMany`, or `@crdtField` properties in plain JSX tracks automatically without `observer()`; direct mutations (`model.field = val; model.save()`) throw during render to keep render pure and forward cleanly to the live model inside event handlers/effects; `useModel(instance)` provides an isolation escape hatch for heavy subtrees. Unhydrated partial/lazy reads batch within a microtask tick (`POST /sync/partial-batch`) and suspend cleanly via React 19 `use(promise)`.

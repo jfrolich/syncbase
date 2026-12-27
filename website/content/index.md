@@ -57,7 +57,7 @@ Full walkthrough (optimistic overlays, sync groups, CRDTs, segments, and failove
 - No database to run: Durable Objects + R2, or Bun replicas + an S3 bucket. No Postgres, no etcd.
 - Three merge rules in one model: last write wins per field, commands, CRDT fields.
 - Named overlays as a primitive for drafts and agent proposals.
-- One Rust core: WASM in browsers and Workers, native bindings for Swift and Kotlin; verified with property-based state machines, crash-consistency tests and Quint specs.
+- One core, written in Blood: WASM in browsers and Workers, native bindings for Swift and Kotlin; verified with property-based state machines, crash-consistency tests and Quint specs.
 
 | | syncbase | Postgres sync (Zero, Electric) | Document CRDTs (Jazz, Automerge, Liveblocks) | Event-sourced SQLite (LiveStore) |
 | --- | --- | --- | --- | --- |

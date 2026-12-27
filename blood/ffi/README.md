@@ -1,16 +1,15 @@
 # The native library in Blood
 
-`syncbase.ffi` is `crates/syncbase-ffi` in Blood: the library behind `packages/swift` and
-`packages/kotlin`. It exports the same C functions, with the same checksums, buffers and status
-codes, so the sources that UniFFI 0.28 generated work with either library unchanged. Rust stays
-the default.
+`syncbase.ffi` is the library behind `packages/swift` and `packages/kotlin`:
+`crates/syncbase-ffi` in Blood. It exports the same C functions, with the same checksums, buffers and status
+codes, so the sources that UniFFI 0.28 generated work with either library unchanged.
 
 ## Build and test
 
 ```sh
-scripts/build-ffi-blood.sh                 # for this machine; also: macos, ios, android
-SYNCBASE_FFI=blood scripts/test-kotlin.sh
-SYNCBASE_FFI=blood scripts/test-swift.sh   # on a Mac
+scripts/build-ffi.sh                       # for this machine; also: macos, ios, android
+scripts/test-kotlin.sh
+scripts/test-swift.sh   # on a Mac
 ```
 
 `blood/compare/ffi` calls either library through its C functions:
@@ -66,7 +65,7 @@ It holds the engine it is for, whose stores and command handler it uses, and it 
 and whether the object is lost.
 
 Blood exports only its own functions from a library, so `blood build syncbase.ffi` alone does not
-make one that the hosts can use. `scripts/build-ffi-blood.sh` adds the C functions: to a shared
+make one that the hosts can use. `scripts/build-ffi.sh` adds the C functions: to a shared
 library through `cc.sh`, and to an archive by making its one object itself. It checks the result.
 
 ## When `crates/syncbase-ffi` changes

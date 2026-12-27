@@ -1,5 +1,5 @@
 /**
- * The Rust engine in this process (`syncbase-wasm`'s `WasmEngine`), wrapped with TypeScript row
+ * The engine in this process (`syncbase-wasm`'s `WasmEngine`), wrapped with TypeScript row
  * shapes: the sequencer's and the fan-out's hot engine (rows only, `setRowsOnly(true)`: point
  * reads, key scans and server batches; their queries run on the index reader), and the engine
  * tests and benchmarks drive directly. Browser tabs never load it: their engine host calls the

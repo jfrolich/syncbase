@@ -21,7 +21,7 @@ targets:
       - package: Syncbase
         product: Syncbase
     preBuildScripts:
-      - name: Build syncbase-ffi (Rust)
+      - name: Build syncbase-ffi
         script: '"$SRCROOT/scripts/build-ffi.sh"'
         basedOnDependencyAnalysis: false
         outputFiles:
@@ -48,5 +48,7 @@ targets:
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "-"
         DEAD_CODE_STRIPPING: YES
-        # The Rust engine, built by the pre-build script as a static library for the built archs.
+        # There is no engine for Intel Macs.
+        ARCHS: arm64
+        # The engine, built by the pre-build script as a static library.
         OTHER_LDFLAGS: "$(DERIVED_FILE_DIR)/syncbase-ffi/libsyncbase_ffi.a"

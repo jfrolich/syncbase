@@ -302,7 +302,7 @@ export function yieldMacrotask(): Promise<void> {
  * `createSyncAccessHandle` is unavailable in Chrome/Safari).
  *
  * Idempotent `init`: when multiple tabs connect to one `SharedWorker`, Tab 2+
- * immediately attach to the single already-warm Rust WASM memory image without
+ * immediately attach to the single already-warm WASM memory image without
  * re-reading OPFS or duplicating memory!
  */
 export class OpfsWorkerHost {

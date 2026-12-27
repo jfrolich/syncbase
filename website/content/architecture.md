@@ -23,7 +23,7 @@ Alice, Bob, Builder      ◀── everyone's changes, in order ──        �
 
 | Part | Job | In plain words |
 | --- | --- | --- |
-| The local copy | Lives in your app | The same database engine, written in Rust, runs inside the browser tab, the phone app and the agent's process. Screens read from it and edits land in it first, so nothing on screen waits for the network. |
+| The local copy | Lives in your app | The same database engine, written in Blood, runs inside the browser tab, the phone app and the agent's process. Screens read from it and edits land in it first, so nothing on screen waits for the network. |
 | Fan-out | Delivers | Holds one live connection per device and forwards each change, but only to the devices allowed to see it. It decides nothing about the data. |
 | The sequencer | Decides the order | One per workspace. It checks every change and gives it the next number: #1, #2, #3. Devices apply changes in number order, which is why they all end up with the same data. |
 | Storage | Keeps the data | Ordinary files in a storage bucket: Cloudflare R2, or any service that speaks the S3 protocol. There is no database server to install, back up or tune. |
@@ -225,7 +225,7 @@ Being allowed to see a row does not mean downloading it. Each kind of row has a 
 | `"partial"` | A page at a time. The server queries the model's rows in your sync groups and returns one page (100 rows unless you ask for more). The device keeps those rows and runs ordinary row queries locally, including your offline edits. It asks again when server changes can affect the answer. A single row is fetched by id when something opens it. | Lists too long to download whole: issues, messages |
 | `"local"` | Nothing is sent anywhere; the row stays in the local copy | Unsent drafts, view settings |
 
-Partial queries send a declarative `QuerySpec` to `/sync/query`, or `/sync/aggregate` for grouped totals. The edge runs the same Rust query engine as the client over indexed segments in object storage and unflushed rows. It can filter, search with BM25 ranking, sort, project fields, page with cursors and group aggregates without downloading the model to the device. Each query reads one model; there are no joins or SQL interface.
+Partial queries send a declarative `QuerySpec` to `/sync/query`, or `/sync/aggregate` for grouped totals. The edge runs the same query engine as the client over indexed segments in object storage and unflushed rows. It can filter, search with BM25 ranking, sort, project fields, page with cursors and group aggregates without downloading the model to the device. Each query reads one model; there are no joins or SQL interface.
 
 Ordinary row queries react locally while the server fills missing rows. Counts and totals start from the server's answer and adjust for changes the client sees. Grouped aggregates and pages ranked by `_score` keep the server's result until refreshed. The host re-fetches an answer when a server batch can change its membership or order; aggregate answers refresh for any change to their model. These are not incrementally maintained server views. Named drafts and queries with their own sync filter read only local rows; `filter(fn)` also runs only on the client and sees one page on partial models. See [Queries]({{origin}}/docs#queries) for the API and loading details.
 
@@ -400,7 +400,7 @@ The bucket in the search test was a folder on the test machine, so its times con
 | Compaction | | Merging small segments into larger ones and dropping values that were overwritten. |
 | Range request | | Asking for part of a file, such as bytes 4,000 to 9,000, instead of all of it. |
 | Durable Object | | On Cloudflare, a tiny server with its own storage that exists exactly once and wakes when needed. |
-| WebAssembly | WASM | A way to run compiled code, here the Rust engine, inside a browser. |
+| WebAssembly | WASM | A way to run compiled code, here the engine, inside a browser. |
 | OPFS | origin private file system | A browser's private file area for one website. The local copy is saved there. |
 | p95 | 95th percentile | 95 of 100 measurements were this fast or faster. |
 

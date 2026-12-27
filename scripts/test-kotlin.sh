@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Build `syncbase-ffi` as a shared library and run the Kotlin JVM test suite
+# Build the native library (`blood/ffi`) as a shared library and run the Kotlin JVM test suite
 # linked against it via JNA, with real servers for its end-to-end tests: that of
 # `native-test-server.ts` and `syncbase-server`.
-# With SYNCBASE_FFI=blood it builds the Blood ports of the library and `syncbase-server` instead.
+# With SYNCBASE_FFI=rust it builds the Rust versions of the library and the server (`crates/`) instead.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-if [[ "${SYNCBASE_FFI:-rust}" == blood ]]; then
-  LIB_DIR="$ROOT/target/blood-ffi/dev"
-  "$ROOT/scripts/build-ffi-blood.sh" --dev "$([[ "$(uname -s)" == Darwin ]] && echo macos || echo linux)" "$LIB_DIR"
+if [[ "${SYNCBASE_FFI:-blood}" != rust ]]; then
+  LIB_DIR="$ROOT/target/ffi/dev"
+  "$ROOT/scripts/build-ffi.sh" --dev "$([[ "$(uname -s)" == Darwin ]] && echo macos || echo linux)" "$LIB_DIR"
   SERVER="$LIB_DIR/syncbase-server"
   (cd "$ROOT/blood" && "${BLOOD:-$HOME/.blood/bin/blood}" build server --dev -o "$SERVER")
 else

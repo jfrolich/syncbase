@@ -13,7 +13,7 @@
             <span class="cmd"><span class="prompt">$</span><span data-copy-src>bun add @syncbase/client</span><button class="copy" aria-label="Copy install command" data-copy>{{icon:copy}}</button></span>
           </div>
           <div class="hero-foot">
-            <span class="label"><span class="dot"></span> Rust core · WASM + OPFS</span>
+            <span class="label"><span class="dot"></span> Blood core · WASM + OPFS</span>
             <span class="label"><span class="dot"></span> Durable Objects + R2</span>
             <span class="label"><span class="dot accent"></span> <a href="/docs.md">docs.md for agents</a></span>
           </div>
@@ -235,7 +235,7 @@ step  ─── refetch ×6 ──▶ render</div>
         <div class="cell reveal"><span class="label">05.3</span><h3 class="h-card">Three merge rules, one model</h3><p>Per-field last-writer-wins for records, semantic commands for intent, CRDT fields for text. Chosen per field, not per product.</p></div>
         <div class="cell reveal"><span class="label">05.4</span><h3 class="h-card">Partial by design</h3><p>Sync groups decide what a client may see. Server queries return pages over those rows; the client keeps the returned rows and runs ordinary row queries locally, including offline edits.</p></div>
         <div class="cell reveal"><span class="label">05.5</span><h3 class="h-card">Drafts are a primitive</h3><p>Named overlays share the confirmed base without copying it. Agent proposals and previews cost nothing until promoted.</p></div>
-        <div class="cell reveal"><span class="label">05.6</span><h3 class="h-card">One Rust core, verified</h3><p>The engine runs as WASM in browsers and Workers, and as a native library on iOS and Android. Checked with state-machine property tests, crash-consistency tests and Quint specs.</p></div>
+        <div class="cell reveal"><span class="label">05.6</span><h3 class="h-card">One core, verified</h3><p>The engine runs as WASM in browsers and Workers, and as a native library on iOS and Android. Checked with state-machine property tests, crash-consistency tests and Quint specs.</p></div>
       </div>
       <div class="table-wrap reveal">
         <table class="compare">
@@ -268,7 +268,7 @@ step  ─── refetch ×6 ──▶ render</div>
       <div class="grid intro">
         <h2 class="h-section reveal">Same room in Chrome and on a Mac.</h2>
         <div class="side reveal">
-          <p>Try five live apps at <a href="https://examples.syncbase.org" style="text-decoration:underline;text-underline-offset:3px">examples.syncbase.org</a>, or download the native SwiftUI Mac apps. They run the same Rust core through UniFFI and sync live with the browser — edits, commands, overlays and cursors flow both ways.</p>
+          <p>Try five live apps at <a href="https://examples.syncbase.org" style="text-decoration:underline;text-underline-offset:3px">examples.syncbase.org</a>, or download the native SwiftUI Mac apps. They run the same core through UniFFI and sync live with the browser — edits, commands, overlays and cursors flow both ways.</p>
           <p style="margin-top:16px;font-size:13.5px;color:var(--fg-4)">Apple Silicon (macOS 14+), Developer ID signed and Apple notarized: unzip and open directly.</p>
         </div>
       </div>
@@ -323,7 +323,7 @@ step  ─── refetch ×6 ──▶ render</div>
           <p>No magic, no hidden service. Each layer is a documented format or a class you can read.</p>
         </div>
         <dl>
-          <div><dt>Core</dt><dd>Rust · <code>syncbase-core</code></dd></div>
+          <div><dt>Core</dt><dd>Blood · <code>blood/core</code></dd></div>
           <div><dt>Client runtime</dt><dd>WebAssembly in a background worker shared by all tabs · saved in the browser's private file storage (OPFS)</dd></div>
           <div><dt>Server runtime</dt><dd>Cloudflare Workers · SQLite Durable Objects · R2 — or a multi-node Bun cluster over S3 (<code>syncbase serve</code>)</dd></div>
           <div><dt>Segment format</dt><dd>Immutable block-based files · built-in search indexes · checksummed</dd></div>

@@ -1,6 +1,6 @@
 # Syncbase Swift SDK (`packages/swift`)
 
-A native iOS 17+ / macOS 14+ Syncbase client. The Rust engine (`crates/syncbase-ffi`, through UniFFI) holds the local replica; the client syncs it with a Syncbase server over HTTP and a WebSocket the way `@syncbase/client` syncs a browser, so a Swift app and the web app share the same rooms, writes and cursors. Reads are observable (`@Observable`), so SwiftUI views redraw when synced data changes.
+A native iOS 17+ / macOS 14+ Syncbase client. The engine (`blood/ffi`, through UniFFI bindings) holds the local replica; the client syncs it with a Syncbase server over HTTP and a WebSocket the way `@syncbase/client` syncs a browser, so a Swift app and the web app share the same rooms, writes and cursors. Reads are observable (`@Observable`), so SwiftUI views redraw when synced data changes.
 
 ## SwiftUI in one screen
 
@@ -111,18 +111,18 @@ A room is a `SyncbaseClient` of its own: read, write, run commands and show pres
 
 **Engine JSON.** `queryJson`, `aggregateJson`, `explainJson`, the overlay methods (`createOverlay`, `mutateInOverlay`, `promoteOverlay`, ...) and `mutate(opJSON:)` take and return the engine's own serde shapes (`{"t": "I64", "v": 3}` values), as before.
 
-The conversions between the server's JSON (`{seq, kind: "scalar", value}` fields, `{"__u8": [...]}` bytes, client ops) and the engine's live in Rust, in `crates/syncbase-ffi/src/client_json.rs` (`engine_rows_from_server`, `engine_batch_from_server`, `client_mutations_from_engine`, `schema_json_from_lockfile`, ...), following `engine-binding.ts` and `host-sync.ts`.
+The conversions between the server's JSON (`{seq, kind: "scalar", value}` fields, `{"__u8": [...]}` bytes, client ops) and the engine's live in the engine, in `blood/ffi/client_json.blood` (`engine_rows_from_server`, `engine_batch_from_server`, `client_mutations_from_engine`, `schema_json_from_lockfile`, ...), following `engine-binding.ts` and `host-sync.ts`.
 
 Not supported yet: the speculative relay's rollbacks (`durableSeq`), relayed CRDT updates before they commit (`crdtRelay`), running app commands' JS (port them to Swift; see Commands), changing sync groups on a connected client, and aggregates or explicit cursors in `SyncbaseQuery` (use the engine JSON methods; a live query pages with the server's cursors itself). `syncbase codegen --targets swift` emits models for an older API that this package does not have; write models as `SyncbaseModel` structs.
 
 ## Build, test, probe
 
 ```bash
-./scripts/test-swift.sh          # builds syncbase-ffi, runs the SwiftPM tests, some against real servers (needs Bun and `bun install`; CI: native-swift)
-cargo test -p syncbase-ffi       # the JSON conversions, through the engine
+./scripts/test-swift.sh          # builds the engine, runs the SwiftPM tests, some against real servers (needs Blood, Xcode 16.4, Bun and `bun install`; CI: native-swift)
+bun run test:blood ffi           # the library against its Rust reference
 
 cd packages/swift
-FLAGS="-Xlinker -L../../target/debug -Xlinker -lsyncbase_ffi -Xlinker -rpath -Xlinker $PWD/../../target/debug"
+FLAGS="-Xlinker -L../../target/ffi/dev -Xlinker -lsyncbase_ffi -Xlinker -rpath -Xlinker $PWD/../../target/ffi/dev"
 swift run $FLAGS SyncbaseProbe canvas --listen 60     # a fresh canvas room; prints web writes and cursors
 swift run $FLAGS SyncbaseProbe spreadsheet <room-url>
 swift run $FLAGS SyncbaseProbe linear                 # the shared Jira room
@@ -130,7 +130,7 @@ swift run $FLAGS SyncbaseProbe linear                 # the shared Jira room
 
 `SyncbaseProbe` drives the hosted examples through the public API: bootstrap, reads, acked writes, votes, partial loads, and, with `--listen`, other clients' writes and cursors as they arrive.
 
-Regenerate the bindings after changing `syncbase-ffi`'s exports:
+The bindings are generated from `crates/syncbase-ffi`, which declares the same functions. After changing those, regenerate them, then follow [`blood/ffi/README.md`](../../blood/ffi/README.md):
 
 ```bash
 cargo build -p syncbase-ffi
@@ -139,4 +139,4 @@ cargo run -p syncbase-ffi --bin uniffi-bindgen -- generate --no-format \
 cp /tmp/gen/syncbase_ffi.swift Sources/SyncbaseFFI/ && cp /tmp/gen/syncbase_ffiFFI.h Sources/CSyncbaseFFI/
 ```
 
-For an app, build the library for each target (`cargo build -p syncbase-ffi --release --target aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`) and link it as the test script does, or package it as an XCFramework.
+For an app, run `scripts/build-ffi.sh macos` for `target/ffi/macos/libsyncbase_ffi.a`, and `scripts/build-ffi.sh ios` for `target/ffi/ios/SyncbaseFFI.xcframework` (devices and the simulator). There are no libraries for Intel Macs or the iOS simulator on them.

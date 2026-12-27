@@ -1,6 +1,6 @@
 # Syncbase Cloudflare Edge Deployment Template
 
-End-to-end production template deploying Syncbase on Cloudflare Workers + SQLite Durable Objects + R2 with precompiled Rust `syncbase-wasm`.
+End-to-end production template deploying Syncbase on Cloudflare Workers + SQLite Durable Objects + R2 with the precompiled engine (`@syncbase/wasm`).
 
 ## Setup
 

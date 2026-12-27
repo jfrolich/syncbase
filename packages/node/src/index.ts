@@ -386,7 +386,7 @@ export interface StandaloneWsData {
 
 /**
  * Self-hosted single-binary Syncbase server (Bun + SQLite WAL + disk/S3
- * `SBSEG001` segments + Rust WASM + `SBW1` binary WebSockets & HTTP).
+ * `SBSEG001` segments + WASM + `SBW1` binary WebSockets & HTTP).
  */
 export async function createStandaloneSyncbaseServer(options: StandaloneServerOptions) {
   if (!options.schema && !options.models) {

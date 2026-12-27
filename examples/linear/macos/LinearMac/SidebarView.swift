@@ -173,7 +173,7 @@ private struct SyncDetails: View {
             if let ms = workspace.firstPageMs {
                 GridRow { Text("First page").foregroundStyle(.secondary); Text("\(ms) ms").monospacedDigit() }
             }
-            GridRow { Text("Engine").foregroundStyle(.secondary); Text("Rust core, native") }
+            GridRow { Text("Engine").foregroundStyle(.secondary); Text("Blood core, native") }
         }
         .font(.callout)
         .padding(16)

@@ -41,7 +41,7 @@ report lists any read where the systems returned different row counts.
   `syncbase serve` runs) in a child process, over HTTP with JSON. The client
   is in every team's sync group, so every Syncbase read also filters by
   group; the SQL systems check no permissions.
-- `syncbase-engine`: the Rust engine (WASM) in the benchmark process, rows in
+- `syncbase-engine`: the engine (WASM) in the benchmark process, rows in
   memory: what a client queries locally. No network, no disk.
 - `postgres`, `mysql`: default durability (commit waits for fsync).
   `postgres-async` (`synchronous_commit=off`) and `mysql-relaxed`

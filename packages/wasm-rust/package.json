@@ -1,26 +1,24 @@
 {
-  "name": "@syncbase/wasm-blood",
+  "name": "@syncbase/wasm-rust",
   "version": "0.0.4",
   "private": true,
-  "description": "Syncbase's Blood engine compiled to WebAssembly, with the API of @syncbase/wasm",
+  "description": "Syncbase's Rust engine compiled to WebAssembly, with the API of @syncbase/wasm; the reference for the comparison tests",
   "license": "Apache-2.0",
   "type": "module",
+  "files": [
+    "dist",
+    "pkg",
+    "wasm-module.d.ts"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./pkg": "./binding.js",
+    "./pkg": "./pkg/syncbase_wasm.js",
     "./syncbase_wasm_bg.wasm": {
       "types": "./wasm-module.d.ts",
       "default": "./pkg/syncbase_wasm_bg.wasm"
     }
-  },
-  "files": [
-    "dist",
-    "binding.js",
-    "binding.d.ts",
-    "pkg",
-    "wasm-module.d.ts"
-  ]
+  }
 }

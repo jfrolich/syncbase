@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Build the Blood port of the native library (`blood/ffi`), which the generated Swift and Kotlin
-# use in place of `crates/syncbase-ffi`:
+# Build the native library (`blood/ffi`) that the generated Swift and Kotlin use:
 #
-#   scripts/build-ffi-blood.sh [--dev] [target] [directory]
+#   scripts/build-ffi.sh [--dev] [target] [directory]
 #
 #   linux         libsyncbase_ffi.so and .a for this machine
 #   macos         libsyncbase_ffi.dylib and .a for Apple silicon
@@ -11,7 +10,7 @@
 #   android       jniLibs/arm64-v8a/libsyncbase_ffi.so; needs ANDROID_NDK_HOME
 #
 # Without a target it builds for this machine. Blood has no libraries for Intel Macs, for the
-# iOS simulator on them, or for 32-bit and x86-64 Android: those need the Rust library.
+# iOS simulator on them, or for 32-bit and x86-64 Android.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,7 +19,7 @@ MODE=--release
 if [[ "${1:-}" == --dev ]]; then MODE=--dev; shift; fi
 case "$(uname -s)" in Darwin) HOST=macos ;; *) HOST=linux ;; esac
 TARGET="${1:-$HOST}"
-OUT="${2:-$ROOT/target/blood-ffi/$TARGET}"
+OUT="${2:-$ROOT/target/ffi/$TARGET}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 

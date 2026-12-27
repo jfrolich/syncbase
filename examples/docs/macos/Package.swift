@@ -3,7 +3,7 @@ import PackageDescription
 
 // Syncbase Docs for macOS: the collaborative Docs example as a native SwiftUI
 // app on the Syncbase Swift SDK. Build the bundle with `./build.sh` (it builds
-// the Rust engine it links statically, then packages `build/Syncbase Docs.app`).
+// the engine it links statically, then packages `build/Syncbase Docs.app`).
 let package = Package(
     name: "SyncbaseDocs",
     platforms: [.macOS(.v15)],

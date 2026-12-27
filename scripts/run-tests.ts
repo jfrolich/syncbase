@@ -8,12 +8,12 @@
  *   affinity-grouped concurrent `bun test` workers so heavy runtimes (`react`,
  *   `tsrs`, cluster harnesses) are loaded once per group rather than duplicated
  *   across every worker.
- * - `SYNCBASE_ENGINE=blood` runs either on the Blood engine.
+ * - `SYNCBASE_ENGINE=rust` runs either on the Rust engine.
  */
 
 import { Glob } from "bun";
 import os from "node:os";
-import { engineEnv } from "./blood-engine.ts";
+import { engineEnv } from "./rust-engine.ts";
 
 const extraArgs = process.argv.slice(2);
 if (extraArgs.length > 0) {

@@ -1,12 +1,12 @@
 import { Miniflare, convertV4MiniflareOptions, type V4FetchHandler } from "miniflare";
-import { ENGINE_WASM, bloodEngine, onBlood } from "../../../scripts/blood-engine.ts";
+import { ENGINE_WASM, rustEngine, onRust } from "../../../scripts/rust-engine.ts";
 
 export async function gateway(outboundService?: V4FetchHandler, bindings?: Record<string, string>) {
   const dir = `${import.meta.dir}/..`;
   const config = await Bun.file(`${dir}/wrangler.jsonc`).json();
   const build = await Bun.build({
     entrypoints: [`${dir}/src/server/worker.ts`], format: "esm", target: "browser", loader: { ".md": "text" },
-    external: ["cloudflare:workers", "@syncbase/wasm/syncbase_wasm_bg.wasm"], plugins: onBlood ? [bloodEngine] : [],
+    external: ["cloudflare:workers", "@syncbase/wasm/syncbase_wasm_bg.wasm"], plugins: onRust ? [rustEngine] : [],
   });
   if (!build.success) throw new AggregateError(build.logs);
   return new Miniflare(convertV4MiniflareOptions({

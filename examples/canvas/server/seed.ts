@@ -30,7 +30,7 @@ const NODES: SeedNode[] = [
   { id: "f-client", kind: "frame", x: 0, y: 0, width: 700, height: 540, text: "Local-first client", color: "blue", authorId: "ada" },
   { id: "f-edge", kind: "frame", x: 780, y: 0, width: 700, height: 540, text: "Edge sync service", color: "green", authorId: "ben" },
 
-  sticky("s-worker", 40, 80, "yellow", "ada", "Rust engine runs in a SharedWorker, shared by every tab", { ada: 2, ben: 1 }),
+  sticky("s-worker", 40, 80, "yellow", "ada", "The engine runs in a SharedWorker, shared by every tab", { ada: 2, ben: 1 }),
   sticky("s-opfs", 260, 80, "yellow", "chloe", "OPFS replica: reloads render instantly, even offline", { chloe: 2 }),
   sticky("s-optimistic", 480, 80, "pink", "ada", "Optimistic writes paint in the same frame. Zero spinners.", { ada: 1, ben: 2, chloe: 2 }),
   sticky("s-overlay", 480, 310, "violet", "dev", "AI proposals land in a named overlay before anyone accepts them", { dev: 2, ada: 2 }),

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build "Syncbase Docs.app": the Syncbase engine (Rust, linked statically) and
+# Build "Syncbase Docs.app": the Syncbase engine (linked statically) and
 # the SwiftUI app, bundled with the example's lockfile and macOS app icon.
 #
 #   ./build.sh            # build/Syncbase Docs.app
@@ -9,7 +9,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-export PATH="$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
+export PATH="$HOME/.bun/bin:$PATH"
 
 EDITOR_DIR="$HERE/build/Editor"
 mkdir -p "$EDITOR_DIR"
@@ -21,9 +21,8 @@ if [[ "${1:-}" == "--editor-only" ]]; then exit 0; fi
 RUN=0
 if [[ "${1:-}" == "--run" || "${1:-}" == "--open" ]]; then RUN=1; shift; fi
 
-cargo build --manifest-path "$ROOT/Cargo.toml" -p syncbase-ffi --release
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-swift build --package-path "$HERE" -c release -Xlinker "$TARGET_DIR/release/libsyncbase_ffi.a"
+MACOSX_DEPLOYMENT_TARGET=15.0 "$ROOT/scripts/build-ffi.sh" macos
+swift build --package-path "$HERE" -c release -Xlinker "$ROOT/target/ffi/macos/libsyncbase_ffi.a"
 
 APP="$HERE/build/Syncbase Docs.app"
 rm -rf "$APP"

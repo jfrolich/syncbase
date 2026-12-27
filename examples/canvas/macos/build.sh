@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build "Syncbase Canvas.app": the Rust engine (static library), the SwiftUI app, and the bundle.
+# Build "Syncbase Canvas.app": the engine (static library), the SwiftUI app, and the bundle.
 #   ./build.sh            # release build into ./build/Syncbase Canvas.app
 #   ./build.sh --open     # ...and launch it
 set -euo pipefail
@@ -7,9 +7,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
 APP="$HERE/build/Syncbase Canvas.app"
-export PATH="$HOME/.cargo/bin:$PATH"
 
-cargo build --manifest-path "$ROOT/Cargo.toml" -p syncbase-ffi --release
+"$ROOT/scripts/build-ffi.sh" macos
 swift build --package-path "$HERE" -c release
 BIN="$(swift build --package-path "$HERE" -c release --show-bin-path)/SyncbaseCanvas"
 

@@ -23,7 +23,7 @@ export interface CrdtCodec<TDoc = unknown> {
 
 /**
  * The name the engine knows a codec by (`FieldSchema.crdtCodec`): a built-in codec's name as
- * the Rust core spells it, else the codec's own name. `pn-counter` is `pn_counter`, and a Yjs
+ * the engine spells it, else the codec's own name. `pn-counter` is `pn_counter`, and a Yjs
  * codec is `yrs`, the implementation that folds its updates on compaction.
  */
 export function engineCrdtCodecName(codecName: string): string {

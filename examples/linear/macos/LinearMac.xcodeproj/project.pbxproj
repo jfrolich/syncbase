@@ -116,7 +116,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = DD178AB6508CB469658D8CDE /* Build configuration list for PBXNativeTarget "LinearMac" */;
 			buildPhases = (
-				2FADB02A6A3986D0B252A51D /* Build syncbase-ffi (Rust) */,
+				2FADB02A6A3986D0B252A51D /* Build syncbase-ffi */,
 				EA09955650BC627E8980A876 /* Sources */,
 				CDAFC024E9D20B3B25D20785 /* Resources */,
 				841260B395F27892C45566C3 /* Frameworks */,
@@ -182,7 +182,7 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
-		2FADB02A6A3986D0B252A51D /* Build syncbase-ffi (Rust) */ = {
+		2FADB02A6A3986D0B252A51D /* Build syncbase-ffi */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
@@ -192,7 +192,7 @@
 			);
 			inputPaths = (
 			);
-			name = "Build syncbase-ffi (Rust)";
+			name = "Build syncbase-ffi";
 			outputFileListPaths = (
 			);
 			outputPaths = (
@@ -285,6 +285,7 @@
 		1B4CC3D645B2CAA15A6C5D86 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = LinearMac/LinearMac.entitlements;
@@ -314,6 +315,7 @@
 		AE8BE51EBDF1148D05FFE331 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = LinearMac/LinearMac.entitlements;

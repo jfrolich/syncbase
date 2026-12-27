@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build "Budget Planner.app": the Syncbase engine (Rust, linked statically) and
+# Build "Budget Planner.app": the Syncbase engine (linked statically) and
 # the SwiftUI app, bundled with the example's lockfile.
 #
 #   ./build.sh            # build/Budget Planner.app
@@ -9,14 +9,12 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-export PATH="$HOME/.cargo/bin:$PATH"
 
 RUN=0
 if [[ "${1:-}" == "--run" ]]; then RUN=1; shift; fi
 
-cargo build --manifest-path "$ROOT/Cargo.toml" -p syncbase-ffi --release
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-swift build --package-path "$HERE" -c release -Xlinker "$TARGET_DIR/release/libsyncbase_ffi.a"
+MACOSX_DEPLOYMENT_TARGET=15.0 "$ROOT/scripts/build-ffi.sh" macos
+swift build --package-path "$HERE" -c release -Xlinker "$ROOT/target/ffi/macos/libsyncbase_ffi.a"
 
 APP="$HERE/build/Budget Planner.app"
 rm -rf "$APP"

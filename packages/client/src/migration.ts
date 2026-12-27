@@ -36,7 +36,7 @@ export interface SchemaMigration {
   readonly toVersion: number;
   /** Optional model filter; if omitted, runs for all models. */
   readonly model?: string;
-  /** Declarative IR: the Rust engine runs it (`setMigrationWasm`); `up` and `upOp` are not used. */
+  /** Declarative IR: the engine runs it (`setMigrationWasm`); `up` and `upOp` are not used. */
   readonly declarative?: DeclarativeMigration;
   /** Pure transform returning the migrated `RowState`, `{ key, row }`, or `null` to drop (a migration without `declarative`). */
   up?(row: RowState, key: RowKey): MigratedRowResult;
@@ -62,7 +62,7 @@ export function defineMigration(migration: SchemaMigration): SchemaMigration {
 }
 
 /**
- * The Rust engine's migration exports (`@syncbase/wasm`): the only interpreter of declarative
+ * The engine's migration exports (`@syncbase/wasm`): the only interpreter of declarative
  * migrations (RFC 0004 section 10.10). Hosts and the server register the module they load
  * (`setMigrationWasm`) before any declarative step runs.
  */
@@ -142,7 +142,7 @@ export class MigrationRegistry {
 
   /**
    * Return the declarative IR list if EVERY registered migration is backed by
-   * declarative `MigrationIR` steps (allowing direct Rust WASM execution).
+   * declarative `MigrationIR` steps (allowing direct WASM execution).
    */
   declarativeIR(): DeclarativeMigration[] | null {
     if (this._migrations.length === 0) return [];

@@ -21,13 +21,13 @@ syncbase is a local-first sync engine. Your app reads and writes a local replica
 | `@syncbase/reactive` | The reactive core: `Signal`, `Computed`, `Reaction`, `batch`, `untrack` (no external signal library) |
 | `@syncbase/runtime` | Host-neutral server core: `WorkspaceSequencer`, `WorkspaceFanout`, `createSyncbaseWorker`, manifest v2, leveled compaction, delta packs, WAL stores (`FollowerWalStore`, `ObjectEpochWalStore`), `NodeLeaseCoordinator`, JWT auth, write policies |
 | `@syncbase/cf` | Cloudflare host: re-exports `@syncbase/runtime` for Workers and Durable Objects |
-| `@syncbase/wasm` | Precompiled Rust engine (`syncbase-core`) for browsers and Workers. Installed with `@syncbase/client`, which loads it |
+| `@syncbase/wasm` | Precompiled engine for browsers and Workers. It needs WebAssembly SIMD (Chrome 91, Firefox 89, Safari 16.4 or later). Installed with `@syncbase/client`, which loads it |
 | `@syncbase/schema` | Language-neutral schema DSL, `schema.ir.json`, breaking-change diffing, codegen |
 | `@syncbase/node` | Bun host: `createClusterSyncbaseServer` (multi-node), `createStandaloneSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore` |
 | `@syncbase/react-native` | React Native bridge (MMKV/AsyncStorage persistence, AppState/NetInfo) |
 | `@syncbase/vite` | Vite plugin: Stage 3 decorators in Rollup/esbuild builds, ES-module workers |
 | `@syncbase/cli` | `syncbase serve`, `diagnose`, `gc`, `lock`, `codegen`, `diff`, `migrate`, `inspect`, `token` |
-| Swift / Kotlin | UniFFI bindings to the same Rust core (`packages/swift`, `packages/kotlin`) |
+| Swift / Kotlin | UniFFI bindings to the same engine (`packages/swift`, `packages/kotlin`), for Apple silicon Macs, iOS, and 64-bit ARM Android |
 
 The packages are compiled ES modules with type declarations. They run in browsers, in Workers, under Bun and under Node (22.3 or later for loading the engine from disk); `@syncbase/node` and `@syncbase/cli` use Bun's own APIs and need Bun.
 
@@ -37,7 +37,7 @@ The packages are compiled ES modules with type declarations. They run in browser
 
 Five facts explain the whole system.
 
-1. **Every client holds a replica.** The Rust engine runs in a dedicated Worker (WASM) and persists immutable segments plus a WAL to OPFS. Reads are synchronous memory reads.
+1. **Every client holds a replica.** The engine runs in a dedicated Worker (WASM) and persists immutable segments plus a WAL to OPFS. Reads are synchronous memory reads.
 2. **Every write is optimistic.** A mutation is applied to a local *overlay* on top of confirmed state, rendered immediately and queued for the server.
 3. **One sequencer orders everything.** Each workspace has one owner: a Sequencer Durable Object on Cloudflare, or the replica that holds the workspace's ownership record in a self-hosted cluster. It validates writes, runs commands authoritatively, assigns a monotonically increasing `seq` and appends to its WAL.
 4. **Fan-out pushes, filtered.** Fan-out Durable Objects (or cluster replicas) hold the WebSockets and forward each committed batch only to clients whose *sync groups* and *subscriptions* match.
@@ -531,7 +531,7 @@ const urgent = store
 | `explain({ analyze? }?)` | Asynchronous local plan for `toSpec()`; optionally execute it too. |
 | `remotePage()`, `remoteAggregate(spec)`, `remoteExplain({ analyze? }?)` | One-shot server reads. Return raw results rather than live models; reject JS predicates and local overlays. `remoteAggregate` also rejects `after`. |
 
-Queries are reactive: read them inside `useQuery` or `useReactive` to re-render when their results change. The same Rust query engine runs locally and at the edge over indexed segments and unflushed rows. A `QuerySpec` reads one model; there are no joins or SQL interface.
+Queries are reactive: read them inside `useQuery` or `useReactive` to re-render when their results change. The same query engine runs locally and at the edge over indexed segments and unflushed rows. A `QuerySpec` reads one model; there are no joins or SQL interface.
 
 `count()` ignores row offset, limit and cursor when the query is declarative. With `filter(fn)`, both `count()` and `page().total` count only the matches the predicate saw, which is one page on a partial model.
 
@@ -890,13 +890,13 @@ for await (const token of llm.stream(prompt)) text.insert(text.length, token);
 
 Local edits on `controller.doc` are captured automatically (via the codec's `onLocalUpdate`), sent as `crdtUpdate` ops, committed like any other write, and compacted into checkpoints. The server rejects a CRDT update or checkpoint for a field the schema does not declare with `@crdtField` (`invalid CRDT field`).
 
-The codec's update is opaque bytes to the server. The Rust server and the Rust engine in clients check them for the codecs they merge: they reject an update or checkpoint of a counter, a set, an order or a Yjs document that its codec cannot read (`invalid CRDT update`, `invalid CRDT checkpoint`), and the other writes of its request go in. The web client's engine leaves Yjs updates to Yjs. The TypeScript server accepts any bytes, and so does every server for your own codecs.
+The codec's update is opaque bytes to the server. The native server and the engine in clients check them for the codecs they merge: they reject an update or checkpoint of a counter, a set, an order or a Yjs document that its codec cannot read (`invalid CRDT update`, `invalid CRDT checkpoint`), and the other writes of its request go in. The web client's engine leaves Yjs updates to Yjs. The TypeScript server accepts any bytes, and so does every server for your own codecs.
 
 Bytes that cannot be merged never block a flush or a compaction, whatever server or version stored them. The field then keeps its checkpoint and all of its updates as they are, so nothing is lost, but it is no longer compacted. Readers get the damaged update too, and a codec that throws for it throws in the client's `controller`.
 
 A plain write never replaces a document. The server rejects a `put` or `patch` that names a CRDT field, also with `null` (`invalid write`). A `put` that leaves the field out keeps the document. Both checks also cover what batches, commands, `beforeWrite` and trusted writes produce. The client throws before it shows such a write, so create the row first and then edit `controller.doc`.
 
-**Built-in codecs** (also understood by the Rust compactor): `createYjsCodec(Y)` (rich text, Yjs-compatible via `yrs`), `FractionalOrderCrdtCodec` (ordering a small set, see [Ordering lists](#ordering-lists)), `PnCounterCrdtCodec` (counters), `LwwSetCrdtCodec` (sets), `SimpleTextCrdtCodec`.
+**Built-in codecs** (also understood by the engine's compactor): `createYjsCodec(Y)` (rich text, Yjs-compatible), `FractionalOrderCrdtCodec` (ordering a small set, see [Ordering lists](#ordering-lists)), `PnCounterCrdtCodec` (counters), `LwwSetCrdtCodec` (sets), `SimpleTextCrdtCodec`.
 
 **Custom codecs** implement:
 
@@ -1554,11 +1554,11 @@ await compactor.sweepOrphans();   // unreferenced objects, including what its ow
 
 The declarative POST routes accept JSON `{ spec: QuerySpec, syncGroups?, analyze? }`, with ordinary JavaScript-valued filters. `syncGroups` can narrow the caller's authorized groups, never expand them. `analyze` applies to explain.
 
-On the TypeScript Worker, Node and Rust servers, bootstrap, delta, partial reads and WebSocket routing use the intersection of authenticated and requested groups. Pass `syncGroups` as a comma-separated query parameter on GET requests and as an array in `hello` and each `partial-batch` request item. Omitting it keeps all memberships. An empty list requests only public rows, for every caller. **Every answer that carries rows names the groups it covers in `syncGroups`**: bootstrap, delta, each partial load, query and aggregate. For a scoped route those are the reader's narrowed groups, though the room's ACL decides what it reads. A Syncbase Cloud secret key or developer session may read every group: it gets the groups it names, also those no row has yet, and all groups when it omits `syncGroups`. An answer to it then names the groups of the whole workspace, also when a query reads one partition.
+On the TypeScript Worker, Node and native servers, bootstrap, delta, partial reads and WebSocket routing use the intersection of authenticated and requested groups. Pass `syncGroups` as a comma-separated query parameter on GET requests and as an array in `hello` and each `partial-batch` request item. Omitting it keeps all memberships. An empty list requests only public rows, for every caller. **Every answer that carries rows names the groups it covers in `syncGroups`**: bootstrap, delta, each partial load, query and aggregate. For a scoped route those are the reader's narrowed groups, though the room's ACL decides what it reads. A Syncbase Cloud secret key or developer session may read every group: it gets the groups it names, also those no row has yet, and all groups when it omits `syncGroups`. An answer to it then names the groups of the whole workspace, also when a query reads one partition.
 
 **Sync group names must be non-empty and cannot contain commas.** `syncGroups=A,B` requests two groups. Use `[]` (`syncGroups=` in a URL) for public rows only. Both `[""]` and `["A,B"]` are invalid. Scoped reads check the current room ACL against the narrowed groups, including each batch item and each query, aggregate or explain request. If any item lacks access, the server rejects the whole batch with HTTP 403.
 
-Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. The Rust server sends a commit group of more than 500 events as several batches, so that applying it does not hold up the client's queries. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`. When a connection's subscriptions hide everything its own write changed, the server sends the write's ID in `ackedClientEventIds` instead of an event. To receive the row too, subscribe to `(model, "id", rowId)` before sending the write.
+Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. The native server sends a commit group of more than 500 events as several batches, so that applying it does not hold up the client's queries. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`. When a connection's subscriptions hide everything its own write changed, the server sends the write's ID in `ackedClientEventIds` instead of an event. To receive the row too, subscribe to `(model, "id", rowId)` before sending the write.
 
 Apply each live `delta` or HTTP page as one change: apply its events, remove the rows of `evictedKeys` (each entry has the `seq` of the event that took the row away), and save its `headSeq` and any `partitionSeqs` together. A row that leaves and returns within that page stays present. A newly visible row arrives in full. While `hasMore` is true, request another page even if `events` is empty. Reject a page that claims more without advancing a cursor. A partition missing from an existing vector starts at zero, regardless of the scalar head. Drop its rows and cursor when access ends.
 
@@ -1626,7 +1626,7 @@ The host saves each pending edit with its partition and its place in the queue, 
 
 `syncGroupPartitionResolver` routes a row to its first group unless a model override applies. A reader who belongs only to a later group can miss the row. Use a single-partition workspace or `ScopedSyncRoom` for multi-group or public rows. In Syncbase Cloud, changing `fanoutShards` with `field` or `syncGroup` partitioning returns HTTP 409 because it would remap existing owner records.
 
-The Rust `syncbase-server` advertises `unsupported_command_host` in `hello_ack` and rejects command mutations with that reason. It has no v4 manifests and no outbox. It refuses to open a data directory whose WAL another version wrote.
+The native server (`blood/server`) advertises `unsupported_command_host` in `hello_ack` and rejects command mutations with that reason. It has no v4 manifests and no outbox. It refuses to open a data directory whose WAL another version wrote.
 
 ## Schema, codegen and migrations
 
@@ -1677,7 +1677,7 @@ Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `St
 - **Lazy row read-through** — a sequencer does not load its workspace on wake. It reads the rows a write touches on demand (key Bloom filter, range read, LRU) and folds them with the hot WAL, so memory does not grow with workspace size. Idempotency keys are stored as `__sb_dedup` system rows in the same segments, expired by compaction and never sent to clients.
 - **Delta packs** — every consolidation also writes `packs/<lastSeq>-<firstSeq>.sbpack`: the consolidated events in `seq` order with a footer index. Packs are kept forever and found by listing with `startAfter`, not through the manifest. A client behind the hot WAL catches up from packs while `packBytes + walBytes <= visibleSegmentBytes × catchUpFactor` (default `1.0`); past that cutoff the server answers `rebootstrapRequired` and the client bootstraps from segments instead.
 - **One layout on every host** — Durable Objects and self-hosted clusters write the same `manifest.json`, `manifests/`, `segments/` and `packs/`. Only the hot WAL differs: DO SQLite, follower fsync, or `wal/e<epoch>/` objects.
-- **Traits** — `ObjectStore` and `WalStore` keep the Rust core independent of the host.
+- **Traits** — `ObjectStore` and `WalStore` keep the engine independent of the host.
 
 Verified with proptest state machines against brute-force oracles, crash-consistency tests that fail the k-th write and require recovery to a step boundary, deterministic network simulation, and Quint specifications of flush and compaction CAS.
 

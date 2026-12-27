@@ -1,4 +1,4 @@
-/// What the JS half of the binding (`packages/wasm-blood/binding.js`) does for the engine:
+/// What the JS half of the binding (`packages/wasm/binding.js`) does for the engine:
 /// it keeps the stored objects in the JS heap, runs the app's commands and tells the time.
 namespace syncbase.wasm
 

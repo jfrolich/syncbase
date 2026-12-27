@@ -35,7 +35,7 @@ Recent commits:
 
 const CANNED_DESIGN = `# syncbase Design
 
-syncbase is a local-first, real-time sync database library combining a custom Rust
+syncbase is a local-first, real-time sync database library combining a custom Blood
 segment storage engine with a Linear-style TypeScript client API and a Cloudflare
 Durable Objects + R2 server runtime.
 

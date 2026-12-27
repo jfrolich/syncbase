@@ -1,6 +1,6 @@
 /**
  * The engine host of RFC 0004 (sections 6, 8.1 and 11): live queries over
- * the Rust engine, for tabs that hold a cache instead of an engine.
+ * the engine, for tabs that hold a cache instead of an engine.
  *
  * The host is `SharedSyncbaseHost` (one engine, one transport, many ports);
  * this module adds its entry points and the tab side of the live protocol:

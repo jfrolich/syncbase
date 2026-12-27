@@ -163,7 +163,7 @@ class SyncbaseOtherUserException :
 class SyncbaseUpgradeRequiredException(reason: String) : IOException("upgrade required: $reason")
 
 /**
- * Reactive Kotlin `StateFlow` wrapper around the Rust `yrs::Doc` FFI bridge,
+ * Reactive Kotlin `StateFlow` wrapper around the engine's Yjs document,
  * wire-compatible with Yjs v1 clients on web and iOS.
  */
 class YrsTextDocument(
@@ -209,7 +209,7 @@ class YrsTextDocument(
 }
 
 /**
- * Native Kotlin/Android Syncbase client: the Rust engine (`syncbase-ffi`) as the local replica,
+ * Native Kotlin/Android Syncbase client: the native engine (`blood/ffi`) as the local replica,
  * synced with a Syncbase server over HTTP and a WebSocket as `packages/swift` does.
  *
  * Reads come from the replica; `revision` changes whenever they may. Writes apply at once

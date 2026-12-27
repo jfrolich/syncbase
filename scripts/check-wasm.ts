@@ -1,17 +1,17 @@
 /**
- * Checks that `packages/wasm-blood/binding.js` has the API of the generated
- * `packages/wasm/pkg/syncbase_wasm.js`: the same exports, methods, getters and arity at run
- * time, and an API that Rust's generated declarations describe.
+ * Checks that `packages/wasm/binding.js` has the API of the generated
+ * `packages/wasm-rust/pkg/syncbase_wasm.js`: the same exports, methods, getters and arity at run
+ * time, and an API that `binding.d.ts` and Rust's generated declarations describe.
  *
- *   bun scripts/check-wasm-blood.ts [REBUILT.wasm [PKG.wasm]]
+ *   bun scripts/check-wasm.ts [REBUILT.wasm [PKG.wasm]]
  *
  * With a module, also that the binding starts it and gives it all it imports; with a second
  * that exists, that both have the same imports and exports and sizes within 5%.
  */
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import * as blood from "../packages/wasm-blood/binding.js";
-import * as rust from "../packages/wasm/pkg/syncbase_wasm.js";
+import * as blood from "../packages/wasm/binding.js";
+import * as rust from "../packages/wasm-rust/pkg/syncbase_wasm.js";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 
@@ -50,18 +50,24 @@ if (missing.length > 0 || added.length > 0) {
   process.exit(1);
 }
 
-// `binding.d.ts` is Rust's declarations, so check a copy of the code without it.
-const dir = mkdtempSync(path.join(ROOT, "packages/wasm-blood/.check-"));
+// A copy of the code without `binding.d.ts`, so that it is the code that is checked.
+const dir = mkdtempSync(path.join(ROOT, "packages/wasm/.check-"));
 try {
-  copyFileSync(path.join(ROOT, "packages/wasm-blood/binding.js"), path.join(dir, "code.js"));
+  copyFileSync(path.join(ROOT, "packages/wasm/binding.js"), path.join(dir, "code.js"));
   writeFileSync(
     path.join(dir, "check.ts"),
     `import * as code from "./code.js";
-import type * as rust from "../../wasm/pkg/syncbase_wasm.js";
+import type * as rust from "../../wasm-rust/pkg/syncbase_wasm.js";
+import type * as declared from "../binding.js";
 /** Methods by name: JavaScript has no declaration of \`Symbol.dispose\`, which the names above cover. */
 type Api<M> = { [K in keyof M]: M[K] extends { prototype: infer P } ? { [N in keyof P & string]: P[N] } : M[K] };
 declare const ours: Api<typeof code>;
 export const api: Api<typeof rust> = ours;
+/** \`binding.d.ts\` against Rust's, but for the exports of the module, which are each engine's own. */
+type Shared<M> = Omit<Api<M>, "initSync" | "default">;
+declare const theirs: Shared<typeof rust>;
+declare const written: Shared<typeof declared>;
+export const same: [Shared<typeof declared>, Shared<typeof rust>, Api<typeof declared>] = [theirs, written, ours];
 export const names: Record<keyof typeof rust, unknown> & Record<Exclude<keyof typeof code, keyof typeof rust>, never> = code;
 `,
   );

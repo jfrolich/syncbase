@@ -1,5 +1,5 @@
 /**
- * Engine benchmark driver: the Rust engine (WASM), rows loaded by
+ * Engine benchmark driver: the engine (WASM), rows loaded by
  * `hydrateRows` and by `applyServerBatch`. The TypeScript engine it was
  * compared with is gone (RFC 0004 Phase 4); its last numbers are in
  * `results/rfc0004-phase3b-engine.md` (the `ts/*` columns).
@@ -9,13 +9,13 @@
  * Every load runs `src/scenario.ts` in its own Bun process; with `--runs n`
  * each runs n times and every number is the median.
  * Writes `results/<label>.json` and `results/<label>.md`.
- * `SYNCBASE_ENGINE=blood` benchmarks the Blood engine instead of the Rust one.
+ * `SYNCBASE_ENGINE=rust` benchmarks the Rust engine instead of the Blood one.
  * `SB_WASM_FILE=<path>` benchmarks another build of the WASM bundle.
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { engineEnv } from "../../scripts/blood-engine.ts";
+import { engineEnv } from "../../scripts/rust-engine.ts";
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`);

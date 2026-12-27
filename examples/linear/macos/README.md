@@ -1,6 +1,6 @@
 # Linear for Mac
 
-A native SwiftUI Mac app of the [Linear example](../), on the [Swift SDK](../../../packages/swift) and the Rust engine. It opens the same shared room as the web app, https://examples.syncbase.org/linear/ (the Jira workspace: about a million real Jira issues in 18 projects plus three small teams), so edits and presence flow between the Mac and browsers.
+A native SwiftUI Mac app of the [Linear example](../), on the [Swift SDK](../../../packages/swift) and the native engine. It opens the same shared room as the web app, https://examples.syncbase.org/linear/ (the Jira workspace: about a million real Jira issues in 18 projects plus three small teams), so edits and presence flow between the Mac and browsers.
 
 - A sidebar of teams with their issue counts (largest first), each team's Active and Backlog views, cycles and projects.
 - Issues grouped by status, as a list or a board (⌘1 / ⌘2). Each group asks the server for its first 60 issues, then pages in 200 more at a time as you scroll, from the server's cursor.
@@ -12,7 +12,7 @@ A native SwiftUI Mac app of the [Linear example](../), on the [Swift SDK](../../
 
 ## Build and run
 
-You need Xcode 16 or later and Rust (`rustup`; the repository pins its toolchain).
+You need a Mac with Apple silicon, Xcode 16.4 or later and the Blood compiler: run `scripts/install-blood.sh`, then `~/.blood/bin/blood pkg fetch` in `blood/`.
 
 ```bash
 cd examples/linear/macos
@@ -26,7 +26,7 @@ xcodebuild -project LinearMac.xcodeproj -scheme LinearMac -configuration Release
 open build/Build/Products/Release/Linear.app
 ```
 
-The build's first step compiles the engine (`crates/syncbase-ffi`) as a static library for the Mac's architecture with Cargo (`scripts/build-ffi.sh`); the first build takes a minute or two. The app links the Swift package `packages/swift` and bundles the web example's `syncbase.lock.json`, so its schema always matches the web app's.
+The build's first step compiles the engine (`blood/ffi`) as a static library (`scripts/build-ffi.sh`); the first build takes a minute or two. The app links the Swift package `packages/swift` and bundles the web example's `syncbase.lock.json`, so its schema always matches the web app's.
 
 The app signs in as `marcus` (Marcus Chen). Another user: `open Linear.app --args -user elena`. To regenerate the Xcode project after changing `project.yml`: `brew install xcodegen && xcodegen`.
 

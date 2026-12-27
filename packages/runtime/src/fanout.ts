@@ -145,7 +145,7 @@ export class WorkspaceFanout implements FanoutTarget {
   private readonly _schemaVersion: number;
   private readonly _minClientSchemaVersion: number;
   /**
-   * The hot-row mirror: rows-only Rust engines (no postings; they serve no queries) that fold
+   * The hot-row mirror: rows-only engines (no postings; they serve no queries) that fold
    * every relayed batch, each opened with its first one. One per partition ("" without any), so
    * that an ID two partitions share has both rows.
    */

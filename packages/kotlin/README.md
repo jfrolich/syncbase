@@ -1,16 +1,18 @@
 # Syncbase Native Kotlin / Android SDK (`packages/kotlin`)
 
-Native Kotlin/Android runtime wrapping the precompiled Rust `syncbase-ffi` core (`SBSEG001` storage + `SBW1` wire codec + `yrs` rich-text CRDT) via UniFFI + JNA, paired with OkHttp WebSockets and Kotlin `StateFlow`.
+Native Kotlin/Android runtime wrapping the native engine in `blood/ffi` (`SBSEG001` storage + `SBW1` wire codec + Yjs rich-text CRDT) via UniFFI bindings + JNA, paired with OkHttp WebSockets and Kotlin `StateFlow`.
 
 ## Building Android JNI libraries
 
 ```bash
-cargo build -p syncbase-ffi --release --target aarch64-linux-android
-cargo build -p syncbase-ffi --release --target x86_64-linux-android
+ANDROID_NDK_HOME=/path/to/ndk scripts/build-ffi.sh android   # target/ffi/android/jniLibs/arm64-v8a
 ```
 
-Regenerate Kotlin UniFFI bindings from any built library:
+There are no libraries for 32-bit or x86-64 Android.
+
+The bindings are generated from `crates/syncbase-ffi`, which declares the same functions. After changing those, regenerate them, then follow [`blood/ffi/README.md`](../../blood/ffi/README.md):
 ```bash
+cargo build -p syncbase-ffi --release
 cargo run -p syncbase-ffi --bin uniffi-bindgen -- generate \
   --library target/release/libsyncbase_ffi.so \
   --language kotlin \
@@ -64,7 +66,7 @@ Not supported yet: on-demand scopes, awareness, live queries and pages the serve
 
 ```bash
 bun install
-./scripts/test-kotlin.sh   # builds syncbase-ffi and syncbase-server, runs the JVM tests, some against real servers (CI: native-kotlin)
+./scripts/test-kotlin.sh   # builds the engine and the native server, runs the JVM tests, some against real servers (CI: native-kotlin)
 ```
 
-With `SYNCBASE_FFI=blood` it uses the Blood ports of both. `syncbase-server` gives a client the groups its token names; only with `--dev-auth` does it take `syncGroups` from the client.
+With `SYNCBASE_FFI=rust` it tests the Rust builds of both, the reference for the Blood ones. `syncbase-server` gives a client the groups its token names; only with `--dev-auth` does it take `syncGroups` from the client.

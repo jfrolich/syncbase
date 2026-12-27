@@ -111,7 +111,7 @@ const parts: Record<string, () => Promise<void>> = {
     // As a library that reports panics, which the release profile of the workspace does not.
     const unwind = { CARGO_TARGET_DIR: path.join(OUT, "cargo-unwind"), CARGO_PROFILE_RELEASE_PANIC: "unwind" };
     await build(["cargo", "build", "--release", "-p", "syncbase-ffi"], ROOT, unwind);
-    await build([path.join(ROOT, "scripts/build-ffi-blood.sh"), process.platform === "darwin" ? "macos" : "linux", lib], ROOT, { BLOOD: blood });
+    await build([path.join(ROOT, "scripts/build-ffi.sh"), process.platform === "darwin" ? "macos" : "linux", lib], ROOT, { BLOOD: blood });
     const env = { ...cargoEnv, SYNCBASE_FFI_LIB: path.join(lib, file), SYNCBASE_FFI_RUST: path.join(unwind.CARGO_TARGET_DIR, "release", file) };
     const cwd = path.join(BLOOD_DIR, "compare/ffi");
     await compare("ffi compare", ["cargo", "test", "--test", "compare"], cwd, { ...env, SYNCBASE_FFI_SEEDS: values.seeds });

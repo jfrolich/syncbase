@@ -5,10 +5,10 @@
  *
  * Loads `rows` synthetic issues (see `data.ts`) through `hydrateRows` or
  * `applyServerBatch` in batches of 5,000, then times reads, queries, an
- * optimistic patch and `evictRows` on the Rust engine (WASM), then again after
+ * optimistic patch and `evictRows` on the engine (WASM), then again after
  * `flushL0` ("flushed": rows read from row segments). Prints one JSON object.
  *
- * `SYNCBASE_ENGINE=blood` loads the Blood engine instead of the Rust one.
+ * `SYNCBASE_ENGINE=rust` loads the Rust engine instead of the Blood one.
  * `SB_WASM_FILE=<path>` loads another build of the bundle (profiling builds,
  * other opt levels) with the committed JS glue.
  */
@@ -17,8 +17,8 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { QuerySpec, RustWasmModule } from "../../../packages/client/src/index.ts";
 import { RustEngine } from "../../../packages/runtime/src/rust-engine.ts";
-import * as glue from "../../../packages/wasm/pkg/syncbase_wasm.js";
-import { ENGINE_WASM } from "../../../scripts/blood-engine.ts";
+import * as glue from "../../../packages/wasm/binding.js";
+import { ENGINE_WASM } from "../../../scripts/rust-engine.ts";
 import { MODEL, STATUSES, WORDS, generateValues, idOf, putBatch, schema, snapshotRows } from "./data.ts";
 
 function arg(name: string, fallback: string): string {

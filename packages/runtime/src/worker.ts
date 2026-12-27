@@ -220,7 +220,7 @@ export interface SyncbaseWorkerConfig<TEnv> {
  * - `/sync/delta`     -> Fan-out hot-tail mirror first, falling back to Sequencer DO
  * - `/sync/mutate`    -> Fan-out coalescing batcher when configured, falling back to Sequencer DO
  * - `POST /sync/query` | `/sync/aggregate` | `/sync/explain` -> declarative `QuerySpec`
- *   pushdown into the Rust engine over R2 segments + hot rows (sync groups enforced in Rust)
+ *   pushdown into the engine over R2 segments + hot rows (sync groups enforced there)
  */
 export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
   // Footers, index levels and byte ranges of immutable objects, and the immutable

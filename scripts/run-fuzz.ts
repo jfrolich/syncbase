@@ -6,11 +6,11 @@
  * Usage:
  *   bun run test:fuzz:ts                  # run all *.fuzz.ts files
  *   bun run test:fuzz:ts network-sim      # run matching *.fuzz.ts files
- *   SYNCBASE_ENGINE=blood bun run test:fuzz:ts   # on the Blood engine
+ *   SYNCBASE_ENGINE=rust bun run test:fuzz:ts   # on the Rust engine
  */
 
 import { Glob } from "bun";
-import { engineEnv } from "./blood-engine.ts";
+import { engineEnv } from "./rust-engine.ts";
 
 const filters = process.argv.slice(2);
 const all = [...new Glob("{packages,examples}/**/*.fuzz.{ts,tsx}").scanSync(".")].sort();

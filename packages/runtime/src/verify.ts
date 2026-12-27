@@ -13,7 +13,7 @@
  * 4. Every delta pack (`packs/*.sbpack`) under the workspace prefix decodes
  *    cleanly with valid CRC32 checksums and strictly monotonic sequence ranges.
  * 5. Every manifest-referenced search index file (`index/*.sbidx`) exists;
- *    when a `SchemaDescriptor` is supplied, invokes Rust WASM
+ *    when a `SchemaDescriptor` is supplied, invokes WASM
  *    `checkIndexInvariants` to validate every posting list, delete bitmap,
  *    tier structure, and exact row-vs-index parity.
  */
@@ -86,7 +86,7 @@ export interface StorageVerifyReport {
 }
 
 export interface VerifyWorkspaceOptions {
-  /** Optional schema enabling full Rust WASM `checkIndexInvariants` row-vs-index parity. */
+  /** Optional schema enabling full WASM `checkIndexInvariants` row-vs-index parity. */
   schema?: SchemaDescriptor;
   /** Schema version matching `schema` (defaults to `manifest.schemaVersion`). */
   schemaVersion?: number;

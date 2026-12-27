@@ -33,7 +33,7 @@ export interface SegmentRow {
 }
 
 /**
- * Structural interface matching the compiled Rust `syncbase-wasm` stateless
+ * Structural interface matching the compiled `syncbase-wasm` stateless
  * segment building, range-read decoding, and streaming compaction exports.
  */
 export interface SyncbaseWasmCodecModule {
@@ -250,7 +250,7 @@ function cmpCodePoints(a: string, b: string): number {
 }
 
 /**
- * Row key order of the Rust engine (`RowKey: Ord`, strings by UTF-8 bytes),
+ * Row key order of the engine (`RowKey: Ord`, strings by UTF-8 bytes),
  * which is the order rows have inside a segment. Differs from comparing with
  * `<` only for keys mixing astral characters with U+E000..U+FFFF.
  */
@@ -294,7 +294,7 @@ export function readAheadWindows<B extends { offset: number; len: number }>(
 }
 
 /**
- * Create a production `RangeReadableSegmentCodec` backed by the compiled Rust
+ * Create a production `RangeReadableSegmentCodec` backed by the compiled
  * `syncbase-wasm` `SBSEG001` binary segment engine.
  *
  * `blockCache` holds trailer, footer and data block bytes for calls that
@@ -559,7 +559,7 @@ let defaultWasmPromise: Promise<SyncbaseServerWasmModule> | null = null;
 let defaultCodecPromise: Promise<SegmentCodec> | null = null;
 
 /**
- * Load the compiled Rust `syncbase-wasm` module once per runtime (no
+ * Load the compiled `syncbase-wasm` module once per runtime (no
  * configuration needed in Bun and Node). The server needs it: it fails
  * where WASM cannot be initialized without an explicit `WebAssembly.Module`
  * (Cloudflare Workers: call `initSyncbaseWasmSync` and pass `wasm`).
@@ -628,7 +628,7 @@ export function toDeclarativeQueryError(err: unknown): DeclarativeQueryError {
   return new DeclarativeQueryError(message, !serverFault);
 }
 
-/** `SchemaDescriptor` JSON for the Rust engine (the TS descriptor is already serde-shaped). */
+/** `SchemaDescriptor` JSON for the engine (the TS descriptor is already serde-shaped). */
 export function schemaToRustJson(schema: SchemaDescriptor): string {
   return JSON.stringify(schema);
 }

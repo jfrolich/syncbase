@@ -64,7 +64,7 @@ install_wasm_tools() {
   mkdir -p "$tools_dir"
 
   local wb_version binaryen_version os arch wb_target bin_target
-  wb_version="$(sed -n 's/^WASM_BINDGEN_VERSION="\([^"]*\)"/\1/p' "$REPO_ROOT/scripts/build-wasm.sh")"
+  wb_version="$(sed -n 's/^WASM_BINDGEN_VERSION="\([^"]*\)"/\1/p' "$REPO_ROOT/scripts/build-wasm-rust.sh")"
   binaryen_version="$(sed -n 's/^BINARYEN_VERSION="\([^"]*\)"/\1/p' "$REPO_ROOT/scripts/build-wasm.sh")"
   os="$(uname -s)"
   arch="$(uname -m)"

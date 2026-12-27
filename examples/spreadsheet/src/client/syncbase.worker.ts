@@ -1,5 +1,5 @@
 /**
- * The engine host (RFC 0004): the Rust engine, the OPFS replica and the one connection to the
+ * The engine host (RFC 0004): the engine, the OPFS replica and the one connection to the
  * server, shared by every tab. Commands run here (also inside what-if overlays), so it imports
  * them with the models. The schema is the lockfile's (`bun run lock`).
  */

@@ -1,5 +1,5 @@
 /**
- * The Rust engine's binding as the engine host sees it (`syncbase-wasm`'s `WasmEngine`), and the
+ * The engine's binding as the engine host sees it (`syncbase-wasm`'s `WasmEngine`), and the
  * engine's JSON forms of values, rows and ops (`opToRustJson`, `rustJsonToRowState`, ...). The
  * host (`opfs-worker.ts`, `shared-syncbase-host.ts`, `host-sync.ts`) calls the engine directly;
  * the server's wrapper is `RustEngine` in `@syncbase/runtime`.
@@ -395,7 +395,7 @@ export function rustJsonToOp(raw: Record<string, any>): MutationOp {
 }
 
 /**
- * A command as the Rust engine calls it (`registerCommand`): the row it reads arrives as bytes
+ * A command as the engine calls it (`registerCommand`): the row it reads arrives as bytes
  * (row codec) and the payload as Rust value JSON; the ops it returns go back as Rust JSON.
  */
 export function commandApply(

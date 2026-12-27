@@ -61,12 +61,12 @@ Modern apps rarely have one writer per screen. A user edits a document while age
 
 Syncbase replaces that stack with one replicated database:
 
-- **0 ms reads and optimistic writes** — A Rust core (`syncbase-core`) runs as WebAssembly inside a shared browser worker, persisted to OPFS. Reads hit local memory; writes render immediately and sync in the background.
+- **0 ms reads and optimistic writes** — The engine, written in [Blood](blood/README.md), runs as WebAssembly inside a shared browser worker, persisted to OPFS. Reads hit local memory; writes render immediately and sync in the background.
 - **Built for agents as first-class clients** — An agent connects with the exact same `SyncedStore` in Bun, Node, or a Worker. Draft changes into **named overlays** a human can promote or discard in O(1), stream tokens into **CRDT fields** alongside human edits, and scope visibility with **sync-group tokens**.
 - **Three merge rules in one model** — Last-write-wins per field, deterministic **semantic commands** replayed across client and server, and **CRDT fields** (Yjs rich text, PN-counters, LWW-sets, fractional ordering).
 - **Partial sync & cold-start range reads** — Choose per-model load strategies (`instant`, `partial`, `placeholder`, `explicit`, `local`) and slice data by sync groups so clients only pull what they are allowed to see.
 - [On-demand scopes](https://syncbase.org/docs#on-demand-scopes) sync a session when it opens. Stream text previews to peers and search across sessions with a query-only projection and `distinctBy`.
-- **Queries on device and at the edge** — Declarative filters, BM25 search, sorting, projection, cursor paging and grouped aggregates run in the same Rust engine. Partial models fetch server query pages over authorized rows, keep the returned rows locally and re-fetch when relevant server changes arrive. Ordinary row queries include your offline writes; grouped aggregates and `_score` rankings keep the server's answer until refreshed. See [Queries](https://syncbase.org/docs#queries).
+- **Queries on device and at the edge** — Declarative filters, BM25 search, sorting, projection, cursor paging and grouped aggregates run in the same engine. Partial models fetch server query pages over authorized rows, keep the returned rows locally and re-fetch when relevant server changes arrive. Ordinary row queries include your offline writes; grouped aggregates and `_score` rankings keep the server's answer until refreshed. See [Queries](https://syncbase.org/docs#queries).
 - **Zero database to manage** — Deploy on **Cloudflare Workers** (Durable Objects + R2) or self-host stateless **Bun replicas** (`syncbase serve`) over any S3-compatible bucket (AWS S3, Cloudflare R2, Tigris, or local disk). No Postgres, no etcd.
 
 ---
@@ -137,7 +137,7 @@ bunx syncbase token --secret dev-secret --user alice --workspace default --group
 
 ### 4. Wire the worker and store
 
-The Rust/WASM engine runs in a worker shared across tabs:
+The WASM engine runs in a worker shared across tabs:
 
 ```ts
 // src/syncbase.worker.ts
@@ -295,7 +295,7 @@ All TypeScript packages ship compiled ES modules with `.d.ts` types (compatible 
 | [`@syncbase/client`](packages/client) | Models, decorators, `SyncedStore`, queries, commands, CRDT codecs, transports, OPFS worker host |
 | [`@syncbase/react`](packages/react) | `SyncbaseProvider`, `useModel`, `useCollection`, `useQuery`, `useReactive`, `useCrdt`, `useAwareness`, DevTools |
 | [`@syncbase/reactive`](packages/reactive) | Fine-grained signals (`Signal`, `Computed`, `Reaction`, `batch`) with zero dependencies |
-| [`@syncbase/wasm`](packages/wasm) | Precompiled Rust `syncbase-core` engine for browsers, Workers, Bun, and Node (installed with `@syncbase/client`) |
+| [`@syncbase/wasm`](packages/wasm) | Precompiled engine for browsers, Workers, Bun, and Node (installed with `@syncbase/client`) |
 | [`@syncbase/vite`](packages/vite) | Vite plugin for Stage 3 decorators and ES-module workers (powered by `tsrs`) |
 | [`@syncbase/cli`](packages/cli) | `syncbase serve`, `token`, `lock`, `diff`, `codegen`, `migrate`, `diagnose`, `gc`, `inspect` |
 | [`@syncbase/runtime`](packages/runtime) | Host-neutral server core: sequencer, fan-out, leveled compaction, WAL stores, JWT auth, write policies |
@@ -303,7 +303,7 @@ All TypeScript packages ship compiled ES modules with `.d.ts` types (compatible 
 | [`@syncbase/node`](packages/node) | Self-hosted Bun standalone and multi-node cluster server + S3/R2 object store |
 | [`@syncbase/schema`](packages/schema) | Static TypeScript schema parser (`tsrs`), `syncbase.lock.json` diffing, and Swift/Kotlin/Rust/TS codegen |
 | [`@syncbase/react-native`](packages/react-native) | React Native persistence and lifecycle adapter |
-| [`packages/swift`](packages/swift) · [`packages/kotlin`](packages/kotlin) | Native iOS/macOS and Android bindings generated from `crates/syncbase-ffi` via UniFFI |
+| [`packages/swift`](packages/swift) · [`packages/kotlin`](packages/kotlin) | Native iOS/macOS and Android SDKs on the native engine (`blood/ffi`) |
 
 The [Syncbase Cloud dashboard](packages/cloud) uses `@syncbase/client` to follow project changes in a private, read-only workspace. Authentication, credentials, files and project writes use the HTTP API.
 
@@ -344,11 +344,12 @@ bun run scripts/check-consumer.ts       # End-to-end consumer test (Node, Vite, 
 ### Repository layout
 
 ```text
-crates/
-  syncbase-core/        Rust storage engine, indexes, full-text search, segments, CRDTs
-  syncbase-wasm/        WebAssembly target for browsers, Workers, Bun, and Node
-  syncbase-ffi/         UniFFI bindings for Swift and Kotlin
-blood/                  The same engine in Blood, not published; see blood/README.md
+blood/                  The engine, in Blood; see blood/README.md
+  core/                 Storage engine, indexes, full-text search, segments, CRDTs
+  wasm/                 WebAssembly target for browsers, Workers, Bun, and Node
+  ffi/                  Native library for Swift and Kotlin
+  server/               Native server
+crates/                 The same engine in Rust: the reference the tests compare with, not published
 packages/               TypeScript npm packages (@syncbase/*) + Swift & Kotlin bindings
 examples/               Linear, Agent Orchestrator, Canvas, Docs, Spreadsheet, and Cloudflare host
 templates/              Starter templates for Cloudflare Workers and Docker

@@ -1,7 +1,7 @@
 {
   "name": "@syncbase/wasm",
   "version": "0.0.4",
-  "description": "Syncbase Rust core compiled to WebAssembly, with its loader",
+  "description": "Syncbase engine (written in Blood) compiled to WebAssembly, with its loader",
   "license": "Apache-2.0",
   "homepage": "https://syncbase.org",
   "repository": {
@@ -14,6 +14,8 @@
   },
   "files": [
     "dist",
+    "binding.js",
+    "binding.d.ts",
     "pkg",
     "wasm-module.d.ts"
   ],
@@ -23,7 +25,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./pkg": "./pkg/syncbase_wasm.js",
+    "./pkg": {
+      "types": "./binding.d.ts",
+      "default": "./binding.js"
+    },
     "./syncbase_wasm_bg.wasm": {
       "types": "./wasm-module.d.ts",
       "default": "./pkg/syncbase_wasm_bg.wasm"

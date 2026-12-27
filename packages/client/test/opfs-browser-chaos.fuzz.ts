@@ -18,14 +18,14 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ENGINE_WASM, bloodEngine, onBlood } from "../../../scripts/blood-engine.ts";
+import { ENGINE_WASM, rustEngine, onRust } from "../../../scripts/rust-engine.ts";
 import { rid } from "./rid.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const HAS_AGENT_BROWSER = Bun.which("agent-browser") !== null;
 
 const WORKER_ENTRY_SOURCE = `
-import initWasm, * as wasm from "${resolve(REPO_ROOT, "packages/wasm/pkg/syncbase_wasm.js")}";
+import initWasm, * as wasm from "${resolve(REPO_ROOT, "packages/wasm/binding.js")}";
 import {
   Model,
   OpfsWorkerHost,
@@ -327,7 +327,7 @@ describe("Real Chromium OPFS + Web Locks + Worker-kill chaos", () => {
           entrypoints: [tmpWorkerPath],
           target: "browser",
           format: "esm",
-          plugins: onBlood ? [bloodEngine] : [],
+          plugins: onRust ? [rustEngine] : [],
         });
         if (!built.success) {
           throw new Error(`Worker bundle failed: ${built.logs.map((l) => l.message).join("\n")}`);

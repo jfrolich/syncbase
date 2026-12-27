@@ -2,7 +2,7 @@
 import PackageDescription
 
 // Budget Planner for macOS: the spreadsheet example as a native SwiftUI app on
-// the Syncbase Swift SDK. Build it with `./build.sh` (it builds the Rust engine
+// the Syncbase Swift SDK. Build it with `./build.sh` (it builds the engine
 // it links, then the app bundle).
 let package = Package(
     name: "BudgetPlanner",

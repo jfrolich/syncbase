@@ -139,7 +139,7 @@ public struct SyncbaseClientConfig: Sendable {
     }
 }
 
-/// Observable SwiftUI wrapper around the Rust `yrs::Doc` FFI bridge.
+/// Observable SwiftUI wrapper around the engine's Yjs document.
 /// Wire-compatible with Yjs v1 clients on web and Android.
 @Observable
 @MainActor
@@ -304,7 +304,7 @@ private struct ShortAnswer: Error, CustomStringConvertible {
     var description: String { "\(path): the user's access changed since the last connection: connect to load these rows" }
 }
 
-/// The engine is a Rust object behind a mutex: safe to use from any thread.
+/// The engine is a native object behind a lock: safe to use from any thread.
 private final class EngineBox: @unchecked Sendable {
     let engine: SyncbaseNativeEngine
     init(_ engine: SyncbaseNativeEngine) { self.engine = engine }
@@ -322,7 +322,7 @@ private struct WeakLiveQuery {
     weak var query: (any LiveQueryRefreshing)?
 }
 
-/// Native iOS/macOS Syncbase client: the Rust engine (`syncbase-ffi`) as the
+/// Native iOS/macOS Syncbase client: the native engine (`blood/ffi`) as the
 /// local replica, synced with a Syncbase server over HTTP and a WebSocket the
 /// way `@syncbase/client` syncs a browser.
 ///

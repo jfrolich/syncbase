@@ -1,5 +1,5 @@
 /**
- * Tab side of the engine host (RFC 0004 section 11): a browser tab reaches ONE Rust WASM +
+ * Tab side of the engine host (RFC 0004 section 11): a browser tab reaches ONE WASM +
  * OPFS engine and ONE upstream WebSocket shared by every tab of the app:
  *
  * 1. **`SharedWorker` available (desktop):** the app's worker entry (`serveSyncbaseHost`)
@@ -315,7 +315,7 @@ export interface LeaderElectedPortOptions {
  * for browsers without `SharedWorker` (Android Chrome / mobile Safari).
  *
  * The elected leader tab runs the one engine host (the app's worker entry in a dedicated
- * worker: one Rust WASM engine, the OPFS replica and one WebSocket); follower tabs relay their
+ * worker: one WASM engine, the OPFS replica and one WebSocket); follower tabs relay their
  * port's messages over `BroadcastChannel`. When the leader tab closes, a waiting follower
  * acquires the Web Lock and opens a new host, which reopens the replica and `pending.sbw1`;
  * every tab's store then opens it again and rebinds (`hostReplaced`).

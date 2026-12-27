@@ -6,11 +6,11 @@
  *                                 [--label name] [--iterations 300] [--concurrency 16]
  *                                 [--skip countByStatus,searchCommon]
  *
- * Systems: syncbase-server, syncbase-rust, syncbase-rust-bin, syncbase-rust-ws,
+ * Systems: syncbase-server, syncbase-native, syncbase-native-bin, syncbase-native-ws,
  * syncbase-engine, postgres, postgres-async, mysql, mysql-relaxed, sqlite.
- * `syncbase-rust`, `syncbase-rust-bin` (`SBW1` bodies) and `syncbase-rust-ws`
- * (`SBW1` frames over `/sync/ws`) run `target/release/syncbase-server`
- * (`cargo build --release -p syncbase-server`). Postgres and MySQL are reached
+ * `syncbase-native`, `syncbase-native-bin` (`SBW1` bodies) and `syncbase-native-ws`
+ * (`SBW1` frames over `/sync/ws`) run `target/syncbase-server`
+ * (in `blood/`: `blood build server --release --lto full -o ../target/syncbase-server`). Postgres and MySQL are reached
  * at `PG_URL` and `MYSQL_URL` (defaults: the containers of the README).
  * Writes `results/<label>.json` and `results/<label>.md` after every system.
  * A run with a label that has results of the same size adds its systems to
@@ -21,7 +21,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CREATED_AT_BASE, CREATED_AT_STEP_MS, Dataset, type Issue, type QueryPlan, STATUSES, TEAM_COUNT, extraRow, planOf, rowId, teamId } from "./src/dataset.ts";
-import { type System, mysql, postgres, sqlite, syncbaseEmbedded, syncbaseRust, syncbaseServer } from "./src/systems.ts";
+import { type System, mysql, postgres, sqlite, syncbaseEmbedded, syncbaseNative, syncbaseServer } from "./src/systems.ts";
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -42,9 +42,9 @@ const MYSQL_URL = process.env.MYSQL_URL ?? "mysql://root@127.0.0.1:3306/bench";
 
 const FACTORIES: Record<string, () => System> = {
   "syncbase-server": () => syncbaseServer(path.join(SCRATCH, "syncbase-server")),
-  "syncbase-rust": () => syncbaseRust(path.join(SCRATCH, "syncbase-rust")),
-  "syncbase-rust-bin": () => syncbaseRust(path.join(SCRATCH, "syncbase-rust-bin"), { binary: true }),
-  "syncbase-rust-ws": () => syncbaseRust(path.join(SCRATCH, "syncbase-rust-ws"), { ws: true }),
+  "syncbase-native": () => syncbaseNative(path.join(SCRATCH, "syncbase-native")),
+  "syncbase-native-bin": () => syncbaseNative(path.join(SCRATCH, "syncbase-native-bin"), { binary: true }),
+  "syncbase-native-ws": () => syncbaseNative(path.join(SCRATCH, "syncbase-native-ws"), { ws: true }),
   "syncbase-engine": () => syncbaseEmbedded(),
   postgres: () => postgres(PG_URL),
   "postgres-async": () => postgres(PG_URL, { asyncCommit: true }),

@@ -4,10 +4,11 @@
 
 - Any change to public API, behavior, wire protocol or limits must update `website/content/docs.md` in the same change, plus `website/content/architecture.md` and `README.md` where relevant. Keep the website's HTML pages and Markdown twins consistent when both describe the changed behavior.
 
-## Two Engines: Rust and Blood
+## The Engine: Blood, with Rust as Its Reference
 
-- The engine exists in Rust (`crates/`) and in Blood (`blood/`), and both must behave the same. While both exist, a change to the behavior of one must land in the other in the same change. Rust is the default and the one we publish.
-- Check it with `bun run test:blood`, which builds both and compares them on random work. Narrow it while you iterate, e.g. `bun run test:blood engine --seeds 50`. `scripts/build-wasm-blood.sh && SYNCBASE_ENGINE=blood bun run test` runs the TypeScript tests on Blood.
+- The engine we publish is written in Blood (`blood/`): it is `@syncbase/wasm`, the server and the library behind Swift and Kotlin. The Rust one (`crates/`) is what it is tested against, and both must behave the same: a change to the behavior of one must land in the other in the same change.
+- Check it with `bun run test:blood`, which builds both and compares them on random work. Narrow it while you iterate, e.g. `bun run test:blood engine --seeds 50`. `SYNCBASE_ENGINE=rust bun run test` runs the TypeScript tests on Rust.
+- After a change in `blood/core`, `blood/yjs` or `blood/wasm*`, run `scripts/build-wasm.sh` and commit `packages/wasm/pkg`. After one in the Rust crates behind it, do the same with `scripts/build-wasm-rust.sh` and `packages/wasm-rust/pkg`.
 - `blood/README.md` says how to install, build and test Blood, and lists every deliberate difference. Add to that list only for a good reason.
 
 ## Ordering in Apps and Examples

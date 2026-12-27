@@ -1,5 +1,5 @@
 /**
- * The engine host (RFC 0004): the Rust engine, the OPFS replica and the one connection to
+ * The engine host (RFC 0004): the engine, the OPFS replica and the one connection to
  * the server, shared by every tab of the app. `createBrowserSyncbase` starts it as a
  * SharedWorker, or as the leader tab's dedicated worker where SharedWorker is missing.
  * Commands run here, so the host imports them with the models. The schema is the lockfile's

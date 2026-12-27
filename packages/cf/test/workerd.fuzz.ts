@@ -19,7 +19,7 @@ import {
 } from "@syncbase/client";
 import { rid } from "../../client/test/rid.ts";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { ENGINE_WASM, bloodEngine, onBlood } from "../../../scripts/blood-engine.ts";
+import { ENGINE_WASM, rustEngine, onRust } from "../../../scripts/rust-engine.ts";
 import {
   type HistoryOp,
   type KvOpInput,
@@ -69,7 +69,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
       target: "browser",
       format: "esm",
       plugins: [
-        ...(onBlood ? [bloodEngine] : []),
+        ...(onRust ? [rustEngine] : []),
         {
           name: "external-wasm",
           setup(build) {

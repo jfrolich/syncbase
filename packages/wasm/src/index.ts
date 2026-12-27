@@ -1,4 +1,4 @@
-import init, * as wasm from "../pkg/syncbase_wasm.js";
+import init, * as wasm from "../binding.js";
 
 let initialized = false;
 
@@ -10,7 +10,7 @@ export type WasmInitSource =
   | Response;
 
 /**
- * Initialize the compiled Rust `syncbase-wasm` module across runtimes:
+ * Initialize the compiled engine (`blood/wasm`) across runtimes:
  * - Cloudflare Workers: pass the statically imported `WebAssembly.Module` (`import wasmMod from "@syncbase/wasm/syncbase_wasm_bg.wasm"`).
  * - Browser / Dedicated Worker: pass a URL or omit to fetch relative to `syncbase_wasm.js`.
  * - Bun / Node (22.3 or later): omit to read the `.wasm` file next to this package from disk.
@@ -63,4 +63,4 @@ export function initSyncbaseWasmSync(module: WebAssembly.Module | BufferSource):
   return wasm;
 }
 
-export * from "../pkg/syncbase_wasm.js";
+export * from "../binding.js";

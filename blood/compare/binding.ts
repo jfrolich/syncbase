@@ -6,14 +6,14 @@
  *   bun blood/compare/binding.ts [--seeds 200] [--start 0] [--module other.wasm]
  */
 import { readFileSync } from "node:fs";
-import * as rust from "../../packages/wasm/pkg/syncbase_wasm.js";
-import * as blood from "../../packages/wasm-blood/binding.js";
+import * as rust from "../../packages/wasm-rust/pkg/syncbase_wasm.js";
+import * as blood from "../../packages/wasm/binding.js";
 import { misshapen, routed } from "./programs";
 import { arg, frame, keyed, rid, rng, type Rng, row, same } from "./shared";
 
 const pkg = (name: string) => new URL(`../../packages/${name}/pkg/syncbase_wasm_bg.wasm`, import.meta.url).pathname;
-rust.initSync({ module: readFileSync(pkg("wasm")) });
-blood.initSync({ module: readFileSync(arg("module", pkg("wasm-blood"))) });
+rust.initSync({ module: readFileSync(pkg("wasm-rust")) });
+blood.initSync({ module: readFileSync(arg("module", pkg("wasm"))) });
 const both = [rust, blood as unknown as typeof rust] as const;
 const counts: Record<string, number> = {};
 const count = (what: string) => { counts[what] = (counts[what] ?? 0) + 1; };

@@ -433,26 +433,26 @@ export function syncbaseServer(dataDir: string): System {
   });
 }
 
-const RUST_SERVER = path.resolve(import.meta.dir, "../../../target/release/syncbase-server");
+const NATIVE_SERVER = path.resolve(import.meta.dir, "../../../target/syncbase-server");
 
 /**
- * The native Rust server (`crates/syncbase-server`, built with
- * `cargo build --release -p syncbase-server`) in a child process, over the
+ * The native server (`blood/server`, built in `blood/` with
+ * `blood build server --release --lto full -o ../target/syncbase-server`) in a child process, over the
  * same HTTP contract: JSON bodies, or `SBW1` both ways with `binary`.
  */
-export function syncbaseRust(dataDir: string, opts: { binary?: boolean; ws?: boolean } = {}): System {
+export function syncbaseNative(dataDir: string, opts: { binary?: boolean; ws?: boolean } = {}): System {
   const schemaFile = `${dataDir}.schema.json`;
   return syncbaseOverHttp(dataDir, {
-    name: opts.ws ? "syncbase rust (WebSocket)" : opts.binary ? "syncbase rust (SBW1)" : "syncbase rust",
+    name: opts.ws ? "syncbase native (WebSocket)" : opts.binary ? "syncbase native (SBW1)" : "syncbase native",
     binary: opts.binary || opts.ws,
     ws: opts.ws,
     spawn: () => {
-      if (!existsSync(RUST_SERVER)) throw new Error(`${RUST_SERVER} is missing: run cargo build --release -p syncbase-server`);
+      if (!existsSync(NATIVE_SERVER)) throw new Error(`${NATIVE_SERVER} is missing: run \`blood build server --release --lto full -o ../target/syncbase-server\` in blood/`);
       writeFileSync(schemaFile, JSON.stringify(SCHEMA));
-      return [RUST_SERVER, "--dev-auth", "--data-dir", dataDir, "--schema", schemaFile];
+      return [NATIVE_SERVER, "--dev-auth", "--data-dir", dataDir, "--schema", schemaFile];
     },
     describe: (state) =>
-      `native \`syncbase-server\` (Tokio + Hyper, ${os.cpus().length} worker threads sharing one engine and its caches), group-committed local WAL (fdatasync per group), segments and index files in a local directory, ${opts.ws ? `${WS_SOCKETS} WebSockets (\`/sync/ws\`) with SBW1 frames, requests matched to answers by \`id\`` : `${opts.binary ? "SBW1" : "JSON"} bodies`}; ${state}`,
+      `native \`syncbase-server\` (Blood, ${os.cpus().length} processors), group-committed local WAL (fdatasync per group), segments and index files in a local directory, ${opts.ws ? `${WS_SOCKETS} WebSockets (\`/sync/ws\`) with SBW1 frames, requests matched to answers by \`id\`` : `${opts.binary ? "SBW1" : "JSON"} bodies`}; ${state}`,
   });
 }
 
@@ -640,7 +640,7 @@ function syncbaseOverHttp(dataDir: string, proc: ServerProcess): System {
 }
 
 /**
- * The Rust engine in this process, as a client (or a server's hot rows)
+ * The engine in this process, as a client (or a server's hot rows)
  * holds its data: rows in memory, queries answered locally. Writes are
  * confirmed server batches; nothing is written to disk.
  */
@@ -658,7 +658,7 @@ export function syncbaseEmbedded(): System {
   return {
     name: "syncbase engine (in process)",
     async describe() {
-      return `Rust engine as WASM on Bun ${Bun.version}, rows in memory (no disk), the store a client queries locally`;
+      return `engine as WASM on Bun ${Bun.version}, rows in memory (no disk), the store a client queries locally`;
     },
     async reset() {
       wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;

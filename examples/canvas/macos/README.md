@@ -1,20 +1,20 @@
 # Syncbase Canvas for macOS
 
-A native SwiftUI Mac app for the [canvas example](../), built on the Syncbase Swift SDK (`packages/swift`) and the Rust engine (`crates/syncbase-ffi`). It opens the same hosted rooms as the web app at <https://examples.syncbase.org/canvas/>, so a board edited in the browser and on the Mac is one board: stickies, cards, frames, connectors, text, colors, +1 votes, layer order, cursors and selections sync both ways.
+A native SwiftUI Mac app for the [canvas example](../), built on the Syncbase Swift SDK (`packages/swift`) and the native engine (`blood/ffi`). It opens the same hosted rooms as the web app at <https://examples.syncbase.org/canvas/>, so a board edited in the browser and on the Mac is one board: stickies, cards, frames, connectors, text, colors, +1 votes, layer order, cursors and selections sync both ways.
 
 ## Build and run
 
-You need macOS 14 or later, Xcode 16 or later and a Rust toolchain (`rustup`; the repository pins the version).
+You need macOS 14 or later, Xcode 16.4 or later on Apple silicon, and the Blood compiler: run `scripts/install-blood.sh`, then `~/.blood/bin/blood pkg fetch` in `blood/`.
 
 ```bash
 cd examples/canvas/macos
 ./build.sh --open
 ```
 
-`build.sh` builds the engine as a static library (`cargo build -p syncbase-ffi --release`), builds the app with SwiftPM and assembles `build/Syncbase Canvas.app`. To work on it in Xcode, build the engine once, then open the package:
+`build.sh` builds the engine as a static library (`scripts/build-ffi.sh macos`), builds the app with SwiftPM and assembles `build/Syncbase Canvas.app`. To work on it in Xcode, build the engine once, then open the package:
 
 ```bash
-cargo build -p syncbase-ffi --release
+../../../scripts/build-ffi.sh macos
 open Package.swift          # Xcode: Product ▸ Run
 ```
 

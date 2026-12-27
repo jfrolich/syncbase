@@ -2,10 +2,10 @@
 import Foundation
 import PackageDescription
 
-/// The Rust engine, built by `./build.sh` (`cargo build -p syncbase-ffi --release`). Linked
+/// The engine, built by `./build.sh` (`scripts/build-ffi.sh macos`). Linked
 /// statically, so the app bundle carries no extra dylib.
 let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../..").standardized.path
-let engine = "\(repo)/target/release/libsyncbase_ffi.a"
+let engine = "\(repo)/target/ffi/macos/libsyncbase_ffi.a"
 
 let package = Package(
     name: "SyncbaseCanvas",

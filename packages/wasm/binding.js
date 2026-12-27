@@ -1,7 +1,7 @@
 /* @ts-self-types="./binding.d.ts" */
 
 // The JS half of `blood/wasm`: the classes and functions wasm-bindgen generates for Rust's
-// engine (`packages/wasm/pkg/syncbase_wasm.js`), over the Blood module. A caller cannot tell
+// engine (`packages/wasm-rust/pkg/syncbase_wasm.js`), over the Blood module. A caller cannot tell
 // them apart: names, arguments, answers, `free()` and thrown errors are the same.
 //
 // Every call is `sb_call(root, op, id, args)`: the number of the export, the number of the

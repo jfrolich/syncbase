@@ -1,5 +1,5 @@
 /**
- * The engine host: the Rust engine, the local replica and the one connection to the server,
+ * The engine host: the engine, the local replica and the one connection to the server,
  * shared by every tab of the app. Commands run here, so the host imports them with the models.
  */
 import { serveSyncbaseHost } from "@syncbase/client";

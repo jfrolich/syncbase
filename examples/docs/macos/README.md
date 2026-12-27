@@ -13,7 +13,7 @@ A native SwiftUI + AppKit macOS client for the Syncbase collaborative Docs examp
 
 ## Build & run
 
-Requires macOS 15+, Xcode 16+ (Swift 6), Rust (`cargo`) and Bun at build time.
+Requires macOS 15+ on Apple silicon, Xcode 16.4+ (Swift 6), Bun and the Blood compiler at build time: run `scripts/install-blood.sh`, then `~/.blood/bin/blood pkg fetch` in `blood/`.
 
 ```bash
 bun install --frozen-lockfile                   # from the repository root
@@ -27,7 +27,7 @@ cd examples/docs/macos
 
 For SwiftPM development, run `./build.sh --editor-only` after changing the editor sources. The unbundled executable and WebKit test load `build/Editor/editor.html` directly. Neither mode needs a dev server or CDN.
 
-`DocsStore` owns the only sync connection. It sends the selected row's Yjs updates to WebKit and writes local updates as `crdtUpdate` mutations. It reads the merged live body through Yrs for search and Writing Assistant. `createYjsAwareness` passes selections through the native client on `docs-page:<pageId>`. Private previews load a separate read-only document and publish no cursors.
+`DocsStore` owns the only sync connection. It sends the selected row's Yjs updates to WebKit and writes local updates as `crdtUpdate` mutations. It reads the merged live body through the engine for search and Writing Assistant. `createYjsAwareness` passes selections through the native client on `docs-page:<pageId>`. Private previews load a separate read-only document and publish no cursors.
 
 Launch flags:
 - `--room <url>`: open a room URL (or room ID) on launch
@@ -47,5 +47,5 @@ bun run --cwd examples/docs vectors -- --check
 
 # Live end-to-end Swift test against examples.syncbase.org/docs/
 SYNCBASE_LIVE=1 swift test --package-path examples/docs/macos \
-  -Xlinker "-L$PWD/target/debug" -Xlinker -lsyncbase_ffi -Xlinker -rpath -Xlinker "$PWD/target/debug"
+  -Xlinker "-L$PWD/target/ffi/dev" -Xlinker -lsyncbase_ffi -Xlinker -rpath -Xlinker "$PWD/target/ffi/dev"
 ```

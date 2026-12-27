@@ -517,7 +517,7 @@ async function handleAgentChatTurn(params: {
   const reply =
     outputs.length > 0
       ? `Here's what I pulled directly from the local \`syncbase\` repo:\n\n\`\`\`\n${outputs[0]!.slice(0, 760)}\n\`\`\`\n\nSwitch the run driver to **Claude Code (ACP / CLI)**, **Codex (ACP / CLI)**, or **OpenCode (ACP)** above to chat with a real coding agent over ACP/stdio.`
-      : `Synced live over Syncbase (Rust WASM + R2 segments + Yjs streaming).\n\nTry:\n- **Check git status** or recent commits\n- **Read DESIGN.md** (or any repo file)\n- **Run tests** (opens a human approval gate)\n- **Spawn a worker** — or switch the driver dropdown to **Claude Code (ACP/CLI)**, **Codex (ACP/CLI)**, or **OpenCode (ACP)** for a live coding agent.`;
+      : `Synced live over Syncbase (WASM + R2 segments + Yjs streaming).\n\nTry:\n- **Check git status** or recent commits\n- **Read DESIGN.md** (or any repo file)\n- **Run tests** (opens a human approval gate)\n- **Spawn a worker** — or switch the driver dropdown to **Claude Code (ACP/CLI)**, **Codex (ACP/CLI)**, or **OpenCode (ACP)** for a live coding agent.`;
 
   await streamTextToMessage(msgId, projectId, reply);
   await updateChatMessage(msgId, projectId, { status: "done" });

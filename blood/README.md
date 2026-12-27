@@ -1,14 +1,15 @@
-# The engine in Blood
+# The engine
 
-The Rust code of Syncbase (`crates/`) written again in [Blood](https://blood-lang.org) 0.0.19.
-Both versions live side by side. Rust is the default and the only one we publish. A change to the
-engine must land in both, and `bun run test:blood` checks that they still agree.
+Syncbase's engine, in [Blood](https://blood-lang.org) 0.0.19. It is what we publish: the module in
+`@syncbase/wasm`, the library behind Swift and Kotlin, and the native server. The Rust code
+(`crates/`) that it was ported from is its reference. A change to the engine must land in both,
+and `bun run test:blood` checks that they still agree.
 
 | Here | In Rust | What it is |
 | --- | --- | --- |
 | `core` | `crates/syncbase-core` | The engine |
 | `yjs` | the crate `yrs` | Yjs documents |
-| `wasm`, `wasm-text` | `crates/syncbase-wasm` | The WebAssembly module behind `packages/wasm-blood` |
+| `wasm`, `wasm-text` | `crates/syncbase-wasm` | The WebAssembly module of `packages/wasm` |
 | `ffi`, `native-store` | `crates/syncbase-ffi` | The library behind the Swift and Kotlin packages ([README](ffi/README.md)) |
 | `server` | `crates/syncbase-server` | The HTTP server |
 | `trial`, `compare`, `server-tests` | | Programs that give both versions the same work |
@@ -35,25 +36,24 @@ bun run test:blood                          # every comparison with Rust; needs 
 bun run test:blood engine --seeds 2000      # one part, longer
 bun blood/compare/binding.ts                # the two WebAssembly packages as JavaScript sees them
 
-scripts/build-wasm-blood.sh                 # packages/wasm-blood/pkg
-SYNCBASE_ENGINE=blood bun run test          # the TypeScript tests on that module
-SYNCBASE_ENGINE=blood bun run test:fuzz:ts
+scripts/build-wasm.sh                       # packages/wasm/pkg, which is in Git
+bun run test && bun run test:fuzz:ts        # the TypeScript tests on that module
+SYNCBASE_ENGINE=rust bun run test           # the same on the Rust one (packages/wasm-rust)
 
-SYNCBASE_FFI=blood scripts/test-kotlin.sh
-SYNCBASE_FFI=blood scripts/test-swift.sh    # on a Mac
+scripts/test-kotlin.sh                      # SYNCBASE_FFI=rust for the Rust library and server
+scripts/test-swift.sh                       # on a Mac
 ```
 
 `blood lint` prints advice about Blood's own packages `http` and `tls`. Only warnings make it fail.
 
-The built module is not in Git. After a fresh checkout, `SYNCBASE_ENGINE=blood` stops with a
-message until `scripts/build-wasm-blood.sh` has run. Nothing else needs a Blood binary.
+After a change to the engine, run `scripts/build-wasm.sh` and commit `packages/wasm/pkg`.
+`SYNCBASE_ENGINE` exists only in our test scripts and benchmarks; published packages do not read it.
 
 ## Use it
 
-- **JavaScript**: `@syncbase/wasm-blood` has the exports of `@syncbase/wasm`. It is private, so it
-  works only in this repository. Give its module to a host that takes one as an argument.
-  `SYNCBASE_ENGINE` exists only in our test scripts and benchmarks; published packages do not read it.
-- **Swift and Kotlin**: link the library of `scripts/build-ffi-blood.sh` in place of the Rust one.
+- **JavaScript**: `@syncbase/wasm`. The module needs WebAssembly SIMD, which browsers have had since
+  Chrome 91, Firefox 89 and Safari 16.4.
+- **Swift and Kotlin**: link the library of `scripts/build-ffi.sh`.
 - **Server**: `cd blood && blood build server --release --lto full -o syncbase-server`. It takes
   the options of the Rust server and reads its files. Both take the commands `flush`, `settle` and
   `describe` on standard input, and over HTTP (`/_admin/flush` and so on) only with `--dev-auth`.

@@ -1,5 +1,5 @@
 /**
- * The engine's row rules the server applies outside an engine, by the Rust engine (WASM): the
+ * The engine's row rules the server applies outside an engine, by the engine (WASM): the
  * join of two row states (`RowState::merge_from`), and a full-text field's length for BM25
  * (`tokenize_full_text_counts`). The WASM module must be loaded (`loadDefaultWasmModule`, or
  * the Worker's `initSyncbaseWasmSync`) before either runs: every server path that merges rows
