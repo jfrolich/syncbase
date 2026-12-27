@@ -383,6 +383,26 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     expect(await key(`@belongsTo(() => Team) accessor team: unknown;`)).toMatchObject({ kind: "ref", indexed: true });
   }, 20_000);
 
+  test("a model's scope may be a variable, and one the source does not say is an error", async () => {
+    const scope = { kind: "session", parent: "Session", foreignKey: "sessionId" };
+    const literal = JSON.stringify(scope);
+    const parse = async (before: string, options: string) =>
+      (await parseSchemaFromSource(`
+        ${before}
+        @model({ name: "Session" }) class Session { @field() accessor title = ""; }
+        @model(${options}) class Message { @field({ indexed: true }) accessor sessionId = ""; }
+      `)).models.find((x) => x.name === "Message")!.scope;
+    expect(await parse(`const room = ${literal} as const;`, `{ scope: room }`)).toEqual(scope);
+    expect(await parse(`const scope = ${literal};`, `{ scope }`)).toEqual(scope);
+    expect(await parse(`const shared = { scope: ${literal} };`, `{ ...shared }`)).toEqual(scope);
+    expect(await parse(`const options = { scope: ${literal} };`, `options`)).toEqual(scope);
+    expect(await parse(`const shared = { scope: { kind: "x", parent: "X", foreignKey: "x" } };`, `{ ...shared, scope: ${literal} }`)).toEqual(scope);
+    expect(await parse(`const shared = { loadStrategy: "partial" };`, `{ ...shared }`)).toBeUndefined();
+    for (const options of ["{ scope: room() }", "{ ...shared() }"]) {
+      await expect(parse(`const room = () => (${literal}); const shared = () => ({ scope: room() });`, options)).rejects.toThrow("The scope of 'Message' must be");
+    }
+  }, 20_000);
+
   test("a store and its host take the schema and its version from the lockfile, with no `type` on a field", async () => {
     const fixture = path.join(import.meta.dir, "fixtures/untyped-models.ts");
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-lock-client-"));

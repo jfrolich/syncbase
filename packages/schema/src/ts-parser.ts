@@ -52,6 +52,8 @@ import {
   isPropertyDeclaration,
   isReturnStatement,
   isSatisfiesExpression,
+  isShorthandPropertyAssignment,
+  isSpreadAssignment,
   isSpreadElement,
   isStringLiteral,
   isTemplateExpression,
@@ -410,8 +412,8 @@ async function extractModelIR(
   const modelName = (optsObj ? getStringProp(optsObj, "name") : undefined) ?? className;
   const rawStrategy = optsObj ? getStringProp(optsObj, "loadStrategy") : undefined;
   const loadStrategy = LOAD_STRATEGIES.find((s) => s === rawStrategy);
-  const scopeExpr = optsObj && getObjectProp(optsObj, "scope");
-  if (scopeExpr && !isObjectLiteralExpression(scopeExpr)) throw new Error("scope must be a literal object");
+  const optsArg = modelDec.arguments[0];
+  const scopeExpr = optsArg && (await findScope(optsArg, modelName, checker));
   const scope = scopeExpr ? {
     kind: getStringProp(scopeExpr, "kind") ?? "",
     parent: getStringProp(scopeExpr, "parent") ?? "",
@@ -1018,8 +1020,43 @@ async function resolveCrdtCodecName(expr: Expression, checker: Checker, depth = 
   return undefined;
 }
 
+/** The object literal an expression is, or the variables and imports it names lead to. */
+async function resolveObjectLiteral(expr: Expression, checker: Checker, depth = 0): Promise<ObjectLiteralExpression | undefined> {
+  const u = unwrapExpression(expr);
+  if (isObjectLiteralExpression(u)) return u;
+  if (depth > 8 || !(isIdentifier(u) || isPropertyAccessExpression(u))) return undefined;
+  const decl = await resolveValueDeclaration(u, checker);
+  return decl && (isVariableDeclaration(decl) || isPropertyAssignment(decl)) && decl.initializer
+    ? resolveObjectLiteral(decl.initializer, checker, depth + 1)
+    : undefined;
+}
+
+/** The `scope` of a model's options, also one they spread. Throws when the source does not say what it is. */
+async function findScope(options: Expression, modelName: string, checker: Checker): Promise<ObjectLiteralExpression | undefined> {
+  const literal = await resolveObjectLiteral(options, checker);
+  if (!literal) {
+    const type = await checker.getTypeAtLocation(options);
+    if (!(await type.getProperties()).some((p) => p.name === "scope")) return undefined;
+    throw new Error(`The scope of '${modelName}' must be an object literal, or a variable set to one`);
+  }
+  for (const prop of [...literal.properties].reverse()) {
+    if (isSpreadAssignment(prop)) {
+      const spread = await findScope(prop.expression, modelName, checker);
+      if (spread) return spread;
+    } else if (prop.name && getPropertyName(prop.name) === "scope") {
+      const value = isPropertyAssignment(prop) ? prop.initializer : isShorthandPropertyAssignment(prop) && isIdentifier(prop.name) ? prop.name : undefined;
+      const scope = value && (await resolveObjectLiteral(value, checker));
+      if (!scope) throw new Error(`The scope of '${modelName}' must be an object literal, or a variable set to one`);
+      return scope;
+    }
+  }
+  return undefined;
+}
+
 async function resolveValueDeclaration(node: Expression, checker: Checker): Promise<Declaration | undefined> {
-  let symbol = await checker.getSymbolAtLocation(node);
+  let symbol = isShorthandPropertyAssignment(node.parent)
+    ? await checker.getShorthandAssignmentValueSymbol(node.parent)
+    : await checker.getSymbolAtLocation(node);
   if (symbol && (symbol.flags & SymbolFlags.Alias)) symbol = await checker.getAliasedSymbol(symbol);
   const handle = symbol?.valueDeclaration ?? symbol?.declarations[0];
   return handle ? await handle.resolve() : undefined;

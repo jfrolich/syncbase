@@ -220,6 +220,8 @@ createBrowserSyncbase({ models: MODELS, lockfile, worker, baseUrl, userId });
 serveSyncbaseHost({ models: MODELS, lockfile, commands });   // syncbase.worker.ts
 ```
 
+A model's `scope` can be an object literal or a `const` variable set to one, also an imported one. `syncbase lock` fails when it cannot read the scope from the source.
+
 A model class whose fields, indexes or load strategy no longer match the lockfile throws at startup with `Run 'syncbase lock'`. A change of type alone is only caught by `--check`.
 
 A browser replica is saved with a hash of its schema. One saved under another schema of the same `schemaVersion`, such as before an index was added, is rebuilt from its rows when it is opened.
