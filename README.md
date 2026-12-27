@@ -361,6 +361,6 @@ website/                syncbase.org landing page, architecture guide, and docs
 
 ## Status
 
-Syncbase is currently in **pre-release (`0.0.5`)** — APIs match `packages/*` and breaking changes are possible before `1.0`. Since `0.0.4` every client and store needs a `userId`, and the ID must be the user of the token. Data that `0.0.3` saved is loaded again, and edits it had not sent are lost. Since `0.0.5` the engine is written in Blood, and browsers need WebAssembly SIMD (Chrome 91, Firefox 89, Safari 16.4 or later). See [`DESIGN.md`](DESIGN.md) for the design overview and [`LICENSE`](LICENSE) for Apache License 2.0 terms.
+Syncbase is currently in **pre-release (`0.0.6`)** — APIs match `packages/*` and breaking changes are possible before `1.0`. Since `0.0.4` every client and store needs a `userId`, and the ID must be the user of the token. Data that `0.0.3` saved is loaded again, and edits it had not sent are lost. Since `0.0.5` the engine is written in Blood, and browsers need WebAssembly SIMD (Chrome 91, Firefox 89, Safari 16.4 or later). Since `0.0.6` a client notices a server that lost its data, and loads the rows that an older version saved once more. See [`DESIGN.md`](DESIGN.md) for the design overview and [`LICENSE`](LICENSE) for Apache License 2.0 terms.
 
 Queries read one model: no joins or SQL interface. Partial-query answers are re-fetched, not incrementally maintained server views. Arbitrary `filter(fn)` predicates run only on the client and see one page on partial models.
