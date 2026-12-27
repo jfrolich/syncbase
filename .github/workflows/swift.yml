@@ -1,0 +1,44 @@
+name: Swift
+
+# When the Swift SDK, its example apps or the engine changes, and once a day: it can wait minutes for a Mac.
+# The Kotlin tests in ci.yml run the same native library and servers on every push.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "packages/swift/**"
+      - "examples/*/macos/**"
+      - "blood/**"
+      - "scripts/test-swift.sh"
+      - "scripts/build-ffi.sh"
+      - "scripts/native-test-server.ts"
+      - ".github/workflows/swift.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"
+
+concurrency:
+  group: swift-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-swift:
+    name: Native Swift SDK (${{ matrix.script }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [test-swift.sh, build-ffi.sh ios]
+    env:
+      # Older Xcodes cannot link what Blood builds: Clang of 16.0 leaves `_inline-asm` undefined.
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: ./.github/actions/setup-blood
+      - run: bun install --frozen-lockfile
+      - run: ./scripts/${{ matrix.script }}

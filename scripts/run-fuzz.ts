@@ -6,6 +6,7 @@
  * Usage:
  *   bun run test:fuzz:ts                  # run all *.fuzz.ts files
  *   bun run test:fuzz:ts network-sim      # run matching *.fuzz.ts files
+ *   bun run test:fuzz:ts '!network-sim'   # run all others
  *   SYNCBASE_ENGINE=rust bun run test:fuzz:ts   # on the Rust engine
  */
 
@@ -17,7 +18,7 @@ const all = [...new Glob("{packages,examples}/**/*.fuzz.{ts,tsx}").scanSync(".")
 const selected =
   filters.length === 0
     ? all
-    : all.filter((file) => filters.some((f) => file.includes(f)));
+    : all.filter((file) => filters.some((f) => f.startsWith("!") ? !file.includes(f.slice(1)) : file.includes(f)));
 
 if (selected.length === 0) {
   console.error(`No *.fuzz.ts files matched: ${filters.join(", ")}`);

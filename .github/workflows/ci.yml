@@ -1,3 +1,5 @@
+# Every push. Keep each job under three minutes, and the jobs few: GitHub runs 20 at once for all
+# repositories of the account. engine.yml and swift.yml run when their sources change and once a day.
 name: CI
 
 on:
@@ -51,41 +53,21 @@ jobs:
       - run: bun run --cwd examples/docs build:web
       - run: bun run --cwd examples/spreadsheet build:web
 
-  # The engine in Rust (`crates/`), which the published one in Blood (`blood/`) must agree with.
-  rust:
-    name: Rust reference (tests, clippy & wasm32 check)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          targets: wasm32-unknown-unknown
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo check -p syncbase-wasm --target wasm32-unknown-unknown
-      # Bindings must be byte-identical; the .wasm must have the same imports, exports and size (within 5%).
-      # Its bytes differ between the macOS arm64 hosts that commit it and this Linux x86_64 runner.
-      # The comparison runs on the runner's preinstalled Node.
-      - name: Verify packages/wasm-rust/pkg matches a fresh build
-        run: ./scripts/build-wasm-rust.sh --check
-
   fuzz:
-    name: Property-based, fuzz & simulation suites
+    name: Property-based, fuzz & simulation suites (${{ matrix.suites }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # `host-live` takes as long as all the others.
+        suites: ["host-live", "!host-live"]
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.0
-      - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
       - run: bun install --frozen-lockfile
-      - name: TS property, fuzz & randomized simulation suites (*.fuzz.ts)
-        run: bun run test:fuzz:ts
-      - name: Rust proptest, codec/index fuzz, state-machine & scale suites (release)
-        run: bun run test:fuzz:rust
+      - run: bun run test:fuzz:ts '${{ matrix.suites }}'
 
   quint:
     name: Quint formal protocol specs
@@ -95,86 +77,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.0
-      - run: bunx @informalsystems/quint typecheck specs/syncbase.qnt
-      # Use the in-process TypeScript backend so shared GitHub Actions runners never hit GitHub's
-      # unauthenticated release API rate limit downloading the Rust evaluator binary.
-      - run: bunx @informalsystems/quint test --backend=typescript --main=SequencerCompactor specs/syncbase.qnt
-      - run: bunx @informalsystems/quint test --backend=typescript --main=PartitionedRowMoves specs/syncbase.qnt
-      - run: bunx @informalsystems/quint test --backend=typescript --main=SingleOwnerFencing specs/syncbase.qnt
-      - run: bunx @informalsystems/quint test --backend=typescript --main=SearchIndexCompaction specs/syncbase.qnt
-      - run: bunx @informalsystems/quint test --backend=typescript --main=FanoutHibernationAndSync specs/syncbase.qnt
-      - run: bunx @informalsystems/quint test --backend=typescript --main=FollowerWalStore specs/syncbase.qnt
-      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
-      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
-      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
-      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SearchIndexCompaction --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
-      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FanoutHibernationAndSync --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
-      - run: bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FollowerWalStore --invariant=allInvariants --max-samples=2000 --max-steps=25 --verbosity=1
       - run: bun install --frozen-lockfile
-      - run: bun test ./packages/runtime/test/quint-conformance.formal.ts
-
-  blood:
-    name: Engine checks & module
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.0
-      - uses: ./.github/actions/setup-blood
-      - run: bun install --frozen-lockfile
-      - run: blood check
-        working-directory: blood
-      - run: blood lint
-        working-directory: blood
-      - run: blood test
-        working-directory: blood
-      # The API must be Rust's, and the committed module must have the imports, the exports and about the size
-      # of a fresh build. Not its bytes: Clang and LLD here are not those of the machine that built it.
-      - name: Verify packages/wasm/pkg against a fresh build
-        run: ./scripts/build-wasm.sh --check
-      - name: TypeScript tests on a fresh build
-        run: ./scripts/build-wasm.sh && bun run test
-
-  blood-compare:
-    name: Blood against Rust on random work (engine, server, native library)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.0
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            . -> target/blood-compare/cargo
-            . -> target/blood-compare/cargo-unwind
-      - uses: ./.github/actions/setup-blood
-      - run: bun install --frozen-lockfile
-      - run: bun run test:blood engine yjs server ffi --seeds 100
-      - name: TypeScript tests on the Rust reference
-        run: bun run test
-        env:
-          SYNCBASE_ENGINE: rust
-
-  native-swift:
-    name: Native Swift SDK tests
-    runs-on: macos-15
-    env:
-      # Older Xcodes cannot link what Blood builds: Clang of 16.0 leaves `_inline-asm` undefined.
-      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.0
-      - uses: ./.github/actions/setup-blood
-      - run: bun install --frozen-lockfile
-      - run: ./scripts/test-swift.sh
-      - run: ./scripts/build-ffi.sh ios
+      - run: bun run test:formal
 
   native-kotlin:
     name: Native Kotlin SDK tests
@@ -267,62 +171,3 @@ jobs:
           --s3-access-key "$SYNCBASE_LIVE_S3_ACCESS_KEY" --s3-secret-key "$SYNCBASE_LIVE_S3_SECRET_KEY"
       - name: Probe, store conformance, 3-replica clusters and packs/ listing against the cloud bucket
         run: bun test packages/node/test/live-s3.test.ts
-
-  nightly-soak:
-    name: Heavy property & simulator soak
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.0
-      - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
-      - run: bun install --frozen-lockfile
-      - name: TS network simulator soak (100 seeds)
-        run: SIM_SEEDS=100 bun test ./packages/runtime/test/network-sim.fuzz.ts
-      - name: Rust proptest soak (1500 cases, release)
-        run: PROPTEST_CASES=1500 cargo test -p syncbase-core --release --tests -- --ignored
-      - name: Quint extended trace soak (20k traces x 40 steps)
-        run: |
-          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
-          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
-          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
-          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SearchIndexCompaction --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
-          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FanoutHibernationAndSync --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
-          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FollowerWalStore --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
-      - name: Unified virtual-time DST soak (150 seeds)
-        run: DST_SEEDS=150 bun test ./packages/runtime/test/unified-dst.fuzz.ts
-      - name: Cloudflare 128 MB scale & memory-ceiling soak (15k rows)
-        run: SYNCBASE_SOAK_ROWS=15000 bun test ./packages/runtime/test/scale-soak.fuzz.ts
-      - name: TS epoch WAL randomized fault simulation (100 seeds)
-        run: SB_SIM_SEEDS=100 bun test ./packages/runtime/test/epoch-wal.fuzz.ts
-      - name: Rust single-owner fencing soak (2000 seeds x 400 steps, release)
-        run: FENCING_SIM_SEEDS=2000 FENCING_SIM_STEPS=400 cargo test --release -p syncbase-core --test single_owner_fencing randomized -- --ignored
-
-  nightly-blood:
-    name: Blood against Rust soak & fuzz suites
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.0
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            . -> target/blood-compare/cargo
-            . -> target/blood-compare/cargo-unwind
-      - uses: ./.github/actions/setup-blood
-      - run: bun install --frozen-lockfile
-      - name: TS property, fuzz & randomized simulation suites (*.fuzz.ts) on the Rust reference
-        run: bun run test:fuzz:ts
-        env:
-          SYNCBASE_ENGINE: rust
-      - name: Blood against Rust, long
-        run: bun run test:blood engine yjs server ffi --seeds 5000

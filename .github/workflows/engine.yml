@@ -1,0 +1,187 @@
+name: Engine
+
+# The engine in Blood, its committed module, and the comparison with the one in Rust: when one of
+# them changes, and once a day with the long runs.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "blood/**"
+      - "crates/**"
+      - "Cargo.*"
+      - "rust-toolchain.toml"
+      - "packages/wasm/**"
+      - "packages/wasm-rust/**"
+      - "scripts/*blood*"
+      - "scripts/*wasm*"
+      - ".github/actions/**"
+      - ".github/workflows/engine.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"
+
+concurrency:
+  # A push does not end the long runs of the day.
+  group: engine-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    name: Engine checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - run: blood check
+        working-directory: blood
+      - run: blood lint
+        working-directory: blood
+      - run: blood test
+        working-directory: blood
+
+  engine-module:
+    name: Engine module
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: ./.github/actions/setup-blood
+      - run: bun install --frozen-lockfile
+      # The API must be Rust's, and the committed module must have the imports, the exports and about the size
+      # of a fresh build. Not its bytes: Clang and LLD here are not those of the machine that built it.
+      - name: Verify packages/wasm/pkg against a fresh build
+        run: |
+          cp packages/wasm/pkg/syncbase_wasm_bg.wasm "$RUNNER_TEMP/committed.wasm"
+          ./scripts/build-wasm.sh
+          bun scripts/check-wasm.ts packages/wasm/pkg/syncbase_wasm_bg.wasm "$RUNNER_TEMP/committed.wasm"
+      - name: TypeScript tests on the fresh build
+        run: bun run test
+
+  # The engine in Rust (`crates/`), which the published one in Blood (`blood/`) must agree with.
+  rust:
+    name: Rust reference (tests, clippy & wasm32 check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo check -p syncbase-wasm --target wasm32-unknown-unknown
+      # Bindings must be byte-identical; the .wasm must have the same imports, exports and size (within 5%).
+      # Its bytes differ between the macOS arm64 hosts that commit it and this Linux x86_64 runner.
+      # The comparison runs on the runner's preinstalled Node.
+      - name: Verify packages/wasm-rust/pkg matches a fresh build
+        run: ./scripts/build-wasm-rust.sh --check
+
+  rust-fuzz:
+    name: Rust proptest, codec/index fuzz, state-machine & scale suites
+    runs-on: ubuntu-latest
+    env:
+      # Link-time optimization made the build eight minutes, for tests of ten seconds.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --release -- --ignored
+
+  blood-compare:
+    name: Blood against Rust on random work (${{ matrix.parts }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        parts: ["engine yjs", server, ffi]
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.parts }}
+          workspaces: |
+            . -> target/blood-compare/cargo
+            . -> target/blood-compare/cargo-unwind
+      - uses: ./.github/actions/setup-blood
+      - run: bun install --frozen-lockfile
+      - run: bun run test:blood ${{ matrix.parts }} --seeds 100
+      - name: TypeScript tests on the Rust reference
+        if: matrix.parts == 'engine yjs'
+        run: bun run test
+        env:
+          SYNCBASE_ENGINE: rust
+
+  nightly-soak:
+    name: Heavy property & simulator soak
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - run: bun install --frozen-lockfile
+      - name: TS network simulator soak (100 seeds)
+        run: SIM_SEEDS=100 bun test ./packages/runtime/test/network-sim.fuzz.ts
+      - name: Rust proptest soak (1500 cases, release)
+        run: PROPTEST_CASES=1500 cargo test -p syncbase-core --release --tests -- --ignored
+      - name: Quint extended trace soak (20k traces x 40 steps)
+        run: |
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SequencerCompactor --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=PartitionedRowMoves --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SingleOwnerFencing --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=SearchIndexCompaction --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FanoutHibernationAndSync --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+          bunx @informalsystems/quint run --backend=typescript specs/syncbase.qnt --main=FollowerWalStore --invariant=allInvariants --max-samples=20000 --max-steps=40 --verbosity=1
+      - name: Unified virtual-time DST soak (150 seeds)
+        run: DST_SEEDS=150 bun test ./packages/runtime/test/unified-dst.fuzz.ts
+      - name: Cloudflare 128 MB scale & memory-ceiling soak (15k rows)
+        run: SYNCBASE_SOAK_ROWS=15000 bun test ./packages/runtime/test/scale-soak.fuzz.ts
+      - name: TS epoch WAL randomized fault simulation (100 seeds)
+        run: SB_SIM_SEEDS=100 bun test ./packages/runtime/test/epoch-wal.fuzz.ts
+      - name: Rust single-owner fencing soak (2000 seeds x 400 steps, release)
+        run: FENCING_SIM_SEEDS=2000 FENCING_SIM_STEPS=400 cargo test --release -p syncbase-core --test single_owner_fencing randomized -- --ignored
+
+  nightly-blood:
+    name: Blood against Rust soak & fuzz suites
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target/blood-compare/cargo
+            . -> target/blood-compare/cargo-unwind
+      - uses: ./.github/actions/setup-blood
+      - run: bun install --frozen-lockfile
+      - name: TS property, fuzz & randomized simulation suites (*.fuzz.ts) on the Rust reference
+        run: bun run test:fuzz:ts
+        env:
+          SYNCBASE_ENGINE: rust
+      - name: Blood against Rust, long
+        run: bun run test:blood engine yjs server ffi --seeds 5000

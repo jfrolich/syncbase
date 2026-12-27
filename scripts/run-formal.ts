@@ -23,23 +23,20 @@ async function run(args: string[]): Promise<void> {
 }
 
 await run(["bunx", "@informalsystems/quint", "typecheck", "specs/syncbase.qnt"]);
-for (const mod of MODULES) {
-  await run(["bunx", "@informalsystems/quint", "test", "--backend=typescript", `--main=${mod}`, "specs/syncbase.qnt"]);
-}
-for (const mod of MODULES) {
-  await run([
-    "bunx",
-    "@informalsystems/quint",
-    "run",
-    "--backend=typescript",
-    "specs/syncbase.qnt",
-    `--main=${mod}`,
-    "--invariant=allInvariants",
-    `--max-samples=${MAX_SAMPLES}`,
-    `--max-steps=${MAX_STEPS}`,
-    "--verbosity=1",
-  ]);
-}
+// `--backend=typescript` needs no download: that of the Rust one often hits GitHub's rate limit in CI.
+await Promise.all(MODULES.map((mod) => run(["bunx", "@informalsystems/quint", "test", "--backend=typescript", `--main=${mod}`, "specs/syncbase.qnt"])));
+await Promise.all(MODULES.map((mod) => run([
+  "bunx",
+  "@informalsystems/quint",
+  "run",
+  "--backend=typescript",
+  "specs/syncbase.qnt",
+  `--main=${mod}`,
+  "--invariant=allInvariants",
+  `--max-samples=${MAX_SAMPLES}`,
+  `--max-steps=${MAX_STEPS}`,
+  "--verbosity=1",
+])));
 await run([process.execPath, "test", "./packages/runtime/test/quint-conformance.formal.ts"]);
 
 export {};
