@@ -2,13 +2,21 @@
  * Demo rooms: a workspace that expires on its own. An app either gives every visitor a room
  * of their own, or puts everyone in one shared room per week (`ExampleApp.sharedRoom`).
  *
- * A room id carries its creation day (`20261201-k3f9x2ab`), so the stateless
- * Worker can reject expired or malformed rooms without waking a Durable Object.
+ * A room id carries its creation day and its generation (`20261201-2-k3f9x2ab`), so the
+ * stateless Worker can reject expired or malformed rooms without waking a Durable Object.
  */
 
 export const ROOM_TTL_DAYS = 7;
 const DAY_MS = 86_400_000;
-const ROOM_RE = /^(\d{4})(\d{2})(\d{2})-[a-z0-9]{6,20}$/;
+/**
+ * Raise it when a change to an example's schema, ids or sync groups makes the rooms of the last
+ * deploy unreadable: a visit to one of those starts a fresh room, as if it had expired, and the
+ * browser's replica of the old one is not used. The pinned workspace then needs a new upload
+ * under a new name (`PINNED_ROOMS`).
+ */
+export const ROOM_GENERATION = 2;
+/** The first generation's ids name none. */
+const ROOM_RE = /^(\d{4})(\d{2})(\d{2})(?:-(\d+))?-[a-z0-9]{6,20}$/;
 
 export const APP_SLUGS = ["linear", "orchestrator", "canvas", "docs", "spreadsheet"] as const;
 export type AppSlug = (typeof APP_SLUGS)[number];
@@ -22,7 +30,7 @@ export function newRoomId(now = Date.now(), random = crypto.getRandomValues(new 
   const day = `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}`;
   let suffix = "";
   for (const byte of random) suffix += (byte % 36).toString(36);
-  return `${day}-${suffix}`;
+  return `${day}-${ROOM_GENERATION}-${suffix}`;
 }
 
 /**
@@ -50,8 +58,10 @@ export interface PinnedRoom {
 
 const PINNED_ROOMS: Readonly<Record<string, PinnedRoom>> = {
   // A million real issues: The Public Jira Dataset as a Linear workspace. The bucket is in WEUR.
-  jira: { app: "linear", workspaceId: "linear-demo", shared: true, location: "weur" },
+  "jira-2": { app: "linear", workspaceId: "linear-jira-2", shared: true, location: "weur" },
 };
+/** Names that pinned rooms had before: links to them open the app's current workspace. */
+const PAST_PINNED_ROOMS: readonly string[] = ["jira"];
 
 export function pinnedRoom(app: AppSlug, room: string): PinnedRoom | null {
   const pinned = Object.hasOwn(PINNED_ROOMS, room) ? PINNED_ROOMS[room]! : null;
@@ -75,7 +85,7 @@ export function sharedRoomId(now = Date.now()): string {
   const sinceMonday = (d.getUTCDay() + 6) % 7;
   const monday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - sinceMonday));
   const day = `${monday.getUTCFullYear()}${String(monday.getUTCMonth() + 1).padStart(2, "0")}${String(monday.getUTCDate()).padStart(2, "0")}`;
-  return `${day}-${SHARED_SUFFIX}`;
+  return `${day}-${ROOM_GENERATION}-${SHARED_SUFFIX}`;
 }
 
 export function isSharedRoom(room: string): boolean {
@@ -104,10 +114,12 @@ export function roomExpiresAt(room: string): number | null {
 export type RoomState = "ok" | "expired" | "invalid";
 
 export function roomState(room: string, now = Date.now()): RoomState {
+  if (PAST_PINNED_ROOMS.includes(room)) return "expired";
   const created = roomCreatedAt(room);
   if (created === null) return "invalid";
   // A room cannot be created in the future (one day of slack for clock skew).
   if (created > now + DAY_MS) return "invalid";
+  if (Number(ROOM_RE.exec(room)![4] ?? 1) !== ROOM_GENERATION) return "expired";
   return now >= created + (ROOM_TTL_DAYS + 1) * DAY_MS ? "expired" : "ok";
 }
 

@@ -9,13 +9,18 @@ One Cloudflare Worker that serves the five example apps at <https://examples.syn
   `RoomSequencerDO`, one `RoomFanoutDO` and a prefix in the R2 bucket. Add `?user=bob` to act as
   someone else.
 - Linear has one shared workspace (`sharedRoom` in `src/apps.ts`): everyone lands in the same
-  room. Where the bucket holds the Jira workspace (below) that is `/linear/r/jira/`; without it
-  (local development, a deployment of your own) it is the room `<Monday of this week>-shared`,
+  room. Where the bucket holds the Jira workspace (below) that is `/linear/r/jira-2/`; without it
+  (local development, a deployment of your own) it is the room `<Monday of this week>-2-shared`,
   which starts over every Monday. The other apps give each visitor a room of their own and
   return them to it by cookie. `?new` always opens a fresh private room.
 - A room is seeded on first use and deleted after 7 days. The room id carries its creation day,
   so the Worker rejects expired ids without waking a Durable Object.
-- `/linear/r/jira/` is a pinned room (`PINNED_ROOMS` in `src/rooms.ts`): a workspace of a million
+- A room id also carries a generation (`ROOM_GENERATION` in `src/rooms.ts`). Raise it when an
+  example's schema, ids or sync groups change: visitors with a room of the last deploy then get a
+  fresh one. The Jira workspace has to be built and uploaded again, under a new name: its index is
+  for one schema, and the room answers 502 with any other. `test/rooms.test.ts` fails until both
+  are done, and `bun run e2e` checks that the shared workspace answers.
+- `/linear/r/jira-2/` is a pinned room (`PINNED_ROOMS` in `src/rooms.ts`): a workspace of a million
   real Jira issues, built with `examples/linear/server/jira` and uploaded to the bucket (below),
   with the Linear seed's own three teams committed on top on first use. It is not reset,
   compacted or deleted here, and takes 20,000 events of visitors' edits on top of the upload.
@@ -48,9 +53,9 @@ an earlier run.
 
 ## The pinned Jira workspace
 
-`load.ts` writes `<out>/store/workspaces/linear-demo/` (8 GB in 1,469 objects with the defaults)
+`load.ts` writes `<out>/store/workspaces/linear-jira-2/` (8 GB in 1,469 objects with the defaults)
 and `<out>/workspace.json`. Upload the store's objects under their own keys, the root
-`manifest.json` last, and `workspace.json` as `pinned/linear-demo/workspace.json` (the room's
+`manifest.json` last, and `workspace.json` as `pinned/linear-jira-2/workspace.json` (the room's
 sync groups). `wrangler r2 object put syncbase-examples-segments/<key> --file <file> --remote`
 does one object; the Cloudflare API's `PUT /accounts/<id>/r2/buckets/<bucket>/objects/<key>`
 takes four at a time without trouble.
@@ -78,10 +83,10 @@ by the Worker itself.
 - **`server-timing`** on every sync response says what the request waited for: reads from the
   bucket, pages from disk, the sequencer, and how much the disk holds.
 
-To try it locally, put the workspace's live objects and `pinned/linear-demo/workspace.json` into
+To try it locally, put the workspace's live objects and `pinned/linear-jira-2/workspace.json` into
 wrangler's local bucket (a Worker with the same `r2_buckets` binding and `--persist-to
 .wrangler/state` that stores what is PUT to it does 370 objects in a minute), then open
-`/linear/r/jira/`.
+`/linear/r/jira-2/`.
 
 ### Its limits
 

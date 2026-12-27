@@ -27,7 +27,7 @@ import { DESCRIPTION_FRAGMENT, writeRichText } from "../../src/shared/rich-text.
 import { linearSeedMutations, rankKey } from "../seed.ts";
 import type { JiraIssue } from "./types.ts";
 
-export const JIRA_WORKSPACE_ID = "linear-demo";
+export const JIRA_WORKSPACE_ID = "linear-jira-2";
 
 /** `workspace.json`: what the dev server needs to serve the workspace. */
 export interface JiraWorkspaceInfo {

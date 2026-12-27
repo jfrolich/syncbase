@@ -56,6 +56,7 @@ const WORKSPACE_DIR = process.env.LINEAR_WORKSPACE;
 const workspace = WORKSPACE_DIR
   ? (JSON.parse(readFileSync(path.join(WORKSPACE_DIR, "workspace.json"), "utf8")) as JiraWorkspaceInfo)
   : null;
+const WORKSPACE_ID = workspace?.workspaceId ?? "linear-demo";
 const SYNC_GROUPS = workspace?.syncGroups ?? LINEAR_SEED_GROUPS;
 const r2 = WORKSPACE_DIR ? new FileSystemObjectStore(path.join(WORKSPACE_DIR, "store")) : new MemoryR2Bucket();
 const reader = new EdgeSegmentReader(r2, codec);
@@ -63,7 +64,7 @@ const doState: DurableObjectStateLike = { storage: { sql: createSqlite() } };
 
 let fanout!: WorkspaceFanout;
 const sequencer = new WorkspaceSequencer({
-  workspaceId: "linear-demo",
+  workspaceId: WORKSPACE_ID,
   schema,
   sql: createSqlite(),
   r2,
@@ -100,10 +101,10 @@ if (SEED_ISSUES > 0) {
   // seed above wrote one segment and one index run per 30 events. Queries (`/sync/query`, and
   // through them partial slices and the bootstrap) read the compacted state, as they would there.
   const started = performance.now();
-  await compactWorkspaceR2({ workspaceId: "linear-demo", schema, r2, sequencer, codec });
+  await compactWorkspaceR2({ workspaceId: WORKSPACE_ID, schema, r2, sequencer, codec });
   await compactIndexUntilDone({
     store: wrapR2Bucket(r2),
-    prefix: reader.prefix("linear-demo"),
+    prefix: reader.prefix(WORKSPACE_ID),
     schema,
     codec,
     options: { force: true, checkpointLifetimeMs: 0 },
@@ -173,12 +174,12 @@ const server = Bun.serve<WsData>({
         req,
         await readInstantBootstrap({
           reader,
-          workspaceId: "linear-demo",
+          workspaceId: WORKSPACE_ID,
           schema,
           syncGroups,
           tail: (m) => sequencer.readTail(m),
           fallback: async () => {
-            const boot = await reader.readBootstrap("linear-demo", syncGroups, sequencer.readHotRows(syncGroups));
+            const boot = await reader.readBootstrap(WORKSPACE_ID, syncGroups, sequencer.readHotRows(syncGroups));
             return { rows: boot.rows.filter((r) => INSTANT_MODELS.has(r.key.model)), headSeq: sequencer.manifest.headSeq };
           },
         }),
@@ -186,7 +187,7 @@ const server = Bun.serve<WsData>({
     }
     if ((url.pathname === "/sync/query" || url.pathname === "/sync/aggregate") && req.method === "POST") {
       // What the client's views of partial models are answered with (RFC 0004 section 6.8).
-      const r = await answerDeclarativeRead(req, { reader, workspaceId: "linear-demo", schema, syncGroups, tail: (m) => sequencer.readTail(m) });
+      const r = await answerDeclarativeRead(req, { reader, workspaceId: WORKSPACE_ID, schema, syncGroups, tail: (m) => sequencer.readTail(m) });
       if (r.status === 200) return respond(req, r.payload);
       return new Response(JSON.stringify(r.payload), { status: r.status, headers: cors({ "content-type": "application/json" }) });
     }
@@ -197,7 +198,7 @@ const server = Bun.serve<WsData>({
       return respond(
         req,
         await reader.readPartial({
-          workspaceId: "linear-demo",
+          workspaceId: WORKSPACE_ID,
           model,
           indexName,
           keyValue,
@@ -220,7 +221,7 @@ const server = Bun.serve<WsData>({
       const results = await Promise.all(
         reqs.map((r) =>
           reader.readPartial({
-            workspaceId: "linear-demo",
+            workspaceId: WORKSPACE_ID,
             model: r.model,
             indexName: r.indexName,
             keyValue: r.keyValue,
@@ -277,7 +278,7 @@ const server = Bun.serve<WsData>({
     if (url.pathname === "/api/compact" && req.method === "POST") {
       await sequencer.flushL0ToR2();
       const compacted = await compactWorkspaceR2({
-        workspaceId: "linear-demo",
+        workspaceId: WORKSPACE_ID,
         schema,
         r2,
         sequencer,

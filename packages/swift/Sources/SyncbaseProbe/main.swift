@@ -189,7 +189,7 @@ func spreadsheet() async throws {
         baseURL: roomURL, lockfile: lockfile("spreadsheet"), userId: "swift-probe", syncGroups: ["sheet:\(workbookId)"]
     ))
     try await client.connect()
-    let rows = client.liveQuery(BudgetRow.self, SyncbaseQuery(BudgetRow.self).where("workbookId", .string(workbookId)).orderBy("sortOrder"))
+    let rows = client.liveQuery(BudgetRow.self, SyncbaseQuery(BudgetRow.self).where("workbookId", .string(workbookId)).orderBy("sortKey"))
     log("bootstrap: headSeq=\(client.headSeq) workbook=\(client.row("Workbook", workbookId)?["title"]?.stringValue ?? "-") rows=\(rows.items.count)")
     guard let target = rows.items.first else { fail("no budget rows") }
     log("  row \(target.id) \(target.department) \"\(target.item)\" q1=\(target.q1)")
@@ -236,14 +236,14 @@ struct Issue: SyncbaseModel, Equatable {
     var status: String
     var priority: Int
     var estimate: Double
-    var sortOrder: Double
+    var sortKey: String
     var labels: [String]?
     var teamId: String
 }
 
 @MainActor
 func linear() async throws {
-    let room = host.appendingPathComponent("linear/r/jira/")
+    let room = try await freshRoom("linear")
     let (groupsData, _) = try await URLSession.shared.data(from: room.appendingPathComponent("api/sync-groups"))
     let groups = try JSONDecoder().decode([String].self, from: groupsData)
     log("linear room \(room.absoluteString): \(groups.count) team groups")
@@ -257,12 +257,12 @@ func linear() async throws {
 
     // One page of one team's column: the server answers it, its rows load into the replica.
     let page = client.liveQuery(Issue.self, SyncbaseQuery(Issue.self)
-        .where("teamId", .string(sparkTeamId)).where("status", "done").orderBy("sortOrder").limit(60).withTotal())
+        .where("teamId", .string(sparkTeamId)).where("status", "done").orderBy("sortKey").limit(60).withTotal())
     await waitUntil("the first page", timeout: 30) { !page.isLoading }
     if let error = page.error { fail("page: \(error)") }
     log("page apache-spark/done: \(page.items.count) issues of \(page.total ?? -1); replica holds \(count("Issue")) issues")
     for i in page.items.prefix(3) { log("  \(i.identifier) p\(i.priority) \(i.labels ?? []) \"\(i.title.prefix(50))\"") }
-    let sorted = page.items.map(\.sortOrder) == page.items.map(\.sortOrder).sorted()
+    let sorted = page.items.map(\.sortKey) == page.items.map(\.sortKey).sorted()
     guard page.items.count == 60, sorted, page.items.allSatisfy({ $0.teamId == sparkTeamId && $0.status == "done" }) else {
         fail("page is not the team's first 60 done issues in order")
     }
@@ -273,7 +273,7 @@ func linear() async throws {
 
     // A whole (small) team: its slice loads, then writes to it are acked.
     try await client.loadSlice(SyncbaseSlice(model: "Issue", field: "teamId", value: engTeamId))
-    let eng = client.liveQuery(Issue.self, SyncbaseQuery(Issue.self).where("teamId", .string(engTeamId)).orderBy("sortOrder"))
+    let eng = client.liveQuery(Issue.self, SyncbaseQuery(Issue.self).where("teamId", .string(engTeamId)).orderBy("sortKey"))
     log("loaded team eng: \(eng.items.count) issues (\(eng.items.map(\.identifier).joined(separator: ", "))); replica holds \(count("Issue")) issues")
     guard let issue = eng.items.first else { fail("team eng is empty") }
     let estimate = issue.estimate == 3 ? 5.0 : 3.0

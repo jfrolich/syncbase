@@ -165,8 +165,8 @@ private struct SyncDetails: View {
     var body: some View {
         let client = workspace.client
         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-            GridRow { Text("Server").foregroundStyle(.secondary); Text(Workspace.roomURL.host() ?? "") }
-            GridRow { Text("Room").foregroundStyle(.secondary); Text("jira") }
+            GridRow { Text("Server").foregroundStyle(.secondary); Text(workspace.roomURL.host() ?? "") }
+            GridRow { Text("Room").foregroundStyle(.secondary); Text(workspace.roomURL.lastPathComponent) }
             GridRow { Text("Connection").foregroundStyle(.secondary); Text(client.connectionState.rawValue.capitalized) }
             GridRow { Text("Head sequence").foregroundStyle(.secondary); Text(client.headSeq.formatted()).monospacedDigit() }
             GridRow { Text("Unconfirmed writes").foregroundStyle(.secondary); Text("\(client.pendingCount)").monospacedDigit() }

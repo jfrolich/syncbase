@@ -387,12 +387,14 @@ async function routingSuite() {
   const first = (await fetch(`${BASE}/linear/`, { redirect: "manual" })).headers.get("location") ?? "";
   const second = (await fetch(`${BASE}/linear/?user=elena`, { redirect: "manual", headers: { cookie: `sb_room_linear=${room.split("/").pop()}` } })).headers.get("location") ?? "";
   // The week's shared room, or the pinned Jira workspace where the bucket holds it.
-  check("every visitor opens the same shared workspace", /^\/linear\/r\/(\d{8}-shared|jira)\/$/.test(first) && second === `${first}?user=elena`, [first, second]);
+  check("every visitor opens the same shared workspace", /^\/linear\/r\/(\d{8}-\d+-shared|jira-\d+)\/$/.test(first) && second === `${first}?user=elena`, [first, second]);
   const shared = await fetch(`${BASE}${first}`);
   await shared.arrayBuffer();
   check("the shared workspace serves the app and sets no room cookie", shared.status === 200 && shared.headers.get("set-cookie") === null, shared.status);
+  const boot = await fetch(`${BASE}${first}sync/bootstrap`);
+  check("the shared workspace answers a bootstrap", boot.status === 200 && ((await boot.json()) as { rows: unknown[] }).rows.length > 0, boot.status);
   const mine = (await fetch(`${BASE}/linear/?new`, { redirect: "manual" })).headers.get("location") ?? "";
-  check("?new still opens a private room there", /^\/linear\/r\/\d{8}-[a-z0-9]{10}\/$/.test(mine), mine);
+  check("?new still opens a private room there", /^\/linear\/r\/\d{8}-\d+-[a-z0-9]{10}\/$/.test(mine), mine);
 }
 
 /** Wait until a room holds a segment of its own writes beside the seed's: a flush runs after the writes were answered. */

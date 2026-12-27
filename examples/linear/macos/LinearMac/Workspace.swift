@@ -45,8 +45,8 @@ enum LinearCommands {
 @MainActor
 @Observable
 final class Workspace {
-    /// The room the web app opens (`/linear/` redirects to it).
-    static let roomURL = URL(string: "https://examples.syncbase.org/linear/r/jira/")!
+    /// Redirects to the shared room, as it does in the browser.
+    static let appURL = URL(string: "https://examples.syncbase.org/linear/")!
     /// Rows a list group or board column asks for at first, as on the web; it grows by `pageStep`.
     static let firstPage = 60
     static let pageStep = 200
@@ -58,6 +58,7 @@ final class Workspace {
     }
 
     let client: SyncbaseClient
+    let roomURL: URL
     /// The user this app writes and shows presence as (the web's `?user=`).
     let handle: String
     var phase: Phase = .connecting
@@ -96,8 +97,9 @@ final class Workspace {
     @ObservationIgnored private var userIndexCount = -1
     @ObservationIgnored private var searchTask: Task<Void, Never>?
 
-    init(client: SyncbaseClient, handle: String) {
+    init(client: SyncbaseClient, roomURL: URL, handle: String) {
         self.client = client
+        self.roomURL = roomURL
         self.handle = handle
         teams = client.liveQuery(Team.self, SyncbaseQuery(Team.self).orderBy("name"))
         users = client.liveQuery(User.self)
@@ -105,11 +107,26 @@ final class Workspace {
         projects = client.liveQuery(Project.self, SyncbaseQuery(Project.self).orderBy("name"))
     }
 
-    /// Open the shared Jira room: its sync groups (one per team), then the client.
+    /// The room everyone shares now; offline, the one opened last, whose replica is on this Mac.
+    private static func sharedRoom() async throws -> URL {
+        let defaults = UserDefaults.standard
+        do {
+            let (_, response) = try await URLSession.shared.data(from: appURL)
+            guard let url = response.url, url.path.contains("/r/") else { throw URLError(.badServerResponse) }
+            defaults.set(url, forKey: "room")
+            return url
+        } catch {
+            guard let last = defaults.url(forKey: "room") else { throw error }
+            return last
+        }
+    }
+
+    /// Open the shared room: its sync groups (one per team), then the client.
     static func open() async throws -> Workspace {
         let defaults = UserDefaults.standard
         let handle = defaults.string(forKey: "user") ?? "marcus"
-        let groupsKey = "syncGroups"
+        let roomURL = try await sharedRoom()
+        let groupsKey = "syncGroups:\(roomURL.lastPathComponent)"
         var groups = defaults.stringArray(forKey: groupsKey) ?? []
         if groups.isEmpty {
             let (data, _) = try await URLSession.shared.data(from: roomURL.appendingPathComponent("api/sync-groups"))
@@ -128,7 +145,7 @@ final class Workspace {
             ),
             commands: LinearCommands.all
         )
-        return Workspace(client: client, handle: handle)
+        return Workspace(client: client, roomURL: roomURL, handle: handle)
     }
 
     func connect() async {
