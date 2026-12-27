@@ -1647,7 +1647,17 @@ fn check_segments_opened(
     Ok(())
 }
 
-/// Every data block requested holds a row of the page.
+fn segment_holds(engine: &Engine, footer: &crate::segment::SegmentFooter, segment: &str, id: &str) -> bool {
+    footer.data_blocks.iter().any(|b| {
+        crate::segment::SegmentReader::read_data_block(engine.objects(), segment, b, footer.version)
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k.model == MODEL && k.id == id)
+    })
+}
+
+/// Every data block requested holds a row of the page, unless the segment's key filter
+/// says that it may hold one that it does not (one key in some hundred).
 fn check_data_blocks_hold_page(
     engine: &Engine,
     trace: &Trace,
@@ -1669,9 +1679,11 @@ fn check_data_blocks_hold_page(
             footer.version,
         )
         .unwrap();
+        let holds = rows.iter().any(|(k, _)| k.model == MODEL && ids.contains(k.id.as_str()));
+        // Only the rows of a segment tell that its key filter named one it does not hold.
+        let misled = || ids.iter().any(|id| footer.may_contain(MODEL, id) && !segment_holds(engine, &footer, &seg.id, id));
         prop_assert!(
-            rows.iter()
-                .any(|(k, _)| k.model == MODEL && ids.contains(k.id.as_str())),
+            holds || misled(),
             "data block {:?} holds no row of the page {:?}",
             r,
             ids
