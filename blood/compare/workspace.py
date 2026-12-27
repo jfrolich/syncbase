@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 
-from rows import covered, path as route_path, rid, with_names, with_rids
+from rows import covered, path as route_path, rid, same_data, with_names, with_rids
 
 blood, rust = sys.argv[1:3]
 probe = Path(rust).with_name('syncbase-server-probe')
@@ -35,6 +35,7 @@ schema = re.search(r'const SCHEMA: &str = r#"(.*?)"#;', sync, re.S)[1]
 def running(exe, directory, *args, descriptor=schema):
     path = directory.parent / 'schema.json'
     path.write_text(descriptor)
+    same_data(directory)
     auth = [] if '--jwt-secret' in args else ['--dev-auth']
     p = subprocess.Popen([exe, '--schema', path, *auth, '--data-dir', directory, *args],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -84,6 +85,7 @@ def contract(exe, d):
     with running(exe, d, '--delta-retain', '1') as (p, port):
         def request(route, *a, **kw):
             r = call(port, route, *a, **kw)
+            r.pop('dataIds', None)  # random in the other workspace
             results.append(r)
             return r
 

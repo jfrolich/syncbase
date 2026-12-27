@@ -33,6 +33,13 @@ def with_names(v):
     return name_of(v) if isinstance(v, str) and ID.fullmatch(v) else v
 
 
+def same_data(*directories):
+    """Servers whose bytes are compared must have the same data ID, which is random."""
+    for d in directories:
+        (d/'ws-default').mkdir(parents=True, exist_ok=True)
+        (d/'ws-default'/'data-id').write_text('0123456789abcdef'*2)
+
+
 def covered(groups, asked=None):
     """The groups that an answer covers: those of the groups asked for that the caller has."""
     return list(groups) if asked is None else [g for g in asked if g in groups]

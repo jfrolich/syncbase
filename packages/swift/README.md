@@ -70,7 +70,7 @@ Bundle the example's `syncbase.lock.json` with the app: the config reads the sch
 
 `SyncbaseClient` is `@MainActor @Observable`. Every read below is observable.
 
-**Connect.** `connect()` bootstraps (or catches up a saved replica, with `storageDirectory`), then stays connected and reconnects on its own. `connectionState`, `headSeq`, `pendingCount` (writes the server has not confirmed), `rejections` (writes it refused, which the replica rolled back) and `lastError` report sync. `baseURL` is the root the server serves `sync/*` under; a hosted example's room is `https://examples.syncbase.org/<app>/r/<room>/`.
+**Connect.** `connect()` bootstraps (or catches up a saved replica, with `storageDirectory`), then stays connected and reconnects on its own. When the server lost its data and started over, the client loads everything again and keeps the unsent writes. `connectionState`, `headSeq`, `pendingCount` (writes the server has not confirmed), `rejections` (writes it refused, which the replica rolled back) and `lastError` report sync. `baseURL` is the root the server serves `sync/*` under; a hosted example's room is `https://examples.syncbase.org/<app>/r/<room>/`.
 
 **Tokens.** Pass `token`, or `tokenProvider`, a function that gets one from your backend. The client calls it for the first connection, and again when the server refuses the token or ends the connection because it expired. An answer may take 10 seconds. With a fixed `token` the client cannot connect again after it expires.
 

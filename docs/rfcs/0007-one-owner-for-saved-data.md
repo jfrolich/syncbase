@@ -46,7 +46,7 @@ The swap must be a separate copy, because one replacing call is too slow. With 5
 
 A reload holds both copies until the swap. It did not cost more memory in the measured case, because the old clear grew the WebAssembly memory too: 65 MB for the copy, against 95 to 103 MB.
 
-A server that started over, with an empty log after it lost its data, is one more reason for a reload. The new rows take the place of the old ones in the same way, though their events have lower numbers, and the unsent edits stay. A crash leaves the old copy or the new one. A room does the same with its own rows. On a split workspace the client does not notice it.
+A server that started over, with an empty log after it lost its data, is one more reason for a reload. The client knows it by the random ID that a server gives its data (`dataIds` in the bootstrap and in `hello_ack`), which it saves with the rows; the head alone does not tell once the new data has as many events. The new rows take the place of the old ones in the same way, though their events have lower numbers, and the unsent edits stay. A crash leaves the old copy or the new one. A room does the same with its own rows, and a split workspace has an ID for each partition.
 
 ## A late answer cannot bring rows back
 

@@ -20,7 +20,7 @@ parser.add_argument('--seed', type=int, default=1)
 opts = parser.parse_args()
 sys.argv = sys.argv[:1]+[opts.blood, opts.rust]
 from faults import Server  # noqa: E402
-from rows import covered  # noqa: E402
+from rows import covered, same_data  # noqa: E402
 
 SCHEMA = json.dumps({'models': {'Item': {'name': 'Item', 'fields': [
     {'name': 'team', 'fieldType': 'string', 'indexed': True}, {'name': 'n', 'fieldType': 'number', 'indexed': True},
@@ -38,8 +38,10 @@ def history(seed, directory):
     rng = random.Random(seed)
     kind, words = rng.randrange(3), 'x'*rng.choice([10, 300, 3000])
     args = ['--flush-rows', '1000000', '--compact-l0', str(rng.choice([4, 100, 100])), '--delta-retain', '500']
+    caches = ['0', '1', str(rng.choice([4, 8, 16])), '256']
+    same_data(directory/'rust', *(directory/f'blood{mb}' for mb in caches))
     servers = [Server(opts.rust, directory/'rust', *args, descriptor=SCHEMA)]
-    servers += [Server(opts.blood, directory/f'blood{mb}', *args, '--cache-mb', mb, descriptor=SCHEMA) for mb in ('0', '1', str(rng.choice([4, 8, 16])), '256')]
+    servers += [Server(opts.blood, directory/f'blood{mb}', *args, '--cache-mb', mb, descriptor=SCHEMA) for mb in caches]
     head = 0
     for step in range(rng.randint(4, 14)):
         ops = []

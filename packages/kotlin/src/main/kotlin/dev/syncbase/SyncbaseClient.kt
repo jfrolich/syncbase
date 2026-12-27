@@ -521,8 +521,12 @@ class SyncbaseClient(
                 granted = given
                 val lacks = JSONObject(engine.confirmGroups(given)).getBoolean("lacks")
                 changed()
-                if (lost || lacks) bootstrap()
-                // A server that is behind this replica started over: only an answer without a target says so.
+                // Which data the server has: another ID than that of the rows says that it lost theirs.
+                val ids = ack.optJSONObject("dataIds")?.toString()
+                if (lost || lacks || (ids != null && isOfOtherData(ids))) bootstrap()
+                // The rows are of that data now, also where a bootstrap does not say of which it is.
+                if (ids != null && dataIds(ids) != dataIds(engine.note())) engine.setNote(ids)
+                // A server that is behind this replica lost its newest events: only an answer without a target says so.
                 val head = if (ack.has("headSeq")) ack.getLong("headSeq") else null
                 val startedOver = vector == null && head != null && head < engine.headSeq().toLong()
                 catchUp(if (startedOver) null else head, vector)
@@ -659,6 +663,7 @@ class SyncbaseClient(
             (instant.optJSONObject("partitionSeqs") ?: JSONObject()).toString(),
             granted ?: instant.givenGroups(),
         )
+        load.setNote((instant.optJSONObject("dataIds") ?: JSONObject()).toString())
         val slices = synchronized(followed) { (followed + engine.heldSlices()).toList() }
         fetchSlices(slices, load)
         // The lists were read after the bootstrap: with the changes between, no commit shows in part.
@@ -764,6 +769,16 @@ class SyncbaseClient(
             }
             "upgrade_required" -> throw SyncbaseUpgradeRequiredException(frame.optString("reason"))
         }
+    }
+
+    /** The engine's note, or what a server sends: the ID of its data by partition, "" without partitions. */
+    private fun dataIds(json: String): Map<String, String> =
+        if (json.isEmpty()) emptyMap() else JSONObject(json).run { keys().asSequence().associateWith { getString(it) } }
+
+    /** Whether the replica has rows of data that the server no longer has. */
+    private fun isOfOtherData(ids: String): Boolean {
+        val (held, partitions) = dataIds(engine.note()) to heldPartitions()
+        return dataIds(ids).any { (pid, id) -> id != held[pid] && (if (pid.isEmpty()) engine.headSeq().toLong() else partitions[pid] ?: 0) > 0 }
     }
 
     private fun heldPartitions(of: SyncbaseNativeEngine = engine): Map<String, Long> = JSONObject(of.partitionSeqs()).seqs()

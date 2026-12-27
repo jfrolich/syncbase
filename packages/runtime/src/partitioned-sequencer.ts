@@ -77,7 +77,7 @@ export interface PartitionedDeclarativeReadOptions extends DeclarativeReadOption
  * `WorkspaceSequencer` or an RPC client stub talking to a remote Partition Sequencer DO).
  */
 export interface PartitionSequencerTarget {
-  getHeadSeq?(): Promise<{ headSeq: number }>;
+  getHeadSeq?(): Promise<import("@syncbase/client").SyncHead>;
   readonly partitionId?: string;
   commitBatch(params: CommitBatchEntry): Promise<ServerBatch>;
   commitMultiUserBatch?(entries: CommitBatchEntry[]): Promise<ServerBatch>;
@@ -256,12 +256,16 @@ export class PartitionedWorkspaceSequencer {
   }
 
   async getHeadSeq(groups: string[]) {
-    const partitionSeqs = Object.fromEntries(await Promise.all(this.resolver.partitionsForUser(groups).map(async pid => {
+    const heads = await Promise.all(this.resolver.partitionsForUser(groups).map(async pid => {
       const target = this.getPartition(pid);
       if (!target.getHeadSeq) throw new Error("owner unavailable");
-      return [pid, (await target.getHeadSeq()).headSeq] as const;
-    })));
-    return { headSeq: Math.max(0, ...Object.values(partitionSeqs)), partitionSeqs };
+      return [pid, await target.getHeadSeq()] as const;
+    }));
+    const partitionSeqs = Object.fromEntries(heads.map(([pid, head]) => [pid, head.headSeq]));
+    return {
+      headSeq: Math.max(0, ...Object.values(partitionSeqs)), partitionSeqs,
+      dataIds: Object.assign({}, ...heads.map(([, head]) => head.dataIds)) as Record<string, string>,
+    };
   }
 
   // Give each reader only the remaining budget. Slicing a folded page could

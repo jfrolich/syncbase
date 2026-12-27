@@ -113,6 +113,8 @@ export interface BootstrapResult {
    */
   syncGroups?: string[];
   partitionSeqs?: PartitionCursorMap;
+  /** Which data the rows are of (`SyncHead.dataIds`). Without it, the first connect loads them again. */
+  dataIds?: Record<string, string>;
   schemaVersion?: number;
 }
 

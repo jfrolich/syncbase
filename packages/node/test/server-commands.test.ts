@@ -30,12 +30,16 @@ test("a statement failure after the domain and receipt inserts rolls back the re
     expect(seq.walBroken).toBe(false);
     db.sql.exec("DROP TRIGGER fail_clock");
     expect((await seq.commitBatch(request)).headSeq).toBe(1);
+    const head = await seq.getHeadSeq();
     db.close();
     db = openDiskSqlite(file, "NORMAL");
     expect(db.sql.exec("PRAGMA synchronous").toArray()).toEqual([{ synchronous: 1 }]);
     const restarted = new WorkspaceSequencer({ ...options, sql: db.sql });
     expect(await restarted.commitBatch(request)).toMatchObject({ events: [], ackedClientEventIds: ["publish-0"] });
     expect(restarted.commitPosition).toBe(1);
+    // With the same data ID: no client loads everything again after a restart.
+    expect(await restarted.getHeadSeq()).toEqual({ headSeq: 1, dataIds: { "": expect.any(String) } });
+    expect(await restarted.getHeadSeq()).toEqual(head);
     expect(db.sql.exec("SELECT * FROM sb_meta").toArray()[0]).toMatchObject({ workspaceId: "w", scopeKey: null, formatVersion: 4, commitPosition: 1 });
   } finally {
     db.close();

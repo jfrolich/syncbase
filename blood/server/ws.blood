@@ -231,12 +231,13 @@ priv fn on_hello(mut s: Socket, rt: Runtime, msg: syncbase.core.WireValue) {
         end(mut s,4426,"upgrade_required")
         return
     }
-    let head = rt.open_head(s.user.workspace_id) ?? 0
+    let (head,data_id) = rt.open_head(s.user.workspace_id) ?? (0,"")
     s.last = std.num.max(s.last,head)
     let o = Out.message(s.binary)
-    o.object(if msg.get("ackId").is_some() { 5 } else { 4 })
+    o.object(if msg.get("ackId").is_some() { 6 } else { 5 })
     o.key("type"); o.text("hello_ack")
     o.key("headSeq"); o.seq(head)
+    o.data_ids(data_id)
     o.key("syncGroups"); o.texts(s.user.sync_groups)
     o.key("capabilities"); o.texts(["unsupported_command_host"])
     if msg.get("ackId") is .Some(id) { o.key("ackId"); o.wire(id) }
@@ -445,8 +446,7 @@ priv fn enter(mut c: Crowd, mut p: std.sys.Poller, rt: Runtime, move s: Socket) 
     if c.list.len() >= MOST_SOCKETS || (try std.sys.Poll.register_fd(mut p,s.fd.borrow(),std.sys.Token { raw: s.id },all)).is_err() { s.close(); return }
     // Read the head once the socket is among those that commits go to.
     let _ = rt.post.open.fetch_add(1,.AcqRel)
-    let head = rt.open_head(s.user.workspace_id)
-    if head.is_some() { s.joined = head } else { rt.calls.send(.Join(s.id,s.user.workspace_id.clone())) }
+    if rt.open_head(s.user.workspace_id) is .Some(open) { s.joined = .Some(open.0) } else { rt.calls.send(.Join(s.id,s.user.workspace_id.clone())) }
     c.at.insert(s.id,c.list.len())
     c.hot.push(s.id)
     c.list.push(move s)

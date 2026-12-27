@@ -625,6 +625,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
             schema,
             syncGroups,
             tail: (m) => sequencer.readTail(m),
+            head: () => sequencer.getHeadSeq(),
             fallback: async () => {
               const boot = await reader.readBootstrap(options.workspaceId, syncGroups, sequencer.readHotRows(syncGroups));
               return { rows: boot.rows.filter((r) => instantModels.has(r.key.model)), headSeq: sequencer.manifest.headSeq };

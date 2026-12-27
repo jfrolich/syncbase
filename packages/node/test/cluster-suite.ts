@@ -260,6 +260,15 @@ export async function write(s: SyncedStore, id: string, text: string): Promise<v
   await s.create(Memo, { text }, { id, syncGroups: GROUPS }).save();
 }
 
+/** What a replica's hello says of the data it has. */
+async function dataIdsOf(replica: ClusterSyncbaseServer, workspaceId: string) {
+  const transport = new WebSocketSyncTransport({ baseUrl: replica.url, token: `${workspaceId}|probe`, userId: "probe" });
+  let dataIds: Record<string, string> | undefined;
+  await transport.connect({ clientId: "probe", userId: "probe", syncGroups: GROUPS, lastSeq: 0, subscriptions: [], repair: async (_, target) => void (dataIds = target?.dataIds) });
+  transport.disconnect();
+  return dataIds;
+}
+
 /** Every write the store made is acknowledged by a durable commit. */
 export const settled = (s: SyncedStore) => s.pendingCount === 0 && s.provisionalMutationCount === 0;
 
@@ -403,6 +412,8 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       await until(() => settled(a) && settled(b) && texts(a).length === 5 && texts(b).length === 5, "five acknowledged writes");
       const first = c.ownerOf(ws)!;
       const epochBefore = (await c.ownership(ws)).epoch;
+      const dataIds = await dataIdsOf(first, ws);
+      expect(dataIds).toEqual({ "": expect.any(String) });
 
       const records = recordOwnership(c.store, ws);
       await c.gracefulStop(first);
@@ -431,6 +442,9 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       await fresh.connect();
       expect(texts(fresh)).toEqual(texts(a));
       expect(texts(fresh)).toHaveLength(9);
+
+      // Every replica names the same data as the first owner did, so no client loads it again.
+      for (const replica of c.live()) expect(await dataIdsOf(replica, ws)).toEqual(dataIds);
 
       // And once more: the second owner leaves too, the last replica carries on.
       await c.gracefulStop(second);

@@ -17,6 +17,9 @@ pub struct Options {
     readers: u64 = 4
     /// For the hashes of client event ids and row ids, which clients choose: random in a server.
     id_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16])
+    /// Of the workspaces whose data begins in this process, which opens each of them once: random in
+    /// a server.
+    new_data_id: str = "new"
     /// Groups of threads that write and run jobs, each for a share of the workspaces.
     lanes: u64 = 4
     /// Threads that answer requests.

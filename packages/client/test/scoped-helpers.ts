@@ -25,9 +25,12 @@ export const row = { model: "Message", id: rid("m") };
 
 export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, existingScope?: ScriptedServer, workspaceSeq = 10, groups = ["g"]) {
   const workspace = new ScriptedServer(wasm, schema);
+  // Every setup is the same server, unless the test gives it another room.
+  workspace.dataId = existingScope?.dataId ?? "workspace";
   workspace.seq = workspaceSeq - 1;
   workspace.commit([{ op: { op: "put", model: "Session", id: "a", fields: { title: "ten" }, syncGroups: [] } }]);
   const scope = existingScope ?? new ScriptedServer(wasm, schema, [say]);
+  if (!existingScope) scope.dataId = "room";
   if (!existingScope) scope.seq = 899;
   if (!existingScope) scope.commit([{ op: { op: "put", ...row, fields: { sessionId: "a", text: "initial" }, syncGroups: [] } }]);
   const socket = scope.transport();

@@ -357,7 +357,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
         // Never stamp a headSeq read AFTER an async await (would skip concurrent commits).
         // boot.headSeq is the R2 manifest's flushedSeq; any hot WAL events > boot.headSeq
         // are safely caught up via delta.
-        return { rows: boot.rows, headSeq: boot.headSeq };
+        return { rows: boot.rows, headSeq: boot.headSeq, dataIds: (await sequencer.getHeadSeq()).dataIds };
       },
       fetchPartial: async () => ({ rows: [], firstSeq: sequencer.manifest.headSeq }),
       fetchDelta: async (lastSeq, groups, opts) => {
@@ -748,8 +748,10 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
     open = false;
     onState("disconnected");
   };
-  link.transport.fetchBootstrap = async (allowed) =>
-    new PartitionedEdgeSegmentReader(r2).readBootstrap("ws-part-sim", mine, allowed as string[], await sharded.readHotRows(allowed as string[]));
+  link.transport.fetchBootstrap = async (allowed) => ({
+    ...await new PartitionedEdgeSegmentReader(r2).readBootstrap("ws-part-sim", mine, allowed as string[], await sharded.readHotRows(allowed as string[])),
+    dataIds: (await sharded.getHeadSeq(mine)).dataIds,
+  });
   link.transport.fetchPartial = (req) => new PartitionedEdgeSegmentReader(r2).readPartial({ ...req, syncGroups: req.syncGroups as string[], workspaceId: "ws-part-sim",
     partitionIds: mine, schema: simSchema, tail: (m, pids) => sharded.readTail(m, pids) });
   link.transport.fetchDelta = (after, allowed, opts) => sharded.readDelta(after, allowed as string[], opts);

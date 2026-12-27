@@ -485,6 +485,10 @@ async fn on_message(
                 c.last_sent = c.last_sent.max(head);
                 let mut fields = vec![
                     ("headSeq".into(), WireValue::number(head as f64)),
+                    (
+                        "dataIds".into(),
+                        WireValue::Object(vec![(String::new(), WireValue::String(ws.data_id.clone()))]),
+                    ),
                     // Which of the groups it asked for the user has: a client drops the rows of the others.
                     (
                         "syncGroups".into(),

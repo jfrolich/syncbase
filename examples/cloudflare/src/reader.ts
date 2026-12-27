@@ -21,6 +21,7 @@ import {
   createSyncbaseWorker,
   createWasmSegmentCodec,
   headSeqWithHotRows,
+  dataIdsOf,
   readInstantBootstrap,
 } from "@syncbase/cf";
 import { APPS, type ExampleApp } from "./apps.ts";
@@ -560,12 +561,15 @@ export class SyncHost {
       { levelsCache: this.caches.levels, indexCaches: this.caches },
     );
     const wholeStore = async () => {
+      // The ID before the rows, as in `readInstantBootstrap`.
+      const ids = await dataIdsOf(() => seq.getHeadSeq());
       const hotRows = await seq.readHotRows(groups);
       const boot = await reader.readBootstrap(ws, groups, hotRows);
       return {
         rows: boot.rows.filter((r) => app.instantModels.has(r.key.model)),
         headSeq: headSeqWithHotRows(boot.headSeq, hotRows),
         schemaVersion: boot.schemaVersion,
+        ...ids,
       };
     };
     // A demo room is small enough to read whole. A pinned workspace is not (a million issues):
@@ -577,6 +581,7 @@ export class SyncHost {
           schema: app.schema,
           syncGroups: groups,
           tail: (model) => seq.readTail(model),
+          head: () => seq.getHeadSeq(),
           fallback: () => Promise.reject(new Error("the pinned workspace's index is not ready")),
         })
       : await wholeStore();

@@ -155,7 +155,7 @@ const LIST = { model: "Issue", indexName: "teamId", keyValue: "eng" };
 const migrations = [{ fromVersion: 1, toVersion: 2, up: (row: any) => row,
   upOp: (op: MutationOp) => op.op === "put" ? { ...op, fields: { ...op.fields, title: `${op.fields.title}+` } } : op }];
 
-export const SCENARIOS = ["first load", "rebootstrap", "server started over", "group lost", "group gained", "group lost and gained", "migration", "new models",
+export const SCENARIOS = ["first load", "rebootstrap", "server started over", "server started over and got ahead", "group lost", "group gained", "group lost and gained", "migration", "new models",
   "clear", "clear in a first load", "clear in a rebootstrap"] as const;
 export interface KillCase {
   scenario: (typeof SCENARIOS)[number];
@@ -182,6 +182,7 @@ function fork(srv: ScriptedServer, keep: (ev: CommittedEvent) => boolean = () =>
   const next = new ScriptedServer(wasm, schema, [], { ...(srv.partitions && { partitions: srv.partitions }), ...(access && { access: [...access] }) });
   for (const { op, clientEventId } of srv.log.filter(keep)) next.commit([{ op, clientEventId }]);
   next.trimmedBelow = srv.trimmedBelow;
+  next.dataId = srv.dataId;
   return next;
 }
 
@@ -330,14 +331,18 @@ async function prepare({ scenario, partitions, scoped }: KillCase) {
   // While the app was closed.
   workspace.commit([patch("Team", "g:1-0", "changed"), del("Team", "g:1-1"), put("Team", "new", ["g:1"]), patch("Issue", "g:1-i0", "changed"), del("Issue", "g:1-i1")]);
   scope?.commit([patch("Message", "m0", "changed"), del("Message", "m1")]);
-  if (scenario === "server started over") {
+  if (scenario.startsWith("server started over")) {
     world.old = { workspace, scope };
-    world.workspace = new ScriptedServer(wasm, schema, [], { access: ["g:1", "g:2"] });
+    world.workspace = new ScriptedServer(wasm, schema, [], { access: ["g:1", "g:2"], ...(partitions && { partitions: ["p0", "p1"] }) });
     world.workspace.commit([put("Session", "session", ["g:1"]), ...["all", "again"].map((t) => put("Team", t, [])), put("Team", "g:1-0", ["g:2"]),
       ...["g:1-2", "g:1-3"].map((t) => put("Team", t, ["g:1"])), put("Issue", "g:1-i0", ["g:1"], { teamId: "eng" })]);
     if (scope) {
       world.scope = new ScriptedServer(wasm, schema);
       world.scope.commit([put("Message", "m2", [], { sessionId: SESSION })]);
+    }
+    // Only its data ID tells it from the server before.
+    if (scenario.endsWith("ahead")) for (const [now, then] of [[world.workspace, workspace], [world.scope, scope]] as const) {
+      while (now && now.log.length <= then!.log.length * 2) now.commit([patch(now === world.scope ? "Message" : "Team", now === world.scope ? "m2" : ["all", "again", "g:1-2"][now.log.length % 3]!, `busy ${now.log.length}`)]);
     }
   }
   if (scenario.endsWith("rebootstrap")) workspace.trimmedBelow = partitions ? Math.max(...Object.values(workspace.partitionSeqs)) : workspace.seq;

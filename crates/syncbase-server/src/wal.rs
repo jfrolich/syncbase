@@ -30,8 +30,10 @@
 //! published before its manifest is on the disk; a crash in between opens the old
 //! manifest, whose objects and log are still there.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -241,6 +243,35 @@ struct Files {
 
 pub(crate) fn io(ctx: &Path, e: std::io::Error) -> Error {
     Error::Storage(format!("{}: {e}", ctx.display()))
+}
+
+/// Put a file with `bytes` in the place of `path`, once it is on the disk.
+fn replace(path: &Path, bytes: &[u8], sync: impl Fn(&File) -> std::io::Result<()>) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        sync(&f)?;
+        fs::rename(&tmp, path)
+    })()
+    .map_err(|e| io(path, e))?;
+    path.parent().map_or(Ok(()), sync_path)
+}
+
+/// The random ID of the data in `root`, from when it was made. A client that has rows of other
+/// data, which was lost, sees by it that its sequence numbers count something else.
+pub(crate) fn data_id(root: &Path) -> Result<String> {
+    let path = root.join("data-id");
+    match fs::read_to_string(&path) {
+        Ok(id) => Ok(id),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let random = || RandomState::new().build_hasher().finish();
+            let id = format!("{:016x}{:016x}", random(), random());
+            replace(&path, id.as_bytes(), File::sync_all)?;
+            Ok(id)
+        }
+        Err(e) => Err(io(&path, e)),
+    }
 }
 
 pub(crate) fn sync_path(path: &Path) -> Result<()> {
@@ -512,16 +543,7 @@ impl Inner {
     }
 
     fn write_manifest(&self, bytes: &[u8]) -> Result<()> {
-        let path = &self.manifest_path;
-        let tmp = path.with_extension("json.tmp");
-        (|| -> std::io::Result<()> {
-            let mut f = File::create(&tmp)?;
-            f.write_all(bytes)?;
-            self.sync_job(&f)?;
-            fs::rename(&tmp, path)
-        })()
-        .map_err(|e| io(path, e))?;
-        path.parent().map_or(Ok(()), sync_path)
+        replace(&self.manifest_path, bytes, |f| self.sync_job(f))
     }
 }
 

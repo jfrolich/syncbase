@@ -5,6 +5,9 @@ namespace syncbase.server
 /// under any of them, or for a sync of a job under any but the first.
 struct Space {
     id: str
+    /// Of the data in the directory, from when it was made. A client that has rows of other data,
+    /// which was lost, sees by it that its sequence numbers count something else.
+    data_id: str
     path: str
     objects: str
     /// Held for a slice of a job and what it leaves to do on the disk.
@@ -51,6 +54,9 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     // Whoever made these may have died before it synced them.
     syncbase.native_store.sync_dir(root)?
     syncbase.native_store.sync_dir(path)?
+    let saved = syncbase.native_store.read_optional("$path/data-id")?
+    if saved is .None { syncbase.native_store.replace(path,"data-id",opts.new_data_id)? }
+    let data_id = if saved is .Some(raw) { std.text.from_utf8_lossy(raw) } else { opts.new_data_id.clone() }
     let engine = recover(log,objects,opts)?
     engine.set_defer_jobs(true)
     engine.set_block_cache_bytes(opts.cache_bytes/16)
@@ -66,7 +72,7 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     old.each(head) { id => known.add_id(id) }
     log.with { mut w => for h in events { w.keep_id(h.event) } }
     for h in events { known.add(h.event) }
-    Space { id: id.clone(), path, objects, blocks: Blocks.new(opts.cache_bytes/2), caches: Caches.new(opts.readers,opts.cache_bytes/8*3),
+    Space { id: id.clone(), data_id, path, objects, blocks: Blocks.new(opts.cache_bytes/2), caches: Caches.new(opts.readers,opts.cache_bytes/8*3),
         known: std.sync.Mutex.new(move known), warm: std.sync.Mutex.new(Cached.new(opts.cache_bytes/16)),
         engine: Gate.new(move engine), log, recent: Gate.new(move recent), settled: std.sync.Atomic.new(head) }
 }
@@ -170,7 +176,7 @@ fn Space.delta(s: Space, after: u64, through: u64, groups: Vec<str>, slices: Sli
     batch
 }
 
-fn bootstrap(e: syncbase.core.SyncbaseEngine, v: syncbase.core.ReadView, mut c: syncbase.core.ReadCaches, models: Vec<str>, groups: Vec<str>, version: u32, binary: bool) -> Out
+fn bootstrap(e: syncbase.core.SyncbaseEngine, v: syncbase.core.ReadView, mut c: syncbase.core.ReadCaches, models: Vec<str>, groups: Vec<str>, version: u32, data_id: str, binary: bool) -> Out
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
     let rows = Items.new(binary)
     let bad = false
@@ -179,7 +185,7 @@ fn bootstrap(e: syncbase.core.SyncbaseEngine, v: syncbase.core.ReadView, mut c: 
         e.visit_confirmed(v,model,.Some(filter),mut c) { id,row => if (try rows.row(model,id,row)).is_err() { bad = true } }?
     }
     if bad { fail syncbase.core.Error.Corrupt }
-    bootstrap_result(rows,e.head_seq(),version,groups)
+    bootstrap_result(rows,e.head_seq(),version,groups,data_id)
 }
 
 fn point_result(packed: Option<syncbase.core.Packed>, model: str, id: str, groups: Vec<str>, head: u64, version: u32, binary: bool) -> Out fails { syncbase.core.Error } {

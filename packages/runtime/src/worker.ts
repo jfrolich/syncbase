@@ -23,7 +23,7 @@ import { scopeAclAllows, type ScopeAcl } from "./commit-pipeline.ts";
 import { stampScopeDelta, type ScopeAuthorization, type ScopedRoomClient } from "./scoped-room.ts";
 import { scopeStoragePrefix, scopeTombstoneKey } from "./object-store.ts";
 import { EdgeIndexCaches, IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
-import { readInstantBootstrap } from "./bootstrap.ts";
+import { dataIdsOf, readInstantBootstrap } from "./bootstrap.ts";
 import { asNamed } from "./auth.ts";
 import { requestedSyncGroups, resolveEffectiveGroups, validSyncGroups } from "./sync-groups.ts";
 export { requestedSyncGroups, resolveEffectiveGroups, resolveEffectiveGroups as narrowSyncGroups } from "./sync-groups.ts";
@@ -77,6 +77,8 @@ export interface AuthenticatedUser {
 }
 
 export interface SequencerWorkerClient {
+  /** Names the data a bootstrap is of (`SyncHead.dataIds`). Without it, a client loads twice at first. */
+  getHeadSeq?(groups: string[]): Promise<import("@syncbase/client").SyncHead>;
   commitBatch(params: CommitBatchEntry): Promise<ServerBatch>;
   commitMultiUserBatch?(entries: CommitBatchEntry[]): Promise<ServerBatch>;
   readDelta(
@@ -342,9 +344,11 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         }
         if (url.pathname === "/sync/mutate" && access.readOnly) return new Response("Forbidden", { status: 403 });
         if (url.pathname === "/sync/bootstrap" && request.method === "GET") {
+          // The ID before the rows, as in `readInstantBootstrap`.
+          const ids = room ? await dataIdsOf(() => room!.getHeadSeq()) : {};
           const hot = room ? await room.readScopeHotRows() : [];
           const result = await reader.readScopeBootstrap(auth.workspaceId, hot, scopeGroups);
-          return wireOrJsonResponse({ ...result, partitionSeqs: { [`$scope:${scopeKey}`]: result.headSeq }, syncGroups: auth.syncGroups }, wantsBinary);
+          return wireOrJsonResponse({ ...result, ...ids, partitionSeqs: { [`$scope:${scopeKey}`]: result.headSeq }, syncGroups: auth.syncGroups }, wantsBinary);
         }
         if (url.pathname === "/sync/delta" && (request.method === "GET" || request.method === "POST")) {
           const after = Number(url.searchParams.get("lastSeq") ?? 0);
@@ -451,6 +455,8 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
 
       if (url.pathname === "/sync/bootstrap" && request.method === "GET") {
         const partitions = config.resolvePartitions?.(auth);
+        const seq = config.getSequencer(env, auth.workspaceId);
+        const head = seq.getHeadSeq && (() => seq.getHeadSeq!(auth.syncGroups));
         // A bootstrap carries the instant models (a client holds them whole and subscribes to
         // them with their model hash); the others load by slice (`/sync/partial`).
         const instantOnly = <T extends { rows: Array<{ key: RowKey }> }>(result: T): T => ({
@@ -458,13 +464,15 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           rows: result.rows.filter((r) => config.schema.models[r.key.model]?.loadStrategy === "instant"),
         });
         if (partitions && partitions.length > 0) {
+          // The ID before the rows, as in `readInstantBootstrap`.
+          const ids = await dataIdsOf(head);
           const result = await partReader.readBootstrap(
             auth.workspaceId,
             partitions,
             auth.syncGroups,
             await loadHotRows(),
           );
-          return wireOrJsonResponse({ ...instantOnly(result), syncGroups: auth.syncGroups }, wantsBinary);
+          return wireOrJsonResponse({ ...instantOnly(result), ...ids, syncGroups: auth.syncGroups }, wantsBinary);
         }
         const result = await readInstantBootstrap({
           reader,
@@ -472,6 +480,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           schema: config.schema,
           syncGroups: auth.syncGroups,
           tail,
+          head,
           fallback: async () => instantOnly(await reader.readBootstrap(auth.workspaceId, auth.syncGroups, await loadHotRows())),
         });
         return wireOrJsonResponse({ ...result, schemaVersion: serverSchemaVersion, syncGroups: auth.syncGroups }, wantsBinary);

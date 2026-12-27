@@ -417,6 +417,7 @@ export class DoSqliteWalStore implements WalStore {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS sb_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1), workspaceId TEXT NOT NULL, scopeKey TEXT,
       commitPosition INTEGER NOT NULL, formatVersion INTEGER NOT NULL, receiptsFrom INTEGER)`);
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sb_data_id (id INTEGER PRIMARY KEY CHECK (id = 1), dataId TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sb_receipts (key TEXT PRIMARY KEY, json TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sb_outbox (id TEXT PRIMARY KEY, json TEXT NOT NULL)");
     this.sql.exec(`
@@ -443,7 +444,9 @@ export class DoSqliteWalStore implements WalStore {
     if (!meta || meta.workspaceId !== workspaceId || meta.scopeKey !== (scopeKey ?? null) || meta.formatVersion !== 4) {
       throw new Error("SQLite source identity or format mismatch");
     }
-    return { commitPosition: meta.commitPosition, receiptsFrom: meta.receiptsFrom };
+    this.sql.exec("INSERT OR IGNORE INTO sb_data_id VALUES (1, ?)", crypto.randomUUID());
+    const { dataId } = this.sql.exec<{ dataId: string }>("SELECT dataId FROM sb_data_id").toArray()[0]!;
+    return { commitPosition: meta.commitPosition, receiptsFrom: meta.receiptsFrom, dataId };
   }
 
   readReceipts(): CommandReceipt[] {

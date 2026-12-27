@@ -6,7 +6,7 @@
  * about 1.2 s for 3 KB of rows.
  */
 
-import type { RowKey, RowState, SchemaDescriptor } from "@syncbase/client";
+import type { RowKey, RowState, SchemaDescriptor, SyncHead } from "@syncbase/client";
 import { type EdgeSegmentReader, type TailSource } from "./compactor.ts";
 import { IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
 
@@ -16,6 +16,8 @@ export interface InstantBootstrapOptions {
   schema: SchemaDescriptor;
   syncGroups: string[];
   tail?: TailSource;
+  /** The sequencer's `getHeadSeq`, for the ID of the data the rows are of. A client without it loads twice at first. */
+  head?: () => Promise<SyncHead>;
   /**
    * The whole-store read (`readBootstrap` and a filter), used while the index is
    * rebuilt for another schema version or changes too fast to settle (a
@@ -40,7 +42,20 @@ export function instantModelNames(schema: SchemaDescriptor): string[] {
  */
 export async function readInstantBootstrap(
   opts: InstantBootstrapOptions,
-): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; headSeq: number }> {
+): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; headSeq: number; dataIds?: SyncHead["dataIds"] }> {
+  // The ID before the rows. An owner can lose its data in between: rows of newer data than the ID
+  // says are found by the client's hello, but old rows under the new ID would stay for good.
+  const ids = await dataIdsOf(opts.head);
+  return { ...await readRows(opts), ...ids };
+}
+
+/** An owner that cannot be reached is no reason to fail a read of the object store. */
+export async function dataIdsOf(head?: () => Promise<SyncHead>): Promise<Pick<SyncHead, "dataIds">> {
+  const { dataIds } = await head?.().catch(() => undefined) ?? {};
+  return dataIds ? { dataIds } : {};
+}
+
+async function readRows(opts: InstantBootstrapOptions): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; headSeq: number }> {
   const models = instantModelNames(opts.schema);
   if (models.length === 0) return opts.fallback();
   try {

@@ -51,7 +51,7 @@ test("a cold read sees earlier staged writes, but readers and an alarm cannot se
   await started.promise;
   let flushed = false;
   const alarm = seq.onAlarm().then(() => { flushed = true; });
-  expect(await seq.getHeadSeq()).toEqual({ headSeq: 1 });
+  expect(await seq.getHeadSeq()).toMatchObject({ headSeq: 1 });
   expect((await seq.readDelta(1, undefined)).events).toEqual([]);
   expect(seq.readHotRows(undefined)).toEqual([]);
   const result = await new EdgeSegmentReader(store, segmentCodec).readDeclarativeQuery({ workspaceId, schema,

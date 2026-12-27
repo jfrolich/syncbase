@@ -42,7 +42,7 @@ client.revision.collect {
 }
 ```
 
-**Connect.** `connect()` loads the server's state, or only the changes since the saved replica, and throws when that fails. After that the client stays connected and reconnects by itself until `disconnect()` or `close()`. `connectionState`, `headSeq`, `partitionSeqs`, `pendingCount`, `rejections`, `idClashes` and `lastError` are `StateFlow`s.
+**Connect.** `connect()` loads the server's state, or only the changes since the saved replica, and throws when that fails. After that the client stays connected and reconnects by itself until `disconnect()` or `close()`. When the server lost its data and started over, the client loads everything again and keeps the unsent writes. `connectionState`, `headSeq`, `partitionSeqs`, `pendingCount`, `rejections`, `idClashes` and `lastError` are `StateFlow`s.
 
 **Sign out.** `clear()` forgets everything saved: the rows, the named overlays, and the unsent writes, which `rejections` reports. The client is offline after it, and nothing loads until `connect()`. Until then it also refuses writes. A `connect()` made while `clear()` runs waits for it. A client is of one user (`userId`): make a new one for the next user, after `clear()`.
 

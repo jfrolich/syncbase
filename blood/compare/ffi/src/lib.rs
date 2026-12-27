@@ -481,6 +481,8 @@ impl SyncbaseNativeEngine {
         hydrate_slice / try_hydrate_slice(slice: Option<ReplicaSlice>, rows_json: String, token: u64) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_slice";
         is_complete / try_is_complete() -> bool = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_is_complete";
         next_writes / try_next_writes(after: u64) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_next_writes";
+        note / try_note() -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_note";
+        set_note / try_set_note(note: String) -> () = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_set_note";
         partition_seqs / try_partition_seqs() -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs";
         pending_count / try_pending_count() -> u64 = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_count";
         take_dropped_writes / try_take_dropped_writes() -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_dropped_writes";

@@ -104,6 +104,31 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     host.host.dispose();
   });
 
+  test("a server that loses its data between the first load and the hello", async () => {
+    const { store, transport, srv, host } = setup();
+    const add = (server: ScriptedServer, title: string) => server.commit([{ op: { op: "put", model: "Issue", id: rid(title), fields: { title }, syncGroups: ["g:1"] } }]);
+    add(srv, "old");
+    const next = new ScriptedServer(wasm, srv.schema);
+    add(next, "new");
+    const load = transport.fetchBootstrap.bind(transport);
+    transport.fetchBootstrap = async (groups) => {
+      const boot = await load(groups);
+      Object.assign(transport, { server: next });
+      return boot;
+    };
+    await store.connect();
+    await host.settled();
+    expect(host.host.opfsHost!.engine!.get("Issue", rid("old"))).toBeUndefined();
+    expect(host.host.opfsHost!.engine!.get("Issue", rid("new"))).toBeDefined();
+    // Loaded for the first time and for the new data, and not for any other reason.
+    expect(transport.calls.bootstrap).toBe(2);
+    await store.disconnect();
+    await store.connect();
+    await host.settled();
+    expect(transport.calls.bootstrap).toBe(2);
+    host.host.dispose();
+  });
+
   test("one vector page checks every eviction against the owning partition and hydrated clock", async () => {
     const { host, transport, srv } = setup();
     transport.fetchBootstrap = async () => ({ headSeq: 1000, partitionSeqs: { A: 5, B: 1000 }, rows: [] });

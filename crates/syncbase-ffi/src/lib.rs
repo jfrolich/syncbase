@@ -398,6 +398,16 @@ impl SyncbaseNativeEngine {
         Ok(self.lock()?.is_complete())
     }
 
+    /// What the client saved beside the rows, empty at first. A load that has its own takes its place.
+    pub fn note(&self) -> FfiResult<String> {
+        Ok(self.lock()?.manifest().coverage.note.clone())
+    }
+
+    pub fn set_note(&self, note: String) -> FfiResult<()> {
+        self.lock()?.set_note(note)?;
+        Ok(())
+    }
+
     /// The models a bootstrap brings whole.
     pub fn instant_models(&self) -> FfiResult<Vec<String>> {
         Ok(self.lock()?.instant_models().cloned().collect())

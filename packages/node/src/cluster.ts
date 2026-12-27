@@ -37,6 +37,7 @@ import {
   type SchemaDescriptor,
   type SchemaMigration,
   type ServerBatch,
+  type SyncHead,
   buildSchemaDescriptor,
   encodeWire,
   validSyncGroups,
@@ -669,6 +670,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         },
         readHotRows: () => [],
         readTail: () => ({}),
+        getHeadSeq: async () => {
+          const { flushedSeq: headSeq = 0, dataId } = (await new ObjectManifestStore(store, wsKey).load())?.manifest ?? {};
+          return { headSeq, ...(dataId && { dataIds: { "": dataId } }) };
+        },
         readDelta: async (afterSeq) => {
           const loaded = await new ObjectManifestStore(store, wsKey).load();
           const flushedSeq = loaded?.manifest.flushedSeq ?? 0;
@@ -1105,15 +1110,15 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     entry.fanout = new WorkspaceFanout(
       { storage: { sql: { exec: () => ({ toArray: () => [] }) } } },
       { getHeadSeq: async () => {
-        const headSeq = await attach(entry);
-        if (headSeq === undefined) throw new Error("owner unavailable");
-        return { headSeq };
+        const head = await attach(entry);
+        if (!head) throw new Error("owner unavailable");
+        return head;
       }, commitBatch: (p) => commit(entry, [p]), commitMultiUserBatch: (entries) => commit(entry, entries) },
       {
         // The mirror would serve events the owner may still take back.
         hotTailMaxEvents: 0,
         scope: scope && {
-          key: scope.scopeKey, acl: () => scope.acl, head: () => entry.owned?.sequencer.durableSeq ?? 0,
+          key: scope.scopeKey, acl: () => scope.acl,
           updateAcl: acl => { if (acl.aclSeq > scope.acl.aclSeq) scope.acl = acl; },
         },
         schemaVersion: options.schemaVersion,
@@ -1214,6 +1219,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         getR2: () => r2,
         getObjectStore: () => store,
         getSequencer: () => ({
+          getHeadSeq: async () => headOf(sequencer),
           commitBatch: (p) => commit(local, [p]),
           commitMultiUserBatch: (entries) => commit(local, entries),
           readDelta: (afterSeq, syncGroups, opts) => sequencer.readDelta(afterSeq, syncGroups, opts),
@@ -1472,8 +1478,12 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     }
   }
 
+  function headOf({ durableSeq: headSeq, dataId }: WorkspaceSequencer): SyncHead {
+    return { headSeq, ...(dataId && { dataIds: { "": dataId } }) };
+  }
+
   /** Make sure this replica either owns `local` or is on its owner's fan-out bus. */
-  async function attach(local: LocalWorkspace): Promise<number | undefined> {
+  async function attach(local: LocalWorkspace): Promise<SyncHead | undefined> {
     let followHint = false;
     let hintUsed = false;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -1491,7 +1501,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           const owned = await activate(local, target.epoch);
           // Events committed between a client's bootstrap and its socket being accepted.
           local.fanout.announceHead(owned.sequencer.durableSeq);
-          return owned.sequencer.durableSeq;
+          return headOf(owned.sequencer);
         } catch {
           continue;
         }
@@ -1503,7 +1513,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           body: JSON.stringify({ workspaceId: local.workspaceId, workspaceKey: local.workspaceKey, scope: local.scope, shardUrl: url }),
         });
         if (res.ok) {
-          const body = (await res.json()) as { owner: string; headSeq: number; acl?: ScopeAcl };
+          const body = (await res.json()) as SyncHead & { owner: string; acl?: ScopeAcl };
           if (local.scope && body.acl && body.acl.aclSeq >= local.scope.acl.aclSeq) {
             local.scope.acl = body.acl;
             local.fanout.kickUnauthorizedSockets(body.acl);
@@ -1512,7 +1522,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           hintOwner(local.workspaceKey, target.ownerUrl);
           // Whatever the owner committed before this replica was on its bus was never pushed here.
           local.fanout.announceHead(body.headSeq);
-          return body.headSeq;
+          return { headSeq: body.headSeq, dataIds: body.dataIds };
         }
         const hinted =
           res.status === 409 && !hintUsed ? usableHint(await res.text().catch(() => ""), target.ownerUrl) : null;
@@ -1916,7 +1926,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       const existing = owned.shards.get(shardUrl);
       if (existing) existing.at = Date.now();
       else owned.shards.set(shardUrl, { at: Date.now(), remove: bus.registerShard(body.workspaceKey, shardUrl) });
-      return json({ ok: true, owner: `${nodeId}#${owned.epoch}`, headSeq: owned.sequencer.durableSeq, acl: owned.room?.acl });
+      return json({ ok: true, owner: `${nodeId}#${owned.epoch}`, ...headOf(owned.sequencer), acl: owned.room?.acl });
     }
     return json({ error: "not-found" }, 404);
   }

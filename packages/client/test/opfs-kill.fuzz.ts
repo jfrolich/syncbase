@@ -2,8 +2,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { SCENARIOS, killSweep, type KillCase } from "./opfs-kill.ts";
 
-// A client does not notice that a partitioned server started over.
-const cases: Array<[string, KillCase]> = SCENARIOS.flatMap((scenario) => (scenario === "server started over" ? [false] : [false, true]).flatMap((partitions) => [false, true].map((scoped) =>
+const cases: Array<[string, KillCase]> = SCENARIOS.flatMap((scenario) => [false, true].flatMap((partitions) => [false, true].map((scoped) =>
   [`${scenario}${partitions ? ", partitioned" : ""}${scoped ? ", with a scoped model" : ""}`, { scenario, partitions, scoped }])));
 // A clear saves whose the data is while it deletes the edits: either may be done first.
 for (const scenario of SCENARIOS) if (scenario.startsWith("clear")) cases.push([`${scenario}, on a disk that deletes slowly`, { scenario, slowRemove: true }]);

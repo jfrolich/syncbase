@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -571,6 +572,29 @@ def a_commit_repeated_after_a_flush_and_a_restart_is_known(exe, d, probe):
             if n % 2:
                 s.kill()
     return 'ok'
+
+
+@case
+def data_that_starts_over_has_another_id(exe, d, probe):
+    """A client tells by it that its rows are of data that is gone, whatever the head is."""
+    def ids(workspace='default'):
+        with Peer(s, 'w&workspace='+workspace) as p:
+            p.send(type='hello', subscriptions=[], lastSeq=0, schemaVersion=1)
+            hello = p.until('hello_ack')['dataIds']
+        assert s.call('bootstrap', workspace=workspace)['dataIds'] == hello and list(hello) == [''], hello
+        return hello['']
+    with Server(exe, d) as s:
+        s.put('1')
+        first, other = ids(), ids('other')
+        s.kill()
+    # Either server knows the data of the other.
+    for again in sys.argv[1:3]:
+        with Server(again, d) as s:
+            assert (ids(), ids('other')) == (first, other)
+    shutil.rmtree(d/'ws-default')
+    with Server(exe, d) as s:
+        s.put('1')
+        return expect(ids() != first and ids('other') == other and re.fullmatch('[0-9a-f]{32}', first), (first, ids(), other, ids('other')))
 
 
 @case

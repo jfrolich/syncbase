@@ -24,7 +24,7 @@ test("a cold room repairs after both its first snapshot and a trimmed delta", as
   host.host.dispose();
 });
 
-test.each([["the room", false], ["the room and its workspace", true]])("a server that started over: %s", async (_, both) => {
+test.each([["the room", false, 0], ["the room, with as many events as before", false, 899], ["the room, with more", false, 950], ["the room and its workspace", true, 0], ["both, with as many events as before", true, 899], ["both, with more", true, 950]])("a server that started over: %s", async (_, both, seq) => {
   const { store, wait, host, socket, transport } = await setup();
   const texts = () => store.query(Message).all().map((m) => m.text).sort();
   store.attachScope(key);
@@ -36,8 +36,9 @@ test.each([["the room", false], ["the room and its workspace", true]])("a server
   m.text = "unsent";
   await m.save();
   await store.create(Message, { sessionId: "a", text: "unsent too" }, { id: rid("own") }).save();
-  // Its log is shorter than what the replica followed, and has none of its rows.
-  const next = await setup(undefined, 2, 1, new ScriptedServer(wasm, schema), 2);
+  // Its log has none of the replica's rows, also where it is as long as what the replica followed.
+  const next = await setup(undefined, 2, 1, new ScriptedServer(wasm, schema), seq ? seq - 889 : 2);
+  next.scope.seq = seq;
   next.scope.commit([{ op: { op: "put", model: "Message", id: rid("new"), fields: { sessionId: "a", text: "new" }, syncGroups: [] } }]);
   Object.assign(socket, { server: next.scope, fetchBootstrap: next.socket.fetchBootstrap });
   next.scope.transports.add(socket);

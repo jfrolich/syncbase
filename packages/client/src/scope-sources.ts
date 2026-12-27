@@ -38,6 +38,8 @@ export class ScopeSources {
   private slots = new Map<string, Slot>();
   /** When the last tab left each room, saved with the replica: past `limit`, the one left first goes. */
   left: Record<string, number> = {};
+  /** Which data the rows of each room are of (`SyncHead.dataIds`), saved with them. */
+  dataIds: Record<string, string> = {};
   constructor(private deps: {
     transport(key: string): SyncTransport;
     params(): HostSyncTabParams;
@@ -101,6 +103,7 @@ export class ScopeSources {
     for (const s of this.slots.values()) this.close(s);
     this.slots.clear();
     this.left = {};
+    this.dataIds = {};
   }
   resume(host: OpfsWorkerHost) {
     for (const s of this.slots.values()) if (s.tabs.size) this.start(s);
@@ -263,11 +266,18 @@ export class ScopeSources {
       await transport.connect({ ...params, lastSeq: cursor(), subscriptions: [],
         repair: async (_groups, target, attempt) => {
           signal = attempt;
-          if (!cursor()) {
+          const dataId = target?.dataIds?.[""];
+          if (!cursor() || (dataId && dataId !== this.dataIds[key])) {
             await snapshot();
+            if (!current()) return;
+            // Not before the rows are of that data: a load that fails is tried again.
+            if (dataId) {
+              this.dataIds[key] = dataId;
+              host.noteChanged();
+            }
             if (!target) return;
           }
-          // A server that is behind this replica started over: only an answer without a target says so.
+          // A server that is behind this replica lost its newest events: only an answer without a target says so.
           await catchUp(target && target.headSeq < cursor() ? undefined : target?.headSeq);
         },
         drained: () => drain(true),
@@ -327,6 +337,7 @@ export class ScopeSources {
     void this.deps.publish(async () => {
       if (generation !== s.generation) return;
       delete this.left[key];
+      delete this.dataIds[key];
       await host.forgetScope(key);
       if (generation !== s.generation) return;
       const writes = [...s.pending(), ...s.drafts()];

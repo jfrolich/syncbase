@@ -162,7 +162,7 @@ fn batch(r: &mut Rng, head: u64) -> String {
 
 fn state(e: &SyncbaseNativeEngine) -> String {
     let scans: Vec<_> = ["Card", "Note", "Board"].iter().map(|m| shown(&e.try_scan_model(m.to_string()))).collect();
-    format!("instant {} covers {} head {} version {} seqs {} complete {} slices {} pending {} of {} next {} rows {scans:?} l1 {}", shown(&e.try_instant_models()), shown(&e.try_covers_groups(vec!["g1".into(), "é".into()])), e.head_seq(), e.schema_version(), shown(&e.try_partition_seqs()), shown(&e.try_is_complete()),
+    format!("note {} instant {} covers {} head {} version {} seqs {} complete {} slices {} pending {} of {} next {} rows {scans:?} l1 {}", shown(&e.try_note()), shown(&e.try_instant_models()), shown(&e.try_covers_groups(vec!["g1".into(), "é".into()])), e.head_seq(), e.schema_version(), shown(&e.try_partition_seqs()), shown(&e.try_is_complete()),
         shown(&e.try_held_slices()), shown(&e.try_pending_mutations_json()), shown(&e.try_pending_count()), shown(&e.try_next_writes(0)), shown(&e.try_scan_index("Card".into(), "listId".into(), "l1".into())))
 }
 
@@ -175,7 +175,7 @@ fn on_load(f: impl Fn(&SyncbaseNativeEngine) -> String + 'static) -> Step {
 /// The next call, with its name. `head` is where the replica stands.
 fn step(r: &mut Rng, i: usize, head: u64) -> (&'static str, Step) {
     let id = format!("w{i}");
-    match r.below(43) {
+    match r.below(45) {
         0 | 1 => {
             let (data, seqs, groups) = (rows(r, 10, head), vector(r, head), r.some(&GROUPS));
             let slices: Vec<_> = (0..r.below(4)).map(|_| slice(r)).collect();
@@ -195,6 +195,8 @@ fn step(r: &mut Rng, i: usize, head: u64) -> (&'static str, Step) {
         }
         39 => { let (s, data) = (slice(r), rows(r, 5, head)); ("hydrate_slice of a load", on_load(move |load| shown(&load.try_hydrate_slice(Some(s.clone()), data.clone(), load.read_token().unwrap())))) }
         40 => { let b = batch(r, head); ("apply_server_batch of a load", on_load(move |load| shown(&load.try_apply_server_batch(b.clone())))) }
+        43 => { let note = format!("note {i} é"); ("set_note", Box::new(move |e| shown(&e.try_set_note(note.clone())))) }
+        44 => { let note = format!("note {i} of a load"); ("set_note of a load", on_load(move |load| shown(&load.try_set_note(note.clone())))) }
         41 | 42 => ("finish_load", Box::new(|e| { let load = e.load.take(); load.map_or("no load".into(), |load| shown(&e.try_finish_load(load))) })),
         6 | 7 => { let (data, to) = (rows(r, 5, head), if r.one_in(3) { Some(head + r.below(3) as u64) } else { None }); ("hydrate_rows", Box::new(move |e| shown(&e.try_hydrate_rows(data.clone(), to)))) }
         8 | 9 => { let groups: Vec<String> = r.some(&GROUPS).iter().map(|g| g.to_string()).collect(); ("confirm_groups", Box::new(move |e| shown(&e.try_confirm_groups(groups.clone())))) }
@@ -542,7 +544,9 @@ fn both_open(what: &str, dir: &Path, seed: u64) -> bool {
             let (file, rest) = t.split_once(" out of bounds for ").unwrap().1.split_once(" (len ").unwrap();
             format!("corrupt segment: range out of bounds for {file}{}", rest.split_once(')').unwrap().1)
         }).collect();
-        let rust = rust.split("checksum mismatch: expected ").enumerate().map(|(i, t)| if i == 0 { t.to_string() } else { format!("corrupt segment: stored data cannot be read{}", t.split_once(", got 0x").unwrap().1.trim_start_matches(|c: char| c.is_ascii_hexdigit())) }).collect();
+        let rust: String = rust.split("checksum mismatch: expected ").enumerate().map(|(i, t)| if i == 0 { t.to_string() } else { format!("corrupt segment: stored data cannot be read{}", t.split_once(", got 0x").unwrap().1.trim_start_matches(|c: char| c.is_ascii_hexdigit())) }).collect();
+        // Each finds the damage when it reads there: a call that both refuse may have another fault too.
+        if rust.starts_with("error") && other.starts_with("error") && [&rust, &other].iter().any(|t| t.contains("corrupt segment")) { return }
         same(what, rust, other)
     };
     let e = [0, 1].map(|k| with_lib(l[k], || open(copies[k].path())));
@@ -559,9 +563,9 @@ fn both_open(what: &str, dir: &Path, seed: u64) -> bool {
     }
     // Blood looks for the rows of no list without decoding all of each (`blood/README.md`), so it
     // may meet damaged data only when that is read. A footer it reads as its segment tells, and Rust
-    // as the manifest does, whose checksum of it can be the damaged one.
+    // as the manifest does, whose place or checksum of it can be the damaged one.
     if let (Err(why), Ok(b)) = (&e[0], &e[1]) {
-        if why.to_string().contains("checksum mismatch") && (what.contains("damaged manifest") || state(b).contains("corrupt segment")) { return false }
+        if ["checksum mismatch", "footer range"].iter().any(|t| why.to_string().contains(t)) && (what.contains("damaged manifest") || state(b).contains("corrupt segment")) { return false }
     }
     // Why data is damaged Rust tells in more words.
     let [a, b] = e.map(|e| if e.is_ok() { "opened" } else { "refused" }.to_string());

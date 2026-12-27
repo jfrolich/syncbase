@@ -843,7 +843,7 @@ describe("authorized page prefixes", () => {
     await router.commitBatch(entry("b", Array.from({ length: 9 }, (_, i) => at("team:b", put(rid(`b${i}`), { teamId: "other" }, ["team:b"])))));
     await router.commitBatch(entry("seed", [at("team:a", put(rid("x"), { title: "base", teamId: "other" }, ["team:a"]))]));
     await a!.flushL0ToR2();
-    const { transport } = emittingTransport({ headSeq: 9, partitionSeqs: { "team:a": 1, "team:b": 9 } });
+    const { transport } = emittingTransport(await router.getHeadSeq(ALL_GROUPS));
     let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
     transport.connect = async p => { repair = p.repair!; };
     transport.fetchDelta = (after, allowed, opts) => router.readDelta(after, allowed as string[], {

@@ -908,6 +908,10 @@ internal open class UniffiVTableCallbackInterfaceNativeCommandHandler(
 
 
 
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1002,6 +1006,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_next_writes(`ptr`: Pointer,`after`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_note(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_count(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1028,6 +1034,8 @@ internal interface UniffiLib : Library {
     ): Int
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_search_full_text(`ptr`: Pointer,`model`: RustBuffer.ByValue,`fieldName`: RustBuffer.ByValue,`query`: RustBuffer.ByValue,`limit`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_set_note(`ptr`: Pointer,`note`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_set_schema_version(`ptr`: Pointer,`version`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_dropped_writes(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1314,6 +1322,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_next_writes(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_note(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_partition_seqs(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_count(
@@ -1339,6 +1349,8 @@ internal interface UniffiLib : Library {
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_schema_version(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_search_full_text(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_note(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version(
     ): Short
@@ -1546,6 +1558,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_next_writes() != 20654.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_note() != 34957.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_partition_seqs() != 2839.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1583,6 +1598,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_search_full_text() != 34632.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_note() != 18560.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version() != 48762.toShort()) {
@@ -2547,6 +2565,11 @@ public interface SyncbaseNativeEngineInterface {
      */
     fun `nextWrites`(`after`: kotlin.ULong): kotlin.String
     
+    /**
+     * What the client saved beside the rows, empty at first. A load that has its own takes its place.
+     */
+    fun `note`(): kotlin.String
+    
     fun `partitionSeqs`(): kotlin.String
     
     /**
@@ -2610,6 +2633,8 @@ public interface SyncbaseNativeEngineInterface {
      * AND full-text search over a `fullText` field as `[RowKey, RowState][]`.
      */
     fun `searchFullText`(`model`: kotlin.String, `fieldName`: kotlin.String, `query`: kotlin.String, `limit`: kotlin.UInt?): kotlin.String
+    
+    fun `setNote`(`note`: kotlin.String)
     
     /**
      * Save the app's schema version. A new one asks for a bootstrap, and drops the pending writes
@@ -3202,6 +3227,22 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     
 
     
+    /**
+     * What the client saved beside the rows, empty at first. A load that has its own takes its place.
+     */
+    @Throws(FfiException::class)override fun `note`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_note(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `partitionSeqs`(): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
@@ -3405,6 +3446,18 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     }
     )
     }
+    
+
+    
+    @Throws(FfiException::class)override fun `setNote`(`note`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_set_note(
+        it, FfiConverterString.lower(`note`),_status)
+}
+    }
+    
     
 
     

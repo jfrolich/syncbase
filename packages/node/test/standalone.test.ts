@@ -404,7 +404,7 @@ describe("@syncbase/node standalone self-hosted server", () => {
     }
   });
 
-  test("a client follows a server that started over with an empty workspace", async () => {
+  test.each([["with an empty workspace", 0], ["and is where the client was", 5], ["and is ahead of the client", 7]])("a client follows a server that started over %s", async (_, events) => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-reset-"));
     const open = (port = 0) => createStandaloneSyncbaseServer({ workspaceId: "org", models: [Memo], dataDir: dir, port,
       authenticate: (req) => ({ workspaceId: "org", userId: new URL(req.url).searchParams.get("user") ?? req.headers.get("x-user")!, syncGroups: ["g"] }) });
@@ -421,11 +421,20 @@ describe("@syncbase/node standalone self-hosted server", () => {
       expect(texts()).toHaveLength(5);
       srv.close();
       rmSync(dir, { recursive: true, force: true });
+      // Elsewhere, so that ann only meets it with these events in.
+      srv = await open();
+      const seeder = transportStore({ models: [Memo], userId: "eve", syncGroups: ["g"], transport: new WebSocketSyncTransport({ baseUrl: srv.url, userId: "eve" }) });
+      await seeder.connect();
+      const want = Array.from({ length: events }, (_, i) => `new ${i}`);
+      for (const text of want) await seeder.create(Memo, { text }, { id: rid(text), syncGroups: ["g"] }).save();
+      await until(() => seeder.pendingCount === 0, "the new events", 1000);
+      seeder.dispose();
+      srv.close();
       srv = await open(port);
-      await until(() => texts().length === 0, "the empty workspace", 2000);
+      await until(() => texts().sort().join() === want.join(), "the new workspace", 2000);
       await bob.connect();
-      await bob.create(Memo, { text: "new" }, { id: rid("new"), syncGroups: ["g"] }).save();
-      await until(() => texts().join() === "new", "its first write", 1000);
+      await bob.create(Memo, { text: "newest" }, { id: rid("newest"), syncGroups: ["g"] }).save();
+      await until(() => texts().sort().join() === [...want, "newest"].join(), "its next write", 1000);
     } finally {
       ann.dispose();
       bob.dispose();

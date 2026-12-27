@@ -124,6 +124,7 @@ const server = Bun.serve<WsData>({
           schema,
           syncGroups,
           tail: (m) => sequencer.readTail(m),
+          head: () => sequencer.getHeadSeq(),
           fallback: async () => {
             const boot = await reader.readBootstrap(WORKSPACE, syncGroups, sequencer.readHotRows(syncGroups));
             return { rows: boot.rows.filter((r) => INSTANT_MODELS.has(r.key.model)), headSeq: sequencer.manifest.headSeq };

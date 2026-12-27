@@ -64,7 +64,7 @@ export function memoryOpfs(): OpfsDirectoryHandleLike & { files: Map<string, Uin
 
 /** A test transport: bootstrap of `rows`, empty catch-ups, batches the test emits (`emit`). */
 export function emittingTransport(
-  boot: { rows?: Array<{ key: { model: string; id: string }; row: unknown }>; headSeq?: number; partitionSeqs?: Record<string, number> } = {},
+  boot: { rows?: Array<{ key: { model: string; id: string }; row: unknown }>; headSeq?: number; partitionSeqs?: Record<string, number>; dataIds?: Record<string, string> } = {},
 ) {
   const listeners = new Set<(b: ServerBatch) => void>();
   const transport: SyncTransport = {
@@ -73,7 +73,7 @@ export function emittingTransport(
     async sendMutations() {},
     async updateSubscriptions() {},
     async fetchBootstrap() {
-      return { rows: (boot.rows ?? []) as never, headSeq: boot.headSeq ?? 0, ...(boot.partitionSeqs ? { partitionSeqs: boot.partitionSeqs } : {}) };
+      return { ...boot, rows: (boot.rows ?? []) as never, headSeq: boot.headSeq ?? 0 };
     },
     async fetchPartial() {
       return { rows: [], firstSeq: 0 };

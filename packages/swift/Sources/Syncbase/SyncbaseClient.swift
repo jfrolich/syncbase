@@ -789,6 +789,7 @@ public final class SyncbaseClient {
             if let granted, !Set(granted).isSubset(of: given) { throw ShortAnswer(path: "sync/bootstrap") }
             try box.engine.loadSnapshot(rowsJson: try Self.engineRows(body), headSeq: (obj["headSeq"] as? NSNumber)?.uint64Value ?? 0,
                                         partitionsJson: jsonString(obj["partitionSeqs"] ?? [:]), groups: granted ?? given)
+            try box.engine.setNote(note: jsonString(obj["dataIds"] ?? [:]))
         }.value
     }
 
@@ -843,6 +844,12 @@ public final class SyncbaseClient {
 
     private static func partitionSeqs(_ engine: SyncbaseNativeEngine) -> [String: UInt64] {
         (try? parseJSON(engine.partitionSeqs()) as? [String: UInt64]) ?? [:]
+    }
+
+    /// The ID of the data that the rows are of, by partition, which the engine keeps beside them.
+    private static func dataIds(_ engine: SyncbaseNativeEngine) throws -> [String: String] {
+        let note = try engine.note()
+        return note.isEmpty ? [:] : try parseJSON(note) as? [String: String] ?? [:]
     }
 
     private static func dropped(_ engine: SyncbaseNativeEngine) -> [SyncbaseRejection] {
@@ -1043,6 +1050,8 @@ public final class SyncbaseClient {
         }
         var target: UInt64?
         var partitions: [String: UInt64]?
+        // Which data the server has, by partition, "" without partitions.
+        var dataIds: [String: String]?
         var groups = config.syncGroups ?? []
         while true {
             let message = try await task.receive()
@@ -1051,6 +1060,7 @@ public final class SyncbaseClient {
             if msg["type"] as? String == "hello_ack" {
                 target = msg["headSeq"] as? UInt64
                 partitions = msg["partitionSeqs"] as? [String: UInt64]
+                dataIds = msg["dataIds"] as? [String: String]
                 break
             }
             if msg["type"] as? String == "subscribed", msg["ackId"] as? Int == 0,
@@ -1075,7 +1085,7 @@ public final class SyncbaseClient {
                 self.socketClosed(task, error: error)
             }
         }
-        try await serial { [self, target, partitions, groups] in
+        try await serial { [self, target, partitions, dataIds, groups] in
             let lost = partitions.map { !Set(partitionSeqs.keys).isSubset(of: $0.keys) } ?? false
             // The user may have lost or gained groups since the replica was saved. A room is open to the
             // user or not, whatever groups its rows name.
@@ -1086,8 +1096,13 @@ public final class SyncbaseClient {
                 changed(confirmed.models)
                 lacks = confirmed.lacks
             }
-            if lost || lacks { try await bootstrap() }
-            // A server that is behind this replica started over: only an answer without a target says so.
+            // Another ID than that of the rows says that the server lost their data.
+            let held = try Self.dataIds(engine)
+            let otherData = dataIds?.contains { $0.value != held[$0.key] && ($0.key.isEmpty ? engine.headSeq() : partitionSeqs[$0.key, default: 0]) > 0 } ?? false
+            if lost || lacks || otherData { try await bootstrap() }
+            // The rows are of that data now, also where a bootstrap does not say of which it is.
+            if let dataIds, try dataIds != Self.dataIds(engine) { try engine.setNote(note: jsonString(dataIds)) }
+            // A server that is behind this replica lost its newest events: only an answer without a target says so.
             let startedOver = partitions == nil && target.map { $0 < engine.headSeq() } ?? false
             try await catchUp(head: startedOver ? nil : target, vector: partitions)
         }

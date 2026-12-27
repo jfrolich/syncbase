@@ -545,6 +545,18 @@ final class LiveServerTests: XCTestCase {
         try await bob.connect()
         try bob.create("Task", id: id(), fields: ["title": "new"], syncGroups: ["team:a"])
         try await until("its first write") { ann.rowCount("Task") == 1 }
+        // Its number of writes says nothing if it has as many as ann saw, or more, when she is back.
+        for writes in [1, 3] {
+            ann.disconnect()
+            _ = try await Self.post("/\(made.id)/reset")
+            let cat = try client(made, "cat\(writes)")
+            try await cat.connect()
+            for n in 0 ..< writes { try cat.create("Task", id: id(), fields: ["title": .string("\(writes): \(n)")], syncGroups: ["team:a"]) }
+            try await until("the writes") { cat.pendingCount == 0 }
+            try await ann.connect()
+            XCTAssertEqual(ann.headSeq, UInt64(writes))
+            XCTAssertEqual(try ann.scanModelRaw(model: "Task"), try cat.scanModelRaw(model: "Task"))
+        }
     }
 
     func testAClientGoesOnWithANewToken() async throws {

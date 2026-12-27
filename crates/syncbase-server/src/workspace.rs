@@ -46,7 +46,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 use crate::auth::Auth;
 use crate::ids::MOST_IDS;
 use crate::objects::ServerObjects;
-use crate::wal::{sync_path, Audience, EventGroups, Route, ServerWal};
+use crate::wal::{data_id, sync_path, Audience, EventGroups, Route, ServerWal};
 
 pub type Engine = SyncbaseEngine<ServerObjects, ServerWal>;
 
@@ -341,6 +341,8 @@ struct History {
 
 pub struct Workspace {
     engine: RwLock<Engine>,
+    /// Of the data in the directory ([`data_id`]).
+    pub data_id: String,
     wal: ServerWal,
     objects: ServerObjects,
     schema: SchemaDescriptor,
@@ -405,6 +407,7 @@ impl Workspace {
         let (tx, rx) = mpsc::channel();
         let ws = Arc::new(Self {
             engine: RwLock::new(engine),
+            data_id: data_id(dir)?,
             wal,
             objects,
             schema,

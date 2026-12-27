@@ -33,6 +33,8 @@ export interface ManifestV2 {
   txStateSnapshotKey?: string;
   /** `flushedSeq` when the source moved to v4: commands up to it are known by `__sb_dedup`, not by receipts. */
   receiptsFrom?: number;
+  /** Of the data itself (`SyncHead.dataIds`), from the first owner's takeover on. Unset where SQLite keeps it. */
+  dataId?: string;
   /** Monotonic owner epoch (0 on Durable Objects unless migrating between hosts). */
   epoch: number;
   /**
@@ -331,6 +333,7 @@ export function parseManifestV2(json: string | unknown): ManifestV2 {
   return {
     formatVersion: raw.formatVersion,
     ...(raw.formatVersion === 4 && { flushedCommitPosition: raw.flushedCommitPosition, txStateSnapshotKey: raw.txStateSnapshotKey, receiptsFrom: raw.receiptsFrom }),
+    ...(raw.dataId ? { dataId: raw.dataId } : {}),
     epoch: raw.epoch ?? 0,
     compactorEpoch: raw.compactorEpoch ?? 0,
     flushedSeq: raw.flushedSeq ?? 0,
@@ -350,6 +353,7 @@ export function toManifestV2(manifest: ManifestV2): ManifestV2 {
   return {
     formatVersion: manifest.formatVersion,
     ...(manifest.formatVersion === 4 && { flushedCommitPosition: manifest.flushedCommitPosition, txStateSnapshotKey: manifest.txStateSnapshotKey, receiptsFrom: manifest.receiptsFrom }),
+    ...(manifest.dataId ? { dataId: manifest.dataId } : {}),
     epoch: manifest.epoch,
     compactorEpoch: manifest.compactorEpoch,
     flushedSeq: manifest.flushedSeq,

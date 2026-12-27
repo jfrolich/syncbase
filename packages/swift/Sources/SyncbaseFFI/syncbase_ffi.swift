@@ -916,6 +916,11 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
      */
     func nextWrites(after: UInt64) throws  -> String
     
+    /**
+     * What the client saved beside the rows, empty at first. A load that has its own takes its place.
+     */
+    func note() throws  -> String
+    
     func partitionSeqs() throws  -> String
     
     /**
@@ -979,6 +984,8 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
      * AND full-text search over a `fullText` field as `[RowKey, RowState][]`.
      */
     func searchFullText(model: String, fieldName: String, query: String, limit: UInt32?) throws  -> String
+    
+    func setNote(note: String) throws 
     
     /**
      * Save the app's schema version. A new one asks for a bootstrap, and drops the pending writes
@@ -1438,6 +1445,16 @@ open func nextWrites(after: UInt64)throws  -> String {
 })
 }
     
+    /**
+     * What the client saved beside the rows, empty at first. A load that has its own takes its place.
+     */
+open func note()throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_note(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func partitionSeqs()throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs(self.uniffiClonePointer(),$0
@@ -1588,6 +1605,13 @@ open func searchFullText(model: String, fieldName: String, query: String, limit:
         FfiConverterOptionUInt32.lower(limit),$0
     )
 })
+}
+    
+open func setNote(note: String)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_set_note(self.uniffiClonePointer(),
+        FfiConverterString.lower(note),$0
+    )
+}
 }
     
     /**
@@ -2915,6 +2939,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_next_writes() != 20654) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_note() != 34957) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_partition_seqs() != 2839) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2952,6 +2979,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_search_full_text() != 34632) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_note() != 18560) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version() != 48762) {

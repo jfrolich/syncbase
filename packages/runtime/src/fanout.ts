@@ -61,7 +61,6 @@ export interface WorkspaceFanoutOptions {
   scope?: {
     key: string;
     acl(): ScopeAcl;
-    head(): number;
     updateAcl?(acl: ScopeAcl): void;
   };
   /**
@@ -368,10 +367,10 @@ export class WorkspaceFanout implements FanoutTarget {
         }
       }
       this.writeAttachment(ws, att);
-      if (msg.type === "hello" && (this._sequencer.getHeadSeq || this.scope)) {
+      if (msg.type === "hello" && this._sequencer.getHeadSeq) {
         try {
           const groups = att.syncGroups;
-          const head = this._sequencer.getHeadSeq ? await this._sequencer.getHeadSeq(groups) : { headSeq: this.scope!.head() };
+          const head = await this._sequencer.getHeadSeq(groups);
           // A broadcast or subscribe can run while the owner RPC is outstanding.
           const current = this.readAttachment(ws);
           if (current.syncGroups.length !== groups.length || current.syncGroups.some((g, i) => g !== groups[i])) {
@@ -395,7 +394,7 @@ export class WorkspaceFanout implements FanoutTarget {
       // slice after this answer misses none of its events (RFC 0004 section 8.9).
       if (msg.type === "subscribe" && typeof msg.ackId === "number" && Number.isFinite(msg.ackId)) {
         // Without a `hello_ack` this answers the hello.
-        const payload = { type: "subscribed", ackId: msg.ackId, ...(this._sequencer.getHeadSeq || this.scope ? { capabilities: ["hello_ack"] } : { capabilities: [], syncGroups: att.syncGroups }) };
+        const payload = { type: "subscribed", ackId: msg.ackId, ...(this._sequencer.getHeadSeq ? { capabilities: ["hello_ack"] } : { capabilities: [], syncGroups: att.syncGroups }) };
         ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
       }
       return;

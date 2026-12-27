@@ -1,4 +1,4 @@
-import { parseScopeKey, type RowKey, type RowState, type ServerBatch, type StreamRelayFrame } from "@syncbase/client";
+import { parseScopeKey, type RowKey, type RowState, type ServerBatch, type StreamRelayFrame, type SyncHead } from "@syncbase/client";
 import type { DurableObjectStateLike, HibernatableWebSocket } from "./bindings.ts";
 import { scopeAclAllows, stampScopeOp, type CommitBatchEntry, type ScopeAcl } from "./commit-pipeline.ts";
 import { WorkspaceFanout, type SocketAttachment } from "./fanout.ts";
@@ -21,6 +21,7 @@ export interface ScopeReadTarget {
   readScopeTail(model: string): Promise<TailSnapshot>;
 }
 export interface ScopedRoomClient extends ScopeReadTarget {
+  getHeadSeq(): Promise<SyncHead>;
   isDeleted(): Promise<boolean>;
   updateScopeAcl(acl: ScopeAcl): Promise<ScopeAcl>;
   submitMutations(entry: CommitBatchEntry): Promise<ServerBatch>;
@@ -84,7 +85,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     this.meta = { state: "active", acl: opts.acl, epoch, finalSeq: 0, projectedSeq: 0, projectedAclSeq: opts.acl.aclSeq,
       searchDeleteAcked: false, sweepAfterMs: null, sweepComplete: false };
     this.fanout = new WorkspaceFanout(ctx ?? {}, this, {
-      scope: { key: scopeKey, acl: () => this.meta.acl, head: () => this.sequencer.durableSeq },
+      scope: { key: scopeKey, acl: () => this.meta.acl },
       schemaVersion: opts.schemaVersion, minClientSchemaVersion: opts.minClientSchemaVersion,
     });
     const options: WorkspaceSequencerOptions = {
@@ -190,6 +191,11 @@ export class ScopedSyncRoom implements ScopedRoomClient {
   async commitMultiUserBatch(entries: CommitBatchEntry[]) {
     await this.active();
     return this.sequencer.commitMultiUserBatch(entries);
+  }
+  async getHeadSeq(): Promise<SyncHead> {
+    await this.active();
+    const { durableSeq: headSeq, dataId } = this.sequencer;
+    return { headSeq, ...(dataId && { dataIds: { "": dataId } }) };
   }
   async readScopeHotRows(model?: string) {
     await this.active();

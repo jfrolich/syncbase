@@ -224,16 +224,19 @@ fn Items.row(mut list: Items, model: str, id: str, row: syncbase.core.RowView) f
     list.out.end()
 }
 /// The rows of a bootstrap. `groups` are those that the client asked for and has: it drops the rows of others.
-fn bootstrap_result(rows: Items, head: u64, version: u32, groups: Vec<str>) -> Out {
+fn bootstrap_result(rows: Items, head: u64, version: u32, groups: Vec<str>, data_id: str) -> Out {
     let o = Out.message(rows.out.binary)
-    o.object(4)
+    o.object(5)
     o.key("rows"); o.items(rows)
     o.key("headSeq"); o.seq(head)
     o.key("schemaVersion"); o.seq(version.to_u64())
     o.key("syncGroups"); o.texts(groups)
+    o.data_ids(data_id)
     o.end()
     o
 }
+/// One ID, for the workspace has no partitions.
+fn Out.data_ids(mut o: Out, id: str) { o.key("dataIds"); o.object(1); o.key(""); o.text(id); o.end() }
 fn rows_result(rows: Items, head: u64, version: u32, groups: Vec<str>, cursor: view Option<syncbase.core.QueryCursor>) -> Out fails { syncbase.core.Error } {
     let o = Out.message(rows.out.binary)
     o.object(4 + (if cursor.is_some() { 1 } else { 0 }))

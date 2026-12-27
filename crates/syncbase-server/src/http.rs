@@ -9,7 +9,7 @@
 //! - `GET /sync/delta?lastSeq=&limit=` (or `POST { lastSeq, limit?, subscriptions? }`) -> a
 //!   `ServerBatch` of the caller's events after the cursor, `rebootstrapRequired`
 //!   when the cursor is older than the history kept
-//! - `GET /sync/bootstrap` (or `POST { models? }`) -> `{ rows, headSeq, schemaVersion, syncGroups }`
+//! - `GET /sync/bootstrap` (or `POST { models? }`) -> `{ rows, headSeq, schemaVersion, syncGroups, dataIds }`
 //!   of the instant models (or the models asked for)
 //! - `GET /sync/partial?model=&index=&value=&limit=&cursor=` (or `POST { model,
 //!   indexName, keyValue, limit?, cursor? }`) -> `{ rows, firstSeq, schemaVersion,
@@ -856,7 +856,7 @@ pub(crate) async fn bootstrap(
     let _turn = SCANS.acquire().await;
     let (body, head) = apart(|| {
         let (rows, head) = ws.bootstrap(&models, &filter(groups.to_vec()))?;
-        let body = encode(binary, |e| value::bootstrap(e, &rows, head, schema_version, groups));
+        let body = encode(binary, |e| value::bootstrap(e, &rows, head, schema_version, groups, &ws.data_id));
         Ok((body, head))
     })
     .map_err(failure)?;

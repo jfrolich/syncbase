@@ -182,6 +182,12 @@ export type PartitionCursorMap = Record<string, number>;
 export interface SyncHead {
   headSeq: number;
   partitionSeqs?: PartitionCursorMap;
+  /**
+   * Which data the sequence numbers count, by partition id (`""` without partitions). A server that
+   * lost its data gets another ID with the new data, so a client knows that its rows and cursor are
+   * of the old, also when the new head is not below its cursor.
+   */
+  dataIds?: Record<string, string>;
 }
 
 export interface DeltaOptions {

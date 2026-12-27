@@ -618,5 +618,17 @@ class SyncbaseSyncTest {
         bob.connect()
         bob.task("new")
         until("its first write") { ann.count("Task") == 1 }
+        // Its number of writes says nothing if it has as many as ann saw, or more, when she is back.
+        for (writes in listOf(1, 3)) {
+            ann.disconnect()
+            workspace.control("reset")
+            val cat = workspace.client("cat$writes")
+            cat.connect()
+            repeat(writes) { cat.task("$writes: $it") }
+            until("the writes") { cat.pendingCount.value == 0 }
+            ann.connect()
+            assertEquals(writes.toULong(), ann.headSeq.value)
+            assertEquals(cat.scanModelRaw("Task"), ann.scanModelRaw("Task"))
+        }
     }
 }

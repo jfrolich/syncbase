@@ -24,7 +24,7 @@ parser.add_argument('--seed', type=int, default=1)
 opts = parser.parse_args()
 sys.argv = [sys.argv[0], opts.blood, opts.rust]
 from faults import Peer, Server, decoded, encoded  # noqa: E402
-from rows import covered, rid, with_names, with_rids  # noqa: E402
+from rows import covered, rid, same_data, with_names, with_rids  # noqa: E402
 
 rng = random.Random(opts.seed)
 counts = collections.Counter()
@@ -142,6 +142,7 @@ class Both:
     """The two servers, asked the same."""
     def __init__(self, root):
         self.root, self.exes = root, [opts.blood, opts.rust]
+        same_data(root/'0', root/'1')
         self.open()
 
     def open(self):

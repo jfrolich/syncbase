@@ -68,6 +68,11 @@ export class ScriptedServer {
   /** Partitioned workspace: partition ids (events of a row go to `partitionOf`). */
   readonly partitions: string[] | null;
   readonly partitionSeqs: PartitionCursorMap = {};
+  /** Of this log: a server that starts over is another `ScriptedServer`. */
+  dataId: string = crypto.randomUUID();
+  get dataIds() {
+    return Object.fromEntries((this.partitions ?? [""]).map((p) => [p, this.dataId + p]));
+  }
   /** Fail the next connect / fetches (an outage). */
   down = false;
   /** The sync groups the user has (`null`: it may read every group). */
@@ -341,9 +346,10 @@ export class ScriptedServer {
   bootstrap(groups: SyncGroups, schema = this.schema): BootstrapResult {
     const given = this.authorize(groups);
     const rows = this.rows(given).filter((r) => schema.models[r.key.model]?.loadStrategy === "instant");
+    const { dataIds } = this;
     const syncGroups = this.covers(groups, given);
-    if (this.partitions) return { rows, headSeq: 0, partitionSeqs: { ...this.partitionSeqs }, ...syncGroups };
-    return { rows, headSeq: this.seq, ...syncGroups };
+    if (this.partitions) return { rows, headSeq: 0, partitionSeqs: { ...this.partitionSeqs }, dataIds, ...syncGroups };
+    return { rows, headSeq: this.seq, dataIds, ...syncGroups };
   }
 
   /** One answer to several requests, as `POST /sync/partial/batch` gives it. */
@@ -430,7 +436,8 @@ export class ScriptedTransport implements SyncTransport {
     this.lastSent = headless ? params.lastSeq : this.server.seq;
     this.lastSentP = { ...headless ? params.partitionSeqs : this.server.partitionSeqs };
     try {
-      await params.repair?.([...this.groups], headless ? undefined : this.server.partitions ? { headSeq: 0, partitionSeqs: { ...this.lastSentP } } : { headSeq: this.lastSent }, socket.signal);
+      const { dataIds, partitions } = this.server;
+      await params.repair?.([...this.groups], headless ? undefined : { headSeq: partitions ? 0 : this.lastSent, ...(partitions && { partitionSeqs: { ...this.lastSentP } }), dataIds }, socket.signal);
       do {
         for (const b of open.buffer.splice(0)) this.deliver(b);
         await params.drained?.(socket.signal);

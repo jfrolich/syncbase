@@ -70,7 +70,7 @@ async function workspace(resolver: PartitionResolver) {
   };
   transport.fetchBootstrap = async allowed => {
     const boot = await reader.readBootstrap("ws", groups, allowed as string[], await server.readHotRows(allowed as string[]));
-    return { ...boot, rows: boot.rows.filter(r => r.key.model === "Task") };
+    return { ...boot, dataIds: (await server.getHeadSeq(groups)).dataIds, rows: boot.rows.filter(r => r.key.model === "Task") };
   };
   transport.fetchPartial = req => reader.readPartial({ ...req, syncGroups: req.syncGroups as string[], workspaceId: "ws", partitionIds: groups, schema, tail: (m, pids) => server.readTail(m, pids) });
   transport.fetchDelta = (after, allowed, opts) => server.readDelta(after, allowed as string[], opts);

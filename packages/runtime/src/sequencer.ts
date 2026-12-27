@@ -452,6 +452,7 @@ export class WorkspaceSequencer {
    */
   private readonly _preImages = new Map<string, Array<{ seq: number; inTail: boolean; row: RowState | null }>>();
   private _nextBatchNum = 1;
+  private _dataId?: string;
   private _commitPosition = 0;
   /** In commit order. */
   private readonly _receipts = new Map<string, CommandReceipt>();
@@ -964,7 +965,7 @@ export class WorkspaceSequencer {
       }
       // The segment list comes from the object store, before anything reads it.
       await this.restoreRootFromStore();
-      ({ commitPosition: this._commitPosition, receiptsFrom: this._receiptsFrom } =
+      ({ commitPosition: this._commitPosition, receiptsFrom: this._receiptsFrom, dataId: this._dataId } =
         this._walStore.openSource(this.workspaceId, this.options.scopeKey, this._manifest.headSeq, this.usesReceipts));
       for (const receipt of this._walStore.readReceipts()) this._receipts.set(receipt.key, receipt);
       for (const job of this._walStore.readOutbox()) this._jobs.set(job.id, job);
@@ -995,6 +996,9 @@ export class WorkspaceSequencer {
       await this.restoreRootFromStore();
       if (this._extWal) {
         await this.recoverExternalWal(this._extWal);
+      } else {
+        // The events since the last flush are in memory only: gone with the last process.
+        this._dataId = crypto.randomUUID();
       }
     }
   }
@@ -1087,16 +1091,18 @@ export class WorkspaceSequencer {
       if (this._dirtyKeys.size || this.privateDirty) await this.performFlushL0ToR2(true);
       // The last legacy tail must be consolidated and trimmed under v3 semantics.
       await this.withManifestLock(() => this.swapRoot(current => {
+        const dataId = current.dataId ?? crypto.randomUUID();
         if (migrate && current.formatVersion === 3) {
-          return { ...current, epoch, formatVersion: 4, flushedCommitPosition: current.flushedSeq, receiptsFrom: current.flushedSeq };
+          return { ...current, dataId, epoch, formatVersion: 4, flushedCommitPosition: current.flushedSeq, receiptsFrom: current.flushedSeq };
         }
-        return current.epoch >= epoch ? null : { ...current, epoch };
+        return current.epoch >= epoch && current.dataId ? null : { ...current, dataId, epoch };
       }));
       if (migrate) {
         this._commitPosition = this._root!.flushedCommitPosition!;
         this._receiptsFrom = this._root!.receiptsFrom!;
       }
     }
+    this._dataId = this._root!.dataId;
   }
 
   private sumWalBytes(): number {
@@ -1771,11 +1777,20 @@ export class WorkspaceSequencer {
     return this._extWal ? this._durableSeq : this._manifest.headSeq;
   }
 
-  async getHeadSeq() {
+  /** Of the data this sequencer holds (`SyncHead.dataIds`), once initialized. */
+  get dataId(): string | undefined {
+    return this._dataId;
+  }
+
+  async getHeadSeq(): Promise<import("@syncbase/client").SyncHead> {
     await this.ensureInitialized();
     this.assertWalHealthy();
     const headSeq = this.durableSeq;
-    return { headSeq, ...(this.partitionId ? { partitionSeqs: { [this.partitionId]: headSeq } } : {}) };
+    return {
+      headSeq,
+      ...(this.partitionId ? { partitionSeqs: { [this.partitionId]: headSeq } } : {}),
+      ...(this._dataId ? { dataIds: { [this.partitionId ?? ""]: this._dataId } } : {}),
+    };
   }
 
   /**

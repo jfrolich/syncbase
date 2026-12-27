@@ -143,7 +143,7 @@ test "a failed write fails its commit, and stops the workspace if the log has it
     let opts = Options { auth: .Dev, wal_fsync: false }
     opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
     let (failed,stopped): (u64,u64) = (0,0)
-    for at in 1..16 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+    for at in 1..19 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
         let acked: Vec<str> = []
         {
             let s = Space.open("/d","w",opts)?
@@ -210,7 +210,7 @@ test "a commit that waits for its sync fails if the writer's sync of that file d
     let opts = Options { auth: .Dev }
     opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
     let found: u64 = 0
-    for at in 1..60 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+    for at in 1..63 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
         let space = std.sync.Shared.new(Space.open("/d","w",opts)?)
         let post = Post {}
         space.with { s => s.log.with { mut w => w.rotate = 1 } }
@@ -325,7 +325,7 @@ test "a commit repeated after a flush and a restart is acknowledged, whichever w
     let opts = Options { auth: .Dev, wal_fsync: false }
     opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
     let (failed,emptied): (u64,u64) = (0,0)
-    for at in 20..60 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+    for at in 23..63 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
         for round in 0..2 {
             let s = Space.open("/d","w",opts)?
             defer s.close()
@@ -415,7 +415,7 @@ test "after a power loss an edit is there with its id or not at all, though a fl
             let s = Space.open("/d","w",opts)?
             defer s.close()
             if !restarted { for id in ["a","b"] { assert repeat(s,id,opts).is_empty() } }
-            if at > 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 12+at, space: 0 }) }
+            if at > 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 15+at, space: 0 }) }
             let force = true
             let more: Option<bool> = .Some(true)
             provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
@@ -446,7 +446,7 @@ test "after a write without an id failed no later write of its peer commits, als
     let opts = Options { auth: .Dev, wal_fsync: false, lanes: 1, max_group_mutations: 1 }
     opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
     let (none,lost): (u64,u64) = (0,0)
-    for named in [false,true] { for at in 1..30u64 { provide { std.sim.SimDisk, std.sys.Clock.Live, std.sys.Net.Live } { provide { std.sys.SimFs } {
+    for named in [false,true] { for at in 1..33u64 { provide { std.sim.SimDisk, std.sys.Clock.Live, std.sys.Net.Live } { provide { std.sys.SimFs } {
         let rt = Runtime.new("/d",opts)
         if move rt.space("w") is .Some(s) { let_go(move s) }
         for (peer,id) in [(1u64,"a"),(1u64,"b"),(2u64,"c"),(1u64,"d")] {

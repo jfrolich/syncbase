@@ -861,11 +861,13 @@ const server = Bun.serve<WsData>({
       return new Response("Upgrade failed", { status: 400 });
     }
     if (url.pathname === "/sync/bootstrap") {
+      const { dataIds } = await sequencer.getHeadSeq();
       const hot = sequencer.readHotRows(syncGroups);
       const boot = await reader.readBootstrap("agent-orchestrator", syncGroups, hot);
       return respond(req, {
         rows: boot.rows.filter((r) => INSTANT_MODELS.has(r.key.model)),
         headSeq: sequencer.manifest.headSeq,
+        dataIds,
       });
     }
     if ((url.pathname === "/sync/query" || url.pathname === "/sync/aggregate") && req.method === "POST") {

@@ -106,7 +106,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     expect(await submit()).toMatchObject({ ackedClientEventIds: ["x"], events: [], headSeq: 0 });
     owner = new host.SequencerDO({ ...ctx, id: {} }, env);
     expect(await submit()).toMatchObject({ ackedClientEventIds: ["x"], events: [], headSeq: 0 });
-    expect(await owner.getHeadSeq!([])).toEqual({ headSeq: 1 });
+    expect(await owner.getHeadSeq!([])).toMatchObject({ headSeq: 1 });
   });
 
   test("revokeAccess ends a user's connections to the workspace and its rooms, or takes groups from them", async () => {

@@ -411,6 +411,11 @@ priv fn change_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x
         }
         OP_COVERS_GROUPS => .Number(if e.covers_groups(names_in(x.a)?) { 1 } else { 0 })
         OP_INSTANT_MODELS => .Names(e.instant_models())
+        OP_NOTE => .Text(e.manifest.coverage.note.clone())
+        OP_SET_NOTE => {
+            e.set_note(text(x.a)?) catch { _ => fail left(note) }
+            .Nothing
+        }
         OP_READ_TOKEN => .Number(e.read_token())
         OP_CLEAR => {
             let _ = e.clear() catch { _ => fail left(note) }

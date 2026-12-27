@@ -138,7 +138,7 @@ fn read_call(s: Space, user: User, call: Call, binary: bool, opts: Options) -> A
             if batch is .Some(b) { let o = Out.message(binary); o.batch(b); .Some(o) } else { .None }
         }
         .Bootstrap(models) => provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
-            s.look { e,v,mut c => { head = e.head_seq(); let o: Option<Out> = try bootstrap(e,v,mut c,models,user.sync_groups,opts.schema_version,binary); o } }
+            s.look { e,v,mut c => { head = e.head_seq(); let o: Option<Out> = try bootstrap(e,v,mut c,models,user.sync_groups,opts.schema_version,s.data_id,binary); o } }
         }
         .Point(model,id) => {
             // Decode and format the row after others have the engine again.
@@ -181,10 +181,10 @@ fn Runtime.request(rt: Runtime, user: User, call: Call, binary: bool) -> Answer 
         let_go(move space)
         answer
 }
-/// The durable head of a workspace that is open, for a WebSocket.
-fn Runtime.open_head(rt: Runtime, id: str) -> Option<u64> {
+/// The durable head of a workspace that is open, and the ID of its data, for a WebSocket.
+fn Runtime.open_head(rt: Runtime, id: str) -> Option<(u64,str)> {
     rt.spaces.list.with { mut v =>
-        for s in v { if s.with({ x => x.id == id }) { return .Some(s.with({ x => x.head_for_live() })) } }
+        for s in v { if s.with({ x => x.id == id }) { return .Some(s.with({ x => (x.head_for_live(),x.data_id.clone()) })) } }
         .None
     }
 }

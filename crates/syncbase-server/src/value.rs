@@ -597,15 +597,25 @@ pub fn delta<E: Emit + ?Sized>(e: &mut E, d: &Delta, sync_groups: &[String]) {
     );
 }
 
-/// `/sync/bootstrap`: `{ rows: [{ key, row }], headSeq, schemaVersion, syncGroups }`.
+/// `dataIds`: one ID, for the workspace has no partitions.
+fn data_ids<E: Emit + ?Sized>(e: &mut E, id: &str) {
+    e.key("dataIds");
+    e.obj(1);
+    e.key("");
+    e.str(id);
+    e.end();
+}
+
+/// `/sync/bootstrap`: `{ rows: [{ key, row }], headSeq, schemaVersion, syncGroups, dataIds }`.
 pub fn bootstrap<E: Emit + ?Sized>(
     e: &mut E,
     rows: &[(RowKey, RowState)],
     head_seq: u64,
     schema_version: u32,
     sync_groups: &[String],
+    data_id: &str,
 ) {
-    e.obj(4);
+    e.obj(5);
     e.key("rows");
     e.arr(rows.len());
     for (k, row) in rows {
@@ -623,6 +633,7 @@ pub fn bootstrap<E: Emit + ?Sized>(
     e.num(f64::from(schema_version));
     e.key("syncGroups");
     str_array(e, sync_groups);
+    data_ids(e, data_id);
     e.end();
 }
 

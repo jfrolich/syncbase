@@ -271,6 +271,8 @@ export class HostSync {
   });
   private _upstream: UpstreamState = { status: "idle" };
   private _bootstrapped = false;
+  /** Which data the replica's rows are of (`SyncHead.dataIds`), saved with them. */
+  private _dataIds: Record<string, string> = {};
   /** The engine host once it opened the replica (`restoreSlices`). */
   private _host: OpfsWorkerHost | null = null;
   /** The groups asked of the server: the tabs', and the replica's (`applyGroups`). Which ones the replica holds, the engine says. */
@@ -474,6 +476,7 @@ export class HostSync {
     this._requestedGroups = null;
     this.purgePending = false;
     this._bootstrapped = false;
+    this._dataIds = {};
     this._ended = null;
     const cleared = host.clear(clearId);
     this._deps.flushLive();
@@ -1037,8 +1040,10 @@ export class HostSync {
     if (this._host) return;
     this._host = host;
     const { note, slices } = JSON.parse(host.engine!.coverage()) as { note?: string; slices: SavedSlice[] };
-    const { followed = [], rooms = {} } = JSON.parse(note || "{}") as Partial<Note>;
+    const { followed = [], rooms = {}, dataIds = {}, roomDataIds = {} } = JSON.parse(note || "{}") as Partial<Note>;
+    this._dataIds = dataIds;
     this.scopes.left = rooms;
+    this.scopes.dataIds = roomDataIds;
     for (const { facts, ...slice } of [...slices.map(([model, indexName, keyValue]): Followed => ({ model, indexName, keyValue })), ...followed]) {
       // Of a schema that had it: the server would refuse to fetch it again.
       if (!this.inSchema(host, slice)) continue;
@@ -1046,7 +1051,9 @@ export class HostSync {
       this._kept.delete(sliceKey(slice));
       this._kept.set(sliceKey(slice), { slice, hash: this.hashOf(host, slice), facts: new Map(Object.entries(facts ?? {})) });
     }
-    host.saveNoteFrom(() => JSON.stringify({ followed: this.followed(), rooms: this.scopes.left } satisfies Note));
+    host.saveNoteFrom(() => JSON.stringify({
+      followed: this.followed(), rooms: this.scopes.left, dataIds: this._dataIds, roomDataIds: this.scopes.dataIds,
+    } satisfies Note));
     for (const p of pendingInEngine(host)) this.followWrite(host, p.op, p.rows);
     if (trim) this.trim(host);
   }
@@ -1245,7 +1252,7 @@ export class HostSync {
     // a fresh bootstrap is without them, and this host's writes in them are sent again.
     const provisional = this.hasProvisionalState();
     if (provisional || replace || lacks) await this.rebootstrap(signal, given, true);
-    if (provisional) await this.replayProvisional(host);
+    if (provisional || replace) await this.replayProvisional(host);
   }
 
   private disconnectUpstream(): void {
@@ -1326,8 +1333,15 @@ export class HostSync {
         await this.enqueue(async () => {
           signal.throwIfAborted();
           // The transport owns retries and cancellation for this attempt.
-          await this.confirmGroups(host, given, signal, target?.partitionSeqs && Object.keys(host.partitionSeqs).some(pid => !(pid in target.partitionSeqs!)));
-          // A server that is behind this replica started over: only an answer without a target says so.
+          const otherData = this.isOfOtherData(host, target);
+          const lostPartition = target?.partitionSeqs && Object.keys(host.partitionSeqs).some(pid => !(pid in target.partitionSeqs!));
+          await this.confirmGroups(host, given, signal, otherData || lostPartition);
+          // The rows are of that data now, also where a bootstrap does not say of which it is.
+          if (target?.dataIds && JSON.stringify(target.dataIds) !== JSON.stringify(this._dataIds)) {
+            this._dataIds = target.dataIds;
+            host.noteChanged();
+          }
+          // A server that is behind this replica lost its newest events: only an answer without a target says so.
           const startedOver = target && !target.partitionSeqs && target.headSeq < host.workspaceCursor;
           await this.catchUp(host, startedOver ? undefined : target, signal);
         });
@@ -1348,6 +1362,13 @@ export class HostSync {
       schemaVersion: p.schemaVersion,
     });
     if (!attempt.aborted) this._deps.opened(transport);
+  }
+
+  /** Whether the replica has rows of data that the server no longer has: it lost it, and started anew. */
+  private isOfOtherData(host: OpfsWorkerHost, target?: import("./types.ts").SyncHead): boolean {
+    if (!target?.dataIds) return false;
+    const { workspace, partitions } = host.cursors();
+    return Object.entries(target.dataIds).some(([pid, id]) => id !== this._dataIds[pid] && (pid ? partitions[pid] ?? 0 : workspace) > 0);
   }
 
   private subscriptionsForConnect(host: OpfsWorkerHost): number[] {
@@ -1419,6 +1440,7 @@ export class HostSync {
       await this.ingestBootstrap(host, boot, true, request);
       request.throwIfAborted();
       host.engine!.complete(JSON.stringify(boot.syncGroups ?? named(groups)));
+      this._dataIds = boot.dataIds ?? {};
       host.noteChanged();
       trace?.add("bootstrap.ingest", t1, { n: boot.rows.length });
     } finally {
@@ -1569,10 +1591,12 @@ export class HostSync {
     this._syncing = { phase: "rebootstrap", rows: 0 };
     this.pushStatus();
     try {
+      let dataIds: BootstrapResult["dataIds"];
       await this.whileLoading(() => host.load(async (copy) => {
         const request = this.fetchSignal(signal, false);
         const boot = await readUntilAbort(transport.fetchBootstrap(groups, this.defaultParams().schemaVersion, request), request);
         request.throwIfAborted();
+        dataIds = boot.dataIds;
         await this.ingestBootstrap(host, boot, false, request, copy);
         // The connection may send no event of a group the user got since its hello: the replica does
         // not cover it, so the next hello, which names it, loads it again.
@@ -1581,6 +1605,7 @@ export class HostSync {
         if (boot.syncGroups && !copy.coversGroups(JSON.stringify(boot.syncGroups))) this.short();
         await this.loadKept(host, transport, request, copy);
       }, () => {
+        this._dataIds = dataIds ?? {};
         this.scopes.stop();
         for (const k of this._kept.values()) k.facts.clear();
         // What a query of a list held in part showed is asked of the server again.
@@ -2052,6 +2077,9 @@ interface Note {
   followed: Followed[];
   /** When the last tab left each room (ms). */
   rooms: Record<string, number>;
+  /** Which data the rows are of: the workspace's by partition, and each room's. */
+  dataIds: Record<string, string>;
+  roomDataIds: Record<string, string>;
 }
 
 /** The groups that `groups` names. */

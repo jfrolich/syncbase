@@ -265,6 +265,7 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
     isDeleted() { return this.#room.isDeleted(); }
     revokeUser(userId: string, removedGroups?: string[]) { return this.#room.revokeUser(userId, removedGroups); }
     updateScopeAcl(acl: ScopeAcl) { return this.#alarm.admit(() => this.#room.updateScopeAcl(acl)); }
+    getHeadSeq() { return this.#room.getHeadSeq(); }
     submitMutations(entry: CommitBatchEntry) { return this.#room.submitMutations(entry); }
     readScopeHotRows(model?: string) { return this.#room.readScopeHotRows(model); }
     readScopeDelta(after: number, opts?: DeltaOptions) { return this.#room.readScopeDelta(after, opts); }
@@ -287,7 +288,7 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
         maxFileBytes: Number(env.SYNCBASE_MAX_FILE_BYTES ?? 0), hotReadSource: "sequencer",
         getSequencer: (e, id) => {
           const seq = e.SEQUENCER.getByName(id);
-          return { commitBatch: entry => seq.commitBatch(entry), readHotRows: (...args) => seq.readHotRows(...args),
+          return { getHeadSeq: groups => seq.getHeadSeq!(groups), commitBatch: entry => seq.commitBatch(entry), readHotRows: (...args) => seq.readHotRows(...args),
             readDelta: (...args) => seq.readDelta(...args), readTail: (...args) => seq.readTail(...args),
             getMigrationStatus: () => seq.getMigrationStatus!() };
         },
