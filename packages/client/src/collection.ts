@@ -3,7 +3,11 @@ import type { Model } from "./model.ts";
 
 export interface CollectionHydrator {
   isHydrated(): boolean;
-  ensureHydrated(): Promise<void>;
+  /**
+   * Resolves once the rows are in. A room that fails to load is retried while it waits, or rejects
+   * it with `failFast`.
+   */
+  ensureHydrated(failFast?: boolean): Promise<void>;
   onWatched(): void;
   onUnwatched(): void;
   /** Whether rows follow the loaded ones. */
@@ -69,9 +73,9 @@ export class ReactiveCollection<T extends Model> {
   private readonly _getItems: () => T[];
   private readonly _hydrator: CollectionHydrator;
   /**
-   * `unloaded --load()/items--> loading --settled--> (hydrated per hydrator)`.
+   * `unloaded --items--> loading --settled--> (hydrated per hydrator)`.
    * Whether the slice is hydrated is owned by the hydrator; this only tracks
-   * the one in-flight load so concurrent readers share it.
+   * the one in-flight load that suspended readers share. `load()` has its own, which can reject.
    */
   private _load: { status: "idle" } | { status: "loading"; promise: Promise<void> } = {
     status: "idle",
@@ -126,13 +130,14 @@ export class ReactiveCollection<T extends Model> {
     return this._version;
   }
 
-  /** Preload the first page without suspending. */
+  /** Preload the first page without suspending. Rejects when the collection's room fails to load. */
   load(): Promise<T[]> {
     this._lastAccessedAt = Date.now();
     if (this._hydrator.isHydrated()) {
       return Promise.resolve(this._getItems());
     }
-    return this.startLoad().then(() => {
+    return this._hydrator.ensureHydrated(true).then(() => {
+      runInTransition(() => this._version.bump());
       this._lastAccessedAt = Date.now();
       return this._getItems();
     });

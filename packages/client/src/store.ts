@@ -145,6 +145,8 @@ export interface StoreDiagnostics {
 const EMPTY_PAYLOAD = new Uint8Array(0);
 /** How long a tab that found a new host waits before it asks that to read the saved data again. */
 const REOPEN_MS = 100;
+/** How long a suspended read keeps its room open for a view to watch it, while it loads and after. */
+const UNWATCHED_ROOM_WAIT_MS = 30_000;
 
 /**
  * A tab's store (RFC 0004): the main-thread cache of an engine host. It owns the model object
@@ -1118,14 +1120,15 @@ export class SyncedStore {
     for (const scopeKey of this.leases.keys()) this.hostSync({ kind: "attachScope", scopeKey }).catch(() => {});
   }
 
-  private waitForScope(key: string) {
-    return new Promise<void>((resolve, reject) => {
+  /** Resolves once the room settles. While `retrying()`, a failed room has not: the host tries it again. */
+  private waitForScope(key: string, retrying: () => boolean) {
+    return new Promise<ScopeSyncStatus>((resolve) => {
       const check = () => {
-        const { state, error } = this.scopeStatus(key);
-        if (state !== "live" && state !== "revoked" && state !== "error") return;
+        const status = this.scopeStatus(key);
+        const { state } = status;
+        if (state !== "live" && state !== "revoked" && (state !== "error" || retrying())) return;
         this.scopeWaiters.delete(check);
-        if (state === "error") reject(new Error(error ?? state));
-        else resolve();
+        resolve(status);
       };
       this.scopeWaiters.add(check);
       check();
@@ -1448,9 +1451,23 @@ export class SyncedStore {
     const scope = this.schema.models[meta.name]?.scope;
     const scopeKey = this._upstream && scope?.foreignKey === indexName ? `${scope.kind}:${keyValue}` : undefined;
     let lease: (() => void) | undefined;
-    let loading = false;
+    let loads = 0;
+    /** Runs while a suspended read may still become a watcher: React does not say when its view is gone. */
+    let expected: ReturnType<typeof setTimeout> | undefined;
+    const expectWatcher = () => {
+      clearTimeout(expected);
+      expected = setTimeout(abandon, UNWATCHED_ROOM_WAIT_MS);
+      (expected as { unref?: () => void }).unref?.();
+    };
+    const settleExpected = () => { clearTimeout(expected); expected = undefined; };
+    /** Nobody watches: a reader's load stops waiting for a room that fails, and the room can close. */
+    const abandon = () => {
+      settleExpected();
+      for (const check of this.scopeWaiters) check();
+      releaseIfIdle();
+    };
     const acquire = () => { if (scopeKey) lease ??= this.attachScope(scopeKey); };
-    const releaseIfIdle = () => { if (!watched && !loading) { lease?.(); lease = undefined; } };
+    const releaseIfIdle = () => { if (!watched && !expected && !loads) { lease?.(); lease = undefined; } };
     const partial = () => !scope && this._upstream && meta.loadStrategy === "partial";
     // Revocation is a settled, empty result. Never expose a cached page during the purge.
     const unavailable = () => {
@@ -1474,21 +1491,25 @@ export class SyncedStore {
           const e = loaded();
           return e !== undefined && e.status !== "pending";
         },
-        ensureHydrated: async () => {
+        ensureHydrated: async (failFast = false) => {
           acquire();
-          loading = true;
+          loads++;
+          if (scopeKey && !failFast && !watched) expectWatcher();
           const e = page();
           const held = cache.hold(e);
           try {
             if (scopeKey) {
-              await this.waitForScope(scopeKey);
-              if (unavailable()) return;
+              const { state, error } = await this.waitForScope(scopeKey, () => !failFast && (watched || expected !== undefined));
+              if (state === "error" && failFast) throw new Error(error ?? state);
+              if (state === "error" || unavailable()) return;
               await cache.client.sync();
             }
             await e.ready();
           } finally {
             held();
-            loading = false;
+            loads--;
+            // The view renders the rows, and watches them, only after this.
+            if (!failFast && expected) expectWatcher();
             releaseIfIdle();
           }
         },
@@ -1518,6 +1539,7 @@ export class SyncedStore {
         },
         onWatched: () => {
           watched = true;
+          settleExpected();
           acquire();
           hold();
           if (scope) return;
@@ -1533,7 +1555,7 @@ export class SyncedStore {
         onUnwatched: () => {
           watched = false;
           hold();
-          releaseIfIdle();
+          abandon();
           if (scope) return;
           const prev = this._activeSubscriptions.get(subHash) ?? 0;
           if (prev <= 1) {

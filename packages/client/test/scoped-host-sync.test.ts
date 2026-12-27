@@ -266,6 +266,53 @@ test("one collection lease covers load + watcher and a detached cache can be evi
   host.host.dispose();
 });
 
+test("a reader waits while its room fails and is retried; load() rejects; leaving stops the retries", async () => {
+  const { store, socket, host, wait } = await setup();
+  const boot = socket.fetchBootstrap!;
+  let failing = true;
+  socket.fetchBootstrap = async (...args) => {
+    if (failing) throw new Error("boom");
+    return boot(...args);
+  };
+  const col = store.where(Message, "sessionId", "a");
+  let runs = 0;
+  let seen: string[] | Promise<unknown> = [];
+  const stop = autorun(() => {
+    // Stops a runaway reader, so a regression fails here instead of hanging.
+    if (++runs > 50) return;
+    try { seen = col.items.map(m => m.text); } catch (e) { seen = e as Promise<unknown>; }
+  });
+  await expect(col.load()).rejects.toThrow("boom");
+  expect(store.scopeStatus(key).state).toBe("error");
+  expect(Bun.peek.status(seen as unknown as Promise<unknown>)).toBe("pending");
+  failing = false;
+  await Bun.sleep(260); // the host's first retry delay
+  await wait("live");
+  expect(seen).toEqual(["initial"]);
+  expect(runs).toBeLessThan(20);
+  socket.drop();
+  await wait("error");
+  expect(Bun.peek.status(seen as unknown as Promise<unknown>)).toBe("pending");
+  stop();
+  await wait("detached");
+  host.host.dispose();
+});
+
+test("a room stays open between a suspended read and the view that then watches it", async () => {
+  const { store, socket, host, wait, settle } = await setup();
+  const col = store.where(Message, "sessionId", "a");
+  let suspended: unknown;
+  try { void col.items; } catch (e) { suspended = e; }
+  await suspended;
+  await settle();
+  expect(col.items.map(m => m.text)).toEqual(["initial"]);
+  const stop = autorun(() => col.track());
+  expect(socket.calls.connect).toBe(1);
+  stop();
+  await wait("detached");
+  host.host.dispose();
+});
+
 test("a watched collection settles empty without suspending again after revocation", async () => {
   const { store, workspace, host, wait } = await setup();
   const col = store.where(Message, "sessionId", "a");
