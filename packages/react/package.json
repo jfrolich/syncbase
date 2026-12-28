@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/react",
-  "version": "0.0.9",
+  "version": "0.0.10",
   "description": "React bindings for the Syncbase client",
   "license": "Apache-2.0",
   "homepage": "https://syncbase.org",
