@@ -147,7 +147,8 @@ describe("RFC 0003 Phase 4a: server index write path (randomized)", () => {
             await seq.flushL0ToR2();
             schema = issueSchema(true);
             seq = open();
-            await seq.compactIndex();
+            // Waking is enough: it builds the index again.
+            await seq.ensureInitialized();
           } else if (schemaVersion === 1) {
             action = "migrate";
             await seq.flushL0ToR2();
@@ -165,6 +166,8 @@ describe("RFC 0003 Phase 4a: server index write path (randomized)", () => {
         } catch (err) {
           throw new Error(`seed ${seed} step ${step} during ${action} after ${log.slice(-4).join(", ")}: ${(err as Error)?.stack ?? String(err)}`);
         }
+        // A sequencer that woke may be building its index, which replaces the checkpoint read below.
+        await seq.waitForBackgroundWork();
         log.push(action);
         coverage.set(action, (coverage.get(action) ?? 0) + 1);
         for (const job of seq.lastIndexCompaction) {
