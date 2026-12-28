@@ -246,9 +246,40 @@ private struct Preview {
     let order: (UInt64, UInt64)
 }
 
-private struct RowKey: Hashable {
+private struct RowKey: Hashable, Sendable {
     let model: String
     let id: String
+}
+
+/// Invalidations since the last `take()`, grouped by model and then row ID.
+public struct SyncbaseChanges: Sendable {
+    public enum Change: Equatable, Sendable {
+        /// Read the current row, including any previews. An absent row was removed.
+        case refresh
+        /// Only streaming fields changed. Replace these fields on the displayed row.
+        case preview([String: String])
+    }
+
+    /// Read a fresh snapshot on the first take and after a replica replacement or clear.
+    public let reset: Bool
+    public fileprivate(set) var rows: [String: [String: Change]] = [:]
+}
+
+/// One reader's pending changes. Keep it while displaying the rows. The client holds it weakly.
+@MainActor
+public final class SyncbaseChangeTracker {
+    fileprivate var pending = SyncbaseChanges(reset: true)
+
+    /// Take changes and read the corresponding rows on the main actor without suspending.
+    /// Multiple revisions can coalesce; a refresh includes any later previews of that row.
+    public func take() -> SyncbaseChanges {
+        defer { pending = SyncbaseChanges(reset: false) }
+        return pending
+    }
+}
+
+private struct WeakTracker {
+    weak var tracker: SyncbaseChangeTracker?
 }
 
 /// A write the server refused: the replica dropped it and shows the server's value again.
@@ -398,6 +429,7 @@ public final class SyncbaseClient {
     @ObservationIgnored private var awarenessLocal: [String: Data] = [:]
     @ObservationIgnored private var awarenessWatched: Set<String> = []
     @ObservationIgnored private var liveQueries: [WeakLiveQuery] = []
+    @ObservationIgnored private var trackers: [WeakTracker] = []
     @ObservationIgnored private let instantModels: [String]
     @ObservationIgnored private let partialModels: Set<String>
     /// The models that this client leaves to its rooms.
@@ -565,7 +597,7 @@ public final class SyncbaseClient {
             followed = []
             windows = []
             for live in liveQueries { live.query?.forget() }
-            changed(partialModels.union(instantModels), loaded: true)
+            changed(nil, loaded: true)
         }
         clearing = Task { _ = await run.result }
         try await run.value
@@ -720,7 +752,7 @@ public final class SyncbaseClient {
         // Also forget the cursor and pending commands so a later grant starts with a fresh bootstrap.
         if let dir = config.storageDirectory { try? Self.remove("owner", in: dir) }
         try? engine.clear()
-        changed(Set(instantModels))
+        changed(nil)
         settled?()
     }
 
@@ -728,13 +760,15 @@ public final class SyncbaseClient {
     private func receivePreview(_ frame: [String: Any]) {
         guard let model = frame["model"] as? String, let id = frame["id"] as? String, let field = frame["field"] as? String,
               let value = frame["value"] as? String, let baseSeq = (frame["baseSeq"] as? NSNumber)?.uint64Value,
-              let attempt = (frame["attempt"] as? NSNumber)?.uint64Value, let seq = (frame["streamSeq"] as? NSNumber)?.uint64Value,
-              version(model, id) == baseSeq
+              let attempt = (frame["attempt"] as? NSNumber)?.uint64Value, let seq = (frame["streamSeq"] as? NSNumber)?.uint64Value
         else { return }
         let key = RowKey(model: model, id: id)
+        // `changed` checks the base again when the replica moves. Tokens in the same
+        // stream don't need to fetch and decode the underlying row each time.
+        guard (previews[key]?.first?.value.baseSeq ?? version(model, id)) == baseSeq else { return }
         if let shown = previews[key]?[field], shown.order >= (attempt, seq) { return }
         previews[key, default: [:]][field] = Preview(value: value, baseSeq: baseSeq, order: (attempt, seq))
-        redraw([model], loaded: true)
+        redraw([key], loaded: true, preview: true)
     }
 
     /// The version of the row shown, pending writes included.
@@ -821,10 +855,10 @@ public final class SyncbaseClient {
             return try await finish(load)
         }
         let box = engineBox, token = try token ?? engine.readToken()
-        let models = try await Task.detached {
-            Self.affectedModels(try box.engine.hydrateSlice(slice: slice?.engineSlice, rowsJson: try Self.engineRows(body), token: token))
+        let keys = try await Task.detached {
+            Self.affected(try parseJSON(box.engine.hydrateSlice(slice: slice?.engineSlice, rowsJson: try Self.engineRows(body), token: token)))
         }.value
-        changed(models, loaded: true)
+        changed(keys, loaded: true)
     }
 
     private nonisolated static func engineRows(_ body: Data) throws -> String {
@@ -851,13 +885,13 @@ public final class SyncbaseClient {
         try Task.checkCancellation()
         let box = engineBox, copy = EngineBox(load)
         try await Task.detached { try box.engine.finishLoad(load: copy.engine) }.value
-        changed(partialModels.union(instantModels), loaded: true)
+        changed(nil, loaded: true)
     }
 
-    /// `SyncbaseNativeEngine.confirmGroups`, with the models whose rows went.
-    private static func confirm(_ engine: SyncbaseNativeEngine, given: [String]) throws -> (models: Set<String>, lacks: Bool) {
+    /// `SyncbaseNativeEngine.confirmGroups`, with the keys of rows that went.
+    private static func confirm(_ engine: SyncbaseNativeEngine, given: [String]) throws -> (keys: [RowKey]?, lacks: Bool) {
         let confirmed = try parseJSON(try engine.confirmGroups(given: given)) as? [String: Any] ?? [:]
-        return (affectedModels(try jsonString(confirmed["affected"] ?? [])), confirmed["lacks"] as? Bool == true)
+        return (affected(confirmed["affected"]), confirmed["lacks"] as? Bool == true)
     }
 
     /// Refuse an answer that covers fewer sync groups than `target` holds, and connect again.
@@ -868,14 +902,20 @@ public final class SyncbaseClient {
         throw error
     }
 
-    private nonisolated static func affectedModels(_ affectedJSON: String) -> Set<String> {
-        let rows = (try? parseJSON(affectedJSON)) as? [[String: Any]] ?? []
-        return Set(rows.compactMap { ($0["key"] as? [String: Any])?["model"] as? String })
+    /// `nil` asks for a fresh snapshot. Never silently skip an unknown invalidation.
+    private nonisolated static func affected(_ value: Any?) -> [RowKey]? {
+        guard let rows = value as? [[String: Any]] else { return nil }
+        var keys: [RowKey] = []
+        for row in rows {
+            guard let key = row["key"] as? [String: String], let model = key["model"], let id = key["id"] else { return nil }
+            keys.append(RowKey(model: model, id: id))
+        }
+        return keys
     }
 
-    /// Something changed `models` in the replica: observers redraw. `loaded`: the
+    /// Something changed `keys` in the replica: observers redraw. `loaded`: the
     /// replica loaded or dropped copies of server rows, which writes did not change.
-    private func changed(_ models: Set<String>, loaded: Bool = false) {
+    private func changed(_ keys: [RowKey]?, loaded: Bool = false) {
         headSeq = engine.headSeq()
         partitionSeqs = Self.partitionSeqs(engine)
         let wasPending = pendingCount > 0
@@ -883,18 +923,48 @@ public final class SyncbaseClient {
         if wasPending, pendingCount == 0, let file = pendingRoom { try? FileManager.default.removeItem(at: file) }
         rejections += Self.dropped(engine)
         takeIdClashes()
-        for (key, fields) in previews where fields.values.contains(where: { $0.baseSeq != version(key.model, key.id) }) {
-            previews[key] = nil
+        if let keys {
+            if !previews.isEmpty {
+                for key in keys where previews[key] != nil && previews[key]?.first?.value.baseSeq != version(key.model, key.id) {
+                    previews[key] = nil
+                }
+            }
+        } else {
+            previews.removeAll()
         }
-        redraw(models, loaded: loaded)
+        redraw(keys, loaded: loaded)
         if pendingCount == 0 { settled?() }
     }
 
-    private func redraw(_ models: Set<String>, loaded: Bool) {
+    /// Observe `revision` and call `take()` on this tracker to update an existing
+    /// collection by ID instead of rerunning its query. Tracks the local replica only.
+    public func trackChanges() -> SyncbaseChangeTracker {
+        let tracker = SyncbaseChangeTracker()
+        trackers.removeAll { $0.tracker == nil }
+        trackers.append(WeakTracker(tracker: tracker))
+        return tracker
+    }
+
+    private func redraw(_ keys: [RowKey]?, loaded: Bool, preview: Bool = false) {
+        trackers.removeAll { $0.tracker == nil }
+        for weakTracker in trackers {
+            guard let tracker = weakTracker.tracker, !tracker.pending.reset else { continue }
+            guard let keys else { tracker.pending = SyncbaseChanges(reset: true); continue }
+            for key in keys {
+                if preview, let fields = previews[key] {
+                    if tracker.pending.rows[key.model]?[key.id] == .refresh { continue }
+                    tracker.pending.rows[key.model, default: [:]][key.id] = .preview(fields.mapValues(\.value))
+                } else {
+                    tracker.pending.rows[key.model, default: [:]][key.id] = .refresh
+                }
+            }
+        }
         revision &+= 1
+        guard !liveQueries.isEmpty else { return }
+        let models = keys.map { Set($0.map(\.model)) }
         liveQueries.removeAll { $0.query == nil }
         for live in liveQueries {
-            if let q = live.query, models.contains(q.model) { q.refresh(loaded: loaded) }
+            if let q = live.query, models?.contains(q.model) != false { q.refresh(loaded: loaded) }
         }
     }
 
@@ -1003,16 +1073,16 @@ public final class SyncbaseClient {
     /// Apply a server batch (a `delta` frame or a `/sync/delta` page).
     func applyBatch(_ batch: [String: Any], on load: SyncbaseNativeEngine? = nil) throws {
         let engine = load ?? self.engine
-        var models: Set<String> = []
+        var keys: [RowKey]? = []
         if let json = try engineBatchFromServer(batchJson: try jsonString(batch), headSeq: engine.headSeq()) {
-            models = Self.affectedModels(try engine.applyServerBatch(batchJson: json))
+            keys = Self.affected(try parseJSON(engine.applyServerBatch(batchJson: json)))
         }
         for r in batch["rejected"] as? [[String: Any]] ?? [] {
             if let cid = r["clientEventId"] as? String {
                 rejections.append(SyncbaseRejection(clientEventId: cid, reason: r["reason"] as? String ?? ""))
             }
         }
-        if load == nil { changed(models) }
+        if load == nil { changed(keys) }
     }
 
     // MARK: - WebSocket
@@ -1149,7 +1219,7 @@ public final class SyncbaseClient {
             if roomKey == nil {
                 granted = groups
                 let confirmed = try Self.confirm(engine, given: groups)
-                changed(confirmed.models)
+                changed(confirmed.keys)
                 lacks = confirmed.lacks
             }
             // Another ID than that of the rows says that the server lost their data.
@@ -1202,9 +1272,9 @@ public final class SyncbaseClient {
         awarenessPeers = [:]
         // Unanswered `subscribe` frames resolve: the next hello carries the set.
         if !previews.isEmpty {
-            let models = Set(previews.keys.map(\.model))
+            let keys = Array(previews.keys)
             previews = [:]
-            redraw(models, loaded: true)
+            redraw(keys, loaded: true)
         }
         let acks = subAcks
         subAcks = [:]
@@ -1306,7 +1376,7 @@ public final class SyncbaseClient {
                 let removed = msg["removedGroups"] as? [String], all = msg["removedGroups"] as? String == "all"
                 if roomKey == nil, all || removed != nil, let allowed = granted?.filter({ !all && !removed!.contains($0) }) {
                     granted = allowed
-                    changed(Self.affectedModels(try engine.purgeUnauthorizedRows(allowedGroups: allowed)))
+                    changed(Self.affected(try parseJSON(engine.purgeUnauthorizedRows(allowedGroups: allowed))))
                 }
             case "upgrade_required":
                 lastError = "upgrade required: \(msg["reason"] as? String ?? "")"
@@ -1488,11 +1558,15 @@ public final class SyncbaseClient {
 
     /// A row as the replica holds it now (observable: a view reading it redraws on changes).
     public func row(_ model: String, _ id: String) -> SyncbaseRow? {
+        try? readRow(model, id)
+    }
+
+    /// Like `row`, but distinguish absence from a failed read when applying changes by ID.
+    public func readRow(_ model: String, _ id: String) throws -> SyncbaseRow? {
         _ = revision
-        guard let raw = try? engine.get(model: model, id: id),
-              let pairs = try? clientRowsFromEngine(rowsJson: "[[{\"model\":\(try jsonString(model)),\"id\":\(try jsonString(id))},\(raw)]]"),
-              let obj = (try? parseJSON(pairs) as? [[String: Any]])?.first
-        else { return nil }
+        guard let raw = try engine.get(model: model, id: id) else { return nil }
+        let pairs = try clientRowsFromEngine(rowsJson: "[[{\"model\":\(try jsonString(model)),\"id\":\(try jsonString(id))},\(raw)]]")
+        guard let obj = (try parseJSON(pairs) as? [[String: Any]])?.first else { throw URLError(.cannotDecodeContentData) }
         return previewed(SyncbaseRow(appRow: obj))
     }
 
@@ -1632,8 +1706,7 @@ public final class SyncbaseClient {
         }
         let cid = "\(clientId):\(UUID().uuidString.lowercased())"
         let res = try engine.applyLocal(clientEventId: cid, opJson: try engineOp(op))
-        let affected = (try? parseJSON(res) as? [String: Any])?["affected"] as? [Any] ?? []
-        changed(Self.affectedModels((try? jsonString(affected)) ?? "[]"))
+        changed(Self.affected((try? parseJSON(res) as? [String: Any])?["affected"]))
         Task { await sendPending() }
         return cid
     }
@@ -1837,7 +1910,7 @@ public final class SyncbaseClient {
         try checkWritable()
         let eventId = "\(clientId):\(UUID().uuidString.lowercased())"
         let res = try engine.applyLocal(clientEventId: eventId, opJson: opJSON)
-        changed(Set(instantModels).union(partialModels))
+        changed(Self.affected((try? parseJSON(res) as? [String: Any])?["affected"]))
         await sendPending()
         return res
     }
@@ -1904,7 +1977,7 @@ public final class SyncbaseClient {
     public func promoteOverlay(name: String) async throws -> String {
         try checkWritable()
         let res = try engine.promoteOverlay(name: name)
-        changed(Set(instantModels).union(partialModels))
+        changed(Self.affected((try? parseJSON(res) as? [String: Any])?["affected"]))
         await sendPending()
         return res
     }

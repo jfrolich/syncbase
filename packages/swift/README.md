@@ -95,6 +95,27 @@ With a `storageDirectory` per workspace, `openRoom` returns with the saved rows 
 
 **Read.** `liveQuery(Model.self, query)` returns a `SyncbaseLiveQuery`: its `items` (typed), `rows` (`SyncbaseRow`), `total`, `hasMore`, `isLoading` and `error` stay current as writes, server batches and loads change its model. It is `useQuery`: keep it in `@State` while it is shown, and set its `query` to change what it shows (a search, a longer page). `row(model, id)`, `get(Model.self, id:)` and `rows(query)` read once and redraw the view that called them on any change.
 
+**Update by ID.** For a collection you already hold, keep one `let changes = room.trackChanges()` per reader. Call `changes.take()` once and whenever `room.revision` changes. Apply the result on the main actor without suspending. If a read fails, rebuild from a snapshot before applying further changes. Dropping the tracker stops tracking.
+
+```swift
+let update = changes.take()
+if update.reset { // First read, replacement snapshot or clear
+    messages = Dictionary(uniqueKeysWithValues: try room.rows(SyncbaseQuery("Message")).map { ($0.id, $0) })
+} else {
+    for (id, change) in update.rows["Message"] ?? [:] {
+        switch change {
+        case .refresh: messages[id] = try room.readRow("Message", id) // nil removes it
+        case .preview(let fields):
+            guard let row = messages[id] else { continue }
+            messages[id] = SyncbaseRow(model: row.model, id: id,
+                fields: row.fields.merging(fields.mapValues(SyncbaseValue.string)) { $1 }, crdtUpdates: row.crdtUpdates)
+        }
+    }
+}
+```
+
+This tracks local rows, including optimistic writes, rollbacks, evictions and preview removal. It does not fetch missing rows or maintain filters, sort order or limits. A refresh covers all pending changes to a row, including its latest preview. A preview alone needs no read. The tracker holds pending IDs and preview values, not a second collection of rows.
+
 **Query.** `SyncbaseQuery(Model.self)` builds the web client's `QuerySpec`: `.where(field, value)`, `.filter(.range/.isIn/.prefix/.text/.or/.not ...)`, `.orderBy(field, descending:)`, `.limit(n)` (`.limit(0).withTotal()` is a count), `.withTotal()`, and `.select(fields)`, which reads only those fields of each row locally (a list skips decoding CRDT documents; the replica still loads whole rows).
 
 **Partial models load on demand.** A live query of a partial model (Linear's `Issue`) asks the server for its page (`/sync/query`), loads those rows into the replica, subscribes to the slice its filter names (`teamId = …`, else the model) so they stay current, and reports the server's `total`, which writes that move rows into or out of the query then adjust. Growing `limit` asks only for the next rows, from the server's cursor after the last page. `loadSlice(SyncbaseSlice(model:field:value:))` loads every row of a slice (`/sync/partial-batch`), after which its queries run locally. Nothing else of the model is fetched. A reopened client keeps the slices it had loaded, at most the 200 used last.

@@ -551,10 +551,16 @@ final class SyncbaseTests: XCTestCase {
         func bootstrap(_ nodes: [[String: Any]], _ head: Int) async throws {
             _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": nodes, "headSeq": head] as [String: Any]), setHead: true)
         }
+        let tracker = client.trackChanges()
+        XCTAssertTrue(tracker.take().reset)
         try await bootstrap([serverNode("moved", y: 1, seq: 1), serverNode("absent", y: 1, seq: 1)], 1)
+        XCTAssertTrue(tracker.take().reset)
         let edits = try ["moved", "absent"].map { try client.update("CanvasNode", id: rid($0), fields: ["y": .int(2)]) }
+        XCTAssertEqual(tracker.take().rows, ["CanvasNode": [rid("moved"): .refresh, rid("absent"): .refresh]])
         try client.applyBatch(["headSeq": 2, "events": [], "evictedKeys": [["model": "CanvasNode", "id": rid("moved"), "seq": 2] as [String: Any]]])
+        XCTAssertEqual(tracker.take().rows["CanvasNode"]?[rid("moved")], .refresh)
         try await bootstrap([], 3)
+        XCTAssertTrue(tracker.take().reset)
         XCTAssertNil(client.row("CanvasNode", rid("moved")))
         XCTAssertNil(client.row("CanvasNode", rid("absent")))
         XCTAssertEqual((try client.nextWrites(after: 0)["mutations"] as? [[String: Any]])?.compactMap { $0["clientEventId"] as? String }, edits)
@@ -639,6 +645,27 @@ final class SyncbaseTests: XCTestCase {
     }
 
     @MainActor
+    func testStreamChangesCoalesceAndRestoreTheRowOnDisconnect() async throws {
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            schemaJSON: Self.schemaJSON, userId: "me"))
+        try await client.hydrate(body: Data(#"{"rows":[],"headSeq":0}"#.utf8), setHead: true)
+        let id = rid("a")
+        try client.applyBatch(["headSeq": 1, "events": [["seq": 1, "op": ["op": "put", "model": "Issue", "id": id,
+            "fields": ["title": "saved"]]]]])
+        let changes = client.trackChanges()
+        XCTAssertTrue(changes.take().reset)
+        func preview(_ seq: Int, _ text: String, base: Int = 1) -> String {
+            #"{"type":"streamRelay","frame":{"model":"Issue","id":"\#(id)","field":"title","value":"\#(text)","baseSeq":\#(base),"attempt":1,"streamSeq":\#(seq)}}"#
+        }
+        try await client.openSocket(ScriptedSocket([preview(1, "a"), preview(3, "abc"), preview(2, "ab"),
+            preview(4, "wrong version", base: 0), #"{"type":"hello_ack","headSeq":1}"#]))
+        XCTAssertEqual(changes.take().rows, ["Issue": [id: .preview(["title": "abc"])]])
+        client.disconnect()
+        XCTAssertEqual(changes.take().rows, ["Issue": [id: .refresh]])
+        XCTAssertEqual(try client.readRow("Issue", id)?["title"], "saved")
+    }
+
+    @MainActor
     func testLiveQueriesFollowServerBatchesWritesAndRejections() async throws {
         let lockfile = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -679,9 +706,15 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(live.items.map(\.id), ["c", "a", "b"].map(rid))
 
         // A rejected write rolls back and is reported.
+        let fast = client.trackChanges(), slow = client.trackChanges()
+        XCTAssertTrue(fast.take().reset && slow.take().reset)
         let refused = try client.update("CanvasNode", id: rid("a"), fields: ["text": "nope"])
+        XCTAssertEqual(fast.take().rows, ["CanvasNode": [rid("a"): .refresh]])
         XCTAssertEqual(client.get(Node.self, id: rid("a"))?.text, "nope")
         try client.applyBatch(["events": [], "rejected": [["clientEventId": refused, "reason": "forbidden"]], "headSeq": 0])
+        XCTAssertEqual(fast.take().rows, ["CanvasNode": [rid("a"): .refresh]])
+        XCTAssertEqual(slow.take().rows, ["CanvasNode": [rid("a"): .refresh]])
+        XCTAssertTrue(slow.take().rows.isEmpty)
         XCTAssertEqual(client.get(Node.self, id: rid("a"))?.text, "orig")
         XCTAssertEqual(client.rejections, [SyncbaseRejection(clientEventId: refused, reason: "forbidden")])
         XCTAssertEqual(client.pendingCount, 0)

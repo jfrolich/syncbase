@@ -373,12 +373,18 @@ final class LiveServerTests: XCTestCase {
         try await until("presence in the room") { mine!.peers(channel: "typing").map(\.userId) == ["ann"] }
         XCTAssertEqual(bob.peers(channel: "typing"), [])
 
+        let changes = mine!.trackChanges(), delayed = mine!.trackChanges()
+        XCTAssertTrue(changes.take().reset && delayed.take().reset)
         try theirs.runCommand("ask", model: "Line", id: line, payload: .object([:]))
         try await until("the preview") { text() == "Hell" }
+        // `ask` patched the row before streaming. The refresh must include the preview.
+        XCTAssertEqual(changes.take().rows, ["Line": [line: .refresh]])
         XCTAssertEqual(mine!.row("Line", line)?["text"], "Hell")
         XCTAssertEqual(try mine!.rows(SyncbaseQuery("Line").select(["chatId"])).first?["text"], nil)
         _ = try await Self.post("/\(made.id)/finish")
         try await until("the answer") { text() == "Hello" && theirs.row("Line", line)?["text"] == "Hello" }
+        XCTAssertEqual(changes.take().rows, ["Line": [line: .refresh]])
+        XCTAssertEqual(delayed.take().rows, ["Line": [line: .refresh]])
         XCTAssertEqual(elsewhere.rowCount("Line"), 0)
 
         // The workspace goes on by its own cursor, below that of the room.
