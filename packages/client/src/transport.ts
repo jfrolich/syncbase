@@ -201,6 +201,41 @@ export function httpAuthHeaders(token?: string, userId?: string): Record<string,
   return headers;
 }
 
+/** A file larger than this goes in parts. */
+const FILE_PART_BYTES = 16 * 1024 * 1024;
+
+function* slices(body: Blob | ArrayBuffer | Uint8Array<ArrayBuffer>, size: number): Generator<Blob> {
+  const whole = body instanceof Blob ? body : new Blob([body]);
+  for (let at = 0; at < whole.size; at += size) yield whole.slice(at, at + size);
+}
+
+async function* streamParts(body: ReadableStream<Uint8Array>, size: number, total: number): AsyncGenerator<Blob> {
+  const reader = body.getReader();
+  let part = new Uint8Array(Math.min(size, total)), at = 0, read = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      read += value.byteLength;
+      if (read > total) break;
+      for (let from = 0; from < value.byteLength;) {
+        const some = value.subarray(from, from + part.length - at);
+        part.set(some, at);
+        from += some.byteLength;
+        at += some.byteLength;
+        if (at < part.length || at < size) continue;
+        yield new Blob([part]);
+        part = new Uint8Array(Math.min(size, total - read + value.byteLength - from));
+        at = 0;
+      }
+    }
+    if (read !== total) throw new Error(`The stream has ${read < total ? "fewer" : "more"} than ${total} bytes`);
+    if (at || !total) yield new Blob([part]);
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 /** Direct HTTP transfers: only the id or metadata an app saves on a row goes through sync. */
 export class SyncbaseFiles {
   private readonly url: string;
@@ -219,22 +254,39 @@ export class SyncbaseFiles {
     this.token.forget();
   }
 
-  /** Upload a File, Blob or raw bytes. Private to the uploader unless given sync groups. */
+  /**
+   * Upload a File, Blob, raw bytes, or a stream of `size` bytes. Private to the uploader unless given sync groups.
+   * A large one goes in parts, because a proxy such as Cloudflare refuses a large request. A stream is
+   * read a part at a time.
+   */
   async upload(
-    body: Blob | ArrayBuffer | Uint8Array<ArrayBuffer>,
-    options: { name?: string; contentType?: string; syncGroups?: readonly string[]; signal?: AbortSignal } = {},
+    body: Blob | ArrayBuffer | Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array>,
+    options: { name?: string; contentType?: string; syncGroups?: readonly string[]; signal?: AbortSignal; size?: number } = {},
   ): Promise<SyncbaseFile> {
     const name = options.name ?? ("name" in body && typeof body.name === "string" ? body.name : "file");
     const params = new URLSearchParams({ name });
     for (const group of checkedSyncGroups(options.syncGroups ?? [])) params.append("syncGroup", group);
     const contentType = options.contentType || (body instanceof Blob && body.type) || "application/octet-stream";
-    const response = await this.request(`?${params}`, {
-      method: "POST",
-      headers: { "content-type": contentType },
-      body,
-      signal: options.signal,
-    });
-    return response.json() as Promise<SyncbaseFile>;
+    const { signal } = options;
+    const post = async (query: URLSearchParams, body: Blob | ArrayBuffer | Uint8Array<ArrayBuffer> | string) =>
+      (await this.request(`?${query}`, { method: "POST", headers: { "content-type": contentType }, body, signal })).json() as Promise<SyncbaseFile>;
+    const size = body instanceof ReadableStream ? options.size : body instanceof Blob ? body.size : body.byteLength;
+    if (size === undefined) throw new TypeError("A stream needs its size");
+    const partSize = Math.max(FILE_PART_BYTES, Math.ceil(size / 256));
+    if (size <= partSize && !(body instanceof ReadableStream)) return post(params, body);
+    const parts: string[] = [];
+    try {
+      for await (const part of body instanceof ReadableStream ? streamParts(body, partSize, size) : slices(body, partSize)) {
+        if (size <= partSize) return await post(params, part);
+        parts.push((await post(new URLSearchParams({ name }), part)).id);
+      }
+      for (const part of parts) params.append("part", part);
+      return await post(params, "");
+    } catch (err) {
+      // Without the whole they are of no use.
+      await Promise.all(parts.map((part) => this.delete(part).catch(() => {})));
+      throw err;
+    }
   }
 
   async download(id: string, signal?: AbortSignal): Promise<Blob> {

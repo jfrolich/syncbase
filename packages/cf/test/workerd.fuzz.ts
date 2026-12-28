@@ -140,6 +140,13 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
     const image = await fetch(`${path}?link=${link}`);
     expect(image.headers.get("content-disposition")).toStartWith("inline;");
     expect(Bun.hash(await image.arrayBuffer())).toBe(Bun.hash(body));
+    const part = async (name: string) => (await (await fetch(url, { method: "POST", headers: headers(ws), body: name.repeat(100_000) })).json() as { id: string }).id;
+    const [one, two] = [await part("a"), await part("b")];
+    const join = (user: string) => fetch(`${url}?name=both&part=${two}&part=${one}`, { method: "POST", headers: headers(ws, user) });
+    expect((await join("bob")).status).toBe(404);
+    const both = await fetch(`${url}/${(await (await join("alice")).json() as { id: string }).id}`, { headers: headers(ws) });
+    expect(both.headers.get("content-length")).toBe("200000");
+    expect(await both.text()).toBe("b".repeat(100_000) + "a".repeat(100_000));
     expect((await fetch(path, { headers: headers(ws), method: "DELETE" })).status).toBe(204);
     expect((await fetch(path, { headers: headers(ws) })).status).toBe(404);
     expect((await fetch(`${path}?link=${link}`)).status).toBe(404);

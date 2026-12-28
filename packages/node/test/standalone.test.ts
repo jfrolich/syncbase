@@ -520,6 +520,24 @@ for (const where of ["disk", "S3"] as const) {
       expect(Bun.hash(await (await files.download(id)).arrayBuffer())).toBe(Bun.hash(bytes));
       // Bun's own limit is 128 MB.
       if (where === "disk") expect((await files.upload(new Uint8Array(130 * 1024 * 1024))).size).toBe(130 * 1024 * 1024);
+      // Larger than one request: in parts, which nobody reaches by themselves any more.
+      const large = new Uint8Array(40 * 1024 * 1024 + 7).map((_, i) => i * 31 + (i >> 16)), sent: string[] = [], real = globalThis.fetch;
+      globalThis.fetch = (async (input: string, init?: RequestInit) => {
+        const res = await real(input, init);
+        if (init?.method === "POST") sent.push((await res.clone().json() as { id: string }).id);
+        return res;
+      }) as typeof fetch;
+      let whole;
+      try { whole = await files.upload(new Blob([large]).stream(), { size: large.length, name: "large" }); } finally { globalThis.fetch = real; }
+      expect([sent.length, whole.size, whole.name]).toEqual([4, large.length, "large"]);
+      expect(Bun.hash(await (await files.download(whole.id)).arrayBuffer())).toBe(Bun.hash(large));
+      await expect(files.download(sent[0]!)).rejects.toMatchObject({ status: 404 });
+      expect((await fetch(`${srv.url}/sync/files?part=${whole.id}`, { method: "POST" })).status).toBe(404);
+      const others = await kept();
+      await expect(files.upload(new Blob([large]).stream(), { size: large.length + 1 })).rejects.toThrow("fewer");
+      expect(await kept()).toEqual(others);
+      await files.delete(whole.id);
+      expect((await kept()).length).toBe(others.length - 4);
       const before = await kept(), half = await Bun.connect({ hostname: "127.0.0.1", port: srv.port!, socket: { data() {} } });
       half.write(`POST /sync/files HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n${"x".repeat(50_000)}`);
       await Bun.sleep(200);

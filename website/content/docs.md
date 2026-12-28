@@ -460,7 +460,7 @@ await issue.save();
 const blob = await store.files.download(issue.attachmentId);
 ```
 
-`upload(body, { name?, contentType?, syncGroups?, signal? })` accepts a `File`, `Blob`, `ArrayBuffer` or `Uint8Array`. It returns `{ id, name, contentType, size, syncGroups }`, with size in bytes. The name and MIME type default to those of the file, falling back to `file` and `application/octet-stream`. `download(id, signal?)` returns a `Blob`. `delete(id, signal?)` removes the file. Each signal is an `AbortSignal`.
+`upload(body, { name?, contentType?, syncGroups?, signal?, size? })` accepts a `File`, `Blob`, `ArrayBuffer`, `Uint8Array`, or a `ReadableStream` with its `size` in bytes. A file over 16 MiB goes in parts, so a proxy's limit on one request does not limit the file. It returns `{ id, name, contentType, size, syncGroups }`, with size in bytes. The name and MIME type default to those of the file, falling back to `file` and `application/octet-stream`. `download(id, signal?)` returns a `Blob`. `delete(id, signal?)` removes the file. Each signal is an `AbortSignal`.
 
 When the server rejects a request, the promise rejects with a `FileTransferError`. Check `error.status` for the HTTP status, for example `413` for an oversized file.
 
@@ -476,7 +476,7 @@ const url = await store.files.signedUrl(issue.attachmentId, { expiresInSeconds: 
 
 Anyone with the URL can read that one file until the link expires or the file is deleted, even if the person who created the link loses group access. Use `download` instead when every request must check current permissions.
 
-**Enable files on the server** by setting a positive per-upload byte limit. Zero or omitted disables all file routes. A file is streamed to and from the bucket and is never in memory whole. An upload needs a `Content-Length`, which `upload` sends. Cloudflare itself refuses a request larger than your zone's plan allows: 100 MB on Free and Pro. Keep the bucket private and give every replica the same configuration.
+**Enable files on the server** by setting a positive per-upload byte limit. Zero or omitted disables all file routes. A file is streamed to and from the bucket and is never in memory whole. An upload needs a `Content-Length`, which `upload` sends. Cloudflare refuses a request larger than your zone's plan allows, 100 MB on Free and Pro. To send a larger file over plain HTTP, upload its parts as files, then `POST /sync/files?name=…&part=<id>&part=<id>` with an empty body. An upload that is cut off can leave parts behind, as private files of the uploader. Keep the bucket private and give every replica the same configuration.
 
 - Cloudflare: pass `maxFileBytes: 10 * 1024 * 1024` to `createSyncbaseWorker` for 10 MiB. It uses `getR2(env)`. In the Cloudflare template, set `SYNCBASE_MAX_FILE_BYTES = "10485760"` under `[vars]`.
 - Self-hosted: pass `--max-file-bytes 10485760` to `syncbase serve`, or set `maxFileBytes` on `createClusterSyncbaseServer` or `createStandaloneSyncbaseServer`. Both use the existing S3-compatible object store, or the local directory without S3.
