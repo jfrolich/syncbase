@@ -7,7 +7,7 @@
 
 import type { CommittedEvent, MutationOp } from "@syncbase/client";
 import type { SegmentMeta, SqlStorageLike, WorkspaceManifest } from "./bindings.ts";
-import type { OutboxWalOp, StoredJob } from "./outbox.ts";
+import type { JobPosition, OutboxWalOp, StoredJob } from "./outbox.ts";
 
 // -----------------------------------------------------------------------------
 // WAL
@@ -24,6 +24,8 @@ export interface CommandReceipt {
   /** Domain head once the command committed. */
   domainSeq: number;
   createdAt: number;
+  /** Of a `latest` command: what it replaces, and the place of its job in the room it came from. */
+  latest?: Pick<JobPosition, "commitPosition" | "emitOrdinal"> & { key: string };
 }
 
 export interface TransactionSnapshot {

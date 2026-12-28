@@ -42,7 +42,13 @@ export interface OutboxCommand {
   /** The partition of `id`, in a workspace whose writes must name it. */
   partition?: string;
 }
-export interface WorkspaceCommand extends OutboxCommand { idempotencyKey: string }
+export interface WorkspaceCommand extends OutboxCommand {
+  idempotencyKey: string;
+  /** The payload replaces what earlier jobs sent. Does nothing once a later job of this room ran the same command on the same row. */
+  latest?: boolean;
+}
+/** Where a job is in the order of its room. A room that lost its data counts from the start again, under another `dataId`. */
+export type JobPosition = Pick<OutboxJob, "commitPosition" | "emitOrdinal"> & { dataId?: string };
 export interface OutboxWrite { operationId?: string; mutations?: MutationOp[]; command?: OutboxCommand }
 export interface NackOptions { deliverAt?: number; error?: string; countAttempt?: boolean }
 export type OutboxRunOutcome = { kind: "ack" } | ({ kind: "nack" } & NackOptions) | { kind: "dead"; error: string };

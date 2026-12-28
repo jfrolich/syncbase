@@ -869,7 +869,25 @@ Use `ctx.nack({ deliverAt, countAttempt: false })` to honor a provider's retry d
 
 **A lease protects Syncbase writes only.** Default `replay: "safe"` can repeat external calls. Give the provider a stable correlation ID before dispatch. Saving a returned handle alone leaves a crash window. For nonrepeatable calls use `replay: "unsafe"` and reconcile in `onInterrupted`. Expiry, graceful drain or an ambiguous failure sends unsafe work there instead of rerunning it. Without that handler it becomes a dead letter. Deployments can tighten the stored policy but cannot weaken it. `classifyError` returns `retry`, `permanent` or `ambiguous`; unclassified throws default to retry for safe jobs and ambiguous for unsafe jobs.
 
-For detached work, persist the correlation ID before an early webhook can arrive. Model approvals as rows and resume with a command. Scoped handlers can send complete replacement summaries with `ctx.workspace.commitCommand({ idempotencyKey, name, id, payload })`. The key includes the workspace and scope. Have the parent ignore stale positions and closed sessions by returning `[]`. Close the parent first and emit a parent-owned cleanup job carrying the external handle. `destroyScope()` stops local handlers and fences writes; remote cancellation and storage cleanup can finish later.
+**Pass `latest: true` when a room keeps a summary of itself in the workspace**, such as the status a sidebar shows. A lane runs one job at a time, but a job that waits to be tried again lets the next one go first, so an old status can arrive after a new one:
+
+```ts
+defineOutboxHandler<{ status: string }>({
+  topic: "status",
+  async run(job, ctx) {
+    await ctx.workspace!.commitCommand({
+      idempotencyKey: job.id, name: "setStatus", id: ctx.scopeId!, payload: job.payload, latest: true,
+    });
+    return { kind: "ack" };
+  },
+});
+```
+
+The workspace then runs the command only if no later job of the same room ran the same command on the same row. A late one succeeds and changes nothing, so its job is acknowledged. Because it is skipped whole, each payload must be a complete replacement: do not use `latest` for an increment, or for a value that only one of the jobs carries. The workspace knows the order from its [receipts](#durable-receipts), so a job that arrives after the receipt of the later one is gone runs again.
+
+Without `latest`, `commitCommand` runs every job's command once, in the order they arrive. The idempotency key includes the workspace and scope. Have the parent ignore closed sessions by returning `[]`.
+
+For detached work, persist the correlation ID before an early webhook can arrive. Model approvals as rows and resume with a command. Close the parent first and emit a parent-owned cleanup job carrying the external handle. `destroyScope()` stops local handlers and fences writes; remote cancellation and storage cleanup can finish later.
 
 ### Remote workers
 

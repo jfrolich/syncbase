@@ -232,3 +232,51 @@ test("a detached tool completes before dispatch returns; equal job IDs project i
   expect(await rooms.get("eng:2")!.isDeleted()).toBe(false);
   for (const room of rooms.values()) room.dispose();
 });
+
+test("a `latest` command that comes after a later job's does nothing, also once the workspace reopens", async () => {
+  const sql = bunSqlite(), id = rid("eng"), sent: string[] = [];
+  const options = { ...common, schema, objectStore: new MemoryObjectStore() };
+  const status = defineServerCommand<string>({ name: "status", model: "Session", internalOnly: true,
+    execute: ({ id, model, payload }) => [{ op: "patch", model, id, fields: { title: payload } }] });
+  const open = () => new WorkspaceSequencer({ ...options, sql, serverCommands: [status, { ...status, name: "other" }] });
+  let core = open();
+  await core.commitBatch(entry("session", [{ op: "put", model: "Session", id, fields: { title: "" }, syncGroups: [] }]));
+  const shown = async () => (await core.getAuthoritativeRow("Session", id))?.fields.title?.value;
+  const put = (i: number): MutationOp => ({ op: "put", model: "AgentStep", id: rid(`wait-${i}`), fields: { teamId: "eng", title: "" }, syncGroups: [] });
+  /** A room that emits both in one transaction, and sends the first one last. */
+  const tell = async (first: string, second: string, latest: boolean, before = 0) => {
+    let held = false;
+    const room = new ScopedSyncRoom({ ...options, objectStore: new MemoryObjectStore(), scopeKey: "session:eng", acl, sql: bunSqlite(),
+      outboxHost: { changed() {}, workspaceCommand: (key, cmd) => core.commitProjection(key, cmd) },
+      serverCommands: [defineServerCommand({ name: "tell", model: "AgentStep", execute: () => ({ mutations: [],
+        outbox: [first, second].map(title => ({ id: title, topic: "status", lane: "status", payload: title })) }) })],
+      outbox: { handlers: [defineOutboxHandler<string>({ topic: "status", async run({ payload }, ctx) {
+        if (payload === first && !held) { held = true; return { kind: "nack", deliverAt: Date.now() + 30, countAttempt: false }; }
+        if (payload === first) core = open();
+        await ctx.workspace!.commitCommand({ idempotencyKey: payload, name: "status", id, payload, latest });
+        sent.push(payload);
+        return { kind: "ack" };
+      } })] } });
+    for (let i = 0; i < before; i++) await room.commitBatch(entry(`wait-${i}`, [put(i)]));
+    await room.commitBatch(command("tell"));
+    for (const until = sent.length + 2; sent.length < until; await Bun.sleep(5)) await room.outboxRunner.wake();
+    room.dispose();
+  };
+  await tell("running", "done", true, 3);
+  expect(sent).toEqual(["done", "running"]);
+  expect(await shown()).toBe("done");
+  // The room lost its data: its first job is not older than what it sent before.
+  await tell("lost", "again", true);
+  expect(await shown()).toBe("again");
+  await tell("counted", "other", false);
+  expect(await shown()).toBe("counted");
+
+  const send = (key: string, commitPosition: number, name = "status", scope = "session:eng") => core.commitProjection(scope,
+    { idempotencyKey: key, name, id, payload: key, latest: true, position: { commitPosition, emitOrdinal: 0 } });
+  await send("ninth", 9);
+  expect(await send("same place", 9)).toMatchObject({ rejected: [], events: [{}] });
+  expect(await send("eighth", 8)).toMatchObject({ rejected: [], events: [] });
+  // Another command and another room have an order of their own.
+  expect((await send("command", 1, "other")).events).toHaveLength(1);
+  expect((await send("room", 1, "status", "session:ops")).events).toHaveLength(1);
+});

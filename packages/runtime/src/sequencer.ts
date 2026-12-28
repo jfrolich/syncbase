@@ -18,7 +18,7 @@ import { RustEngine } from "./rust-engine.ts";
 import { EdgeSegmentReader } from "./compactor.ts";
 import { OutboxRunner, type OutboxHost, type OutboxTransaction } from "./outbox-runner.ts";
 import { encodeTuple, expiredReceipts, fingerprint, LeaseLostError, OutboxStage, type OutboxOptions, type OutboxWalOp, type ReceiptRetention,
-  type StoredJob, type WorkspaceCommand } from "./outbox.ts";
+  type JobPosition, type StoredJob, type WorkspaceCommand } from "./outbox.ts";
 import { fullTextLength } from "./row-merge.ts";
 import {
   type R2BucketLike,
@@ -560,7 +560,8 @@ export class WorkspaceSequencer {
     const r2 = options.r2 ?? objectStoreAsR2Bucket(objectStore);
     this._r2 = r2;
     let reader: EdgeSegmentReader | undefined;
-    this.outboxRunner = new OutboxRunner({ workspaceId: this.workspaceId, scopeKey: options.scopeKey, jobs: this._jobs,
+    const dataId = () => this._dataId;
+    this.outboxRunner = new OutboxRunner({ workspaceId: this.workspaceId, scopeKey: options.scopeKey, jobs: this._jobs, get dataId() { return dataId(); },
       transact: tx => this.commitOutbox(tx), snapshot: fn => this.withDurableSnapshot(fn), waitUntil: options.waitUntil,
       getRow: (model, id) => this.getAuthoritativeRow(model, id),
       query: spec => {
@@ -1549,12 +1550,13 @@ export class WorkspaceSequencer {
     return this.commitEntries([entry], { ...this._commitCtx, trusted: true });
   }
 
-  async commitProjection(scopeKey: string, command: WorkspaceCommand) {
+  async commitProjection(scopeKey: string, command: WorkspaceCommand & { position?: JobPosition }) {
     if (!command.idempotencyKey || this.options.scopeKey) throw new Error("invalid workspace projection");
-    const { name, id, payload, partition } = structuredClone(command);
+    const { name, id, payload, partition, latest, position } = structuredClone(command);
     const key = encodeTuple(["scope-proj", this.workspaceId, scopeKey, command.idempotencyKey]);
     return this.commitOutbox({ write: { command: { name, id, payload, partition } }, terminal: true,
-      receipt: { key, fingerprint: await fingerprint({ name, id, payload }) } });
+      receipt: { key, fingerprint: await fingerprint({ name, id, payload }),
+        ...(latest && position && { latest: { ...position, key: encodeTuple([scopeKey, position.dataId ?? "", name, id]) } }) } });
   }
 
   private async commitOutbox(tx: OutboxTransaction) {
@@ -1572,6 +1574,14 @@ export class WorkspaceSequencer {
       terminal: tx.terminal }, undefined, tx);
   }
 
+  /** A later job of the same room already ran this command on this row. */
+  private replaced({ key, commitPosition, emitOrdinal }: NonNullable<CommandReceipt["latest"]>): boolean {
+    for (const { latest } of this._receipts.values()) {
+      if (latest?.key === key && (latest.commitPosition - commitPosition || latest.emitOrdinal - emitOrdinal) > 0) return true;
+    }
+    return false;
+  }
+
   private async prepare(ctx: CommitPipelineContext, entries: CommitBatchEntry[], tx?: OutboxTransaction): Promise<Awaited<ReturnType<typeof planTransaction>>> {
     const position = this._commitPosition + 1;
     const receipt = tx?.receipt;
@@ -1582,6 +1592,7 @@ export class WorkspaceSequencer {
       replay.replayHead = prior.domainSeq;
       return replay;
     }
+    if (receipt?.latest && this.replaced(receipt.latest)) return planTransaction(ctx, [], position, this._receipts, false);
     tx?.verify?.();
     // Only explicitly speculative sources publish provisional events.
     if (this._speculativeRelay) return planTransaction(ctx, entries, position, this._receipts, false);

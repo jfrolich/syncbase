@@ -1,11 +1,12 @@
 import { isRowDeleted, parseScopeKey, type RemoteJobAnswer, type RemoteJobRequest, type ServerBatch, type StreamRelayFrame } from "@syncbase/client";
+import type { CommandReceipt } from "./host-adapters.ts";
 import { encodeTuple, fingerprint, LeaseLostError, truncateError, type OutboxContext, type OutboxFilter,
   type OutboxHandler, type OutboxOptions, type OutboxRunOutcome, type OutboxStage, type OutboxWrite,
-  type OutboxWorker, type StoredJob, type WorkspaceCommand } from "./outbox.ts";
+  type JobPosition, type OutboxWorker, type StoredJob, type WorkspaceCommand } from "./outbox.ts";
 
 export interface OutboxTransaction {
   write?: OutboxWrite;
-  receipt?: { key: string; fingerprint: string; jobId?: string };
+  receipt?: Pick<CommandReceipt, "key" | "fingerprint" | "jobId" | "latest">;
   terminal?: boolean;
   verify?(): void;
   stage?(stage: OutboxStage): void | Promise<void>;
@@ -17,12 +18,13 @@ export interface OutboxHost {
   changed?(): void;
   admit?<T>(run: () => Promise<T>): Promise<T>;
   beforeAppend?(deadline: number): Promise<void>;
-  workspaceCommand?(scopeKey: string, command: WorkspaceCommand): Promise<ServerBatch>;
+  workspaceCommand?(scopeKey: string, command: WorkspaceCommand & { position?: JobPosition }): Promise<ServerBatch>;
   relay?(frame: StreamRelayFrame): void;
 }
 
 interface Source extends Pick<OutboxContext, "workspaceId" | "scopeKey" | "getRow" | "query"> {
   jobs: ReadonlyMap<string, StoredJob>;
+  readonly dataId?: string;
   transact(tx: OutboxTransaction): Promise<ServerBatch>;
   snapshot<T>(fn: () => T | Promise<T>): Promise<T>;
   waitUntil?(task: Promise<unknown>): void;
@@ -274,7 +276,9 @@ export class OutboxRunner {
       ack: () => finish({ kind: "ack" }), nack: opts => finish({ ...opts, kind: "nack" }),
       deadLetter: error => finish({ kind: "dead", error }),
       workspace: scopeKey && this.host?.workspaceCommand ? { commitCommand: async command => {
-        const { request } = await this.source.snapshot(() => { lease(); return { request: this.host!.workspaceCommand!(scopeKey, command) }; });
+        const { commitPosition, emitOrdinal } = job;
+        const sent = { ...command, position: { commitPosition, emitOrdinal, dataId: this.source.dataId } };
+        const { request } = await this.source.snapshot(() => { lease(); return { request: this.host!.workspaceCommand!(scopeKey, sent) }; });
         return accepted(await request);
       } } : undefined,
     };
