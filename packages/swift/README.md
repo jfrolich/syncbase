@@ -87,6 +87,17 @@ A room is a `SyncbaseClient` of its own: read, write, run commands and show pres
 
 With a `storageDirectory` per workspace, `openRoom` returns with the saved rows ready to read, even before `connect()`. Each room catches up from its own cursor. On restart the workspace also opens rooms with unsent writes until those writes settle. Without a directory, rooms live only in memory. A server revocation sets `isRevoked` and forgets the room. If the workspace tells you a closed room was deleted or access ended, call `try client.forgetRoom(key)` to discard its rows and pending writes.
 
+**Closed rooms.** `try await client.syncRoom(key)` brings a room that is not open up to date on disk with one HTTP catch-up, without a connection, so it opens with what the server has now. Call it for the rooms people are likely to open next, for example when a parent row says that its room changed.
+
+**Rows in memory.** Pass `keepsRowsInMemory: true` to never make the main thread wait for the disk or the engine. The client and its rooms then hold every row in memory:
+
+- `init` and `openRoom` return at once. `isLoaded` turns true when the saved rows are there. A replica that cannot open, or is another user's, fails `connect()` and sets `lastError`.
+- `row`, `readRow`, `get` and `rows(of: "Message")` answer from memory. Filter and sort them in Swift, or ask `try await client.query(...)`. Live queries refresh in the background.
+- A write returns at once and shows a moment later, in order. `try await client.applied()` waits for it. One the engine refuses, such as a malformed ID, is in `rejections` instead of thrown.
+- Overlays, `rows(_ query)` and the raw reads still work, but make the caller wait for the engine.
+
+Leave it off for a replica too large to hold in memory.
+
 **Sign out.** `try await client.clear()` forgets everything saved: the rows, the named overlays, the unsent writes, which `rejections` reports, those of its rooms, and the token from `tokenProvider`. The client is offline after it, and nothing loads until `connect()`, which asks for a new token and loads the rooms still open again. Until then it also refuses writes. A `connect()` made while `clear()` runs waits for it. A client is of one user (`userId`): make a new one for the next user, after `clear()`.
 
 **One user per folder.** What a client saves belongs to its `userId`. Opening the same `storageDirectory` for another user throws `SyncbaseError.otherUser`, and shows and sends nothing of the first one. `try SyncbaseClient.clear(storageDirectory: folder)` deletes what is there, unsent writes included, when no client uses the folder. Opening also throws, and changes nothing, while the system does not let the app read the folder, as before the first unlock after a restart: try again later. The server refuses a token of another user than `userId`. An app without sign-in passes one fixed ID.

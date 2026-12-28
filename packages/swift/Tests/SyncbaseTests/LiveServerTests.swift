@@ -42,10 +42,11 @@ final class LiveServerTests: XCTestCase {
         try JSONDecoder().decode(Workspace.self, from: try await Self.post("/new/standalone"))
     }
 
-    private func client(_ made: Workspace, _ user: String, groups: [String]? = ["team:a", "team:b"], storage: URL? = nil, version: UInt32 = 2, token: (@Sendable () async throws -> String)? = nil) throws -> SyncbaseClient {
+    private func client(_ made: Workspace, _ user: String, groups: [String]? = ["team:a", "team:b"], storage: URL? = nil, version: UInt32 = 2, token: (@Sendable () async throws -> String)? = nil, memory: Bool = false) throws -> SyncbaseClient {
         let client = try SyncbaseClient(config: SyncbaseClientConfig(
             baseURL: URL(string: made.url)!, schemaJSON: made.schemaJson, userId: user, tokenProvider: token, syncGroups: groups, storageDirectory: storage, schemaVersion: version,
-            commandsJSON: #"[{"name":"vote","model":"Task","op":{"kind":"serverOnly"}},{"name":"ask","model":"Line","op":{"kind":"serverOnly"}}]"#
+            commandsJSON: #"[{"name":"vote","model":"Task","op":{"kind":"serverOnly"}},{"name":"ask","model":"Line","op":{"kind":"serverOnly"}}]"#,
+            keepsRowsInMemory: memory
         ))
         addTeardownBlock { await client.disconnect() }
         return client
@@ -448,6 +449,123 @@ final class LiveServerTests: XCTestCase {
         try await restarted.clear()
         let empty = try client(made, "ann", storage: dir)
         XCTAssertNil(try empty.openRoom(key).row("Line", line))
+    }
+
+    func testRowsInMemoryShowWritesServerChangesAndWhatWasSaved() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let made = try await workspace(), chat = id(), line = id(), key = "chat:\(chat)"
+        let ann = try client(made, "ann"), bob = try client(made, "bob", storage: dir, memory: true)
+        XCTAssertFalse(bob.isLoaded)
+        // Written before the replica is even open.
+        let early = id()
+        try bob.create("Task", id: early, fields: ["title": "early"], syncGroups: ["team:a"])
+        XCTAssertEqual(bob.pendingCount, 1)
+        let refused = try bob.create("Task", id: "not a UUID", fields: ["title": "bad"], syncGroups: ["team:a"])
+        XCTAssertEqual(bob.pendingCount, 2)
+        try await bob.applied()
+        XCTAssertTrue(bob.isLoaded)
+        XCTAssertEqual(bob.pendingCount, 1)
+        XCTAssertEqual(bob.rejections.map(\.clientEventId), [refused])
+        XCTAssertEqual(try bob.rows(of: "Task").map(\.id), [early])
+        try await ann.connect()
+        try await bob.connect()
+        try await until("the early write") { ann.row("Task", early)?["title"] == "early" && bob.pendingCount == 0 }
+
+        // Votes that wait their turn count on each other. So do pages of live queries.
+        let live = bob.liveQuery(SyncbaseQuery("Task").orderBy("title"))
+        for title in ["c", "b", "a"] { try bob.create("Task", id: id(), fields: ["title": .string(title)], syncGroups: ["team:a"]) }
+        try await until("the live query") { live.rows.map { $0["title"]?.stringValue } == ["a", "b", "c", "early"] }
+        try ann.update("Task", id: early, fields: ["title": "0"])
+        try await until("another's write") { live.rows.first?["title"] == "0" && bob.row("Task", early)?["title"] == "0" }
+        let found = try await bob.query(SyncbaseQuery("Task").where("title", "b"))
+        XCTAssertEqual(found.count, 1)
+
+        let theirs = try ann.openRoom(key), mine = try bob.openRoom(key), changes = mine.trackChanges()
+        XCTAssertFalse(mine.isLoaded)
+        try mine.create("Line", id: line, fields: ["chatId": .string(chat), "text": "?"])
+        try await until("the line") { theirs.row("Line", line) != nil && mine.pendingCount == 0 }
+        XCTAssertTrue(changes.take().reset)
+        try mine.runCommand("ask", model: "Line", id: line, payload: .object([:]))
+        try await until("the preview") { mine.row("Line", line)?["text"] == "Hell" }
+        XCTAssertEqual(try mine.rows(of: "Line").first?["text"], "Hell")
+        _ = try await Self.post("/\(made.id)/finish")
+        try await until("the answer") { mine.row("Line", line)?["text"] == "Hello" && mine.pendingCount == 0 }
+
+        // Closed and opened again at once, while its last write is on its way.
+        try mine.update("Line", id: line, fields: ["text": "last"])
+        bob.closeRoom(key)
+        let again = try bob.openRoom(key)
+        try await again.applied()
+        XCTAssertEqual(again.row("Line", line)?["text"], "last")
+        try await until("the last write") { theirs.row("Line", line)?["text"] == "last" && again.pendingCount == 0 }
+        bob.disconnect()
+        try again.update("Line", id: line, fields: ["text": "unsent"])
+        try await again.applied()
+
+        let restarted = try client(made, "bob", storage: dir, memory: true)
+        try await restarted.applied()
+        XCTAssertEqual(try restarted.rows(of: "Task").count, 4)
+        try await restarted.connect()
+        try await until("the closed room's write") { theirs.row("Line", line)?["text"] == "unsent" }
+        try await restarted.clear()
+        XCTAssertEqual(try restarted.rows(of: "Task").count, 0)
+        try await restarted.connect()
+        try await until("the rows again") { (try? restarted.rows(of: "Task").count) == 4 }
+    }
+
+    func testARoomThatIsNotOpenCatchesUp() async throws {
+        for memory in [false, true] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let made = try await workspace(), key = "chat:\(id())", line = id()
+            let ann = try client(made, "ann"), bob = try client(made, "bob", storage: dir, memory: memory)
+            try await ann.connect()
+            try await bob.connect()
+            let theirs = try ann.openRoom(key)
+            func write(_ text: String) async throws {
+                if theirs.row("Line", line) == nil { try theirs.create("Line", id: line, fields: ["chatId": .string(String(key.dropFirst(5))), "text": .string(text)]) }
+                else { try theirs.update("Line", id: line, fields: ["text": .string(text)]) }
+                try await until("confirmed") { theirs.pendingCount == 0 }
+            }
+            /// What a client without a connection shows.
+            func saved() async throws -> SyncbaseValue? {
+                let offline = try client(made, "bob", storage: dir, memory: memory), room = try offline.openRoom(key)
+                try await room.applied()
+                return room.row("Line", line)?["text"]
+            }
+            // It was never open here, and then it missed more than one page of changes.
+            try await write("first")
+            try await bob.syncRoom(key)
+            let first = try await saved()
+            XCTAssertEqual(first, "first")
+            for n in 0 ..< 300 { try theirs.create("Line", id: id(), fields: ["chatId": .string(String(key.dropFirst(5))), "text": .string("\(n)")]) }
+            try await write("second")
+            try await bob.syncRoom(key)
+            let second = try await saved()
+            XCTAssertEqual(second, "second")
+
+            // Opened while it catches up: it goes on with a connection and its rows.
+            try await write("third")
+            let sync = Task { try await bob.syncRoom(key) }
+            await Task.yield()
+            let mine = try bob.openRoom(key)
+            _ = await sync.result
+            try await until("the open room") { mine.connectionState == .connected && mine.row("Line", line)?["text"] == "third" }
+            XCTAssertEqual(try mine.rows(of: "Line").count, 301)
+            try await write("fourth")
+            try await until("a live change") { mine.row("Line", line)?["text"] == "fourth" }
+            bob.closeRoom(key)
+            XCTAssertEqual(mine.connectionState, .disconnected)
+
+            _ = try await Self.post("/\(made.id)/close?user=bob&room=\(key)")
+            do {
+                try await bob.syncRoom(key)
+                XCTFail("read a room without access")
+            } catch {}
+            let gone = try await saved()
+            XCTAssertNil(gone)
+        }
     }
 
     func testARoomIsEmptyOnceAccessEnds() async throws {

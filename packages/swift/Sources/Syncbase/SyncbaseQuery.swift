@@ -215,6 +215,9 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
     @ObservationIgnored private var localCount = 0
     @ObservationIgnored private var writtenSinceTotal = 0
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var refreshing = false
+    /// What changed since the running read began, as `refresh(loaded:)` takes it.
+    @ObservationIgnored private var again: Bool?
     /// The server's cursor after the last row loaded: the next page starts there.
     @ObservationIgnored private var cursor: String?
 
@@ -295,13 +298,44 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
 
     func refresh(loaded: Bool) {
         guard let client else { return }
+        guard client.config.keepsRowsInMemory else {
+            do {
+                show(try client.runLocal(query), count: remoteTotal == nil ? nil : try client.countLocal(query), loaded: loaded, client)
+            } catch { self.error = error }
+            return
+        }
+        // One read at a time: the changes during it need only one more.
+        if refreshing {
+            again = (again ?? true) && loaded
+            return
+        }
+        refreshing = true
+        Task { [weak self, weak client, query, counting = remoteTotal != nil] in
+            guard let client else { return }
+            let result: Result<(page: SyncbaseClient.LocalPage, count: Int?), any Error>
+            do { result = .success(try await client.page(query, counting: counting)) } catch { result = .failure(error) }
+            guard let self else { return }
+            refreshing = false
+            let next = again
+            again = nil
+            if query == self.query, counting == (remoteTotal != nil) {
+                switch result {
+                case let .success((page, count)): show(page, count: count, loaded: loaded, client)
+                case let .failure(error): self.error = error
+                }
+                if let next { refresh(loaded: next) }
+            } else {
+                refresh(loaded: loaded && next ?? true)
+            }
+        }
+    }
+
+    private func show(_ page: SyncbaseClient.LocalPage, count: Int?, loaded: Bool, _ client: SyncbaseClient) {
         do {
-            let page = try client.runLocal(query)
             rows = page.rows
             items = try page.rows.map { try Element(syncbaseRow: $0) }
             hasMore = page.hasMore
-            if let remoteTotal {
-                let count = try client.countLocal(query)
+            if let remoteTotal, let count {
                 if !loaded { writtenSinceTotal += count - localCount }
                 localCount = count
                 total = max(0, remoteTotal + writtenSinceTotal)
