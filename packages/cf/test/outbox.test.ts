@@ -47,6 +47,35 @@ test("a commit racing an idle alarm deletion waits for a fresh heartbeat before 
   expect(ctx.writes.at(-1)).not.toBeNull();
 });
 
+test("an object woken by its alarm does not set that alarm again, and a request still does", async () => {
+  const ctx = state("w"), due = Date.now() - 5;
+  const host = createCloudflareSyncbase({ schema: scoped }, options);
+  await ctx.storage.setAlarm(due);
+  const seq = new host.SequencerDO(ctx, env);
+  await ctx.idle();
+  expect(ctx.writes).toEqual([due]);
+  await seq.alarm();
+  await ctx.idle();
+  expect(ctx.writes.filter(at => at === due)).toHaveLength(1);
+  expect(await ctx.storage.getAlarm()).toBeNull();
+
+  // Cloudflare may be backing off from failed runs: a commit must not wait for its next try.
+  const retrying = state("r");
+  await retrying.storage.setAlarm(due);
+  const woken = new host.SequencerDO(retrying, env);
+  await retrying.idle();
+  await woken.commitBatch(entry("x", [put(rid("t"), {}, ["team:a"])]));
+  await retrying.idle();
+  expect(retrying.writes.filter(at => at === due).length).toBeGreaterThan(1);
+
+  // An alarm further away than the fallback does not replace it.
+  const later = state("l");
+  await later.storage.setAlarm(Date.now() + 3600000);
+  new host.SequencerDO(later, env);
+  await later.idle();
+  expect(await later.storage.getAlarm()).toBeLessThanOrEqual(Date.now() + 60000);
+});
+
 test("a failed SQLite adoption preserves a wake and aborts the owner before recreation", async () => {
   let aborted = false;
   const ctx = { ...state(JSON.stringify(["w", "session:eng"])), abort() { aborted = true; } };

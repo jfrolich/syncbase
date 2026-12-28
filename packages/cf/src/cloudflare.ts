@@ -39,15 +39,17 @@ class SourceAlarm {
   boot(open: () => Source) {
     if (!this.ctx.blockConcurrencyWhile) { this.source = open(); return; }
     this.ctx.blockConcurrencyWhile(async () => {
-      this.maintenance = Math.min(await this.ctx.storage.getAlarm?.() ?? Infinity, Date.now() + 60000);
-      await this.arm();
+      const pending = await this.ctx.storage.getAlarm?.() ?? Infinity;
+      this.maintenance = Math.min(pending, Date.now() + 60000);
+      await this.arm(pending);
       this.source = open();
       await this.source.ensureInitialized();
-      await this.arm();
+      await this.arm(pending);
     });
   }
 
-  private arm() {
+  /** Leaves an alarm `pending` for the same time alone: setting the one that woke this object makes it fire twice. */
+  private arm(pending?: number) {
     return this.queue = this.queue.then(async () => {
       const runner = this.source?.outboxRunner;
       const owner = this.source instanceof ScopedSyncRoom ? this.source.sequencer : this.source;
@@ -56,6 +58,7 @@ class SourceAlarm {
       // a wake for its replacement even when the stopped runner looks idle.
       const at = Math.min(owner?.walBroken ? Date.now() + 1000 : Infinity,
         active ? Date.now() + 60000 : Infinity, runner?.nextWakeAt() ?? Infinity, this.maintenance);
+      if (at === pending) return;
       try {
         if (Number.isFinite(at)) await this.ctx.storage.setAlarm?.(at);
         else await this.ctx.storage.deleteAlarm?.();
