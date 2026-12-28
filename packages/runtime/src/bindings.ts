@@ -30,14 +30,17 @@ export interface R2ObjectBodyLike {
 
 export interface R2GetOptionsLike {
   range?: { offset?: number; length?: number; suffix?: number };
+  /** Answer with `body` before all of it is read. R2 always does. */
+  stream?: boolean;
 }
 
 export interface R2BucketLike {
   get(key: string, options?: R2GetOptionsLike): Promise<R2ObjectBodyLike | null>;
   put(
     key: string,
-    value: ArrayBuffer | ArrayBufferView | string,
-    options?: { httpMetadata?: { contentType?: string; cacheControl?: string } },
+    value: ArrayBuffer | ArrayBufferView | string | ReadableStream<Uint8Array>,
+    /** `size`: how long a stream is. */
+    options?: { httpMetadata?: { contentType?: string; cacheControl?: string }; size?: number },
   ): Promise<unknown>;
   delete(key: string | string[]): Promise<void>;
 }
@@ -297,12 +300,13 @@ export class MemoryR2Bucket implements R2BucketLike {
 
   async put(
     key: string,
-    value: ArrayBuffer | ArrayBufferView | string,
+    value: ArrayBuffer | ArrayBufferView | string | ReadableStream<Uint8Array>,
     options?: {
       httpMetadata?: { contentType?: string; cacheControl?: string };
       onlyIf?: Headers | { etagMatches?: string; etagDoesNotMatch?: string };
     },
   ): Promise<{ key: string; size: number; etag: string; httpEtag: string; uploaded: Date } | null> {
+    if (value instanceof ReadableStream) value = await new Response(value).arrayBuffer();
     const existing = this._objects.get(key);
     const cond = options?.onlyIf;
     if (cond) {

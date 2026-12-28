@@ -39,7 +39,7 @@ import {
   type HibernatableWebSocket,
   OBJECT_STORE_BRAND,
   type ObjectStoreBody,
-  type ObjectStoreBytes,
+  type ObjectStoreValue,
   type ObjectStoreGetOptions,
   type ObjectStoreHead,
   type ObjectStoreLike,
@@ -201,6 +201,9 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
         blob = file.slice(start, end);
       }
     }
+    if (options?.stream) {
+      return { key, size: total, etag: stat.etag, body: blob.stream(), arrayBuffer: () => blob.arrayBuffer(), text: () => blob.text() };
+    }
     let buf: ArrayBuffer;
     try {
       buf = await blob.arrayBuffer();
@@ -224,7 +227,7 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
 
   async put(
     key: string,
-    value: ObjectStoreBytes,
+    value: ObjectStoreValue,
     options?: ObjectStorePutOptions,
   ): Promise<{ etag: string } | "conflict"> {
     const filePath = this.resolveKey(key);
@@ -234,12 +237,25 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
       this._tmpDir,
       `${process.pid}-${Date.now().toString(36)}-${(this._tmpSeq++).toString(36)}-${Math.random().toString(36).slice(2)}.tmp`,
     );
-    if (typeof value === "string") await Bun.write(tmpPath, value);
-    else if (value instanceof ArrayBuffer) await Bun.write(tmpPath, new Uint8Array(value));
-    else await Bun.write(tmpPath, new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
-
     const cond = options?.onlyIf;
     try {
+      if (value instanceof ReadableStream) {
+        const out = Bun.file(tmpPath).writer();
+        let size = 0;
+        try {
+          for await (const chunk of value) {
+            size += chunk.byteLength;
+            out.write(chunk);
+            await out.flush();
+          }
+        } finally {
+          await out.end();
+        }
+        if (size !== options?.size) throw new Error(`Got ${size} of ${options?.size} bytes for ${key}`);
+      } else if (typeof value === "string") await Bun.write(tmpPath, value);
+      else if (value instanceof ArrayBuffer) await Bun.write(tmpPath, new Uint8Array(value));
+      else await Bun.write(tmpPath, new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+
       if (cond && "absent" in cond) {
         try {
           // Atomic create-if-absent: `link` never replaces an existing name.
@@ -582,6 +598,8 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
   }
 
   const server = Bun.serve<StandaloneWsData>({
+    // Bun refuses a larger body itself. Its default is 128 MB.
+    maxRequestBodySize: Math.max(128 * 1024 * 1024, options.maxFileBytes ?? 0),
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
     async fetch(req, srv) {

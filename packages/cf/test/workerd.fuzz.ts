@@ -121,7 +121,8 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
   test("files round-trip through the R2 binding and respect current group membership", async () => {
     const url = `${baseUrl}/sync/files`;
     const ws = "file-upload";
-    const body = new Uint8Array([0, 255, 128, 42]);
+    // Large enough to come in many parts.
+    const body = new Uint8Array(5 * 1024 * 1024 + 3).map((_, i) => i * 31 + (i >> 16));
     const res = await fetch(`${url}?name=caf%C3%A9.png&syncGroup=team:eng`, {
       method: "POST", headers: { ...headers(ws), "content-type": "image/png" }, body,
     });
@@ -131,13 +132,14 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
     const file = await fetch(path, { headers: headers(ws, "bob") });
     expect(file.headers.get("content-disposition")).toBe("attachment; filename*=UTF-8''caf%C3%A9.png");
     expect(file.headers.get("content-type")).toBe("image/png");
-    expect(new Uint8Array(await file.arrayBuffer())).toEqual(body);
+    expect(file.headers.get("content-length")).toBe(String(body.length));
+    expect(Bun.hash(await file.arrayBuffer())).toBe(Bun.hash(body));
     expect((await fetch(path, { headers: headers(ws, "alice", ["team:other"]) })).status).toBe(404);
     const sign = await fetch(`${path}/sign`, { method: "POST", headers: headers(ws, "bob") });
     const { link } = await sign.json() as { link: string };
     const image = await fetch(`${path}?link=${link}`);
     expect(image.headers.get("content-disposition")).toStartWith("inline;");
-    expect(new Uint8Array(await image.arrayBuffer())).toEqual(body);
+    expect(Bun.hash(await image.arrayBuffer())).toBe(Bun.hash(body));
     expect((await fetch(path, { headers: headers(ws), method: "DELETE" })).status).toBe(204);
     expect((await fetch(path, { headers: headers(ws) })).status).toBe(404);
     expect((await fetch(`${path}?link=${link}`)).status).toBe(404);

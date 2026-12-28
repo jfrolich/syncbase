@@ -10,7 +10,7 @@
 import {
   OBJECT_STORE_BRAND,
   type ObjectStoreBody,
-  type ObjectStoreBytes,
+  type ObjectStoreValue,
   ObjectStoreError,
   type ObjectStoreGetOptions,
   type ObjectStoreHead,
@@ -121,13 +121,14 @@ export async function signAwsV4Request(params: {
   secretAccessKey: string;
   sessionToken?: string;
   headers?: Record<string, string>;
-  body?: Uint8Array | string;
+  /** A stream is not hashed: `UNSIGNED-PAYLOAD`. */
+  body?: Uint8Array | string | ReadableStream<Uint8Array>;
   now?: Date;
 }): Promise<SignedAwsRequest> {
   const parsed = typeof params.url === "string" ? new URL(params.url) : params.url;
   const service = params.service ?? "s3";
   const { amzDate, dateStamp } = formatAmzDate(params.now ?? new Date());
-  const payloadHash = await sha256Hex(params.body ?? "");
+  const payloadHash = params.body instanceof ReadableStream ? "UNSIGNED-PAYLOAD" : await sha256Hex(params.body ?? "");
 
   const hdrs: Record<string, string> = {};
   for (const [k, v] of Object.entries(params.headers ?? {})) {
@@ -296,13 +297,14 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
 
   /**
    * Sign and send one request, retrying 409 / 429 / 5xx with backoff. Every
-   * attempt is signed again (the signature covers the timestamp).
+   * attempt is signed again (the signature covers the timestamp). A stream is
+   * gone after one attempt.
    */
   private async send(
     method: string,
     url: URL,
     headers: Record<string, string>,
-    body: Uint8Array | undefined,
+    body: Uint8Array | ReadableStream<Uint8Array> | undefined,
     label: string,
   ): Promise<Response> {
     for (let attempt = 1; ; attempt++) {
@@ -316,8 +318,9 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
         headers,
         ...(body ? { body } : {}),
       });
-      let bodyCopy: Uint8Array<ArrayBuffer> | undefined;
-      if (body) {
+      let bodyCopy: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array> | undefined;
+      if (body instanceof ReadableStream) bodyCopy = body;
+      else if (body) {
         bodyCopy = new Uint8Array(body.byteLength);
         bodyCopy.set(body);
       }
@@ -329,7 +332,7 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
       const retryable = res.status === 409 || res.status === 429 || res.status >= 500;
       if (!retryable) return res;
       const detail = await res.text();
-      if (attempt >= this._retryAttempts) {
+      if (attempt >= this._retryAttempts || body instanceof ReadableStream) {
         throw new ObjectStoreError(`S3 ${label} failed (${res.status}): ${detail}`, {
           status: res.status,
           retryable: true,
@@ -369,6 +372,9 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
         status: res.status,
       });
     }
+    if (options?.stream && !options.range && res.body) {
+      return { key, size: Number(res.headers.get("content-length")), etag: normalizeEtag(res.headers.get("etag")), body: res.body, arrayBuffer: () => res.arrayBuffer(), text: () => res.text() };
+    }
     const buf = new Uint8Array(await res.arrayBuffer());
     // On a range read the object's size is the total after the slash in `Content-Range`.
     const total = /\/(\d+)\s*$/.exec(res.headers.get("content-range") ?? "");
@@ -396,19 +402,22 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
 
   async put(
     key: string,
-    value: ObjectStoreBytes,
+    value: ObjectStoreValue,
     options?: ObjectStorePutOptions,
   ): Promise<{ etag: string } | "conflict"> {
     const bytes =
       typeof value === "string"
         ? textEncoder.encode(value)
-        : value instanceof ArrayBuffer
+        : value instanceof ReadableStream
+          ? value
+          : value instanceof ArrayBuffer
           ? new Uint8Array(value)
           : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
 
     const headers: Record<string, string> = {
       "content-type": options?.httpMetadata?.contentType ?? "application/octet-stream",
     };
+    if (value instanceof ReadableStream) headers["content-length"] = String(options?.size);
     if (options?.httpMetadata?.cacheControl) {
       headers["cache-control"] = options.httpMetadata.cacheControl;
     }

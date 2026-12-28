@@ -720,6 +720,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   // ---------------------------------------------------------------------------
 
   const server = Bun.serve<ClusterWsData>({
+    // Bun refuses a larger body itself. Its default is 128 MB.
+    maxRequestBodySize: Math.max(128 * 1024 * 1024, options.maxFileBytes ?? 0),
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
     async fetch(req, srv): Promise<Response | undefined> {

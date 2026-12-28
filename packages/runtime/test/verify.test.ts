@@ -104,6 +104,7 @@ async function createKeyBoundEncryptedStore(inner: MemoryObjectStore): Promise<O
       };
     },
     async put(objKey, value, options) {
+      if (value instanceof ReadableStream) value = await new Response(value).arrayBuffer();
       const plain =
         typeof value === "string"
           ? enc.encode(value)

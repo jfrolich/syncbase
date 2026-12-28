@@ -476,7 +476,7 @@ const url = await store.files.signedUrl(issue.attachmentId, { expiresInSeconds: 
 
 Anyone with the URL can read that one file until the link expires or the file is deleted, even if the person who created the link loses group access. Use `download` instead when every request must check current permissions.
 
-**Enable files on the server** by setting a positive per-upload byte limit. Zero or omitted disables all file routes. Uploads are buffered in memory, so allow room for concurrent requests. Keep the bucket private and give every replica the same configuration.
+**Enable files on the server** by setting a positive per-upload byte limit. Zero or omitted disables all file routes. A file is streamed to and from the bucket and is never in memory whole. An upload needs a `Content-Length`, which `upload` sends. Cloudflare itself refuses a request larger than your zone's plan allows: 100 MB on Free and Pro. Keep the bucket private and give every replica the same configuration.
 
 - Cloudflare: pass `maxFileBytes: 10 * 1024 * 1024` to `createSyncbaseWorker` for 10 MiB. It uses `getR2(env)`. In the Cloudflare template, set `SYNCBASE_MAX_FILE_BYTES = "10485760"` under `[vars]`.
 - Self-hosted: pass `--max-file-bytes 10485760` to `syncbase serve`, or set `maxFileBytes` on `createClusterSyncbaseServer` or `createStandaloneSyncbaseServer`. Both use the existing S3-compatible object store, or the local directory without S3.

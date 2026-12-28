@@ -824,7 +824,7 @@ function getWorker(): ReturnType<typeof createSyncbaseWorker<Env>> {
   workerHandler = createSyncbaseWorker<Env>({
     schema: SCHEMA,
     segmentCodec: codec,
-    maxFileBytes: 1024,
+    maxFileBytes: 64 * 1024 * 1024,
     getFileSigningSecret: () => "workerd-test",
     authenticate: async (request) => {
       const url = new URL(request.url);

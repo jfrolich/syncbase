@@ -158,18 +158,13 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     const preflight = await enabled.fetch(new Request(url, { method: "OPTIONS" }), {});
     expect(preflight.headers.get("access-control-allow-methods")).toContain("DELETE");
     expect((await enabled.fetch(new Request(url, { method: "POST" }), {})).status).toBe(401);
-    const post = (query: string, body: BodyInit) => new Request(url + query, { method: "POST", headers, body });
+    const post = (query: string, body: string) => new Request(url + query, { method: "POST", headers: { ...headers, "content-length": String(body.length) }, body });
     expect((await fileWorker(r2).fetch(post("", "ok"), {})).status).toBe(404);
     expect((await enabled.fetch(post("?name=..%2Fmanifest.json", "ok"), {})).status).toBe(400);
     expect((await enabled.fetch(post("?syncGroup=team:a&syncGroup=team:b", "ok"), {})).status).toBe(403);
-    const chunked = new ReadableStream({
-      start(controller) {
-        controller.enqueue(new Uint8Array([1, 2]));
-        controller.enqueue(new Uint8Array([3, 4]));
-        controller.close();
-      },
-    });
-    expect((await enabled.fetch(post("", chunked), {})).status).toBe(413);
+    expect((await enabled.fetch(post("", "abcd"), {})).status).toBe(413);
+    // A bucket has to know the size of a stream first.
+    expect((await enabled.fetch(new Request(url, { method: "POST", headers, body: new Blob(["ok"]).stream() }), {})).status).toBe(411);
     expect(r2.keys()).toEqual([]);
     expect((await enabled.fetch(post("", "abc"), {})).status).toBe(201);
 
@@ -190,7 +185,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     const worker = fileWorker(r2, 100, "file-test");
     const url = "https://sync.example/sync/files";
     const post = (path: string, body?: string) => worker.fetch(new Request(url + path, {
-      method: "POST", headers: { authorization: "Bearer alice", "content-type": "text/html" }, body,
+      method: "POST", headers: { authorization: "Bearer alice", "content-type": "text/html", "content-length": String(body?.length ?? 0) }, body,
     }), {});
     const { id } = await (await post("", "<b>hello</b>")).json() as { id: string };
     const { id: other } = await (await post("", "other")).json() as { id: string };

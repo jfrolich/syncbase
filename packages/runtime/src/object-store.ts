@@ -15,12 +15,16 @@ import { parseScopeKey } from "@syncbase/client";
 
 export type ObjectStoreRange = NonNullable<R2GetOptionsLike["range"]>;
 export type ObjectStoreBytes = ArrayBuffer | ArrayBufferView | string;
+/** What `put` takes. A stream needs the option `size`, and is sent once: a failed `put` of one is not retried. */
+export type ObjectStoreValue = ObjectStoreBytes | ReadableStream<Uint8Array>;
 
 /** Body of a stored object. `size` is the size of the whole object, also on range reads. */
 export interface ObjectStoreBody {
   readonly key: string;
   readonly size: number;
   readonly etag: string;
+  /** With the option `stream`, where the store can. Read either this or the methods, once. */
+  readonly body?: ReadableStream<Uint8Array>;
   arrayBuffer(): Promise<ArrayBuffer>;
   text(): Promise<string>;
 }
@@ -29,9 +33,12 @@ export interface ObjectStoreGetOptions {
   range?: ObjectStoreRange;
   /** Return `"not-modified"` when the stored etag equals this one (HTTP `If-None-Match`). */
   ifNoneMatch?: string;
+  stream?: boolean;
 }
 
 export interface ObjectStorePutOptions {
+  /** How long a stream is. */
+  size?: number;
   httpMetadata?: { contentType?: string; cacheControl?: string };
   /**
    * `{ absent: true }`: create only if the key does not exist (`If-None-Match: *`).
@@ -83,7 +90,7 @@ export interface ObjectStoreLike {
   head?(key: string): Promise<ObjectStoreHead | null>;
   put(
     key: string,
-    body: ObjectStoreBytes,
+    body: ObjectStoreValue,
     opts?: ObjectStorePutOptions,
   ): Promise<{ etag: string } | "conflict">;
   list(opts: ObjectStoreListOptions): Promise<ObjectStoreListResult>;
@@ -326,9 +333,10 @@ export class MemoryObjectStore implements ObjectStoreLike, R2BucketLike {
 
   async put(
     key: string,
-    body: ObjectStoreBytes,
+    body: ObjectStoreValue,
     opts?: ObjectStorePutOptions,
   ): Promise<{ etag: string } | "conflict"> {
+    if (body instanceof ReadableStream) body = await new Response(body).arrayBuffer();
     const existing = this._objects.get(key);
     const cond = opts?.onlyIf;
     if (cond) {
@@ -528,7 +536,7 @@ export class FaultInjectingObjectStore implements ObjectStoreLike, R2BucketLike 
 
   async put(
     key: string,
-    body: ObjectStoreBytes,
+    body: ObjectStoreValue,
     opts?: ObjectStorePutOptions,
   ): Promise<{ etag: string } | "conflict"> {
     if (opts?.onlyIf) this.counters.conditionalPuts++;
@@ -565,7 +573,7 @@ export interface R2ConditionalBucketLike {
   ): Promise<unknown>;
   put(
     key: string,
-    value: ArrayBuffer | ArrayBufferView | string,
+    value: ObjectStoreValue,
     options?: {
       httpMetadata?: { contentType?: string; cacheControl?: string };
       onlyIf?: { etagMatches?: string } | Headers;
@@ -631,7 +639,7 @@ export function wrapR2Bucket(
   const bucket = r2 as R2ConditionalBucketLike;
   const retry = { attempts: options.retryAttempts ?? 4, baseDelayMs: options.retryBaseDelayMs ?? 25 };
 
-  async function call<T>(fn: () => Promise<T>): Promise<T | "conflict"> {
+  async function call<T>(fn: () => Promise<T>, once = false): Promise<T | "conflict"> {
     try {
       return await withObjectStoreRetry(async () => {
         try {
@@ -642,7 +650,7 @@ export function wrapR2Bucket(
           if (mapped === "conflict") throw new PreconditionSignal();
           throw mapped;
         }
-      }, retry);
+      }, once ? { ...retry, attempts: 1 } : retry);
     } catch (err) {
       if (err instanceof PreconditionSignal) return "conflict";
       throw err;
@@ -703,6 +711,7 @@ export function wrapR2Bucket(
           ...(opts?.httpMetadata ? { httpMetadata: opts.httpMetadata } : {}),
           ...(onlyIf ? { onlyIf } : {}),
         }),
+        body instanceof ReadableStream,
       );
       if (res === "conflict") return "conflict";
       // R2 resolves `null` when a conditional put's precondition fails.
@@ -758,11 +767,11 @@ class PreconditionSignal extends Error {}
 export function objectStoreAsR2Bucket(store: ObjectStoreLike): R2BucketLike {
   return {
     async get(key, options): Promise<R2ObjectBodyLike | null> {
-      const res = await store.get(key, options?.range ? { range: options.range } : undefined);
+      const res = await store.get(key, { range: options?.range, stream: options?.stream });
       return res === "not-modified" ? null : res;
     },
     put: (key, value, options) =>
-      store.put(key, value, options?.httpMetadata ? { httpMetadata: options.httpMetadata } : undefined),
+      store.put(key, value, { httpMetadata: options?.httpMetadata, size: options?.size }),
     delete: (key) => store.delete(key),
   };
 }

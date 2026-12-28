@@ -6,6 +6,7 @@ import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
   Model,
   type RustWasmModule,
+  SyncbaseFiles,
   SyncedStore,
   WebSocketSyncTransport,
   buildSchemaDescriptor,
@@ -15,7 +16,8 @@ import {
 } from "@syncbase/client";
 import { transportStore } from "../../client/test/transport-store.ts";
 import { MemoryObjectStore, createJwtAuthenticator, createSyncbaseWorker, signSyncbaseToken } from "@syncbase/runtime";
-import { createStandaloneSyncbaseServer } from "../src/index.ts";
+import { FileSystemObjectStore, S3ObjectStore, createStandaloneSyncbaseServer } from "../src/index.ts";
+import { startMockS3 } from "./mock-s3.ts";
 import { startCluster, until } from "./cluster-suite.ts";
 import { rid } from "../../client/test/rid.ts";
 import { acl, scoped } from "../../runtime/test/scope-helpers.ts";
@@ -504,3 +506,26 @@ test("autoCompaction indexes a workspace and its rooms again after a change to t
     expect((await (await ask()).json() as { hits: { id: string }[] }).hits.map(h => h.id)).toEqual([rid("a")]);
   } finally { server.close(); rmSync(dataDir, { recursive: true, force: true }); }
 });
+
+for (const where of ["disk", "S3"] as const) {
+  test(`a file streams to ${where} and back, and one that stops halfway leaves nothing`, async () => {
+    const dataDir = mkdtempSync(path.join(os.tmpdir(), "sb-files-")), s3 = startMockS3("b");
+    const store = where === "disk" ? new FileSystemObjectStore(dataDir) : new S3ObjectStore({ endpoint: `http://127.0.0.1:${s3.server.port}`, bucket: "b", accessKeyId: "a", secretAccessKey: "s" });
+    const srv = await createStandaloneSyncbaseServer({ workspaceId: "org", models: [Memo], dataDir, objectStore: store, port: 0, maxFileBytes: 200 * 1024 * 1024, authenticate: () => ({ workspaceId: "org", userId: "alice", syncGroups: [] }) });
+    const kept = async () => (await store.list({ prefix: "" })).objects.filter((o) => o.key.includes("/files/")).map((o) => o.size);
+    try {
+      const files = new SyncbaseFiles({ baseUrl: srv.url }), bytes = new Uint8Array(3 * 1024 * 1024 + 1).map((_, i) => i * 31 + (i >> 16));
+      const { id, size } = await files.upload(bytes);
+      expect(size).toBe(bytes.length);
+      expect(Bun.hash(await (await files.download(id)).arrayBuffer())).toBe(Bun.hash(bytes));
+      // Bun's own limit is 128 MB.
+      if (where === "disk") expect((await files.upload(new Uint8Array(130 * 1024 * 1024))).size).toBe(130 * 1024 * 1024);
+      const before = await kept(), half = await Bun.connect({ hostname: "127.0.0.1", port: srv.port!, socket: { data() {} } });
+      half.write(`POST /sync/files HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n${"x".repeat(50_000)}`);
+      await Bun.sleep(200);
+      half.terminate();
+      await Bun.sleep(500);
+      expect(await kept()).toEqual(before);
+    } finally { srv.close(); s3.server.stop(true); rmSync(dataDir, { recursive: true, force: true }); }
+  });
+}
