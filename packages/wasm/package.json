@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/wasm",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "description": "Syncbase engine (written in Blood) compiled to WebAssembly, with its loader",
   "license": "Apache-2.0",
   "homepage": "https://syncbase.org",
