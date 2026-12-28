@@ -404,9 +404,51 @@ final class LiveServerTests: XCTestCase {
         try await until("the room after a reconnect") { again.row("Line", line)?["text"] == "while away" }
     }
 
+    func testRoomsReadFromDiskAndSendPendingWritesEvenWhenNotReopened() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let made = try await workspace(), chat = id(), line = id(), key = "chat:\(chat)"
+        let ann = try client(made, "ann", storage: dir), bob = try client(made, "bob")
+        try await ann.connect()
+        try await bob.connect()
+        let mine = try ann.openRoom(key), theirs = try bob.openRoom(key)
+        try mine.create("Line", id: line, fields: ["chatId": .string(chat), "text": "saved"])
+        try await until("confirmed") { mine.pendingCount == 0 && theirs.row("Line", line)?["text"] == "saved" }
+        ann.closeRoom(key)
+        ann.disconnect()
+
+        let next = try client(made, "ann", storage: dir)
+        let offline = try next.openRoom(key)
+        XCTAssertEqual(offline.row("Line", line)?["text"], "saved")
+        XCTAssertEqual(try next.openRoom("chat:\(id())").rowCount("Line"), 0)
+        try offline.update("Line", id: line, fields: ["text": "offline"])
+        next.disconnect()
+
+        let restarted = try client(made, "ann", storage: dir)
+        try await restarted.connect()
+        try await until("the closed room's write") { theirs.row("Line", line)?["text"] == "offline" }
+        let restored = try restarted.openRoom(key)
+        try await until("the reply") { restored.pendingCount == 0 }
+        XCTAssertEqual(restored.row("Line", line)?["text"], "offline")
+        restarted.closeRoom(key)
+        restarted.disconnect()
+        let removed = "chat:\(id())"
+        try restarted.openRoom(removed).create("Line", id: line, fields: ["text": "removed"])
+        restarted.closeRoom(removed)
+        try restarted.forgetRoom(removed)
+        let forgotten = try restarted.openRoom(removed)
+        XCTAssertEqual(forgotten.pendingCount, 0)
+        XCTAssertNil(forgotten.row("Line", line))
+        try await restarted.clear()
+        let empty = try client(made, "ann", storage: dir)
+        XCTAssertNil(try empty.openRoom(key).row("Line", line))
+    }
+
     func testARoomIsEmptyOnceAccessEnds() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: dir) }
         let made = try await workspace()
-        let ann = try client(made, "ann"), bob = try client(made, "bob")
+        let ann = try client(made, "ann"), bob = try client(made, "bob", storage: dir)
         try await ann.connect()
         try await bob.connect()
         let key = "chat:\(id())"
@@ -421,6 +463,7 @@ final class LiveServerTests: XCTestCase {
         // Refused at the door this time.
         let again = try bob.openRoom(key)
         XCTAssertFalse(again === mine)
+        XCTAssertEqual(again.rowCount("Line"), 0)
         try await until("the refusal") { again.isRevoked }
     }
 

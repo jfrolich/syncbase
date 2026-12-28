@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 import SyncbaseFFI
@@ -487,8 +488,10 @@ public final class SyncbaseClient {
         cleared = false
         isDisposed = false
         setState(.connecting)
-        for room in rooms.values { room.client.stayConnected() }
         let load = Task {
+            try Task.checkCancellation()
+            for room in rooms.values { room.client.stayConnected() }
+            try resumePendingRooms()
             try await serial { [self] in
                 if try !engine.isComplete() { try await bootstrap() }
             }
@@ -550,6 +553,12 @@ public final class SyncbaseClient {
             await earlier.value
             if let dir = config.storageDirectory { try Self.remove("owner", in: dir) }
             for room in rooms.values { try await room.client.clear() }
+            if roomKey == nil, let dir = config.storageDirectory {
+                // An open engine still needs its (now empty) storage directories on reconnect.
+                let open = Set(rooms.values.compactMap { $0.client.config.storageDirectory?.lastPathComponent })
+                let saved = dir.appendingPathComponent("rooms")
+                for name in try Self.contents(saved) where !open.contains(name) { try Self.remove(name, in: saved) }
+            }
             let box = engineBox
             try await Task.detached { try box.engine.clear() }.value
             slices = []
@@ -566,7 +575,11 @@ public final class SyncbaseClient {
     /// open it. No client may use the directory.
     public nonisolated static func clear(storageDirectory: URL) throws {
         // Rows without an owner count as deleted, so the owner goes first.
-        for name in ["owner", "wal", "objects"] { try remove(name, in: storageDirectory) }
+        for name in ["owner", "wal", "objects", "rooms"] { try remove(name, in: storageDirectory) }
+    }
+
+    private static func contents(_ dir: URL) throws -> [String] {
+        do { return try FileManager.default.contentsOfDirectory(atPath: dir.path) } catch CocoaError.fileReadNoSuchFile { return [] }
     }
 
     private nonisolated static func remove(_ name: String, in dir: URL) throws {
@@ -595,12 +608,40 @@ public final class SyncbaseClient {
 
     // MARK: - Rooms
 
+    /// The key is server data, not a path. Different keys must also stay distinct on case-insensitive disks.
+    private func roomDirectory(_ key: String) -> URL? {
+        config.storageDirectory.map { dir in
+            let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+            return dir.appendingPathComponent("rooms").appendingPathComponent(name)
+        }
+    }
+
+    /// Index only rooms with unsent writes, so connecting never has to open every saved room.
+    private var pendingRoom: URL? {
+        guard roomKey != nil, let dir = config.storageDirectory else { return nil }
+        return dir.deletingLastPathComponent().appendingPathComponent("pending").appendingPathComponent(dir.lastPathComponent)
+    }
+
+    private func resumePendingRooms() throws {
+        guard roomKey == nil, let dir = config.storageDirectory else { return }
+        let pending = dir.appendingPathComponent("rooms/pending")
+        for name in try Self.contents(pending) where !name.hasPrefix(".") {
+            let key = try String(contentsOf: pending.appendingPathComponent(name), encoding: .utf8)
+            guard rooms[key] == nil else { continue }
+            let room = try openRoom(key)
+            // A crash can leave a marker just before a write or just after its confirmation.
+            if room.pendingCount == 0 { try Self.remove(name, in: pending) }
+            closeRoom(key)
+        }
+    }
+
     /// Open the room `key` (`"session:<id>"`): the rows of the models whose `scope` has that kind,
-    /// for the parent row with that ID. The room is a client of its own, in memory only. Read, write
+    /// for the parent row with that ID. With `storageDirectory` its saved rows are ready on return. Read, write
     /// and show presence through it. It connects and disconnects with this client. Each call needs
     /// one `closeRoom`; calls for an open room return the same client.
     public func openRoom(_ key: String) throws -> SyncbaseClient {
         guard roomKey == nil else { throw SyncbaseError.invalidArgument("a room has no rooms") }
+        guard !cleared else { throw SyncbaseError.invalidArgument("the replica was cleared: connect before opening a room") }
         if let open = rooms[key], !open.client.isRevoked {
             rooms[key] = (open.client, open.uses + 1)
             open.client.settled = nil
@@ -618,7 +659,7 @@ public final class SyncbaseClient {
         schema["models"] = models
         let room = try SyncbaseClient(config: SyncbaseClientConfig(
             baseURL: config.baseURL, schemaJSON: try jsonString(schema), userId: config.userId, syncGroups: config.syncGroups,
-            schemaVersion: config.schemaVersion, syncGroupTemplates: config.syncGroupTemplates, commandsJSON: config.commandsJSON
+            storageDirectory: roomDirectory(key), schemaVersion: config.schemaVersion, syncGroupTemplates: config.syncGroupTemplates, commandsJSON: config.commandsJSON
         ), commands: commands, session: session, roomKey: key, tokens: tokens)
         rooms[key] = (room, (rooms[key]?.uses ?? 0) + 1)
         if generation > 0, !isDisposed { room.stayConnected() }
@@ -631,19 +672,32 @@ public final class SyncbaseClient {
         guard let open = rooms[key] else { return }
         rooms[key]!.uses = max(0, open.uses - 1)
         guard open.uses <= 1 else { return }
-        let end = { [weak self] in
-            guard let self, self.rooms[key]?.client === open.client else { return }
+        let end = { [weak self, weak client = open.client] in
+            guard let self, let client, self.rooms[key]?.client === client else { return }
             self.rooms[key] = nil
-            open.client.settled = nil
-            open.client.disconnect()
+            client.settled = nil
+            client.disconnect()
         }
         if open.client.pendingCount == 0 { end() } else { open.client.settled = end }
+    }
+
+    /// The workspace confirmed that a room was deleted or access ended while it was closed.
+    /// Discard its saved rows and unsent writes. For ordinary navigation use `closeRoom`.
+    public func forgetRoom(_ key: String) throws {
+        guard roomKey == nil, !cleared else { throw SyncbaseError.invalidArgument("expected a workspace") }
+        rooms[key]?.client.endAccess()
+        if let dir = roomDirectory(key) {
+            try Self.remove(dir.lastPathComponent, in: dir.deletingLastPathComponent().appendingPathComponent("pending"))
+            try Self.remove(dir.lastPathComponent, in: dir.deletingLastPathComponent())
+        }
     }
 
     /// `connect`, again until it works: nobody waits for a room's first connection.
     private func stayConnected() {
         guard !isRevoked else { return }
+        let scheduled = generation
         Task { [weak self] in
+            guard self?.generation == scheduled else { return }
             var delay = 500
             while let self {
                 do { return try await self.connect() } catch {
@@ -663,10 +717,9 @@ public final class SyncbaseClient {
         guard roomKey != nil, !isRevoked else { return }
         isRevoked = true
         disconnect()
-        let keys = instantModels.flatMap { model in
-            ((try? parseJSON(engine.scanModel(model: model)) as? [[Any]]) ?? []).compactMap { $0.first as? [String: Any] }
-        }
-        if let json = try? jsonString(keys) { _ = try? engine.evictRows(keysJson: json) }
+        // Also forget the cursor and pending commands so a later grant starts with a fresh bootstrap.
+        if let dir = config.storageDirectory { try? Self.remove("owner", in: dir) }
+        try? engine.clear()
         changed(Set(instantModels))
         settled?()
     }
@@ -795,6 +848,7 @@ public final class SyncbaseClient {
 
     /// Show the rows of `load` instead of the replica's, in one step.
     private func finish(_ load: SyncbaseNativeEngine) async throws {
+        try Task.checkCancellation()
         let box = engineBox, copy = EngineBox(load)
         try await Task.detached { try box.engine.finishLoad(load: copy.engine) }.value
         changed(partialModels.union(instantModels), loaded: true)
@@ -824,7 +878,9 @@ public final class SyncbaseClient {
     private func changed(_ models: Set<String>, loaded: Bool = false) {
         headSeq = engine.headSeq()
         partitionSeqs = Self.partitionSeqs(engine)
+        let wasPending = pendingCount > 0
         pendingCount = (try? Int(engine.pendingCount())) ?? pendingCount
+        if wasPending, pendingCount == 0, let file = pendingRoom { try? FileManager.default.removeItem(at: file) }
         rejections += Self.dropped(engine)
         takeIdClashes()
         for (key, fields) in previews where fields.values.contains(where: { $0.baseSeq != version(key.model, key.id) }) {
@@ -1571,7 +1627,6 @@ public final class SyncbaseClient {
     public func write(_ op: [String: Any]) throws -> String {
         try Self.validateGroups(in: op)
         try checkWritable()
-        if isRevoked { throw SyncbaseError.invalidArgument("access to the room ended") }
         if let model = op["model"] as? String, roomModels.contains(model) {
             throw SyncbaseError.invalidArgument("\(model) lives in rooms: write it through openRoom")
         }
@@ -1586,6 +1641,12 @@ public final class SyncbaseClient {
     /// After a clear a write would be nobody's.
     private func checkWritable() throws {
         if cleared { throw SyncbaseError.invalidArgument("the replica was cleared: connect before writing") }
+        if isRevoked { throw SyncbaseError.invalidArgument("access to the room ended") }
+        // Make it discoverable before the engine commits to its write-ahead log.
+        if pendingCount == 0, let key = roomKey, let file = pendingRoom {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(key.utf8).write(to: file, options: .atomic)
+        }
     }
 
     /// The pending writes after the one numbered `after` (0: from the first), one message of them:
