@@ -926,7 +926,7 @@ if (job) {
 
 ### Outbox recovery and administration
 
-Cloudflare shares one alarm per source across flushing, search, deletion and work. No fourth Durable Object is needed. If SQLite commits but the owner cannot apply the transaction in memory, Cloudflare keeps a fallback alarm and aborts the object. Standalone Bun closes the failed owner's sockets and replaces it. At startup it resumes the scopes with unfinished work. It reports a scope database it cannot open through `onReport` and retries it every 30 seconds, without holding back the others. In-flight maintenance cannot publish SQLite state for a failed or retired owner. SQLite head updates never move backward. On open, the owner raises a stale head to the highest surviving WAL sequence. Standalone startup discovers pending jobs, running leases and unfinished scope deletions from SQLite, even when a deleted room has no jobs.
+Cloudflare shares one alarm per source across flushing, search, deletion and work. No fourth Durable Object is needed. [Your own object in a room](#your-own-object-in-a-room) uses the same alarm. If SQLite commits but the owner cannot apply the transaction in memory, Cloudflare keeps a fallback alarm and aborts the object. Standalone Bun closes the failed owner's sockets and replaces it. At startup it resumes the scopes with unfinished work. It reports a scope database it cannot open through `onReport` and retries it every 30 seconds, without holding back the others. In-flight maintenance cannot publish SQLite state for a failed or retired owner. SQLite head updates never move backward. On open, the owner raises a stale head to the highest surviving WAL sequence. Standalone startup discovers pending jobs, running leases and unfinished scope deletions from SQLite, even when a deleted room has no jobs.
 
 Bun clusters write conditional `_sb_work/` markers before the WAL and reconcile cold work at startup and every 30 seconds. If another owner flushes during takeover, recovery reloads both the domain rows and private transaction state from the new manifest. Configure `clusterSecret` for trusted cross-node projections. Missing topic versions stay pending and get another wake within five minutes. The Rust server does not run handlers.
 
@@ -1326,6 +1326,36 @@ wrangler r2 bucket create syncbase-segments
 wrangler secret put JWT_SECRET
 wrangler deploy
 ```
+
+### Your own object in a room
+
+A room often has something beside its rows that must not sync: the sandbox its agent works in, a connection, a key. Give `createCloudflareSyncbase` a `room` option and every `ScopedRoomDO` makes one object of yours, in the same Durable Object:
+
+```ts
+import { RpcTarget } from "cloudflare:workers";
+import type { RoomHost, RoomObject } from "@syncbase/cf";
+
+class Sandbox extends RpcTarget implements RoomObject {
+  #host: RoomHost<Env>;
+  constructor(host: RoomHost<Env>) { super(); this.#host = host; }
+  async run(command: string) {
+    const id = await this.#host.storage.get<string>("sandbox") ?? await startSandbox();
+    await this.#host.storage.put("sandbox", id);
+    await this.#host.wakeAt(Date.now() + 5 * 60_000);
+    return runIn(id, command);
+  }
+  async wake() { /* Nobody used it for five minutes: put it to sleep. */ }
+  async destroy() { /* The room is deleted: end the sandbox. */ }
+}
+
+const host = createCloudflareSyncbase<Env>(app, { DurableObject, wasm, authenticate, room: host => new Sandbox(host) });
+```
+
+- **Reach it** as `ctx.room` in the room's [outbox handlers](#transactional-outbox), without a call to another object. It is `unknown` there, so cast it to your class. If the class extends `RpcTarget`, other Workers code calls it as `env.SCOPED_ROOM.getByName(JSON.stringify([workspaceId, scopeKey])).room.run("ls")`. **RPC exposes every public method of the class**, so keep internal ones `#private`.
+- **`host`** has `env`, `workspaceId`, `scopeKey`, `storage` and `wakeAt`. `storage` has `get`, `put`, `delete` and `list`, is private to the server and never syncs. Its writes are not part of a commit: use a command for what must change together with a row.
+- **`wakeAt(time)`** calls `wake()` at that time, also if the object was evicted by then. There is one time per room: a new one replaces it and `null` cancels it. It shares the Durable Object's only alarm with Syncbase, so never call `ctx.storage.setAlarm` yourself. If `wake()` throws, it is called again after a second, then after longer waits up to a minute.
+- **`destroy()`** runs when the room is deleted, after its jobs were told to stop. `destroyScope()` waits for it, fails if it throws, and tries again by itself. After it succeeds the storage is emptied, and a later `put` throws `scope_deleted`.
+- **Make it cheap to construct** and do nothing in the constructor: it is made each time the Durable Object starts, also for a message on a socket. Its memory is gone after an eviction or hibernation.
 
 ### `createSyncbaseWorker(config)`
 

@@ -20,6 +20,8 @@ export interface OutboxHost {
   beforeAppend?(deadline: number): Promise<void>;
   workspaceCommand?(scopeKey: string, command: WorkspaceCommand & { position?: JobPosition }): Promise<ServerBatch>;
   relay?(frame: StreamRelayFrame): void;
+  /** Handlers get it as `ctx.room`. */
+  room?: unknown;
 }
 
 interface Source extends Pick<OutboxContext, "workspaceId" | "scopeKey" | "getRow" | "query"> {
@@ -281,6 +283,7 @@ export class OutboxRunner {
         const { request } = await this.source.snapshot(() => { lease(); return { request: this.host!.workspaceCommand!(scopeKey, sent) }; });
         return accepted(await request);
       } } : undefined,
+      room: this.host?.room,
     };
     return { ctx, finish, misuse, settled: () => settled };
   }

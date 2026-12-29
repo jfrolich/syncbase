@@ -9,10 +9,37 @@ import {
 
 interface State extends DurableObjectStateLike {
   id: { name?: string };
-  storage: DurableObjectStateLike["storage"] & { transactionSync<T>(fn: () => T): T; deleteAlarm?(): Promise<void> };
+  storage: DurableObjectStateLike["storage"] & Partial<RoomStorage> & { transactionSync<T>(fn: () => T): T; deleteAlarm?(): Promise<void> };
   blockConcurrencyWhile?<T>(fn: () => Promise<T>): Promise<T>;
   abort?(message: string): void;
   waitUntil(task: Promise<unknown>): void;
+}
+
+/** The key-value storage of a Durable Object. Values can be anything that can be cloned, up to 2 MB. */
+export interface RoomStorage {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  put<T>(key: string, value: T): Promise<void>;
+  delete(key: string): Promise<boolean>;
+  list<T = unknown>(options?: { prefix?: string; start?: string; end?: string; limit?: number; reverse?: boolean }): Promise<Map<string, T>>;
+}
+
+/** What a room gives the app's own object in it. */
+export interface RoomHost<Env = unknown> {
+  readonly env: Env;
+  readonly workspaceId: string;
+  readonly scopeKey: string;
+  /** Private to the server: it never syncs. It is emptied when the room is deleted, and refuses writes after that. */
+  readonly storage: RoomStorage;
+  /** Calls `wake` at this time, also if the object was evicted by then. One time per room: it replaces the last one, and `null` cancels it. Does nothing once the room is deleted. */
+  wakeAt(time: number | null): Promise<void>;
+}
+
+/** The app's own object in a room. It shares the Durable Object, so also its memory and its one alarm. */
+export interface RoomObject {
+  /** The time from `wakeAt` has come. One call at a time. If it throws or the object ends in the middle, it is called again. Not once the room is deleted. */
+  wake?(): void | Promise<void>;
+  /** The room is deleted: its jobs were told to stop and nothing is written any more. Called again until it succeeds. */
+  destroy?(): void | Promise<void>;
 }
 
 type Source = WorkspaceSequencer | ScopedSyncRoom;
@@ -34,6 +61,8 @@ class SourceAlarm {
   private maintenance = Infinity;
   private inFlightAdmissions = 0;
   private source?: Source;
+  /** The app's own object, in a room that has one. */
+  app?: AppRoom<any>;
   constructor(private ctx: State) {}
 
   boot(open: () => Source) {
@@ -49,7 +78,7 @@ class SourceAlarm {
   }
 
   /** Leaves an alarm `pending` for the same time alone: setting the one that woke this object makes it fire twice. */
-  private arm(pending?: number) {
+  arm(pending?: number) {
     return this.queue = this.queue.then(async () => {
       const runner = this.source?.outboxRunner;
       const owner = this.source instanceof ScopedSyncRoom ? this.source.sequencer : this.source;
@@ -57,7 +86,7 @@ class SourceAlarm {
       // SQLite may already contain work the failed owner never adopted. Keep
       // a wake for its replacement even when the stopped runner looks idle.
       const at = Math.min(owner?.walBroken ? Date.now() + 1000 : Infinity,
-        active ? Date.now() + 60000 : Infinity, runner?.nextWakeAt() ?? Infinity, this.maintenance);
+        active ? Date.now() + 60000 : Infinity, runner?.nextWakeAt() ?? Infinity, this.app?.due() ?? Infinity, this.maintenance);
       if (at === pending) return;
       try {
         if (Number.isFinite(at)) await this.ctx.storage.setAlarm?.(at);
@@ -101,13 +130,102 @@ class SourceAlarm {
       await source.ensureInitialized();
       if (source instanceof ScopedSyncRoom && await source.isDeleted()) {
         this.dispatch(() => source.onAlarm());
+        if (this.app) this.dispatch(() => this.app!.destroy().catch(() => {})); // It scheduled its next try.
         return;
       }
       const seq = source instanceof ScopedSyncRoom ? source.sequencer : source;
       this.dispatch(() => source.outboxRunner.wake());
       this.dispatch(() => seq.onAlarm());
       if (source instanceof ScopedSyncRoom) this.dispatch(() => source.flushSearchProjection());
+      if (this.app) this.dispatch(() => this.app!.wake());
     });
+  }
+}
+
+/** Keeps the app's own object of one room: when to wake it, and whether it was told that the room is deleted. */
+class AppRoom<E> {
+  readonly object: RoomObject;
+  private at: number;
+  private destroyed: boolean;
+  private running = false;
+  /** Its deletion began: `destroy` has its own retries, and it wakes no more. */
+  private ending = false;
+  private destroying?: Promise<void>;
+  private retryMs = 1000;
+
+  constructor(private ctx: State, private alarm: SourceAlarm, make: (host: RoomHost<E>) => RoomObject, source: Pick<RoomHost<E>, "env" | "workspaceId" | "scopeKey">) {
+    const { sql } = ctx.storage;
+    sql.exec("CREATE TABLE IF NOT EXISTS sb_app_room (id INTEGER PRIMARY KEY, wake_at INTEGER, destroyed INTEGER NOT NULL DEFAULT 0)");
+    sql.exec("INSERT OR IGNORE INTO sb_app_room (id) VALUES (1)");
+    const saved = sql.exec<{ wake_at: number | null; destroyed: number }>("SELECT wake_at, destroyed FROM sb_app_room").toArray()[0]!;
+    this.at = saved.wake_at ?? Infinity;
+    this.ending = this.destroyed = saved.destroyed === 1;
+    const kv = ctx.storage as State["storage"] & RoomStorage;
+    this.object = make({ ...source,
+      storage: {
+        get: key => kv.get(key), delete: key => kv.delete(key), list: options => kv.list(options),
+        put: async (key, value) => {
+          if (this.destroyed) throw new Error("scope_deleted");
+          await kv.put(key, value);
+        },
+      },
+      wakeAt: async time => {
+        if (time !== null && !Number.isSafeInteger(time)) throw new Error("invalid wake time");
+        if (this.ending) return;
+        this.set(time ?? Infinity);
+        await alarm.arm();
+      },
+    });
+  }
+
+  private set(at: number) {
+    this.at = at;
+    this.ctx.storage.sql.exec("UPDATE sb_app_room SET wake_at = ?", Number.isFinite(at) ? at : null);
+  }
+  private backoff() {
+    const at = Date.now() + this.retryMs;
+    this.retryMs = Math.min(60000, this.retryMs * 2);
+    return at;
+  }
+
+  /** While `wake` runs the alarm is only the heartbeat of its admission: a time that passes meanwhile waits for its end. */
+  due() { return this.running || this.ending ? Infinity : this.at; }
+
+  async wake() {
+    if (this.due() > Date.now()) return;
+    this.running = true;
+    // The saved time stays until this is done: if the object ends in the middle, the next one starts here again.
+    this.at = Infinity;
+    let next = Infinity;
+    try {
+      await this.object.wake?.();
+      this.retryMs = 1000;
+    } catch (err) {
+      console.error("Room wake failed", err);
+      next = this.backoff();
+    } finally {
+      this.running = false;
+      // Unless it asked for another time itself.
+      if (this.at === Infinity && !this.ending) this.set(next);
+    }
+  }
+
+  destroy(): Promise<void> {
+    if (this.destroyed) return Promise.resolve();
+    this.ending = true;
+    return this.destroying ??= (async () => {
+      await this.object.destroy?.();
+      // From here on nothing is written, so what is deleted stays that way.
+      this.destroyed = true;
+      const kv = this.ctx.storage as State["storage"] & RoomStorage;
+      for (let keys; (keys = [...(await kv.list({ limit: 128 })).keys()]).length;) await Promise.all(keys.map(key => kv.delete(key)));
+      this.ctx.storage.sql.exec("UPDATE sb_app_room SET wake_at = NULL, destroyed = 1");
+    })().catch(async err => {
+      this.destroyed = false;
+      console.error("Room destroy failed", err);
+      await this.alarm.schedule(this.backoff());
+      throw err;
+    }).finally(() => { this.destroying = undefined; });
   }
 }
 
@@ -134,7 +252,7 @@ export interface CloudflareBindings {
   FANOUT: Namespace<Upgrade & FanoutTarget & { submitMutations(entry: CommitBatchEntry): Promise<ServerBatch>;
     noteRoom(userId: string, scopeKey: string, expiresAt?: number): void | Promise<void>;
     revokeUser(userId: string, removedGroups?: string[]): Promise<void> }>;
-  SCOPED_ROOM?: Namespace<Upgrade & ScopedRoomClient & Operations & Pick<ScopedSyncRoom, "revokeUser">>;
+  SCOPED_ROOM?: Namespace<Upgrade & ScopedRoomClient & Operations & Pick<ScopedSyncRoom, "revokeUser"> & { readonly room?: unknown }>;
   COMPACT_WORKSPACES?: string;
   SYNCBASE_MAX_FILE_BYTES?: string;
 }
@@ -170,6 +288,12 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
   wasm: SyncbaseServerWasmModule;
   authenticate: SyncbaseWorkerConfig<Env>["authenticate"];
   getFileSigningSecret?: (env: Env) => string;
+  /**
+   * Makes an object of the app's own in every scope room, for what belongs to the room and does not sync, such as
+   * the sandbox its agent works in. Outbox handlers in the room get it as `ctx.room`. If its class extends
+   * `RpcTarget`, others reach it as `env.SCOPED_ROOM.getByName(name).room`.
+   */
+  room?: (host: RoomHost<Env>) => RoomObject;
 }): CloudflareHost<Env> {
   const schema = app.schema ?? buildSchemaDescriptor(app.models!);
   const segmentCodec = createWasmSegmentCodec(options.wasm);
@@ -252,10 +376,11 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
       this.#alarm.boot(() => {
         const [id, scopeKey]: [string, string] = JSON.parse(identity(ctx));
         const search = app.searchProjection;
+        if (options.room) this.#alarm.app = new AppRoom(ctx, this.#alarm, options.room, { env, workspaceId: id, scopeKey });
         return this.#room = new ScopedSyncRoom({ ...source(ctx, env, id, this.#alarm), ctx, scopeKey, acl: { aclSeq: -1, syncGroups: [] },
           searchProjection: search && { ...search, projector: input => projectionDeadline(search.projector(input)),
             sink: { emit: event => projectionDeadline(search.sink.emit(event)) } },
-          outboxHost: { ...this.#alarm.host, workspaceCommand: (key, cmd) => env.SEQUENCER.getByName(id).commitProjection(key, cmd) } });
+          outboxHost: { ...this.#alarm.host, room: this.#alarm.app?.object, workspaceCommand: (key, cmd) => env.SEQUENCER.getByName(id).commitProjection(key, cmd) } });
       });
     }
     listOutbox(filter: OutboxFilter, principal?: unknown) { return this.#room.outboxRunner.listOutbox(filter, principal); }
@@ -265,6 +390,8 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
     webSocketMessage(ws: HibernatableWebSocket, msg: string | ArrayBuffer) { return this.#room.onWebSocketMessage(ws, msg); }
     webSocketClose(ws: HibernatableWebSocket) { this.#room.onWebSocketClose(ws); }
     alarm() { return this.#alarm.alarm(); }
+    /** The app's own object. On the prototype, so it can be reached over RPC. */
+    get room() { return this.#alarm.app?.object; }
     isDeleted() { return this.#room.isDeleted(); }
     revokeUser(userId: string, removedGroups?: string[]) { return this.#room.revokeUser(userId, removedGroups); }
     updateScopeAcl(acl: ScopeAcl) { return this.#alarm.admit(() => this.#room.updateScopeAcl(acl)); }
@@ -277,6 +404,7 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
     destroyScope(grace?: number) { return this.#alarm.admit(async () => {
       const result = await this.#room.destroyScope(grace);
       await this.#alarm.schedule(Date.now());
+      await this.#alarm.app?.destroy();
       return result;
     }); }
     finishDeletion() { return this.#alarm.admit(() => this.#room.finishDeletion()); }

@@ -69,6 +69,8 @@ export interface OutboxContext {
   nack(options?: NackOptions): Promise<void>;
   deadLetter(error: string): Promise<void>;
   readonly workspace?: { commitCommand(command: WorkspaceCommand): Promise<ServerBatch> };
+  /** The app's own object in this room, from the `room` option of `createCloudflareSyncbase`. */
+  readonly room?: unknown;
 }
 
 export interface OutboxWorker { userId: string; syncGroups: string[] }

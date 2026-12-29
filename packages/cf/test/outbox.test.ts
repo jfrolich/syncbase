@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
-import { createCloudflareSyncbase, MemoryR2Bucket, type CloudflareBindings } from "../src/index.ts";
+import { createCloudflareSyncbase, MemoryR2Bucket, type CloudflareBindings, type RoomHost } from "../src/index.ts";
 import { acl, scoped } from "../../runtime/test/scope-helpers.ts";
 import { bunSqlite, entry, failAdoption, put } from "../../runtime/test/phase3-helpers.ts";
 import { deferred } from "../../runtime/test/wal-test-helpers.ts";
@@ -14,8 +14,12 @@ function state(name: string) {
   const sql = bunSqlite(), tasks: Promise<unknown>[] = [];
   let at: number | null = null;
   const writes: Array<number | null> = [];
-  return { id: { name }, writes, tasks,
+  const kept = new Map<string, any>();
+  return { id: { name }, writes, tasks, kept,
     storage: { sql, transactionSync: sql.transactionSync!, async getAlarm() { return at; },
+      async get(key: string) { return kept.get(key); }, async put(key: string, value: unknown) { kept.set(key, value); },
+      async delete(key: string) { return kept.delete(key); },
+      async list({ limit = Infinity }: { limit?: number } = {}) { return new Map([...kept].slice(0, limit)); },
       async setAlarm(value: number) { writes.push(at = value); }, async deleteAlarm() { writes.push(at = null); } },
     blockConcurrencyWhile<T>(fn: () => Promise<T>) { const task = fn(); tasks.push(task); return task; },
     waitUntil(task: Promise<unknown>) { tasks.push(task); },
@@ -124,4 +128,118 @@ test("a blocked search sink cannot starve the scoped runner; hibernation boot do
   expect(await ctx.storage.getAlarm()).not.toBeNull();
   search.resolve();
   await ctx.idle();
+});
+
+class Sandbox {
+  static made: Sandbox[] = [];
+  calls: string[] = [];
+  fail = 0;
+  onWake = async () => {};
+  constructor(readonly host: RoomHost<CloudflareBindings>) { Sandbox.made.push(this); }
+  private async called(name: string) {
+    this.calls.push(name);
+    if (this.fail-- > 0) throw new Error("try again");
+  }
+  async wake() { await this.called("wake"); await this.onWake(); }
+  async destroy() { await this.called("destroy"); }
+}
+
+test("an app's own object in a room is there for its jobs, and shares the alarm with them", async () => {
+  Sandbox.made = [];
+  const ctx = state(JSON.stringify(["w", "session:eng"])), later = Date.now() + 3600000, own = { ...env, SYNCBASE_R2: new MemoryR2Bucket() };
+  const host = createCloudflareSyncbase({ schema: scoped,
+    serverCommands: [{ name: "start", model: "Issue", execute: () => ({ mutations: [put(rid("a"), { teamId: "eng" }, [])],
+      outbox: [{ id: "job", topic: "work", payload: {} }] }) }],
+    outbox: { handlers: [{ topic: "work", async run(_, { room }) {
+      const { host } = room as Sandbox;
+      await host.storage.put("box", `${host.workspaceId} ${host.scopeKey}`);
+      await host.wakeAt(later);
+      return { kind: "ack" };
+    } }] } }, { ...options, room: h => new Sandbox(h) });
+  let room = new host.ScopedRoomDO(ctx, own);
+  await ctx.idle();
+  await room.updateScopeAcl(acl);
+  await room.submitMutations(entry("x", [{ op: "command", model: "Issue", id: rid("a"), name: "start", payload: {} }]));
+  await ctx.idle();
+  await room.alarm();
+  await ctx.idle();
+  expect(ctx.kept.get("box")).toBe("w session:eng");
+  expect(room.room).toBe(Sandbox.made[0]);
+  expect(Sandbox.made[0]!.calls).toEqual([]);
+  // Syncbase's own work came first, and left the alarm at the time the app asked for.
+  await room.alarm();
+  await ctx.idle();
+  expect(await ctx.storage.getAlarm()).toBe(later);
+
+  // Evicted before that time. The next object knows it, fails once, is called again, and then not any more.
+  ctx.storage.sql.exec("UPDATE sb_app_room SET wake_at = ?", Date.now() - 1);
+  room = new host.ScopedRoomDO(ctx, own);
+  await ctx.idle();
+  expect(await ctx.storage.getAlarm()).toBeLessThan(Date.now());
+  const next = Sandbox.made[1]!;
+  next.fail = 1;
+  await room.alarm();
+  await ctx.idle();
+  expect(next.calls).toEqual(["wake"]);
+  const retry = (await ctx.storage.getAlarm())!;
+  expect(retry).toBeGreaterThan(Date.now());
+  setSystemTime(new Date(retry));
+  try {
+    await room.alarm();
+    await ctx.idle();
+    expect(next.calls).toEqual(["wake", "wake"]);
+    await room.alarm();
+    await ctx.idle();
+    expect(next.calls).toHaveLength(2);
+    expect(await ctx.storage.getAlarm()).toBeNull();
+
+    // One that asks for another time while it runs gets it, and one call is under way at a time.
+    const held = deferred();
+    next.onWake = async () => { await next.host.wakeAt(Date.now() - 1); await held.promise; next.onWake = async () => {}; };
+    await next.host.wakeAt(Date.now());
+    await room.alarm();
+    await room.alarm();
+    expect(next.calls).toHaveLength(3);
+    expect(await ctx.storage.getAlarm()).toBeGreaterThan(Date.now());
+    held.resolve();
+    await ctx.idle();
+    expect(await ctx.storage.getAlarm()).toBeLessThan(Date.now());
+    await room.alarm();
+    await ctx.idle();
+    expect(next.calls).toHaveLength(4);
+  } finally { setSystemTime(); }
+});
+
+test("deleting a room tells the app's own object until it succeeds, and empties its storage", async () => {
+  Sandbox.made = [];
+  const ctx = state(JSON.stringify(["w", "session:eng"]));
+  const own = { ...env, SYNCBASE_R2: new MemoryR2Bucket() };
+  const host = createCloudflareSyncbase({ schema: scoped }, { ...options, room: h => new Sandbox(h) });
+  let room = new host.ScopedRoomDO(ctx, own);
+  await ctx.idle();
+  await room.updateScopeAcl(acl);
+  const first = Sandbox.made[0]!;
+  for (let i = 0; i < 300; i++) await first.host.storage.put(`k${i}`, i);
+  await first.host.wakeAt(Date.now() - 1);
+  first.fail = 1;
+  await expect(room.destroyScope(0)).rejects.toThrow("try again");
+  await ctx.idle();
+  expect(ctx.kept.size).toBe(300);
+  expect(await ctx.storage.getAlarm()).not.toBeNull();
+
+  // The object is gone before the next try: a new one finishes it, without waking a deleted room's object.
+  room = new host.ScopedRoomDO(ctx, own);
+  await ctx.idle();
+  await room.alarm();
+  await ctx.idle();
+  const next = Sandbox.made[1]!;
+  expect(next.calls).toEqual(["destroy"]);
+  expect(ctx.kept.size).toBe(0);
+  await expect(next.host.storage.put("late", 1)).rejects.toThrow("scope_deleted");
+  await next.host.wakeAt(Date.now()); // Does nothing any more.
+  await room.destroyScope(0);
+  await room.alarm();
+  await ctx.idle();
+  expect(next.calls).toEqual(["destroy"]);
+  expect(await ctx.storage.getAlarm()).toBeNull();
 });
