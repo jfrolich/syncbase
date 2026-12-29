@@ -154,7 +154,7 @@ Not supported yet: the speculative relay's rollbacks (`durableSeq`), relayed CRD
 ## Build, test, probe
 
 ```bash
-./scripts/test-swift.sh          # builds the engine, runs the SwiftPM tests, some against real servers (needs Blood, Xcode 16.4, Bun and `bun install`; CI: native-swift)
+./scripts/test-swift.sh          # builds the engine, runs the SwiftPM tests, some against real servers (needs Blood, Bun, `bun install`, and Xcode 16.4 or Swift 6 on Linux; CI: native-swift)
 bun run test:blood ffi           # the library against its Rust reference
 
 cd packages/swift

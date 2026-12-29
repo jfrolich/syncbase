@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 import SyncbaseFFI
 
 /// What a command reads: the row it targets as this replica holds it (`nil`
@@ -72,4 +74,6 @@ final class CommandRegistry: NativeCommandHandler, @unchecked Sendable {
     }
 }
 
+#if canImport(os)
 let commandLog = Logger(subsystem: "org.syncbase.swift", category: "commands")
+#endif

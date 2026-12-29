@@ -24,4 +24,7 @@ packages/kotlin/.gradle/
 packages/kotlin/.kotlin/
 packages/kotlin/build/
 
+# SwiftPM
+packages/swift/.build/
+
 __pycache__/

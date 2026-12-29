@@ -1,7 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 import Foundation
 import Observation
-import os
 import SyncbaseFFI
 
 protocol SyncSocket: AnyObject, Sendable {
@@ -523,7 +524,7 @@ private final class EngineBox: @unchecked Sendable {
 
     /// Server changes go to a log that every start reads again: write it into the rows after each megabyte.
     private func trimLog(_ engine: SyncbaseNativeEngine) {
-        func size() -> Int { log.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? Int } ?? 0 }
+        @Sendable func size() -> Int { log.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? Int } ?? 0 }
         guard size() > logSize + 1 << 20 else { return }
         // Not in this job: what changed shows first.
         logSize = .max - 1 << 20
@@ -696,10 +697,12 @@ public final class SyncbaseClient {
         clientId = UUID().uuidString.lowercased()
         self.session = session
         let registry = CommandRegistry(commands)
+        #if canImport(os)
         for c in (try? parseJSON(config.commandsJSON ?? "[]") as? [[String: Any]]) ?? []
         where (c["op"] as? [String: Any])?["kind"] as? String == "serverOnly" && !registry.names.contains(c["name"] as? String ?? "") {
             commandLog.warning("command \(c["name"] as? String ?? "?", privacy: .public) has no Swift handler: its writes apply when the server commits them")
         }
+        #endif
         let models = (try? parseJSON(config.schemaJSON) as? [String: Any])?["models"] as? [String: [String: Any]] ?? [:]
         let scoped = models.filter { roomKey == nil && $0.value["scope"] is [String: Any] }.keys
         roomModels = Set(scoped)
@@ -895,17 +898,18 @@ public final class SyncbaseClient {
         try FileManager.default.moveItem(at: new, to: dir.appendingPathComponent("owner"))
     }
 
-    #if os(macOS)
+    #if !os(iOS)
     /// The lock on each directory this process opened, kept until the process ends.
-    private nonisolated static let locks = OSAllocatedUnfairLock(initialState: [String: Int32]())
+    private nonisolated(unsafe) static var locks: [String: Int32] = [:]
+    private nonisolated static let locking = NSLock()
     #endif
 
     /// Keep other copies of the app out of `dir`: two would overwrite each other's files.
     private nonisolated static func hold(_ dir: URL) throws {
-        #if os(macOS)
-        // Only here: iOS runs one copy of an app, and ends one suspended with a lock in a shared folder.
+        #if !os(iOS)
+        // Not there: iOS runs one copy of an app, and ends one suspended with a lock in a shared folder.
         let path = dir.standardizedFileURL.path
-        try locks.withLock { locks in
+        try locking.withLock {
             if let file = locks[path] {
                 var mine = stat(), there = stat()
                 if fstat(file, &mine) == 0, stat(path + "/lock", &there) == 0, mine.st_ino == there.st_ino { return }
@@ -1515,7 +1519,7 @@ public final class SyncbaseClient {
         ]
         if let token { items.append(URLQueryItem(name: "token", value: token)) }
         components.setQuery(items)
-        let task = session.webSocketTask(with: components.url!)
+        let task: URLSessionWebSocketTask = session.webSocketTask(with: components.url!)
         task.maximumMessageSize = 64 << 20
         task.resume()
         try await openSocket(task)

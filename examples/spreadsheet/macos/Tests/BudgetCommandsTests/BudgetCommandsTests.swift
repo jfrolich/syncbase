@@ -29,7 +29,8 @@ final class BudgetCommandsTests: XCTestCase {
     private static func value(_ json: Any) -> SyncbaseValue {
         switch json {
         case is NSNull: .null
-        case let n as NSNumber where CFGetTypeID(n) == CFBooleanGetTypeID(): .bool(n.boolValue)
+        case let n as NSNumber where n.objCType.pointee == 0x63: // "c", a boolean
+            .bool(n.boolValue)
         case let n as NSNumber: .double(n.doubleValue)
         case let s as String: .string(s)
         case let a as [Any]: .array(a.map(value))

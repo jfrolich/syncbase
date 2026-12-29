@@ -9,7 +9,7 @@ codes, so the sources that UniFFI 0.28 generated work with either library unchan
 ```sh
 scripts/build-ffi.sh                       # for this machine; also: macos, ios, android
 scripts/test-kotlin.sh
-scripts/test-swift.sh   # on a Mac
+scripts/test-swift.sh   # on a Mac or Linux
 ```
 
 `blood/compare/ffi` calls either library through its C functions:

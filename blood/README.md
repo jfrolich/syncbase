@@ -41,7 +41,7 @@ bun run test && bun run test:fuzz:ts        # the TypeScript tests on that modul
 SYNCBASE_ENGINE=rust bun run test           # the same on the Rust one (packages/wasm-rust)
 
 scripts/test-kotlin.sh                      # SYNCBASE_FFI=rust for the Rust library and server
-scripts/test-swift.sh                       # on a Mac
+scripts/test-swift.sh                       # on a Mac or Linux
 ```
 
 `blood lint` prints advice about Blood's own packages `http` and `tls`. Only warnings make it fail.

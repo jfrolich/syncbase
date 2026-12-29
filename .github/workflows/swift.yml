@@ -1,7 +1,7 @@
 name: Swift
 
-# When the Swift SDK, its example apps or the engine changes, and once a day: it can wait minutes for a Mac.
-# The Kotlin tests in ci.yml run the same native library and servers on every push.
+# On Linux when the Swift SDK, its example apps or the engine changes. Once a day also on a Mac, which
+# GitHub has few of, for what Linux lacks: Apple's networking and compiler, and the library for iOS.
 on:
   push:
     branches: [main]
@@ -20,17 +20,28 @@ on:
     - cron: "0 4 * * *"
 
 concurrency:
-  group: swift-${{ github.ref }}
+  # A push does not end the run of the day, which can wait minutes for its Mac.
+  group: swift-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   native-swift:
-    name: Native Swift SDK (${{ matrix.script }})
+    name: Native Swift SDK (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: ./.github/actions/setup-blood
+      - run: bun install --frozen-lockfile
+      # With the Swift that the runner has.
+      - run: ./scripts/test-swift.sh
+
+  native-swift-mac:
+    name: Native Swift SDK (Mac)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        script: [test-swift.sh, build-ffi.sh ios]
     env:
       # Older Xcodes cannot link what Blood builds: Clang of 16.0 leaves `_inline-asm` undefined.
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
@@ -41,4 +52,5 @@ jobs:
           bun-version: 1.4.0
       - uses: ./.github/actions/setup-blood
       - run: bun install --frozen-lockfile
-      - run: ./scripts/${{ matrix.script }}
+      - run: ./scripts/test-swift.sh
+      - run: ./scripts/build-ffi.sh ios

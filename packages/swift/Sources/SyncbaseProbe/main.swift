@@ -22,7 +22,7 @@ let sparkTeamId = "576dec86-f533-5df7-9c6d-ea59f4abc735"
 func log(_ text: String) {
     let t = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withTime, .withColonSeparatorInTime])
     print("[\(t)] \(text)")
-    fflush(stdout)
+    fflush(nil)
 }
 
 func fail(_ text: String) -> Never {

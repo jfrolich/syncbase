@@ -1,3 +1,4 @@
+#if canImport(WebKit)
 import Syncbase
 import WebKit
 import XCTest
@@ -61,3 +62,4 @@ final class BodyEditorTests: XCTestCase {
         XCTAssertTrue(bridge.updates.isEmpty)
     }
 }
+#endif

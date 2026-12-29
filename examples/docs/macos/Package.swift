@@ -30,3 +30,8 @@ let package = Package(
         ),
     ]
 )
+
+// Linux has no SwiftUI: only the commands are built and tested there.
+#if os(Linux)
+package.targets.removeAll { $0.name == "SyncbaseDocs" }
+#endif

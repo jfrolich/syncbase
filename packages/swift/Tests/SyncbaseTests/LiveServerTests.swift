@@ -619,7 +619,7 @@ final class LiveServerTests: XCTestCase {
         }
     }
 
-    #if os(macOS)
+    #if !os(iOS)
     func testAnotherCopyOfTheAppCannotOpenTheDirectory() async throws {
         for memory in [false, true] {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
@@ -634,8 +634,15 @@ final class LiveServerTests: XCTestCase {
             /// Another process that locks the directory for a while: `nil` when it cannot.
             func other() throws -> Process? {
                 let process = Process(), out = Pipe()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/lockf")
-                process.arguments = ["-k", "-s", "-t", "0", dir.path + "/lock", "/bin/sh", "-c", "echo locked; exec sleep 5"]
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                process.arguments = ["python3", "-c", """
+                import fcntl, sys, time
+                file = open(sys.argv[1], "a")
+                try: fcntl.lockf(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError: sys.exit()
+                print("locked", flush=True)
+                time.sleep(5)
+                """, dir.path + "/lock"]
                 process.standardOutput = out
                 try process.run()
                 return out.fileHandleForReading.availableData.isEmpty ? nil : process
@@ -645,13 +652,9 @@ final class LiveServerTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path + "/owner"), "it changed nothing")
             copy.terminate()
             copy.waitUntilExit()
-            var ann: SyncbaseClient?
-            // Its `sleep` may hold the lock a moment longer.
-            for _ in 0 ..< 1000 where ann == nil {
-                do { ann = try await open() } catch SyncbaseError.inUse { try await Task.sleep(for: .milliseconds(10)) }
-            }
-            try XCTUnwrap(ann).create("Task", id: id(), fields: ["title": "t"], syncGroups: ["team:a"])
-            try await ann!.applied()
+            let ann = try await open()
+            try ann.create("Task", id: id(), fields: ["title": "t"], syncGroups: ["team:a"])
+            try await ann.applied()
             let second = try await open()
             XCTAssertEqual(second.pendingCount, 1, "the same process may")
             XCTAssertNil(try other())

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the native library (`blood/ffi`) as a macOS dylib and run the SwiftPM `SyncbaseTests`
+# Build the native library (`blood/ffi`) for this machine, a Mac or Linux, and run the SwiftPM `SyncbaseTests`
 # suite (with real servers for its end-to-end tests: `bun install` first) and
 # the Budget Planner's command tests linked against it. Pass `--ephemeral` to use temporary library & SwiftPM
 # build directories and remove them on exit. With SYNCBASE_FFI=rust it builds the Rust library
@@ -42,11 +42,11 @@ if [[ "${SYNCBASE_FFI:-blood}" == rust ]]; then
   LIB_DIR="$TARGET_DIR/debug"
 else
   LIB_DIR="$TARGET_DIR/ffi/dev"
-  "$ROOT/scripts/build-ffi.sh" --dev macos "$LIB_DIR"
+  "$ROOT/scripts/build-ffi.sh" --dev "$([[ "$(uname -s)" == Darwin ]] && echo macos || echo linux)" "$LIB_DIR"
 fi
 
-if [[ ! -f "$LIB_DIR/libsyncbase_ffi.dylib" ]]; then
-  echo "Expected $LIB_DIR/libsyncbase_ffi.dylib" >&2
+if [[ ! -f "$LIB_DIR/libsyncbase_ffi.dylib" && ! -f "$LIB_DIR/libsyncbase_ffi.so" ]]; then
+  echo "Expected libsyncbase_ffi shared library in $LIB_DIR" >&2
   exit 1
 fi
 
