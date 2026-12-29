@@ -900,7 +900,10 @@ public final class SyncbaseClient {
         guard roomKey == nil, let dir = config.storageDirectory else { return }
         let pending = dir.appendingPathComponent("rooms/pending")
         let keys = try await Task.detached {
-            try Self.contents(pending).filter { !$0.hasPrefix(".") }.map { try String(contentsOf: pending.appendingPathComponent($0), encoding: .utf8) }
+            try Self.contents(pending).filter { !$0.hasPrefix(".") }.compactMap { name in
+                // One that is gone since: its writes were just confirmed, or it was a file still being written.
+                do { return try String(contentsOf: pending.appendingPathComponent(name), encoding: .utf8) } catch CocoaError.fileReadNoSuchFile { return nil }
+            }
         }.value
         try Task.checkCancellation()
         for key in keys where rooms[key] == nil {
