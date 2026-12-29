@@ -641,7 +641,7 @@ final class LiveServerTests: XCTestCase {
                 return out.fileHandleForReading.availableData.isEmpty ? nil : process
             }
             let copy = try XCTUnwrap(try other())
-            do { _ = try await open(); XCTFail("opened") } catch SyncbaseError.inUse {}
+            XCTAssertThrowsError(try client(made, "ann", storage: dir, memory: memory)) { XCTAssertEqual("\($0)", "\(SyncbaseError.inUse)") }
             XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path + "/owner"), "it changed nothing")
             copy.terminate()
             copy.waitUntilExit()

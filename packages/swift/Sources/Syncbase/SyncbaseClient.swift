@@ -708,13 +708,14 @@ public final class SyncbaseClient {
             Set((m["fields"] as? [[String: Any]] ?? []).filter { $0["indexed"] as? Bool == true }.compactMap { $0["name"] as? String })
         }
         let dir = config.storageDirectory
+        // Before this returns, also when the engine opens later, so the app can do without the folder.
+        if let dir { try Self.hold(roomKey == nil ? dir : Self.workspace(of: dir)) }
         // Index only rooms with unsent writes, so connecting never has to open every saved room.
         let marker = roomKey.flatMap { key in
             dir.map { (file: $0.deletingLastPathComponent().appendingPathComponent("pending").appendingPathComponent($0.lastPathComponent), key: key) }
         }
         engineBox = EngineBox(folder: dir, models: models.keys.filter { !scoped.contains($0) }, marker: marker) {
             if let dir {
-                try Self.hold(roomKey == nil ? dir : Self.workspace(of: dir))
                 // What was left without a user is nobody's.
                 if try Self.owner(dir) == nil { try Self.clear(storageDirectory: dir) }
                 try Self.claim(dir, for: config.userId)
