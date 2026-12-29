@@ -568,6 +568,101 @@ final class LiveServerTests: XCTestCase {
         }
     }
 
+    func testTheRoomsOpenedLastStayOnDiskAndThoseWithUnsentWrites() async throws {
+        let limit = SyncbaseClient.savedRooms
+        SyncbaseClient.savedRooms = 5
+        defer { SyncbaseClient.savedRooms = limit }
+        for memory in [false, true] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let made = try await workspace(), ann = try client(made, "ann", storage: dir, memory: memory), bob = try client(made, "bob")
+            try await ann.connect()
+            try await bob.connect()
+            func saved() -> Int { ((try? FileManager.default.contentsOfDirectory(atPath: dir.path + "/rooms")) ?? []).filter { $0.count == 64 }.count }
+            func visit(_ chat: String, writing: Bool = false) async throws {
+                let room = try ann.openRoom("chat:\(chat)")
+                try await room.applied()
+                if writing { try room.create("Line", id: id(), fields: ["chatId": .string(chat), "text": "t"]) }
+                if ann.connectionState == .connected { try await until("confirmed") { room.pendingCount == 0 } }
+                try await room.applied()
+                ann.closeRoom("chat:\(chat)")
+            }
+            let old = id(), again = id(), unsent = id(), open = id()
+            try await visit(old, writing: true)
+            try await visit(again, writing: true)
+            ann.disconnect()
+            try await visit(unsent, writing: true)
+            let shown = try ann.openRoom("chat:\(open)")
+            // An app's own file.
+            try Data().write(to: dir.appendingPathComponent("rooms/news.json"))
+            for n in 0 ..< 12 {
+                if n % 3 == 0 { try await visit(again) }
+                try await visit(id())
+            }
+            // The last five, and the unsent and the open one.
+            try await until("the old rooms go") { saved() == 7 }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path + "/rooms/news.json"))
+            func rows(_ chat: String) async throws -> Int {
+                let room = try ann.openRoom("chat:\(chat)")
+                try await room.applied()
+                return room.rowCount("Line")
+            }
+            let kept = try await rows(again), gone = try await rows(old)
+            XCTAssertEqual([kept, gone], [1, 0])
+
+            try shown.create("Line", id: id(), fields: ["chatId": .string(open), "text": "t"])
+            try await ann.connect()
+            let first = try bob.openRoom("chat:\(unsent)"), second = try bob.openRoom("chat:\(open)")
+            try await until("what was unsent") { first.rowCount("Line") == 1 && second.rowCount("Line") == 1 }
+            let back = try ann.openRoom("chat:\(old)")
+            try await until("its rows from the server") { back.rowCount("Line") == 1 }
+        }
+    }
+
+    #if os(macOS)
+    func testAnotherCopyOfTheAppCannotOpenTheDirectory() async throws {
+        for memory in [false, true] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let made = try await workspace()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            func open() async throws -> SyncbaseClient {
+                let client = try client(made, "ann", storage: dir, memory: memory)
+                try await client.applied()
+                return client
+            }
+            /// Another process that locks the directory for a while: `nil` when it cannot.
+            func other() throws -> Process? {
+                let process = Process(), out = Pipe()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/lockf")
+                process.arguments = ["-k", "-s", "-t", "0", dir.path + "/lock", "/bin/sh", "-c", "echo locked; exec sleep 5"]
+                process.standardOutput = out
+                try process.run()
+                return out.fileHandleForReading.availableData.isEmpty ? nil : process
+            }
+            let copy = try XCTUnwrap(try other())
+            do { _ = try await open(); XCTFail("opened") } catch SyncbaseError.inUse {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path + "/owner"), "it changed nothing")
+            copy.terminate()
+            copy.waitUntilExit()
+            var ann: SyncbaseClient?
+            // Its `sleep` may hold the lock a moment longer.
+            for _ in 0 ..< 1000 where ann == nil {
+                do { ann = try await open() } catch SyncbaseError.inUse { try await Task.sleep(for: .milliseconds(10)) }
+            }
+            try XCTUnwrap(ann).create("Task", id: id(), fields: ["title": "t"], syncGroups: ["team:a"])
+            try await ann!.applied()
+            let second = try await open()
+            XCTAssertEqual(second.pendingCount, 1, "the same process may")
+            XCTAssertNil(try other())
+            // The app deleted the directory: the new one has a lock of its own.
+            try FileManager.default.removeItem(at: dir)
+            _ = try await open()
+            XCTAssertNil(try other())
+        }
+    }
+    #endif
+
     func testARoomIsEmptyOnceAccessEnds() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
         defer { try? FileManager.default.removeItem(at: dir) }

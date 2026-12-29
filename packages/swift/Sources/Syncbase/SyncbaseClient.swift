@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Observation
+import os
 import SyncbaseFFI
 
 protocol SyncSocket: AnyObject, Sendable {
@@ -327,6 +328,8 @@ public enum SyncbaseError: Error, CustomStringConvertible {
     /// The data saved in `storageDirectory` is another user's: `SyncbaseClient.clear(storageDirectory:)`
     /// first deletes it.
     case otherUser
+    /// Another running copy of the app has `storageDirectory` open.
+    case inUse
 
     public var description: String {
         switch self {
@@ -335,6 +338,7 @@ public enum SyncbaseError: Error, CustomStringConvertible {
         case let .command(reason): reason
         case let .invalidArgument(reason): reason
         case .otherUser: "the saved data is another user's: delete it with SyncbaseClient.clear(storageDirectory:) before this user opens it"
+        case .inUse: "another copy of the app has the saved data open"
         }
     }
 }
@@ -671,6 +675,7 @@ public final class SyncbaseClient {
     @ObservationIgnored private var previews: [RowKey: [String: Preview]] = [:]
     /// What the workspace's client keeps of each open room.
     @ObservationIgnored private var rooms: [String: (client: SyncbaseClient, uses: Int)] = [:]
+    @ObservationIgnored private var pruning: Task<Void, Never>?
     /// Set in a room: runs when its last write is answered or its access ends.
     @ObservationIgnored private var settled: (() -> Void)?
 
@@ -709,9 +714,12 @@ public final class SyncbaseClient {
         }
         engineBox = EngineBox(folder: dir, models: models.keys.filter { !scoped.contains($0) }, marker: marker) {
             if let dir {
+                try Self.hold(roomKey == nil ? dir : Self.workspace(of: dir))
                 // What was left without a user is nobody's.
                 if try Self.owner(dir) == nil { try Self.clear(storageDirectory: dir) }
                 try Self.claim(dir, for: config.userId)
+                // `pruneRooms` keeps the ones opened last.
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: dir.path)
             }
             let engine = try SyncbaseNativeEngine.openWithCommands(
                 schemaJson: config.schemaJSON,
@@ -886,7 +894,74 @@ public final class SyncbaseClient {
         try FileManager.default.moveItem(at: new, to: dir.appendingPathComponent("owner"))
     }
 
+    #if os(macOS)
+    /// The lock on each directory this process opened, kept until the process ends.
+    private nonisolated static let locks = OSAllocatedUnfairLock(initialState: [String: Int32]())
+    #endif
+
+    /// Keep other copies of the app out of `dir`: two would overwrite each other's files.
+    private nonisolated static func hold(_ dir: URL) throws {
+        #if os(macOS)
+        // Only here: iOS runs one copy of an app, and ends one suspended with a lock in a shared folder.
+        let path = dir.standardizedFileURL.path
+        try locks.withLock { locks in
+            if let file = locks[path] {
+                var mine = stat(), there = stat()
+                if fstat(file, &mine) == 0, stat(path + "/lock", &there) == 0, mine.st_ino == there.st_ino { return }
+                // The app deleted the directory since.
+                close(file)
+                locks[path] = nil
+            }
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = open(path + "/lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+            guard file >= 0 else { throw CocoaError(.fileWriteUnknown) }
+            // The process has this lock, so another client in it may open the directory.
+            guard lockf(file, F_TLOCK, 0) == 0 else {
+                close(file)
+                throw SyncbaseError.inUse
+            }
+            locks[path] = file
+        }
+        #endif
+    }
+
     // MARK: - Rooms
+
+    /// The `storageDirectory` that the room directory `dir` is in.
+    private nonisolated static func workspace(of dir: URL) -> URL { dir.deletingLastPathComponent().deletingLastPathComponent() }
+
+    /// How many rooms stay on disk.
+    static var savedRooms = 500
+
+    /// Delete the saved rooms opened longest ago, except those in use or with unsent writes.
+    private func pruneRooms() {
+        guard let dir = config.storageDirectory?.appendingPathComponent("rooms") else { return }
+        let limit = Self.savedRooms
+        pruning?.cancel()
+        pruning = Task {
+            let old = await Task.detached { () -> [String] in
+                // An app may keep files of its own beside the rooms.
+                let names = ((try? Self.contents(dir)) ?? []).filter { $0.count == 64 }
+                guard names.count > limit else { return [] }
+                let opened = names.map { name in
+                    (name, (try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(name).path)[.modificationDate]) as? Date ?? .distantPast)
+                }
+                return opened.sorted { $0.1 > $1.1 }.dropFirst(limit).map(\.0)
+            }.value
+            guard !Task.isCancelled, !cleared else { return }
+            let used = Set(rooms.values.compactMap { $0.client.config.storageDirectory?.lastPathComponent })
+            for name in old where !used.contains(name) {
+                let room = dir.appendingPathComponent(name)
+                let box = Self.replacing(room) {
+                    guard !FileManager.default.fileExists(atPath: dir.appendingPathComponent("pending").appendingPathComponent(name).path) else { return }
+                    // Cut short, what is left still counts as deleted.
+                    try Self.clear(storageDirectory: room)
+                    try Self.remove(name, in: dir)
+                }
+                box.queue.async { _ = try? box.engine() }
+            }
+        }
+    }
 
     /// The key is server data, not a path. Different keys must also stay distinct on case-insensitive disks.
     private func roomDirectory(_ key: String) -> URL? {
@@ -982,7 +1057,7 @@ public final class SyncbaseClient {
     }
 
     /// Undo one `openRoom`. After the last one the room disconnects, once the server answered its
-    /// writes, and its memory is free when the app lets go of it.
+    /// writes, and its memory is free when the app lets go of it. The 500 rooms opened last stay on disk.
     public func closeRoom(_ key: String) {
         guard let open = rooms[key] else { return }
         rooms[key]!.uses = max(0, open.uses - 1)
@@ -992,6 +1067,7 @@ public final class SyncbaseClient {
             self.rooms[key] = nil
             client.settled = nil
             client.disconnect()
+            self.pruneRooms()
         }
         // Until its replica is read, or that failed, nobody knows whether it holds unsent writes.
         let room = open.client, isKnown = room.isLoaded || room.isRevoked || room.lastError != nil
@@ -1015,6 +1091,7 @@ public final class SyncbaseClient {
     /// Runs `remove` once the engine that may still work in `dir` can write there no more, and ends as cancelled.
     private static func replacing(_ dir: URL, _ remove: @escaping @Sendable () throws -> Void) -> EngineBox {
         EngineBox(folder: dir, models: [], marker: nil) {
+            try Self.hold(Self.workspace(of: dir))
             try remove()
             throw CancellationError()
         }
