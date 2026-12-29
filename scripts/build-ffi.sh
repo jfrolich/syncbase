@@ -5,8 +5,9 @@
 #
 #   linux         libsyncbase_ffi.so and .a for this machine
 #   macos         libsyncbase_ffi.dylib and .a for Apple silicon
-#   ios           ios/ and ios-sim/libsyncbase_ffi.a, and SyncbaseFFI.xcframework if xcodebuild
-#                 is there; needs Xcode, or BLOOD_IOS_SDK and BLOOD_IOS_SIMULATOR_SDK
+#   ios           ios/, ios-sim/ and catalyst/libsyncbase_ffi.a, and SyncbaseFFI.xcframework if
+#                 xcodebuild is there; needs Xcode, or BLOOD_IOS_SDK, BLOOD_IOS_SIMULATOR_SDK and
+#                 BLOOD_MACCATALYST_SDK
 #   android       jniLibs/arm64-v8a/libsyncbase_ffi.so; needs ANDROID_NDK_HOME
 #
 # Without a target it builds for this machine. Blood has no libraries for Intel Macs, for the
@@ -74,6 +75,8 @@ static() {
     case "$*" in
       *ios-sim*) platform=(ios-simulator "$IOS_TARGET" "$(xcrun --sdk iphonesimulator --show-sdk-version)") ;;
       *ios*) platform=(ios "$IOS_TARGET" "$(xcrun --sdk iphoneos --show-sdk-version)") ;;
+      # Catalyst counts in versions of iOS, which the macOS SDK names apart from its own.
+      *maccatalyst*) platform=(mac-catalyst "$IOS_TARGET" "$(plutil -extract SupportedTargets.iosmac.DefaultDeploymentTarget raw "$(xcrun --sdk macosx --show-sdk-path)/SDKSettings.json")") ;;
       *) platform=(macos "$MACOSX_DEPLOYMENT_TARGET" "$(xcrun --sdk macosx --show-sdk-version)") ;;
     esac
     xcrun ld -r -arch arm64 -platform_version "${platform[@]}" -exported_symbols_list "$TMP/list" "${flags[@]}" -all_load "$TMP/all.a" -o "$TMP/syncbase_ffi.o"
@@ -106,12 +109,14 @@ case "$TARGET" in
   ios)
     static "$OUT/ios/libsyncbase_ffi.a" --target ios-arm64
     static "$OUT/ios-sim/libsyncbase_ffi.a" --target ios-sim-arm64
+    static "$OUT/catalyst/libsyncbase_ffi.a" --target maccatalyst-arm64
     if command -v xcodebuild >/dev/null; then
       HEADERS="$ROOT/packages/swift/Sources/CSyncbaseFFI"
       rm -rf "$OUT/SyncbaseFFI.xcframework"
       xcodebuild -create-xcframework \
         -library "$OUT/ios/libsyncbase_ffi.a" -headers "$HEADERS" \
         -library "$OUT/ios-sim/libsyncbase_ffi.a" -headers "$HEADERS" \
+        -library "$OUT/catalyst/libsyncbase_ffi.a" -headers "$HEADERS" \
         -output "$OUT/SyncbaseFFI.xcframework"
     fi
     ;;

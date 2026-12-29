@@ -175,4 +175,4 @@ cargo run -p syncbase-ffi --bin uniffi-bindgen -- generate --no-format \
 cp /tmp/gen/syncbase_ffi.swift Sources/SyncbaseFFI/ && cp /tmp/gen/syncbase_ffiFFI.h Sources/CSyncbaseFFI/
 ```
 
-For an app, run `scripts/build-ffi.sh macos` for `target/ffi/macos/libsyncbase_ffi.a`, and `scripts/build-ffi.sh ios` for `target/ffi/ios/SyncbaseFFI.xcframework` (devices and the simulator). There are no libraries for Intel Macs or the iOS simulator on them.
+For an app, run `scripts/build-ffi.sh macos` for `target/ffi/macos/libsyncbase_ffi.a`, and `scripts/build-ffi.sh ios` for `target/ffi/ios/SyncbaseFFI.xcframework` (devices, the simulator and Mac Catalyst). There are no libraries for Intel Macs or the iOS simulator on them.
