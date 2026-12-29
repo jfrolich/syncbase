@@ -202,7 +202,9 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
       }
     }
     if (options?.stream) {
-      return { key, size: total, etag: stat.etag, body: blob.stream(), arrayBuffer: () => blob.arrayBuffer(), text: () => blob.text() };
+      // Bun 1.4.0 sends all of the file when a response is the stream of a part of it, unless that goes through another.
+      const body = options.range ? blob.stream().pipeThrough(new TransformStream<Uint8Array, Uint8Array>()) : blob.stream();
+      return { key, size: total, etag: stat.etag, body, arrayBuffer: () => blob.arrayBuffer(), text: () => blob.text() };
     }
     let buf: ArrayBuffer;
     try {
