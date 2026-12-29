@@ -116,7 +116,7 @@ The server registers the same command. `apply` must be a pure calculation: no cl
 
 For a rule only the server can decide, queue a `serverOnly` command offline. The owner runs `defineServerCommand` in isolation, then commits the changes and a private receipt together. A retry of an accepted command returns the same outcome for 7 days by default; a rejected one runs again. The sync cursor counts row events, while `commitPosition` counts every transaction, including a command that changes no row. See [durable receipts]({{origin}}/docs#durable-receipts).
 
-A command can queue a [transactional outbox]({{origin}}/docs#transactional-outbox) job in the same commit. The workspace or room runs it after storage succeeds. A lease fences stale writes. External calls can repeat, so use a stable provider request ID or reconcile before retrying. A job can also wait for a signed-in client to run it, under the same lease.
+A command can queue a [transactional outbox]({{origin}}/docs#transactional-outbox) job in the same commit. The workspace or room runs it after storage succeeds. A lease fences stale writes. External calls can repeat, so use a stable provider request ID or reconcile before retrying. A job can also wait for a signed-in client to run it, under the same lease. A job that sends the workspace a summary of its room, such as a status, can pass `latest: true`. A late job then does not overwrite a newer summary.
 
 ### Rule 3. Shared text: every keystroke is kept
 
@@ -239,7 +239,9 @@ The Worker and Node servers check the room ACL against each read's requested gro
 
 Every row ID is a UUID, so rows created offline or in different partitions do not clash. Partition keys are immutable. A split by sync group, field or custom rule needs each write to name its partition. The client takes it from the row it holds or from a new row's data, and the partition checks it without a lookup. A write that would move a row fails with `immutable_partition_key`. To transfer an entity, create a new ID in the destination and delete the original. IDs are unique across the workspace. If two partitions share one by mistake, sync continues, readers show the row of the partition whose name sorts first, and the client reports the clash. Each eviction carries its source partition and sequence, so it cannot remove a newer row or another partition's row. A delta fetch ends when its socket closes or after 10 seconds. A snapshot load ends when its socket closes or no data arrives for 10 seconds. Failed repairs trigger a reconnect with backoff. SQLite rejects maintenance writes from retired owners and repairs a stale head from the surviving log on open.
 
-Each scope has a separate storage prefix and owner, a Durable Object or a leased Node replica. Client patches use the normal commit queue. Only a leased room handler can preview text to authorized subscribers. Passing the original `expectedBaseSeq` prevents a retry from previewing on a changed row. The TypeScript client matches `baseSeq` to the durable row and orders previews by `attempt`, then `streamSeq`. Any durable change to the row clears its previews. No preview enters storage.
+Each scope has a separate storage prefix and owner, a Durable Object or a leased Node replica. On Cloudflare, an app can keep [an object of its own]({{origin}}/docs#your-own-object-in-a-room) in each room's Durable Object, for what belongs to the room but must not sync, such as the sandbox its agent works in. It has private storage, shares the room's only alarm and ends when the room is deleted. Client patches use the normal commit queue. Only a leased room handler can preview text to authorized subscribers. Passing the original `expectedBaseSeq` prevents a retry from previewing on a changed row. The TypeScript and Swift clients match `baseSeq` to the durable row and order previews by `attempt`, then `streamSeq`. Any durable change to the row clears its previews. No preview enters storage.
+
+The Swift client can save rooms on the device, each with its own cursor and unsent writes. A saved session opens from disk before the network replies. The 500 rooms opened last stay there, and any with unsent writes; an older one loads from the server when it is opened. `syncRoom` brings a closed room up to date on disk with one HTTP request and no socket.
 
 A separate search partition indexes changes asynchronously. SQLite records dirty rows with the log; Node owners recover them from delta packs and the log. Search can lag access changes, so opening a result checks access again. `distinctBy` selects one winning hit per session before paging.
 
@@ -306,6 +308,15 @@ Times measured in Chrome on a desktop against a workspace of 50,000 issues. In a
 - **One engine for all your tabs.** Open the app in five tabs and they share one engine and one connection, running in a background worker. The tabs stay in step with each other, and each page stays free to draw.
 - **The same engine on every platform.** The engine is compiled to WebAssembly for browsers and runs natively behind Swift and Kotlin on phones, under Bun or Node for agents, and under Bun for self-hosted servers. Every copy reads the same file format.
 
+### Attachments go to the bucket without passing the sequencer
+
+Alice attaches a screen recording to ISS-42. Her app uploads the bytes over HTTP to the same bucket, and saves only the file's ID on the issue. That ID is an ordinary field, so it is numbered and delivered like any other edit. Other devices download the bytes only when they need them. A server accepts [files]({{origin}}/docs#files) once you set a size limit.
+
+- **A file is never held whole.** The server passes the bytes on as they arrive, in both directions. An upload that does not say its length is stored in pieces of 8 MB, with one piece in memory at a time.
+- **Over 16 MB, a file goes in parts.** Cloudflare refuses a request that is too large, 100 MB on its smaller plans. The client sends a large file in parts, and the server makes them one file without copying them.
+- **A reader can ask for a part.** A download answers a range request, so a video player can start before the whole file is there and can jump ahead.
+- **Private until you share it.** Only the uploader can read a file, unless it was uploaded with sync groups. A signed link lets anyone who has it read that one file, for an hour at most.
+
 ## 08 — Running it
 
 Run it on Cloudflare, or on your own machines over any S3-style bucket. The four parts and the files in the bucket are the same in both setups; only the host differs. On Cloudflare, fan-out and the sequencer are *Durable Objects*: Cloudflare's name for a tiny server with its own storage that exists exactly once and wakes up when it is needed.
@@ -370,6 +381,7 @@ The bucket in the search test was a folder on the test machine, so its times con
 | Ordinary fields (title, status, assignee) | [`@field()` and `save()`]({{origin}}/docs#field-edits) | Only the changed fields are sent. Edits to different fields are all kept. |
 | A counter or a total (votes, usage, stock) | [`defineCommand()`]({{origin}}/docs#commands) | The action runs again on the newest value, so nothing is lost. |
 | Text several people type in (descriptions, agent output) | [`@crdtField()`]({{origin}}/docs#crdt-fields) | Everyone's typing is merged, and streams to others as it is written. |
+| Attachments (screenshots, recordings, documents) | [`store.files.upload()`]({{origin}}/docs#files) | The bytes go to the bucket. The row keeps only the file's ID. |
 | Cursors and "is typing" (also "agent is running tests") | [`useAwareness()`]({{origin}}/docs#presence) | Shown live to people in the same groups. Never stored. |
 | Agent changes a person approves (bulk triage, suggested edits) | [`createOverlay()`]({{origin}}/docs#overlays) | A private draft that is promoted or discarded as a whole. |
 | Who may see which rows (teams, projects, private rows) | [`syncGroups` and a token]({{origin}}/docs#authorization) | Rows outside a device's groups are never sent to it. |
