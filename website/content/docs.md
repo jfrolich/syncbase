@@ -460,7 +460,7 @@ await issue.save();
 const blob = await store.files.download(issue.attachmentId);
 ```
 
-`upload(body, { name?, contentType?, syncGroups?, signal?, size? })` accepts a `File`, `Blob`, `ArrayBuffer`, `Uint8Array`, or a `ReadableStream` with its `size` in bytes. A file over 16 MiB goes in parts, so a proxy's limit on one request does not limit the file. It returns `{ id, name, contentType, size, syncGroups }`, with size in bytes. The name and MIME type default to those of the file, falling back to `file` and `application/octet-stream`. `download(id, signal?)` returns a `Blob`. `delete(id, signal?)` removes the file. Each signal is an `AbortSignal`.
+`upload(body, { name?, contentType?, syncGroups?, signal?, size? })` accepts a `File`, `Blob`, `ArrayBuffer`, `Uint8Array`, or a `ReadableStream`. A file over 16 MiB goes in parts, so a proxy's limit on one request does not limit the file. Give a stream its `size` in bytes if you know it: without one it can have 4 GiB at most. It returns `{ id, name, contentType, size, syncGroups }`, with size in bytes. The name and MIME type default to those of the file, falling back to `file` and `application/octet-stream`. `download(id, signal?)` returns a `Blob`. `delete(id, signal?)` removes the file. Each signal is an `AbortSignal`.
 
 When the server rejects a request, the promise rejects with a `FileTransferError`. Check `error.status` for the HTTP status, for example `413` for an oversized file.
 
@@ -474,9 +474,11 @@ const url = await store.files.signedUrl(issue.attachmentId, { expiresInSeconds: 
 
 `signedUrl(id, { expiresInSeconds?, signal? })` returns a URL served by Syncbase. It defaults to five minutes and accepts whole seconds from 1 to 3600. Use it in an `<img>` for PNG, JPEG, GIF, WebP or AVIF. Syncbase serves other types as downloads.
 
+**Part of a file** is what a `GET` with a `Range` header answers, such as `Range: bytes=0-1023`, with a token or a signed link. A video player needs that to start before all of a video is there, and to jump in it. One range per request: a request for several gets the whole file. So does one for a file that was joined from parts before 0.0.13, which has no `Accept-Ranges` header.
+
 Anyone with the URL can read that one file until the link expires or the file is deleted, even if the person who created the link loses group access. Use `download` instead when every request must check current permissions.
 
-**Enable files on the server** by setting a positive per-upload byte limit. Zero or omitted disables all file routes. A file is streamed to and from the bucket and is never in memory whole. An upload needs a `Content-Length`, which `upload` sends. Cloudflare refuses a request larger than your zone's plan allows, 100 MB on Free and Pro. To send a larger file over plain HTTP, upload its parts as files, then `POST /sync/files?name=…&part=<id>&part=<id>` with an empty body. An upload that is cut off can leave parts behind, as private files of the uploader. Keep the bucket private and give every replica the same configuration.
+**Enable files on the server** by setting a positive per-upload byte limit. Zero or omitted disables all file routes. A file is streamed to and from the bucket and is never in memory whole. An upload without a `Content-Length`, such as `curl -T -`, is stored in pieces of 8 MiB, and one piece at a time is in memory. One that is cut off or goes over the limit leaves no file. Cloudflare refuses a request larger than your zone's plan allows, 100 MB on Free and Pro. To send a larger file over plain HTTP, upload its parts as files, then `POST /sync/files?name=…&part=<id>&part=<id>` with an empty body. An upload that is cut off can leave parts behind, as private files of the uploader. Keep the bucket private and give every replica the same configuration.
 
 - Cloudflare: pass `maxFileBytes: 10 * 1024 * 1024` to `createSyncbaseWorker` for 10 MiB. It uses `getR2(env)`. In the Cloudflare template, set `SYNCBASE_MAX_FILE_BYTES = "10485760"` under `[vars]`.
 - Self-hosted: pass `--max-file-bytes 10485760` to `syncbase serve`, or set `maxFileBytes` on `createClusterSyncbaseServer` or `createStandaloneSyncbaseServer`. Both use the existing S3-compatible object store, or the local directory without S3.
@@ -1652,10 +1654,10 @@ await compactor.sweepOrphans();   // unreferenced objects, including what its ow
 | `/sync/explain` | POST | Query plan; `analyze: true` also executes it and reports I/O and row counts. |
 | `/sync/delta` | GET, POST | Catch up from `lastSeq`. |
 | `/sync/mutate` | POST | Submit mutations over HTTP (coalesced by fan-out). |
-| `/sync/files` | POST | Raw body with `Content-Type`, optional `name` and repeated `syncGroup` query parameters. Returns JSON (201), or 413 over the limit. |
-| `/sync/files/:id` | GET, DELETE | Download the bytes as an attachment or delete the file (204). Missing and unreadable files both return 404. |
+| `/sync/files` | POST | Raw body with `Content-Type`, with or without `Content-Length`, optional `name` and repeated `syncGroup` query parameters. Returns JSON (201), or 413 over the limit. |
+| `/sync/files/:id` | GET, DELETE | Download the bytes as an attachment, or with `Range` a part of them (206, or 416 when it is outside the file), or delete the file (204). Missing and unreadable files both return 404. |
 | `/sync/files/:id/sign` | POST | With optional `expiresInSeconds`, returns `{ link }` for a reader. |
-| `/sync/files/:id?link=…` | GET | Read with a signed link instead of a sync token. Invalid or expired links return 403. |
+| `/sync/files/:id?link=…` | GET | Read with a signed link instead of a sync token, also with `Range`. Invalid or expired links return 403. |
 
 The declarative POST routes accept JSON `{ spec: QuerySpec, syncGroups?, analyze? }`, with ordinary JavaScript-valued filters. `syncGroups` can narrow the caller's authorized groups, never expand them. `analyze` applies to explain.
 

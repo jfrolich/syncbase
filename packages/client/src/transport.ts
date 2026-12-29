@@ -204,33 +204,42 @@ export function httpAuthHeaders(token?: string, userId?: string): Record<string,
 /** A file larger than this goes in parts. */
 const FILE_PART_BYTES = 16 * 1024 * 1024;
 
-function* slices(body: Blob | ArrayBuffer | Uint8Array<ArrayBuffer>, size: number): Generator<Blob> {
+/** Parts one file can have: what the address of the request that joins them has room for. */
+export const MAX_FILE_PARTS = 256;
+
+function* slices(body: Blob | ArrayBuffer | Uint8Array<ArrayBuffer>, size: number): Generator<{ bytes: Blob; last: boolean }> {
   const whole = body instanceof Blob ? body : new Blob([body]);
-  for (let at = 0; at < whole.size; at += size) yield whole.slice(at, at + size);
+  for (let at = 0; at < whole.size; at += size) yield { bytes: whole.slice(at, at + size), last: at + size >= whole.size };
 }
 
-async function* streamParts(body: ReadableStream<Uint8Array>, size: number, total: number): AsyncGenerator<Blob> {
+/**
+ * A stream in pieces of `size` bytes, of which only the last is smaller. Holds one at a time. Fails if there are not `total` bytes.
+ * @internal
+ */
+export async function* streamParts(body: ReadableStream<Uint8Array>, size: number, total?: number): AsyncGenerator<{ bytes: Uint8Array<ArrayBuffer>; last: boolean }> {
   const reader = body.getReader();
-  let part = new Uint8Array(Math.min(size, total)), at = 0, read = 0;
+  let left = total ?? Infinity, part = new Uint8Array(Math.min(size, left)), at = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      read += value.byteLength;
-      if (read > total) break;
+      if (value.byteLength > left) throw new Error(`The stream has more than ${total} bytes`);
       for (let from = 0; from < value.byteLength;) {
+        // Only now is it sure that a full one is not the last.
+        if (at === part.length) {
+          yield { bytes: part, last: false };
+          part = new Uint8Array(Math.min(size, left));
+          at = 0;
+        }
         const some = value.subarray(from, from + part.length - at);
         part.set(some, at);
         from += some.byteLength;
         at += some.byteLength;
-        if (at < part.length || at < size) continue;
-        yield new Blob([part]);
-        part = new Uint8Array(Math.min(size, total - read + value.byteLength - from));
-        at = 0;
+        left -= some.byteLength;
       }
     }
-    if (read !== total) throw new Error(`The stream has ${read < total ? "fewer" : "more"} than ${total} bytes`);
-    if (at || !total) yield new Blob([part]);
+    if (total !== undefined && left) throw new Error(`The stream has fewer than ${total} bytes`);
+    yield { bytes: part.subarray(0, at), last: true };
   } finally {
     await reader.cancel().catch(() => {});
   }
@@ -255,9 +264,9 @@ export class SyncbaseFiles {
   }
 
   /**
-   * Upload a File, Blob, raw bytes, or a stream of `size` bytes. Private to the uploader unless given sync groups.
+   * Upload a File, Blob, raw bytes, or a stream. Private to the uploader unless given sync groups.
    * A large one goes in parts, because a proxy such as Cloudflare refuses a large request. A stream is
-   * read a part at a time.
+   * read a part at a time. One without its `size` can have 4 GiB.
    */
   async upload(
     body: Blob | ArrayBuffer | Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array>,
@@ -271,14 +280,14 @@ export class SyncbaseFiles {
     const post = async (query: URLSearchParams, body: Blob | ArrayBuffer | Uint8Array<ArrayBuffer> | string) =>
       (await this.request(`?${query}`, { method: "POST", headers: { "content-type": contentType }, body, signal })).json() as Promise<SyncbaseFile>;
     const size = body instanceof ReadableStream ? options.size : body instanceof Blob ? body.size : body.byteLength;
-    if (size === undefined) throw new TypeError("A stream needs its size");
-    const partSize = Math.max(FILE_PART_BYTES, Math.ceil(size / 256));
-    if (size <= partSize && !(body instanceof ReadableStream)) return post(params, body);
+    const partSize = Math.max(FILE_PART_BYTES, Math.ceil((size ?? 0) / MAX_FILE_PARTS));
+    if (!(body instanceof ReadableStream) && size! <= partSize) return post(params, body);
     const parts: string[] = [];
     try {
-      for await (const part of body instanceof ReadableStream ? streamParts(body, partSize, size) : slices(body, partSize)) {
-        if (size <= partSize) return await post(params, part);
-        parts.push((await post(new URLSearchParams({ name }), part)).id);
+      for await (const { bytes, last } of body instanceof ReadableStream ? streamParts(body, partSize, size) : slices(body, partSize)) {
+        if (last && !parts.length) return await post(params, bytes);
+        if (parts.length === MAX_FILE_PARTS) throw new Error("This stream is too long to upload without its size");
+        parts.push((await post(new URLSearchParams({ name }), bytes)).id);
       }
       for (const part of parts) params.append("part", part);
       return await post(params, "");

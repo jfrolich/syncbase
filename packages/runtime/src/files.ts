@@ -1,14 +1,14 @@
-import type { SyncbaseFile } from "@syncbase/client";
+import { MAX_FILE_PARTS, type SyncbaseFile, streamParts } from "@syncbase/client";
 import { signFileLink, verifyFileLink } from "./auth.ts";
 import type { R2BucketLike } from "./bindings.ts";
 import { type KeyPrefixMode, workspaceStoragePrefix } from "./object-store.ts";
 import type { AuthenticatedUser } from "./worker.ts";
 
 const fileId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-/** What the address of the request that joins them has room for. */
-const MAX_PARTS = 256;
+/** An upload that does not say its length is cut in pieces of this size: a bucket has to know the size of what it gets. */
+const PIECE_BYTES = 8 * 1024 * 1024;
 const filePath = /^\/sync\/files\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\/sign)?$/;
-const headers = { "access-control-allow-origin": "*", "cache-control": "private, no-store" };
+const headers = { "access-control-allow-origin": "*", "access-control-expose-headers": "accept-ranges, content-range, etag", "cache-control": "private, no-store" };
 
 export function isFileRequest(pathname: string): boolean {
   return pathname === "/sync/files" || pathname.startsWith("/sync/files/");
@@ -20,22 +20,46 @@ export function syncPreflight(): Response {
     headers: {
       "access-control-allow-origin": "*",
       "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-      "access-control-allow-headers": "content-type, authorization, accept, x-user, x-syncbase-schema-version",
+      "access-control-allow-headers": "content-type, authorization, accept, x-user, x-syncbase-schema-version, range, if-range",
     },
   });
 }
 
-/** What a bucket holds about a file. The bytes of one that came in parts are in those. */
-interface StoredFile extends SyncbaseFile { owner: string; parts?: string[] }
+/** What a bucket holds about a file. The bytes of one that came in parts are in those. Older files do not have the `sizes` of theirs. */
+interface StoredFile extends SyncbaseFile { owner: string; parts?: string[]; sizes?: number[] }
 
-/** The objects one after the other. */
-function joined(bucket: R2BucketLike, keys: string[], size: number): ReadableStream<Uint8Array> {
+interface Span { offset: number; length: number }
+
+/** The one range a request asks for. Null is all of it, also for a header we do not follow: HTTP lets a server ignore those. */
+function rangeOf(header: string | null, size: number): Span | "outside" | null {
+  const [, from, to] = /^bytes=(\d*)-(\d*)$/i.exec(header?.trim() ?? "") ?? [];
+  if (from === undefined || to === undefined || (!from && !to)) return null;
+  if (!from) return Number(to) && size ? { offset: Math.max(0, size - Number(to)), length: Math.min(size, Number(to)) } : "outside";
+  if (to && Number(to) < Number(from)) return null;
+  if (Number(from) >= size) return "outside";
+  return { offset: Number(from), length: (to ? Math.min(size, Number(to) + 1) : size) - Number(from) };
+}
+
+/** Where a range of a file is in its parts. */
+function within(sizes: number[], { offset, length }: Span): { part: number; range: Span }[] {
+  const out: { part: number; range: Span }[] = [];
+  let start = 0;
+  sizes.forEach((size, part) => {
+    const from = Math.max(offset, start), to = Math.min(offset + length, start + size);
+    if (from < to) out.push({ part, range: { offset: from - start, length: to - from } });
+    start += size;
+  });
+  return out;
+}
+
+/** The objects, or a range of each, one after the other. */
+function joined(bucket: R2BucketLike, pieces: { key: string; range?: Span }[], size: number): ReadableStream<Uint8Array> {
   // On Workers a response has a Content-Length only when its stream knows it.
   const { FixedLengthStream = null } = globalThis as { FixedLengthStream?: new (size: number) => TransformStream<Uint8Array, Uint8Array> };
   const { readable, writable } = FixedLengthStream ? new FixedLengthStream(size) : new TransformStream<Uint8Array, Uint8Array>();
   void (async () => {
-    for (const key of keys) {
-      const part = await bucket.get(key, { stream: true });
+    for (const { key, range } of pieces) {
+      const part = await bucket.get(key, { stream: true, range });
       if (!part) throw new Error(`Part of a file is missing: ${key}`);
       await (part.body ?? new Response(await part.arrayBuffer()).body!).pipeTo(writable, { preventClose: true });
     }
@@ -87,17 +111,17 @@ export async function handleFileRequest(
     // A large file comes as files of its own first, and this makes them one.
     const parts = url.searchParams.getAll("part");
     if (parts.length) {
-      if (parts.length > MAX_PARTS || new Set(parts).size < parts.length || !parts.every((part) => fileId.test(part))) return error(400, "Invalid parts");
+      if (parts.length > MAX_FILE_PARTS || new Set(parts).size < parts.length || !parts.every((part) => fileId.test(part))) return error(400, "Invalid parts");
       const found = await Promise.all(parts.map(async (part) => {
         const meta = await bucket.get(`${prefix}${part}.json`);
         return meta && JSON.parse(await meta.text()) as StoredFile;
       }));
       if (!found.every((part) => part && part.owner === auth.userId && !part.parts)) return error(404, "File not found");
-      const size = found.reduce((sum, part) => sum + part!.size, 0);
+      const sizes = found.map((part) => part!.size), size = sizes.reduce((sum, n) => sum + n, 0);
       if (size > maxFileBytes) return error(413, `File exceeds ${maxFileBytes} bytes`);
       const file: SyncbaseFile = { id: crypto.randomUUID(), name, contentType, size, syncGroups };
       try {
-        await bucket.put(`${prefix}${file.id}.json`, JSON.stringify({ ...file, owner: auth.userId, parts }));
+        await bucket.put(`${prefix}${file.id}.json`, JSON.stringify({ ...file, owner: auth.userId, parts, sizes }));
       } catch {
         await bucket.delete(`${prefix}${file.id}.json`);
         return error(502, "File storage failed");
@@ -106,25 +130,41 @@ export async function handleFileRequest(
       await bucket.delete(parts.map((part) => `${prefix}${part}.json`));
       return Response.json(file, { status: 201, headers });
     }
-    // The file goes to the bucket as it comes in and is never in memory whole. A bucket has to know its size first.
-    const length = request.headers.get("content-length");
-    if (length === null) return error(411, "Content-Length required");
-    const size = Number(length);
-    if (size > maxFileBytes) return error(413, `File exceeds ${maxFileBytes} bytes`);
-    const file: SyncbaseFile = { id: crypto.randomUUID(), name, contentType, size, syncGroups };
-    const key = prefix + file.id;
-    // Publish access metadata last. Keep the content object byte-for-byte identical on every backend.
+    // The file goes to the bucket as it comes in and is never in memory whole.
+    const length = request.headers.get("content-length") ?? (request.body ? null : "0"), id = crypto.randomUUID(), key = prefix + id;
+    const tooLarge = () => error(413, `File exceeds ${maxFileBytes} bytes`);
+    if (Number(length) > maxFileBytes) return tooLarge();
+    const pieces: string[] = [], sizes: number[] = [];
+    const store = async (key: string, bytes: ReadableStream<Uint8Array> | Uint8Array | string, size: number) => {
+      const stored = await bucket.put(key, bytes, { httpMetadata: { contentType }, size });
+      if (stored === null || stored === "conflict") throw new Error("File storage failed");
+    };
+    // Either write may have landed before a timeout. The id has not been handed out yet.
+    const undo = () => bucket.delete([key, `${key}.json`, ...pieces.map((piece) => prefix + piece)]);
+    let size = Number(length);
     try {
-      const stored = await bucket.put(key, request.body ?? "", { httpMetadata: { contentType }, size });
-      if (stored === null || stored === "conflict") return error(502, "File storage failed");
-      const published = await bucket.put(`${key}.json`, JSON.stringify({ ...file, owner: auth.userId }));
+      if (length !== null) await store(key, request.body ?? "", size);
+      else for await (const { bytes, last } of streamParts(request.body!, PIECE_BYTES)) {
+        size += bytes.byteLength;
+        if (size > maxFileBytes) {
+          await undo();
+          return tooLarge();
+        }
+        // A small one is stored like any other.
+        if (last && !pieces.length) { await store(key, bytes, size); break; }
+        pieces.push(crypto.randomUUID());
+        sizes.push(bytes.byteLength);
+        await store(prefix + pieces.at(-1), bytes, bytes.byteLength);
+      }
+      const file: SyncbaseFile = { id, name, contentType, size, syncGroups };
+      // Publish access metadata last. Keep the content byte-for-byte identical on every backend.
+      const published = await bucket.put(`${key}.json`, JSON.stringify({ ...file, owner: auth.userId, ...(pieces.length ? { parts: pieces, sizes } : {}) }));
       if (published === null || published === "conflict") throw new Error("File metadata storage failed");
+      return Response.json(file, { status: 201, headers });
     } catch {
-      // Either write may have landed before a timeout. The id has not been handed out yet.
-      await bucket.delete([key, `${key}.json`]);
+      await undo();
       return error(502, "File storage failed");
     }
-    return Response.json(file, { status: 201, headers });
   }
 
   if (!id) return error(404, "File not found");
@@ -153,20 +193,31 @@ export async function handleFileRequest(
       return new Response(null, { status: 204, headers });
     }
   }
+  // A file never changes, so its id says which bytes these are.
+  const etag = `"${id}"`, ifRange = request.headers.get("if-range"), ranges = !file.parts || !!file.sizes;
+  const range = ranges && (ifRange === null || ifRange === etag) ? rangeOf(request.headers.get("range"), file.size) : null;
+  if (range === "outside") return Response.json({ error: "Range outside the file" }, { status: 416, headers: { ...headers, "content-range": `bytes */${file.size}` } });
+  const length = range ? range.length : file.size;
   let body: ReadableStream<Uint8Array> | ArrayBuffer;
-  if (file.parts) body = joined(bucket, file.parts.map((part) => prefix + part), file.size);
-  else {
-    const object = await bucket.get(key, { stream: true });
+  if (file.parts) {
+    const { parts, sizes } = file;
+    body = joined(bucket, range ? within(sizes!, range).map(({ part, range }) => ({ key: prefix + parts[part], range })) : parts.map((part) => ({ key: prefix + part })), length);
+  } else {
+    const object = await bucket.get(key, { stream: true, ...(range ? { range } : {}) });
     if (!object) return error(404, "File not found");
     body = object.body ?? await object.arrayBuffer();
   }
   const filename = encodeURIComponent(file.name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`);
   const inline = link !== null && /^image\/(png|jpeg|gif|webp|avif)$/i.test(file.contentType);
   return new Response(body, {
+    status: range ? 206 : 200,
     headers: {
       ...headers,
+      ...(ranges ? { "accept-ranges": "bytes" } : {}),
+      ...(range ? { "content-range": `bytes ${range.offset}-${range.offset + length - 1}/${file.size}` } : {}),
+      etag,
       "content-type": file.contentType,
-      "content-length": String(file.size),
+      "content-length": String(length),
       "content-disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${filename}`,
       "referrer-policy": "no-referrer",
       "x-content-type-options": "nosniff",

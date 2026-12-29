@@ -163,9 +163,11 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     expect((await enabled.fetch(post("?name=..%2Fmanifest.json", "ok"), {})).status).toBe(400);
     expect((await enabled.fetch(post("?syncGroup=team:a&syncGroup=team:b", "ok"), {})).status).toBe(403);
     expect((await enabled.fetch(post("", "abcd"), {})).status).toBe(413);
-    // A bucket has to know the size of a stream first.
-    expect((await enabled.fetch(new Request(url, { method: "POST", headers, body: new Blob(["ok"]).stream() }), {})).status).toBe(411);
+    // One that does not say its length is refused once it is too long.
+    const stream = (body: string) => new Request(url, { method: "POST", headers, body: new Blob([body]).stream() });
+    expect((await enabled.fetch(stream("abcd"), {})).status).toBe(413);
     expect(r2.keys()).toEqual([]);
+    expect(await (await enabled.fetch(stream("ab"), {})).json()).toMatchObject({ size: 2 });
     expect((await enabled.fetch(post("", "abc"), {})).status).toBe(201);
 
     // A metadata write can land and then time out. Only the first upload should remain.
@@ -178,6 +180,30 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     };
     expect((await enabled.fetch(post("", "xyz"), {})).status).toBe(502);
     expect(r2.keys()).toEqual(original);
+  });
+
+  test("a download can ask for a range, also of a file in parts", async () => {
+    const worker = fileWorker(new MemoryR2Bucket(), 100, "file-test"), url = "https://sync.example/sync/files", headers = { authorization: "Bearer alice" };
+    const post = async (query: string, body: string) => (await (await worker.fetch(new Request(url + query, { method: "POST", headers: { ...headers, "content-length": String(body.length) }, body }), {})).json() as { id: string }).id;
+    const whole = await post("", "0123456789"), joined = await post(`?part=${await post("", "012")}&part=${await post("", "3")}&part=${await post("", "456789")}`, "");
+    const { link } = await (await worker.fetch(new Request(`${url}/${joined}/sign`, { method: "POST", headers }), {})).json() as { link: string };
+    for (const [at, id] of [[`/${whole}`, whole], [`/${joined}`, joined], [`/${joined}?link=${link}`, joined]] as const) {
+      const get = async (range: Record<string, string>) => {
+        const res = await worker.fetch(new Request(url + at, { headers: at.includes("link") ? range : { ...headers, ...range } }), {});
+        return [res.status, res.headers.get("content-range"), res.status === 416 ? "" : await res.text(), res.status === 416 ? "" : res.headers.get("content-length")];
+      };
+      const all = [200, null, "0123456789", "10"];
+      for (const [range, ...expected] of [
+        ["bytes=0-1", 206, "bytes 0-1/10", "01", "2"], ["bytes=2-4", 206, "bytes 2-4/10", "234", "3"], ["bytes=3-3", 206, "bytes 3-3/10", "3", "1"],
+        ["bytes=4-", 206, "bytes 4-9/10", "456789", "6"], ["bytes=8-99", 206, "bytes 8-9/10", "89", "2"], ["bytes=-7", 206, "bytes 3-9/10", "3456789", "7"],
+        ["bytes=-99", 206, "bytes 0-9/10", "0123456789", "10"], ["bytes=9-", 206, "bytes 9-9/10", "9", "1"],
+        ["bytes=10-", 416, "bytes */10", "", ""], ["bytes=-0", 416, "bytes */10", "", ""],
+        // What a server may ignore.
+        ["bytes=5-2", ...all], ["bytes=0-1,4-5", ...all], ["bytes=-", ...all], ["lines=0-1", ...all],
+      ] as const) expect([range, ...await get({ range })]).toEqual([range, ...expected]);
+      expect((await get({ range: "bytes=0-1", "if-range": `"${id}"` }))[0]).toBe(206);
+      expect(await get({ range: "bytes=0-1", "if-range": '"another"' })).toEqual([...all]);
+    }
   });
 
   test("signed downloads are limited to one file and expire at the requested time", async () => {

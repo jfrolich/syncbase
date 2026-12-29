@@ -140,6 +140,9 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
     const image = await fetch(`${path}?link=${link}`);
     expect(image.headers.get("content-disposition")).toStartWith("inline;");
     expect(Bun.hash(await image.arrayBuffer())).toBe(Bun.hash(body));
+    const some = await fetch(`${path}?link=${link}`, { headers: { range: "bytes=1000-3000000" } });
+    expect([some.status, some.headers.get("content-length"), some.headers.get("content-range")]).toEqual([206, "2999001", `bytes 1000-3000000/${body.length}`]);
+    expect(Bun.hash(await some.arrayBuffer())).toBe(Bun.hash(body.slice(1000, 3_000_001)));
     const part = async (name: string) => (await (await fetch(url, { method: "POST", headers: headers(ws), body: name.repeat(100_000) })).json() as { id: string }).id;
     const [one, two] = [await part("a"), await part("b")];
     const join = (user: string) => fetch(`${url}?name=both&part=${two}&part=${one}`, { method: "POST", headers: headers(ws, user) });
@@ -147,6 +150,23 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
     const both = await fetch(`${url}/${(await (await join("alice")).json() as { id: string }).id}`, { headers: headers(ws) });
     expect(both.headers.get("content-length")).toBe("200000");
     expect(await both.text()).toBe("b".repeat(100_000) + "a".repeat(100_000));
+    const middle = await fetch(both.url, { headers: { ...headers(ws), range: "bytes=99998-100000" } });
+    expect([middle.status, middle.headers.get("content-length"), await middle.text()]).toEqual([206, "3", "bba"]);
+    // Without a length it is stored in pieces of 8 MiB.
+    const long = new Uint8Array(20 * 1024 * 1024 + 3).map((_, i) => i * 31 + (i >> 16));
+    const streamed = await (await fetch(url, { method: "POST", headers: headers(ws), body: new Blob([long]).stream() })).json() as { id: string; size: number };
+    expect(streamed.size).toBe(long.length);
+    expect(Bun.hash(await (await fetch(`${url}/${streamed.id}`, { headers: headers(ws) })).arrayBuffer())).toBe(Bun.hash(long));
+    const from = 8 * 1024 * 1024 - 2, over = await fetch(`${url}/${streamed.id}`, { headers: { ...headers(ws), range: `bytes=${from}-${from + 9_000_000}` } });
+    expect(Bun.hash(await over.arrayBuffer())).toBe(Bun.hash(long.slice(from, from + 9_000_001)));
+    // One that is cut off is no file.
+    const stored = async () => (await (await mf.getR2Bucket("SEGMENTS")).list()).objects.filter((o) => o.key.includes("/files/")).length, before = await stored();
+    const cut = await Bun.connect({ hostname: "127.0.0.1", port: Number(new URL(baseUrl).port), socket: { data() {} } });
+    cut.write(`POST /sync/files HTTP/1.1\r\nHost: x\r\n${Object.entries(headers(ws)).map(([k, v]) => `${k}: ${v}\r\n`).join("")}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n`);
+    await Bun.sleep(300);
+    cut.terminate();
+    await Bun.sleep(700);
+    expect(await stored()).toBe(before);
     expect((await fetch(path, { headers: headers(ws), method: "DELETE" })).status).toBe(204);
     expect((await fetch(path, { headers: headers(ws) })).status).toBe(404);
     expect((await fetch(`${path}?link=${link}`)).status).toBe(404);

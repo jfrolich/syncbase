@@ -372,15 +372,15 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
         status: res.status,
       });
     }
-    if (options?.stream && !options.range && res.body) {
-      return { key, size: Number(res.headers.get("content-length")), etag: normalizeEtag(res.headers.get("etag")), body: res.body, arrayBuffer: () => res.arrayBuffer(), text: () => res.text() };
+    // On a range read the object's size is the total after the slash in `Content-Range`.
+    const total = /\/(\d+)\s*$/.exec(res.headers.get("content-range") ?? "")?.[1];
+    if (options?.stream && res.body) {
+      return { key, size: Number(total ?? res.headers.get("content-length")), etag: normalizeEtag(res.headers.get("etag")), body: res.body, arrayBuffer: () => res.arrayBuffer(), text: () => res.text() };
     }
     const buf = new Uint8Array(await res.arrayBuffer());
-    // On a range read the object's size is the total after the slash in `Content-Range`.
-    const total = /\/(\d+)\s*$/.exec(res.headers.get("content-range") ?? "");
     return {
       key,
-      size: total ? Number(total[1]) : buf.byteLength,
+      size: total ? Number(total) : buf.byteLength,
       etag: normalizeEtag(res.headers.get("etag")),
       arrayBuffer: async () => buf.slice().buffer,
       text: async () => new TextDecoder().decode(buf),

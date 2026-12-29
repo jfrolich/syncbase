@@ -531,6 +531,12 @@ for (const where of ["disk", "S3"] as const) {
       try { whole = await files.upload(new Blob([large]).stream(), { size: large.length, name: "large" }); } finally { globalThis.fetch = real; }
       expect([sent.length, whole.size, whole.name]).toEqual([4, large.length, "large"]);
       expect(Bun.hash(await (await files.download(whole.id)).arrayBuffer())).toBe(Bun.hash(large));
+      // The parts are of 16 MiB, and this range has the end of one, all of the next and the start of the last.
+      const from = 16 * 1024 * 1024 - 5, to = 32 * 1024 * 1024 + 5;
+      const some = await fetch(`${srv.url}/sync/files/${whole.id}`, { headers: { range: `bytes=${from}-${to}` } });
+      expect([some.status, some.headers.get("content-range")]).toEqual([206, `bytes ${from}-${to}/${large.length}`]);
+      expect(Bun.hash(await some.arrayBuffer())).toBe(Bun.hash(large.slice(from, to + 1)));
+      expect(await (await fetch(`${srv.url}/sync/files/${id}`, { headers: { range: "bytes=-4" } })).bytes()).toEqual(bytes.slice(-4));
       await expect(files.download(sent[0]!)).rejects.toMatchObject({ status: 404 });
       expect((await fetch(`${srv.url}/sync/files?part=${whole.id}`, { method: "POST" })).status).toBe(404);
       const others = await kept();
@@ -543,6 +549,23 @@ for (const where of ["disk", "S3"] as const) {
       await Bun.sleep(200);
       half.terminate();
       await Bun.sleep(500);
+      expect(await kept()).toEqual(before);
+      // Without its size: from the client, and in one request.
+      const client = (body: ReadableStream<Uint8Array>) => files.upload(body);
+      const plain = async (body: ReadableStream<Uint8Array>) => (await fetch(`${srv.url}/sync/files`, { method: "POST", body })).json() as Promise<{ id: string; size: number }>;
+      // Exactly one piece, and one byte more: the client cuts at 16 MiB and the server at 8.
+      for (const [send, length] of [[client, 16 * 1024 * 1024], [client, 16 * 1024 * 1024 + 1], [plain, 0], [plain, 8 * 1024 * 1024], [plain, 8 * 1024 * 1024 + 1]] as const) {
+        const file = await send(new Blob([large.slice(0, length)]).stream());
+        expect(file.size).toBe(length);
+        expect(Bun.hash(await (await files.download(file.id)).arrayBuffer())).toBe(Bun.hash(large.slice(0, length)));
+        await files.delete(file.id);
+      }
+      expect(await kept()).toEqual(before);
+      const cut = await Bun.connect({ hostname: "127.0.0.1", port: srv.port!, socket: { data() {} } });
+      cut.write("POST /sync/files HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+      await Bun.sleep(100);
+      cut.terminate();
+      await Bun.sleep(200);
       expect(await kept()).toEqual(before);
     } finally { srv.close(); s3.server.stop(true); rmSync(dataDir, { recursive: true, force: true }); }
   });
