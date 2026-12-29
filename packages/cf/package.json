@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/cf",
-  "version": "0.0.12",
+  "version": "0.0.13",
   "description": "Syncbase server on Cloudflare Workers, Durable Objects and R2",
   "license": "Apache-2.0",
   "homepage": "https://syncbase.org",
