@@ -46,7 +46,7 @@ import {
   type AuthenticatedUser,
   type ScopeAcl, type ScopeAuthorization, type SearchProjectionOptions,
   type WorkspaceSequencerOptions, type ProjectionTargets, type SearchProjectionEvent, type TailSnapshot,
-  ScopedSyncRoom, scopeAclAllows, scopeStoragePrefix, scopeTombstoneKey, pendingScopeDeletionPrefix, sweepDeletedScopePrefix,
+  SyncScope, scopeAclAllows, scopeStoragePrefix, scopeTombstoneKey, pendingScopeDeletionPrefix, sweepDeletedScopePrefix,
   SearchProjectionIngestor, ObjectProjectionStateStore,
   type BeforeWriteHook,
   type ClusterNode,
@@ -465,7 +465,7 @@ export interface ClusterWsData {
 
 interface OwnedWorkspace {
   marker?: WorkMarker;
-  room?: ScopedSyncRoom;
+  scope?: SyncScope;
   ingestor?: SearchProjectionIngestor;
   epoch: number;
   sequencer: WorkspaceSequencer;
@@ -655,7 +655,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   // from object-store segments and delta packs without claiming `own.json`.
   const coldReadWorker = createSyncbaseWorker<undefined>({
     authorizeScope: async (auth, key) => ({ allowed: false, ...await options.authorizeScope?.(auth, key), cold: true }),
-    getScopeRoom: () => { throw new Error("cold scope cannot wake an owner"); },
+    getScope: () => { throw new Error("cold scope cannot wake an owner"); },
     resolveQueryOnlyPartitions: options.resolveQueryOnlyPartitions,
     readQueryOnlyTail: searchTail,
     schema,
@@ -1194,17 +1194,17 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         fanoutBus: bus,
         onFenced: () => dropOwned(local),
       };
-      const room: ScopedSyncRoom | undefined = local.scope && new ScopedSyncRoom({
+      const scope: SyncScope | undefined = local.scope && new SyncScope({
         ...config, ...local.scope, deltaPacks: true,
         searchProjection: options.searchProjection,
         createSequencer: opts => new OwnerSequencer(opts),
         onAclChange: scopeAcl => void signalScope(local, epoch, { scopeAcl }),
-        onStreamRelay: streamRelay => void signalScope(local, epoch, { streamRelay, scopeAcl: room!.acl }),
+        onStreamRelay: streamRelay => void signalScope(local, epoch, { streamRelay, scopeAcl: scope!.acl }),
       });
-      const sequencer = room?.sequencer ?? new OwnerSequencer(config);
-      if (room) {
-        await room.ensureInitialized();
-        local.scope!.acl = room.acl;
+      const sequencer = scope?.sequencer ?? new OwnerSequencer(config);
+      if (scope) {
+        await scope.ensureInitialized();
+        local.scope!.acl = scope.acl;
       } else await sequencer.ensureInitialized();
       const ingestor = local.partition && options.projectionTargets ? new SearchProjectionIngestor({
         sequencer, targets: options.projectionTargets,
@@ -1213,7 +1213,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       await ingestor?.resume();
       const worker = createSyncbaseWorker<undefined>({
         authorizeScope: options.authorizeScope,
-        getScopeRoom: () => room!,
+        getScope: () => scope!,
         resolveQueryOnlyPartitions: options.resolveQueryOnlyPartitions,
         readQueryOnlyTail: searchTail,
         schema,
@@ -1248,7 +1248,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         migrations: options.migrations,
       });
       const owned: OwnedWorkspace = {
-        room, ingestor, marker,
+        scope, ingestor, marker,
         epoch,
         sequencer,
         walStore,
@@ -1263,7 +1263,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       await marker?.open(sequencer);
       // Lost while waking up (lease lost, fenced, or the server stopped)?
       if (coordinator.takeoverInfo(local.workspaceKey)?.epoch !== epoch || state === "stopped") {
-        room?.dispose();
+        scope?.dispose();
         throw new NotOwnerError();
       }
       local.owned = owned;
@@ -1285,7 +1285,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
    */
   function requestCompaction(local: LocalWorkspace): void {
     const owned = local.owned;
-    // Scoped publishers must share the room's deletion fence.
+    // Scoped publishers must share the scope's deletion fence.
     if (!owned || !compactionWorker || local.scope) return;
     if (owned.compaction) {
       owned.compactAgain = true;
@@ -1355,7 +1355,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     if (!owned) return;
     owned.marker?.stop();
     owned.sequencer.outboxRunner.stop();
-    owned.room?.dispose();
+    owned.scope?.dispose();
     local.owned = null;
     for (const shard of owned.shards.values()) shard.remove();
     owned.shards.clear();
@@ -1375,9 +1375,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       // Requests that already reached the sequencer finish first; new ones wait for `releasing`.
       while (owned.active > 0) await new Promise<void>((r) => setTimeout(r, 1));
       await owned.sequencer.outboxRunner.drain();
-      if (!owned.room || !(await owned.room.isDeleted())) {
-        if (owned.room) {
-          await owned.room.flushSearchProjection();
+      if (!owned.scope || !(await owned.scope.isDeleted())) {
+        if (owned.scope) {
+          await owned.scope.flushSearchProjection();
         }
         await owned.sequencer.waitForBackgroundWork();
         // Consolidate, so the next owner starts from segments and has no WAL to recover.
@@ -1389,7 +1389,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       // Only a successful handoff may enable cold reads. On failure the caller abandons ownership.
       if (local.owned !== owned) return;
       owned.marker?.stop();
-      owned.room?.dispose();
+      owned.scope?.dispose();
       compactionWorker?.forget(local.workspaceKey);
       local.owned = null;
       for (const shard of owned.shards.values()) shard.remove();
@@ -1404,7 +1404,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
 
   /** Commit through whoever owns the workspace: the local sequencer, or the owner over HTTP. */
   async function submit(owned: OwnedWorkspace, entries: CommitBatchEntry[]): Promise<ServerBatch> {
-    return (owned.room ?? owned.sequencer).commitMultiUserBatch(entries);
+    return (owned.scope ?? owned.sequencer).commitMultiUserBatch(entries);
   }
 
   async function commit(local: LocalWorkspace, entries: CommitBatchEntry[]): Promise<ServerBatch> {
@@ -1575,7 +1575,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       const idle =
         local.inFlight === 0 &&
         (!owned?.marker || owned.marker.canEvict(now)) &&
-        !owned?.room?.deletionPending &&
+        !owned?.scope?.deletionPending &&
         !local.activating &&
         !local.releasing &&
         local.fanout.socketCount === 0 &&
@@ -1672,7 +1672,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       const owned = local.owned;
       if (state !== "running" || leaseLost) break;
       if (!owned || local.releasing || owned.sequencer.walBroken) continue;
-      if (owned.room && await owned.room.isDeleted()) continue;
+      if (owned.scope && await owned.scope.isDeleted()) continue;
       // A flush or compaction in flight has uploaded objects its manifest swap does not name yet.
       owned.compactionPaused = true;
       try {
@@ -1859,16 +1859,16 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           await owned.ingestor.applyBatch(action.events);
           return {};
         }
-        const room = owned.room!;
+        const scope = owned.scope!;
         if (action.kind === "delete") {
-          const { finalSeq } = await room.destroyScope(action.grace);
+          const { finalSeq } = await scope.destroyScope(action.grace);
           await owned.marker?.refresh().catch(err => options.outbox?.onReport?.(err));
           await signalScope(local, owned.epoch, { scopeDeleted: true });
-          await room.finishDeletion();
+          await scope.finishDeletion();
           return { finalSeq };
         }
-        if (await room.isDeleted()) return {};
-        return { acl: await room.updateScopeAcl(action.scope.acl) };
+        if (await scope.isDeleted()) return {};
+        return { acl: await scope.updateScopeAcl(action.scope.acl) };
       });
       if (result.ran) return result.value;
       await local.releasing;
@@ -1928,7 +1928,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       const existing = owned.shards.get(shardUrl);
       if (existing) existing.at = Date.now();
       else owned.shards.set(shardUrl, { at: Date.now(), remove: bus.registerShard(body.workspaceKey, shardUrl) });
-      return json({ ok: true, owner: `${nodeId}#${owned.epoch}`, ...headOf(owned.sequencer), acl: owned.room?.acl });
+      return json({ ok: true, owner: `${nodeId}#${owned.epoch}`, ...headOf(owned.sequencer), acl: owned.scope?.acl });
     }
     return json({ error: "not-found" }, 404);
   }
@@ -2069,7 +2069,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
             last = json({ error: "fenced" }, 503);
             continue;
           }
-          const result = owned.room ? await withOwned(local, owned, () => owned.worker.fetch(request, undefined)) :
+          const result = owned.scope ? await withOwned(local, owned, () => owned.worker.fetch(request, undefined)) :
             { ran: true as const, value: await owned.worker.fetch(request, undefined) };
           if (!result.ran) continue;
           const served = result.value;
@@ -2135,7 +2135,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       for (const local of workspaces.values()) {
         local.owned?.marker?.stop();
         local.owned?.sequencer.outboxRunner.stop();
-        local.owned?.room?.dispose();
+        local.owned?.scope?.dispose();
       }
       for (const handle of bundleTimers) clearTimeout(handle);
       bundleTimers.clear();
@@ -2233,8 +2233,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       return (await sourceAction({ kind: "acl", workspaceId, scope: { scopeKey, acl } })).acl;
     },
     deleteScope,
-    scopeRoom(workspaceId: string, scopeKey: string) {
-      return workspaces.get(scopeStoragePrefix(workspaceId, scopeKey, keyPrefixMode))?.owned?.room;
+    getScope(workspaceId: string, scopeKey: string) {
+      return workspaces.get(scopeStoragePrefix(workspaceId, scopeKey, keyPrefixMode))?.owned?.scope;
     },
     /** Fan-out bus of this replica (delivery stats). */
     fanoutBus: bus,

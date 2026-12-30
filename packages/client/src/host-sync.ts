@@ -550,7 +550,7 @@ export class HostSync {
   /**
    * The server revoked groups: they leave every tab's set, and the replica of tabs that ask for all.
    * `"all"`: it ended the user's connections. The rows go, and the next hello names the groups the
-   * user still has. The open rooms stay closed, also when this comes before their own `scope_revoked`.
+   * user still has. The open scopes stay closed, also when this comes before their own `scope_revoked`.
    */
   private async revoke(removed: SyncGroups): Promise<void> {
     if (removed === "all") {
@@ -1228,7 +1228,7 @@ export class HostSync {
     drop();
     if (token === this.readToken) return;
     this.scopes.parentsChanged(host);
-    // Rows of rooms may have gone too: the engine makes each start from a snapshot again.
+    // Rows of scopes may have gone too: the engine makes each start from a snapshot again.
     this.scopes.stop();
     this.scopes.resume(host);
     this._deps.flushLive();
@@ -2075,9 +2075,9 @@ type Followed = SliceKey & { facts?: Record<string, WindowFacts> };
 /** What the sync loop saves beside the rows (`Coverage::note`). */
 interface Note {
   followed: Followed[];
-  /** When the last tab left each room (ms). */
+  /** When the last tab left each scope (ms). Saved copies have this name, from when scopes were called rooms. */
   rooms: Record<string, number>;
-  /** Which data the rows are of: the workspace's by partition, and each room's. */
+  /** Which data the rows are of: the workspace's by partition, and each scope's. */
   dataIds: Record<string, string>;
   roomDataIds: Record<string, string>;
 }

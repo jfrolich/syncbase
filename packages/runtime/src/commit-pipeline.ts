@@ -172,7 +172,7 @@ function sourceError(ctx: CommitPipelineContext, op: MutationOp, server = false)
     const fk = model.scope.foreignKey;
     if (op.op === "put" && op.fields[fk] !== id) return "scope foreign key mismatch";
     if (op.op === "patch" && fk in op.fields && op.fields[fk] !== id) return "scope foreign key is immutable";
-  } else if (model?.scope) return "forbidden: scoped model must be written to its scope room";
+  } else if (model?.scope) return "forbidden: scoped model must be written to its scope";
   if (op.op === "batch") return firstError(op.ops, child => sourceError(ctx, child, server));
 }
 

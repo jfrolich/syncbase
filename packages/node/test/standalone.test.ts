@@ -487,7 +487,7 @@ describe("@syncbase/node standalone self-hosted server", () => {
   });
 });
 
-test("autoCompaction indexes a workspace and its rooms again after a change to the models, before anything is written", async () => {
+test("autoCompaction indexes a workspace and its scopes again after a change to the models, before anything is written", async () => {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "sb-reindex-")), objectStore = new MemoryObjectStore();
   const open = async (indexed: boolean) => {
     const issue = scoped.models.Issue!, models = { ...scoped.models, Issue: { ...issue, fields: issue.fields.map(f => f.name === "title" ? { ...f, indexed } : f) } };
@@ -496,9 +496,9 @@ test("autoCompaction indexes a workspace and its rooms again after a change to t
   };
   let server = await open(false);
   try {
-    const room = server.scopeRoom("session:eng", acl);
-    await room.commitBatch(entry("one", [{ op: "put", model: "Issue", id: rid("a"), fields: { teamId: "eng", title: "kept" }, syncGroups: [] }]));
-    await room.sequencer.flushL0ToR2();
+    const scope = server.getScope("session:eng", acl);
+    await scope.commitBatch(entry("one", [{ op: "put", model: "Issue", id: rid("a"), fields: { teamId: "eng", title: "kept" }, syncGroups: [] }]));
+    await scope.sequencer.flushL0ToR2();
     server.close();
     server = await open(true);
     const ask = () => fetch(`${server.url}/sync/scopes/session%3Aeng/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "Issue" }) });

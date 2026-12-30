@@ -4,7 +4,7 @@ import type { Model } from "./model.ts";
 export interface CollectionHydrator {
   isHydrated(): boolean;
   /**
-   * Resolves once the rows are in. A room that fails to load is retried while it waits, or rejects
+   * Resolves once the rows are in. A scope that fails to load is retried while it waits, or rejects
    * it with `failFast`.
    */
   ensureHydrated(failFast?: boolean): Promise<void>;
@@ -130,7 +130,7 @@ export class ReactiveCollection<T extends Model> {
     return this._version;
   }
 
-  /** Preload the first page without suspending. Rejects when the collection's room fails to load. */
+  /** Preload the first page without suspending. Rejects when the collection's scope fails to load. */
   load(): Promise<T[]> {
     this._lastAccessedAt = Date.now();
     if (this._hydrator.isHydrated()) {

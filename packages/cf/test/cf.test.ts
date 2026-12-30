@@ -90,7 +90,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
       execute: ({ model, id, userId }) => ({ mutations: [{ op: "put", model, id, fields: { title: userId }, syncGroups: [] }] }) }] },
     { DurableObject: class {}, wasm: await loadSyncbaseWasm(),
       authenticate: async () => ({ workspaceId: "w", userId: "alice", syncGroups: [] }) });
-    expect(Object.keys(host).sort()).toEqual(["FanoutDO", "ScopedRoomDO", "SequencerDO", "fetch", "revokeAccess", "scheduled"]);
+    expect(Object.keys(host).sort()).toEqual(["FanoutDO", "ScopeDO", "SequencerDO", "fetch", "revokeAccess", "scheduled"]);
     function state() {
       const sql = createBunSqliteStorage();
       return { id: { name: "w" }, storage: { sql, transactionSync: sql.transactionSync! }, waitUntil() {} };
@@ -121,12 +121,12 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     await expect(ask({})).rejects.toThrow("reset");
   });
 
-  test("revokeAccess ends a user's connections to the workspace and its rooms, or takes groups from them", async () => {
+  test("revokeAccess ends a user's connections to the workspace and its scopes, or takes groups from them", async () => {
     const host = createCloudflareSyncbase({ schema }, { DurableObject: class {}, wasm: await loadSyncbaseWasm(), authenticate: async () => null });
-    const room = { revoked: [] as unknown[], revokeUser: async (...args: unknown[]) => { room.revoked.push(args); } };
+    const scope = { revoked: [] as unknown[], revokeUser: async (...args: unknown[]) => { scope.revoked.push(args); } };
     const sockets: MockHibernatableSocket[] = [];
     const sql = createBunSqliteStorage();
-    const env = { SEQUENCER: {}, FANOUT: { getByName: () => fanout }, SCOPED_ROOM: { getByName: (name: string) => { room.revoked.push(name); return room; } } } as unknown as CloudflareBindings;
+    const env = { SEQUENCER: {}, FANOUT: { getByName: () => fanout }, SCOPE: { getByName: (name: string) => { scope.revoked.push(name); return scope; } } } as unknown as CloudflareBindings;
     const fanout = new host.FanoutDO({ id: { name: "w" }, storage: { sql, transactionSync: sql.transactionSync! }, waitUntil() {}, getWebSockets: () => sockets.filter((s) => !s.closed) }, env);
     const open = (userId: string) => {
       const ws = new MockHibernatableSocket();
@@ -135,18 +135,18 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
       return ws;
     };
     const alice = open("alice"), bob = open("bob");
-    await fanout.noteRoom("alice", "session:1");
-    await fanout.noteRoom("alice", "session:old", Date.now() - 1);
-    await fanout.noteRoom("bob", "session:2");
+    await fanout.noteScope("alice", "session:1");
+    await fanout.noteScope("alice", "session:old", Date.now() - 1);
+    await fanout.noteScope("bob", "session:2");
     await host.revokeAccess(env, { workspaceId: "w", userId: "alice", syncGroups: ["team:a"] });
     expect(alice.closed).toBe(false);
     expect(alice.attachment).toMatchObject({ syncGroups: ["team:b"] });
-    expect(room.revoked).toEqual([JSON.stringify(["w", "session:1"]), ["alice", ["team:a"]]]);
-    room.revoked = [];
+    expect(scope.revoked).toEqual([JSON.stringify(["w", "session:1"]), ["alice", ["team:a"]]]);
+    scope.revoked = [];
     await host.revokeAccess(env, { workspaceId: "w", userId: "alice" });
     expect([alice.closed, bob.closed]).toEqual([true, false]);
     expect(JSON.parse(alice.sent.at(-1)!)).toEqual({ type: "revoke", removedGroups: "all" });
-    expect(room.revoked).toEqual([JSON.stringify(["w", "session:1"]), ["alice", undefined]]);
+    expect(scope.revoked).toEqual([JSON.stringify(["w", "session:1"]), ["alice", undefined]]);
   });
 
   function fileWorker(r2: MemoryR2Bucket, maxFileBytes?: number, secret?: string) {

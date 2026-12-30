@@ -560,7 +560,7 @@ final class LiveServerTests: XCTestCase {
             bob.closeScope(key)
             XCTAssertEqual(mine.connectionState, .disconnected)
 
-            _ = try await Self.post("/\(made.id)/close?user=bob&room=\(key)")
+            _ = try await Self.post("/\(made.id)/close?user=bob&scope=\(key)")
             do {
                 try await bob.syncScope(key)
                 XCTFail("read a scope without access")
@@ -679,7 +679,7 @@ final class LiveServerTests: XCTestCase {
         let theirs = try ann.openScope(key), mine = try bob.openScope(key)
         try theirs.create("Line", id: id(), fields: ["chatId": .string(String(key.dropFirst(5))), "text": "secret"])
         try await until("the line") { mine.rowCount("Line") == 1 }
-        _ = try await Self.post("/\(made.id)/close?user=bob&room=\(key)")
+        _ = try await Self.post("/\(made.id)/close?user=bob&scope=\(key)")
         try await until("access ends") { mine.isRevoked && mine.rowCount("Line") == 0 }
         XCTAssertThrowsError(try mine.create("Line", id: id(), fields: ["text": "late"]))
         XCTAssertEqual(bob.connectionState, .connected)

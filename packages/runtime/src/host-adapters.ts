@@ -24,7 +24,7 @@ export interface CommandReceipt {
   /** Domain head once the command committed. */
   domainSeq: number;
   createdAt: number;
-  /** Of a `latest` command: what it replaces, and the place of its job in the room it came from. */
+  /** Of a `latest` command: what it replaces, and the place of its job in the scope it came from. */
   latest?: Pick<JobPosition, "commitPosition" | "emitOrdinal"> & { key: string };
 }
 

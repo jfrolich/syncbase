@@ -141,7 +141,7 @@ test("trusted writes and projections respect router ownership before staging out
   const router = new PartitionedWorkspaceSequencer({ workspaceId, resolver, getPartition: pid => pid === "team:a" ? a : b });
   expect((await router.commitBatch(entry("seed", [at("team:a", put(rid("x"), {}, ["team:a"]))]))).events).toHaveLength(1);
   expect((await b.commitTrusted(entry("direct", [foreign]))).rejected[0]?.reason).toContain("belongs in 'team:a', not 'team:b'");
-  const result = await b.commitProjection("room", { name: "project", id: rid("x"), payload: {}, idempotencyKey: "project" });
+  const result = await b.commitProjection("scope", { name: "project", id: rid("x"), payload: {}, idempotencyKey: "project" });
   expect(result.rejected[0]?.reason).toContain("belongs in 'team:a', not 'team:b'");
   expect(sql.count("sb_outbox")).toBe(0);
   expect(b.durableSeq).toBe(0);
@@ -324,10 +324,10 @@ test("a rejection leaves no receipt, so the same request succeeds once its cause
   expect((await seq.commitBatch(limited)).rejected[0]?.reason).toBe("rate limit exceeded");
   const summary = { name: "project", id: rid("gone"), payload: {}, idempotencyKey: "k" };
   await seq.commitTrusted({ ...entry("del", [{ op: "delete", model: "Issue", id: rid("gone") }]), userId: "bob" });
-  expect((await seq.commitProjection("room", summary)).rejected[0]?.reason).toContain("deleted");
+  expect((await seq.commitProjection("scope", summary)).rejected[0]?.reason).toContain("deleted");
   expect(sql.count("sb_receipts")).toBe(0);
   await seq.commitTrusted({ ...entry("back", [put(rid("gone"), {}, ["team:a"])]), userId: "bob" });
-  expect((await seq.commitProjection("room", summary)).events).toHaveLength(1);
+  expect((await seq.commitProjection("scope", summary)).events).toHaveLength(1);
   try {
     setSystemTime(new Date(Date.now() + 5000));
     expect((await seq.commitBatch(limited)).events[0]?.op).toMatchObject({ fields: { votes: 5 } });

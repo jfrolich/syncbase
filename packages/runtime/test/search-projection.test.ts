@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { MemoryObjectStore, ObjectEpochWalStore, ScopedSyncRoom, WorkspaceSequencer, SearchProjectionIngestor,
+import { MemoryObjectStore, ObjectEpochWalStore, SyncScope, WorkspaceSequencer, SearchProjectionIngestor,
   DoSqliteProjectionStateStore, ObjectProjectionStateStore, scopeStoragePrefix, createSyncbaseWorker, objectStoreAsR2Bucket,
   type SearchProjectionEvent, type SearchProjectionOptions } from "../src/index.ts";
 import { bunSqlite, entry, put, del } from "./phase3-helpers.ts";
@@ -15,7 +15,7 @@ for (const backend of ["sql", "object"]) {
       projector: ({ rows }) => ({ upserts: [], deletes: rows.filter(d => d.deleted).map(d => d.key) }),
       sink: { emit: async e => { emitted.push(e); } },
     };
-    const open = (epoch: number) => new ScopedSyncRoom({ ...common, acl, objectStore, scopeKey: source.scopeKey, searchProjection,
+    const open = (epoch: number) => new SyncScope({ ...common, acl, objectStore, scopeKey: source.scopeKey, searchProjection,
       deltaPacks: true, ...(backend === "sql" ? { sql } : { ownerEpoch: epoch, walStore: new ObjectEpochWalStore(objectStore, scopeStoragePrefix("org", source.scopeKey)) }) });
     const first = open(1);
     await first.commitBatch(entry("create", [put(rid("m"), { teamId: "eng" }, []), del(rid("m"))]));

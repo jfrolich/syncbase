@@ -19,5 +19,5 @@ const host = createCloudflareSyncbase<Env>(app, {
   authenticate: createJwtAuthenticator({ getSecret: env => env.JWT_SECRET }),
   getFileSigningSecret: env => env.JWT_SECRET,
 });
-export const { SequencerDO, FanoutDO, ScopedRoomDO } = host;
+export const { SequencerDO, FanoutDO, ScopeDO } = host;
 export default { fetch: host.fetch, scheduled: host.scheduled };

@@ -534,7 +534,7 @@ export class OpfsWorkerHost {
     return Object.values(schema.models).filter(m => m.scope?.kind === kind);
   }
 
-  /** Replace the rows of a room with a snapshot of it as of `cursor`. */
+  /** Replace the rows of a scope with a snapshot of it as of `cursor`. */
   replaceScopeConfirmed(key: string, rows: Uint8Array, cursor: number) {
     const ready = this.requireReady();
     const models = this.scopeModels(key).map(m => [m.name, m.scope!.foreignKey]);

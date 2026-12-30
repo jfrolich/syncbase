@@ -30,7 +30,7 @@ test("standalone scope outbox and search tail survive reopening the SQLite datab
     expect(await response.json()).toMatchObject({ headSeq: 1 });
     server.close();
     server = await open();
-    await server.scopeRoom("session:eng", acl).flushSearchProjection();
+    await server.getScope("session:eng", acl).flushSearchProjection();
     server.close();
     server = await open();
     const search = await fetch(`${server.url}/sync/query`, { method: "POST", headers, body: JSON.stringify({ model: "Doc" }) });
@@ -54,7 +54,7 @@ test("remote client patches stay ordered through scope snapshots and takeover", 
     expect(await c.store.get(`${prefix}/own.json`)).toBeNull();
     await Promise.all(sockets.map((ws, i) => ws.connect({ clientId: `c${i}`, userId: "probe", syncGroups: GROUPS, lastSeq: 0, subscriptions: [] })));
     expect(await c.store.get(`${prefix}/own.json`)).toBeTruthy();
-    const owner = c.replicas.find(r => r.scopeRoom("org", key))!;
+    const owner = c.replicas.find(r => r.getScope("org", key))!;
     const observer = b === owner ? 1 : 0;
     const writer = sockets[1 - observer]!;
     const tokens: string[] = [], seqs: number[] = [];
@@ -68,7 +68,7 @@ test("remote client patches stay ordered through scope snapshots and takeover", 
     await writer.sendMutations([{ localSeq: 4, clientEventId: "d", op: { ...row, op: "patch", fields: { votes: 1 } } }]);
     await until(() => seqs.includes(4), "remote ordered patches", 1500);
     expect(tokens).toBeEmpty();
-    expect((await owner.scopeRoom("org", key)!.readScopeDelta(1)).events).toMatchObject([
+    expect((await owner.getScope("org", key)!.readScopeDelta(1)).events).toMatchObject([
       { seq: 2, clientEventId: "b" }, { seq: 3, clientEventId: "c" }, { seq: 4, op: { fields: { votes: 1 } } },
     ]);
     await writer.sendMutations([{ localSeq: 5, clientEventId: "e", op: { ...row, op: "patch", fields: { title: "last token" } } }]);
@@ -114,11 +114,11 @@ test("failed projection cannot hide acknowledged WAL; GC resumes terminal delive
       headers: { authorization: "Bearer org|probe", "content-type": "application/json" },
       body: JSON.stringify({ mutations: [{ op, localSeq: 1, clientEventId: "seed" }] }) });
     expect(await write.json()).toMatchObject({ headSeq: 1 });
-    const owner = c.live().find(r => r.scopeRoom("org", key))!;
+    const owner = c.live().find(r => r.getScope("org", key))!;
     await owner.evictIdle({ idleMs: 0 });
     const other = c.live().find(r => r !== owner)!;
     expect(await (await c.get(other, "org", `${path}/bootstrap`)).json()).toMatchObject({ headSeq: 1, rows: [{ key: { id: rid("m") } }] });
-    const active = c.live().find(r => r.scopeRoom("org", key))!;
+    const active = c.live().find(r => r.getScope("org", key))!;
     await expect(active.deleteScope("org", key, 0)).rejects.toThrow("queue down");
     await c.crash(active);
     down = false;

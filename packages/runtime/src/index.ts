@@ -25,7 +25,7 @@ export * from "./files.ts";
 export * from "./sharding.ts";
 export * from "./sequencer.ts";
 export { parseScopeKey, type StreamRelayFrame } from "@syncbase/client";
-export * from "./scoped-room.ts";
+export * from "./sync-scope.ts";
 export * from "./scope-state.ts";
 export * from "./search-projection.ts";
 export * from "./fanout.ts";

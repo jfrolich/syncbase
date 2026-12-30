@@ -21,8 +21,8 @@ export interface OutboxHost {
   beforeAppend?(deadline: number): Promise<void>;
   workspaceCommand?(scopeKey: string, command: WorkspaceCommand & { position?: JobPosition }): Promise<ServerBatch>;
   relay?(frame: StreamRelayFrame): void;
-  /** Handlers get it as `ctx.room`. */
-  room?: unknown;
+  /** Handlers get it as `ctx.scopeObject`. */
+  scopeObject?: unknown;
 }
 
 interface Source extends Pick<OutboxContext, "workspaceId" | "scopeKey" | "getRow" | "query"> {
@@ -261,7 +261,7 @@ export class OutboxRunner {
       getRow: this.source.getRow, query: this.source.query,
       stream: (model, id, field, value, expectedBaseSeq) => this.source.snapshot(async () => {
         lease();
-        if (!scopeKey || !this.host?.relay) throw new Error("stream requires a scoped room");
+        if (!scopeKey || !this.host?.relay) throw new Error("stream requires a scope");
         const row = await this.source.getRow(model, id);
         const attempt = lease().leaseEpoch;
         if (!row || isRowDeleted(row) || signal.aborted || (expectedBaseSeq !== undefined && row.updatedSeq !== expectedBaseSeq)) {
@@ -284,7 +284,7 @@ export class OutboxRunner {
         const { request } = await this.source.snapshot(() => { lease(); return { request: this.host!.workspaceCommand!(scopeKey, sent) }; });
         return accepted(await request);
       } } : undefined,
-      room: this.host?.room,
+      scopeObject: this.host?.scopeObject,
     };
     return { ctx, finish, misuse, settled: () => settled };
   }

@@ -485,7 +485,7 @@ export class WorkspaceFanout implements FanoutTarget {
   }
 
   /**
-   * End a user's live connections: their clients drop the rows of every group they had. A room's
+   * End a user's live connections: their clients drop the rows of every group they had. A scope's
    * client stays away (4403); the workspace's connects again with the groups the app asked for, and
    * `authenticate` decides which rows come back. Returns how many sockets closed.
    */

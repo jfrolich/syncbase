@@ -21,7 +21,7 @@ export interface ScopeReadTarget {
   readScopeDelta(afterSeq: number, options?: import("@syncbase/client").DeltaOptions): Promise<ServerBatch>;
   readScopeTail(model: string): Promise<TailSnapshot>;
 }
-export interface ScopedRoomClient extends ScopeReadTarget {
+export interface ScopeClient extends ScopeReadTarget {
   getHeadSeq(): Promise<SyncHead>;
   isDeleted(): Promise<boolean>;
   updateScopeAcl(acl: ScopeAcl): Promise<ScopeAcl>;
@@ -31,7 +31,7 @@ export interface ScopedRoomClient extends ScopeReadTarget {
   finishDeletion(sink?: SearchProjectionSink): Promise<void>;
 }
 
-export interface ScopedSyncRoomOptions extends Omit<WorkspaceSequencerOptions, "scopeAcl" | "scopeKey"> {
+export interface SyncScopeOptions extends Omit<WorkspaceSequencerOptions, "scopeAcl" | "scopeKey"> {
   scopeKey: string;
   acl: ScopeAcl;
   ctx?: DurableObjectStateLike;
@@ -49,7 +49,7 @@ export function stampScopeDelta(batch: ServerBatch, key: string, acl: ScopeAcl):
     events: batch.events.map(ev => ({ ...ev, partitionId, syncGroups, op: stampScopeOp(ev.op, syncGroups) })) };
 }
 
-export class ScopedSyncRoom implements ScopedRoomClient {
+export class SyncScope implements ScopeClient {
   readonly sequencer: WorkspaceSequencer;
   readonly fanout: WorkspaceFanout;
   private state: ScopeStateStore;
@@ -65,7 +65,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
   private stopped = false;
   private deletion?: Promise<{ closedSockets: number; finalSeq: number }>;
 
-  constructor(private opts: ScopedSyncRoomOptions) {
+  constructor(private opts: SyncScopeOptions) {
     const { workspaceId, scopeKey, keyPrefixMode, ctx, searchProjection } = opts;
     const storagePrefix = scopeStoragePrefix(workspaceId, scopeKey, keyPrefixMode);
     this.marker = scopeTombstoneKey(workspaceId, scopeKey, keyPrefixMode);
@@ -190,7 +190,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     await this.active();
     return this.fanout.submitMutations(entry);
   }
-  /** A call of a worker outside the server about one of this room's jobs. */
+  /** A call of a worker outside the server about one of this scope's jobs. */
   async remoteJob(worker: OutboxWorker, request: RemoteJobRequest): Promise<RemoteJobAnswer | { error: string }> {
     await this.active();
     // An error's class does not survive a call between objects.
@@ -346,14 +346,14 @@ export class ScopedSyncRoom implements ScopedRoomClient {
 export interface DeleteScopeParams {
   workspaceId: string;
   scopeKey: string;
-  room: ScopedRoomClient;
+  scope: ScopeClient;
   objectStore: ObjectStoreLike;
   keyPrefixMode?: KeyPrefixMode;
   searchSink?: SearchProjectionSink;
   gracePeriodMs?: number;
 }
 
-export async function sweepDeletedScopePrefix({ workspaceId, scopeKey, objectStore, keyPrefixMode }: Omit<DeleteScopeParams, "room">) {
+export async function sweepDeletedScopePrefix({ workspaceId, scopeKey, objectStore, keyPrefixMode }: Omit<DeleteScopeParams, "scope">) {
   parseScopeKey(scopeKey);
   if (!await objectStore.get(scopeTombstoneKey(workspaceId, scopeKey, keyPrefixMode))) throw new Error("scope is not deleted");
   const prefix = `${scopeStoragePrefix(workspaceId, scopeKey, keyPrefixMode)}/`;
@@ -366,7 +366,7 @@ export async function sweepDeletedScopePrefix({ workspaceId, scopeKey, objectSto
 }
 
 export async function deleteScope(params: DeleteScopeParams) {
-  const result = await params.room.destroyScope(params.gracePeriodMs);
-  await params.room.finishDeletion(params.searchSink);
+  const result = await params.scope.destroyScope(params.gracePeriodMs);
+  await params.scope.finishDeletion(params.searchSink);
   return result;
 }

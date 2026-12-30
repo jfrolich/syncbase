@@ -265,7 +265,7 @@ class SessionSecret extends Model {
 
 - **Write it** in a [server command](#server-commands), an outbox handler's `ctx.commit` or `commitTrusted`, in one commit with other rows if you like. A direct client write or a shared command fails with `forbidden: server-only model`. A client can still call a server command whose `model` is server-only. If the row has sync groups, the caller must be in one of them.
 - **Read it** with `ctx.getRow(model, id)` in a server command or [outbox handler](#transactional-outbox), and with `ctx.query(spec)` in a handler. A search projector gets its rows too, so leave them out of the documents it returns.
-- **Segment it** with a `scope` or with sync groups. With a `scope`, the rows live in that session's room and are deleted with it. Without one, `ctx.query({ model: "Note" }, { syncGroups: ["session:42"] })` reads the rows in that group and the rows in no group.
+- **Segment it** with a `scope` or with sync groups. With a `scope`, the rows live in that session's scope and are deleted with it. Without one, `ctx.query({ model: "Note" }, { syncGroups: ["session:42"] })` reads the rows in that group and the rows in no group.
 
 What a server command returns in `reject(reason)`, or copies to a field of another model, does reach clients. The model's name and fields are in the schema, which your app's bundle contains. Leave out `loadStrategy`.
 
@@ -806,7 +806,7 @@ export default defineSyncbaseApp({
 
 Run `syncbase serve --server server.ts --jwt-secret "$SYNCBASE_JWT_SECRET"` on Bun. The default export supplies `models` or `schema`, shared `commands`, `serverCommands`, policies and optional authenticated HTTP routes outside `/sync/`. The same definition works with `createCloudflareSyncbase` below. A server definition takes precedence over a shared command of the same name.
 
-`execute(ctx)` runs inside the source's transaction. It can read `current`, `payload`, `workspaceId`, `partitionId`, `scopeKey`, `scopeId`, `nowMs`, `userId`, `userSyncGroups` and `trusted`. **Do not perform external I/O.** `await ctx.getRow(model, id)` is a trusted read within this source, even outside the caller's groups. Authorize any data you derive from it. Return a primitive mutation array or `{ mutations, outbox?, abortLanes? }`, never nested batches or commands. Set related rows' groups explicitly. They may include groups the caller does not hold, so this is where to share a row with, say, an audit group. A scope room stamps its own ACL on every operation. For sharded workspaces, give each sequencer the resolver as `partitions`.
+`execute(ctx)` runs inside the source's transaction. It can read `current`, `payload`, `workspaceId`, `partitionId`, `scopeKey`, `scopeId`, `nowMs`, `userId`, `userSyncGroups` and `trusted`. **Do not perform external I/O.** `await ctx.getRow(model, id)` is a trusted read within this source, even outside the caller's groups. Authorize any data you derive from it. Return a primitive mutation array or `{ mutations, outbox?, abortLanes? }`, never nested batches or commands. Set related rows' groups explicitly. They may include groups the caller does not hold, so this is where to share a row with, say, an audit group. A scope stamps its own ACL on every operation. For sharded workspaces, give each sequencer the resolver as `partitions`.
 
 `ModelWritePolicy` restricts direct writes with `serverOnly`, `serverOnlyFields`, `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand` and `beforeWrite`. The sequencer validates primitives after migration and hook rewrites. Authorized server expansions and `commitTrusted` bypass client policies, but still respect tombstones and source boundaries. Only trusted server calls, including job-bound commands, can run an `internalOnly` command. A wire flag cannot grant trust.
 
@@ -814,13 +814,13 @@ Run `syncbase serve --server server.ts --jwt-secret "$SYNCBASE_JWT_SECRET"` on B
 
 Registering server commands or configuring `outbox` enables durable receipts. Set `durableReceipts: true` to opt shared commands in independently. For each source, the sequencer keys receipts by caller, trust namespace and `clientEventId`. Reuse that ID for the same logical request to recover an accepted outcome. Changing an accepted request yields `receipt_conflict`, unless the retry comes from another client schema version: a migration may have rewritten the saved command, so its ID alone confirms it. **A rejection leaves no receipt.** It changed nothing, so a retry with the same ID runs validation again and can succeed once the cause is gone. A caller that sees the command's event is confirmed by that event, so its preview gives way to the result in one step. Otherwise it receives an explicit acknowledgement. A receipt with `headSeq: 0` never moves the sync cursor.
 
-The owner keeps receipts that belong to no outbox job for `receiptRetentionMs` (7 days), and at most the newest `maxRetainedReceipts` (10,000) per workspace, partition or room. It drops older ones when a later command commits. **A retry that arrives after its receipt is gone runs as a new command.** Raise the limits if clients can stay offline longer with an unanswered command or if a source commits more than 10,000 commands in that time, or make the command safe to repeat, for example by checking `current` first. Each receipt takes about 200 bytes of memory and, on a cluster, of every snapshot.
+The owner keeps receipts that belong to no outbox job for `receiptRetentionMs` (7 days), and at most the newest `maxRetainedReceipts` (10,000) per workspace, partition or scope. It drops older ones when a later command commits. **A retry that arrives after its receipt is gone runs as a new command.** Raise the limits if clients can stay offline longer with an unanswered command or if a source commits more than 10,000 commands in that time, or make the command safe to repeat, for example by checking `current` first. Each receipt takes about 200 bytes of memory and, on a cluster, of every snapshot.
 
 Once a source keeps receipts it always does. Commands from before then have only the deduplication entry of their event. The owner acknowledges a retry of one by its ID, without comparing the request.
 
 Each coalesced group commits once. Commands see earlier accepted changes; a rejected command rolls back only its own changes. Other readers see the previous state until storage succeeds. An ambiguous append or failed publication stops the owner so recovery can replay durable state. `speculativeRelay` is incompatible with server commands and durable receipts. Commits serialize through the durability round trip; fan-out groups concurrent submissions to amortize it.
 
-**After a change to what a model indexes, its search index has to be built again,** and queries of that model fail with a 503, `index-building`, until it is. Those of other models keep answering, also from servers that still run the version before. A new model needs no build. A new `schemaVersion` changes every model. Set `autoCompaction: true` on the app or the standalone server to build it when a workspace or room wakes, and to compact after flushes. A cluster does this by default. Without it, call `compactIndex()` yourself.
+**After a change to what a model indexes, its search index has to be built again,** and queries of that model fail with a 503, `index-building`, until it is. Those of other models keep answering, also from servers that still run the version before. A new model needs no build. A new `schemaVersion` changes every model. Set `autoCompaction: true` on the app or the standalone server to build it when a workspace or scope wakes, and to compact after flushes. A cluster does this by default. Without it, call `compactIndex()` yourself.
 
 SQLite adapters must provide `transactionSync`. One transaction writes the domain log (`sb_wal`), receipts (`sb_receipts`), jobs (`sb_outbox`) and source identity and clock (`sb_meta`). Standalone Bun uses `synchronous = FULL` by default. `sqliteSynchronous: "NORMAL"` opts into weaker power-loss durability.
 
@@ -862,17 +862,17 @@ export default defineSyncbaseApp({
 });
 ```
 
-Give each obligation an immutable ID unique within its workspace or room. Repeating the same ID, topic, version (default 1) and JSON payload does nothing. Changing any content under that ID rejects the command with `outbox_id_conflict`. The owner checks `maxOutboxPayloadBytes` (64 KiB) and `maxOutboxSnapshotBytes` (4 MiB of active and dead jobs) before admitting new jobs. It truncates errors to `maxLastErrorBytes` (2 KiB). Completed jobs drop their payloads. The owner prunes completed IDs and their job receipts together on outbox writes, subject to `outboxDoneRetentionMs` (24 hours) and `maxRetainedDoneIds` (10,000). Never reuse an ID after that window.
+Give each obligation an immutable ID unique within its workspace or scope. Repeating the same ID, topic, version (default 1) and JSON payload does nothing. Changing any content under that ID rejects the command with `outbox_id_conflict`. The owner checks `maxOutboxPayloadBytes` (64 KiB) and `maxOutboxSnapshotBytes` (4 MiB of active and dead jobs) before admitting new jobs. It truncates errors to `maxLastErrorBytes` (2 KiB). Completed jobs drop their payloads. The owner prunes completed IDs and their job receipts together on outbox writes, subject to `outboxDoneRetentionMs` (24 hours) and `maxRetainedDoneIds` (10,000). Never reuse an ID after that window.
 
 The snapshot budget reserves space for future lease tokens, deadlines and the maximum width of `leaseEpoch`, `attempts` and `restarts`. If you lower the cap below the existing reservations, the owner lets those jobs drain without growing the backlog. New jobs must fit the new cap. Error text can be shorter than `maxLastErrorBytes` or absent if its JSON encoding would exceed the remaining budget. After a failed claim the runner waits at least one second before retrying.
 
-Set `deliverAt` to an epoch time in milliseconds and `lane` to serialize related work. The runner orders ready jobs by deadline, transaction position and emission order. Delayed retries and missing handlers let other ready jobs proceed. Default concurrency is 4 per workspace and 16 per room. `abortLanes` signals only attempts already running locally when the command commits. Check application generations before applying results, since cancellation is best effort.
+Set `deliverAt` to an epoch time in milliseconds and `lane` to serialize related work. The runner orders ready jobs by deadline, transaction position and emission order. Delayed retries and missing handlers let other ready jobs proceed. Default concurrency is 4 per workspace and 16 per scope. `abortLanes` signals only attempts already running locally when the command commits. Check application generations before applying results, since cancellation is best effort.
 
 ### Handler leases and retries
 
 The handler reads its source through `ctx.getRow` and `ctx.query`. Call `ctx.heartbeat()` before the lease expires (default `leaseMs: 60000`). Use `ctx.commit({ operationId, mutations })` for intermediate writes and `ctx.commitAndAck({ command: { name, id, payload } })` to write and settle atomically. Either method takes primitive mutations or a command.
 
-In a room, call `await ctx.stream("Message", id, "text", draft, expectedBaseSeq)` with the full draft string to preview an existing row. Save the row's original `updatedSeq` and pass it as `expectedBaseSeq` across retries. The owner checks it under the commit lock and rejects a mismatch with `stream_closed` before sending anything. If you omit this argument or reread the version on retry, a delayed job can preview on a row that another command already cancelled. Commit the final value or cancellation to that row. A private ack alone leaves the row unchanged.
+In a scope, call `await ctx.stream("Message", id, "text", draft, expectedBaseSeq)` with the full draft string to preview an existing row. Save the row's original `updatedSeq` and pass it as `expectedBaseSeq` across retries. The owner checks it under the commit lock and rejects a mismatch with `stream_closed` before sending anything. If you omit this argument or reread the version on retry, a delayed job can preview on a row that another command already cancelled. Commit the final value or cancellation to that row. A private ack alone leaves the row unchanged.
 
 Keep operation IDs stable across attempts. The terminal default is `terminal`. A matching receipt recovers the original result even after expiry. Changed input yields `receipt_conflict`; a stale attempt without a receipt gets `LeaseLostError`. Rejected writes throw. The first settlement wins. Call `ack`, `nack` or `deadLetter` on the context, or return an `ack`, `nack` or `dead` outcome. Returning nothing without settling retries as `outbox_unsettled`. The optional `onReport` hook receives misuse after settlement and every job that becomes a dead letter, as `outbox_dead: <topic>: <lastError>` with the thrown error as its `cause`.
 
@@ -900,7 +900,7 @@ Use `ctx.nack({ deliverAt, countAttempt: false })` to honor a provider's retry d
 
 **A lease protects Syncbase writes only.** Default `replay: "safe"` can repeat external calls. Give the provider a stable correlation ID before dispatch. Saving a returned handle alone leaves a crash window. For nonrepeatable calls use `replay: "unsafe"` and reconcile in `onInterrupted`. Expiry, graceful drain or an ambiguous failure sends unsafe work there instead of rerunning it. Without that handler it becomes a dead letter. Deployments can tighten the stored policy but cannot weaken it. `classifyError` returns `retry`, `permanent` or `ambiguous`; unclassified throws default to retry for safe jobs and ambiguous for unsafe jobs.
 
-**Pass `latest: true` when a room keeps a summary of itself in the workspace**, such as the status a sidebar shows. A lane runs one job at a time, but a job that waits to be tried again lets the next one go first, so an old status can arrive after a new one:
+**Pass `latest: true` when a scope keeps a summary of itself in the workspace**, such as the status a sidebar shows. A lane runs one job at a time, but a job that waits to be tried again lets the next one go first, so an old status can arrive after a new one:
 
 ```ts
 defineOutboxHandler<{ status: string }>({
@@ -914,7 +914,7 @@ defineOutboxHandler<{ status: string }>({
 });
 ```
 
-The workspace then runs the command only if no later job of the same room ran the same command on the same row. A late one succeeds and changes nothing, so its job is acknowledged. Because it is skipped whole, each payload must be a complete replacement: do not use `latest` for an increment, or for a value that only one of the jobs carries. The workspace knows the order from its [receipts](#durable-receipts), so a job that arrives after the receipt of the later one is gone runs again.
+The workspace then runs the command only if no later job of the same scope ran the same command on the same row. A late one succeeds and changes nothing, so its job is acknowledged. Because it is skipped whole, each payload must be a complete replacement: do not use `latest` for an increment, or for a value that only one of the jobs carries. The workspace knows the order from its [receipts](#durable-receipts), so a job that arrives after the receipt of the later one is gone runs again.
 
 Without `latest`, `commitCommand` runs every job's command once, in the order they arrive. The idempotency key includes the workspace and scope. Have the parent ignore closed sessions by returning `[]`.
 
@@ -922,7 +922,7 @@ For detached work, persist the correlation ID before an early webhook can arrive
 
 ### Remote workers
 
-Let a signed-in client run a room's jobs when the work belongs on its machine, such as an agent on someone's own computer. Give the handler `remote` instead of `run`:
+Let a signed-in client run a scope's jobs when the work belongs on its machine, such as an agent on someone's own computer. Give the handler `remote` instead of `run`:
 
 ```ts
 defineOutboxHandler<{ host: string }>({
@@ -953,15 +953,15 @@ if (job) {
 
 `RemoteJob` sends heartbeats by itself and retries a commit or settlement while the lease holds. Its `signal` aborts with the reason `"aborted"` when a command ends the lane through `abortLanes`, which the worker hears on its next call, or `"lost"` when the lease is gone. After `"aborted"` it still holds the lease, so it can save what it has. `close()` lets go without settling.
 
-**`commands` is what a worker can do with the server's trust.** They run as trusted commands, `internalOnly` ones too, so check their payload as you would a client's. Primitive mutations are refused. `allow` is asked again on every call. Restarts, `maxAttempts`, `restartLimit`, receipts and `onDead` work as for any handler. `remote` works in rooms only.
+**`commands` is what a worker can do with the server's trust.** They run as trusted commands, `internalOnly` ones too, so check their payload as you would a client's. Primitive mutations are refused. `allow` is asked again on every call. Restarts, `maxAttempts`, `restartLimit`, receipts and `onDead` work as for any handler. `remote` works in scopes only.
 
 ### Outbox recovery and administration
 
-Cloudflare shares one alarm per source across flushing, search, deletion and work. No fourth Durable Object is needed. [Your own object in a room](#your-own-object-in-a-room) uses the same alarm. If SQLite commits but the owner cannot apply the transaction in memory, Cloudflare keeps a fallback alarm and aborts the object. Standalone Bun closes the failed owner's sockets and replaces it. At startup it resumes the scopes with unfinished work. It reports a scope database it cannot open through `onReport` and retries it every 30 seconds, without holding back the others. In-flight maintenance cannot publish SQLite state for a failed or retired owner. SQLite head updates never move backward. On open, the owner raises a stale head to the highest surviving WAL sequence. Standalone startup discovers pending jobs, running leases and unfinished scope deletions from SQLite, even when a deleted room has no jobs.
+Cloudflare shares one alarm per source across flushing, search, deletion and work. No fourth Durable Object is needed. [Your own object in a scope](#your-own-object-in-a-scope) uses the same alarm. If SQLite commits but the owner cannot apply the transaction in memory, Cloudflare keeps a fallback alarm and aborts the object. Standalone Bun closes the failed owner's sockets and replaces it. At startup it resumes the scopes with unfinished work. It reports a scope database it cannot open through `onReport` and retries it every 30 seconds, without holding back the others. In-flight maintenance cannot publish SQLite state for a failed or retired owner. SQLite head updates never move backward. On open, the owner raises a stale head to the highest surviving WAL sequence. Standalone startup discovers pending jobs, running leases and unfinished scope deletions from SQLite, even when a deleted scope has no jobs.
 
 Bun clusters write conditional `_sb_work/` markers before the WAL and reconcile cold work at startup and every 30 seconds. If another owner flushes during takeover, recovery reloads both the domain rows and private transaction state from the new manifest. Configure `clusterSecret` for trusted cross-node projections. Missing topic versions stay pending and get another wake within five minutes. The Rust server does not run handlers.
 
-Supply `outbox.authorizeAdmin(principal, { workspaceId, scopeKey })` to allow server-side operator calls. They default to denied and have no client sync route. Use the owning sequencer or room's `outboxRunner` (or the source DO's RPC methods):
+Supply `outbox.authorizeAdmin(principal, { workspaceId, scopeKey })` to allow server-side operator calls. They default to denied and have no client sync route. Use the owning sequencer or scope's `outboxRunner` (or the source DO's RPC methods):
 
 - `listOutbox({ status, topic, lane, limit, cursor }, principal)` returns `{ jobs, cursor }` including leases, errors, `leaseEpoch`, `attempts`, `restarts` and `missingHandler`. All filters are optional.
 - `replayDeadLetter(id, { mode: "reconcile" }, principal)` keeps the ID and all three counters and routes unsafe work to reconciliation. `mode: "fresh"` creates a new ID and resets the counters. It can repeat external work.
@@ -1218,7 +1218,7 @@ await syncbase.revokeAccess(env, { workspaceId: "acme", userId: "alice" });
 await syncbase.revokeAccess(env, { workspaceId: "acme", userId: "bob", syncGroups: ["team:eng"] });
 ```
 
-The first call ends all of Alice's connections to the workspace and its rooms. The second takes one group from Bob's. The clients delete the rows they may no longer see. If `authenticate` still accepts the user, their client connects again.
+The first call ends all of Alice's connections to the workspace and its scopes. The second takes one group from Bob's. The clients delete the rows they may no longer see. If `authenticate` still accepts the user, their client connects again.
 
 ### Syncbase Cloud project updates
 
@@ -1268,17 +1268,17 @@ Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow }` and
 
 `authorizeScope(auth, scopeKey, env)` must check that the parent still exists and the caller can open it. Return `{ allowed: true, acl: { aclSeq, syncGroups }, readOnly?, cold? }` or `{ allowed: false }`. Increment `aclSeq` for every access change and send `updateScopeAcl` to the owner. Empty groups **deny everyone** unless `public: true`. The owner checks the current ACL instead of the groups stored on historical rows. Set `cold: true` only when the hot log has flushed: bootstrap, partial and query reads then use object storage alone.
 
-`createSyncbaseWorker` takes `getScopeRoom` and `upgradeToScope` for a `ScopedSyncRoom` per workspace and key. Forward WebSocket events and alarms to the room. The scoped route prefix is `/sync/scopes/${encodeURIComponent(scopeKey)}` with `/ws`, `/bootstrap`, `/delta`, `/mutate`, `/partial`, `/partial-batch`, `/query`, `/aggregate`, `/explain` and `/jobs` (see [Remote workers](#remote-workers)). `WebSocketSyncTransport` accepts it as `syncPathPrefix`. A limited delta with `hasMore` covers only the returned events. `scope_revoked` or close codes 4403 and 4410 stop retries. `deleteScope` fences the owner, records an external tombstone (HTTP 410), emits the terminal search delete, then sweeps after a 15-minute grace period by default.
+`createSyncbaseWorker` takes `getScope` and `upgradeToScope` for a `SyncScope` per workspace and key. Forward WebSocket events and alarms to the scope. The scoped route prefix is `/sync/scopes/${encodeURIComponent(scopeKey)}` with `/ws`, `/bootstrap`, `/delta`, `/mutate`, `/partial`, `/partial-batch`, `/query`, `/aggregate`, `/explain` and `/jobs` (see [Remote workers](#remote-workers)). `WebSocketSyncTransport` accepts it as `syncPathPrefix`. A limited delta with `hasMore` covers only the returned events. `scope_revoked` or close codes 4403 and 4410 stop retries. `deleteScope` fences the owner, records an external tombstone (HTTP 410), emits the terminal search delete, then sweeps after a 15-minute grace period by default.
 
-Host protocol 3 keeps older tabs from rebinding to a SharedWorker that uses the new preview format. Reload those tabs. Room, workspace and partition cursors remain separate. A host discards an OPFS replica saved in another layout, takes fresh snapshots and reapplies the pending local edits.
+Host protocol 3 keeps older tabs from rebinding to a SharedWorker that uses the new preview format. Reload those tabs. Scope, workspace and partition cursors remain separate. A host discards an OPFS replica saved in another layout, takes fresh snapshots and reapplies the pending local edits.
 
-On Cloudflare, the room uses the earliest pending deadline for the single Durable Object alarm. Call `room.onAlarm()` to service both consolidation and projection. It consolidates only once the write-ahead log has reached its threshold. On a Node cluster, only a completed handoff allows cold reads. If a flush fails, the next owner recovers the write-ahead log.
+On Cloudflare, the scope uses the earliest pending deadline for the single Durable Object alarm. Call `scope.onAlarm()` to service both consolidation and projection. It consolidates only once the write-ahead log has reached its threshold. On a Node cluster, only a completed handoff allows cold reads. If a flush fails, the next owner recovers the write-ahead log.
 
 Node clusters record unfinished deletions under `scope-deletions/` outside the scope prefix. Keep this prefix in the shared object store. Startup and non-dry-run manifest GC resume terminal search delivery and the remaining grace period, even without another client request. A late authorized request still returns 410 and can resume an interrupted deletion. The sink must tolerate repeat delivery.
 
 Client patches use the ordinary FIFO commit path over HTTP and WebSockets. The owner checks retries before enforcing `maxMutationsPerBatch`, then applies authorization, field policies and `beforeWrite`. Client patches never generate previews.
 
-Only a scoped outbox handler with a live lease can send `streamRelay` previews. Authorized room subscribers opt in with `capabilities: ["stream_relay"]` in `hello`. A preview carries `{ scopeKey, model, id, field, value, baseSeq, attempt, streamSeq }`. The wire field `attempt` carries `job.leaseEpoch`. The TypeScript client requires `baseSeq` to match the confirmed row's room sequence. For each field at that version it accepts only increasing `(attempt, streamSeq)` pairs. The first preview on lease 2 supersedes the seventh on lease 1 even if `job.attempts` is still zero. Use one job per field and row version because lease epochs are local to each job.
+Only a scoped outbox handler with a live lease can send `streamRelay` previews. Authorized scope subscribers opt in with `capabilities: ["stream_relay"]` in `hello`. A preview carries `{ scopeKey, model, id, field, value, baseSeq, attempt, streamSeq }`. The wire field `attempt` carries `job.leaseEpoch`. The TypeScript client requires `baseSeq` to match the confirmed row's scope sequence. For each field at that version it accepts only increasing `(attempt, streamSeq)` pairs. The first preview on lease 2 supersedes the seventh on lease 1 even if `job.attempts` is still zero. Use one job per field and row version because lease epochs are local to each job.
 
 Any durable change to that row clears all its previews, including a delete or a change inside a multi-row command. Older previews cannot override the new row, even after restart. Previews and their ordering history live only in memory and disappear on detach. The Swift client shows them in a scope opened with `openScope` (see `packages/swift/README.md`). Clients without the capability, including Kotlin, receive durable changes only.
 
@@ -1300,14 +1300,14 @@ Each `partitionSeqs` entry is the head the answer was read at in that partition,
 
 ## Server (Cloudflare)
 
-The server is a stateless Worker, an R2 bucket and three Durable Object classes. The scope room binding is optional for apps without scopes.
+The server is a stateless Worker, an R2 bucket and three Durable Object classes. The `SCOPE` binding is optional for apps without scopes.
 
 | Component | Role |
 | --- | --- |
 | Edge Worker | Authenticates, serves bootstrap, partial loads and declarative queries / aggregates / explain over R2 segments + hot rows through cached range reads, routes sockets. |
 | `WorkspaceFanout` DO | Hibernated WebSockets, sync-group and subscription filtering, presence, cross-user write batching. |
 | `WorkspaceSequencer` DO | One per workspace. Manifest + hot WAL in DO SQLite, validation, commands, `seq`, flushes L0 segments to R2. |
-| `ScopedRoomDO` | One `ScopedSyncRoom` per scope with an independent owner, log and sockets. |
+| `ScopeDO` | One `SyncScope` per scope with an independent owner, log and sockets. |
 | Compactor | Cron. Merges segments, folds CRDT updates, prunes tombstones, atomically swaps the manifest. |
 
 The template in `templates/cloudflare` is complete. Its shape:
@@ -1324,7 +1324,7 @@ const host = createCloudflareSyncbase<Env>(app, {
   DurableObject, wasm: initSyncbaseWasmSync(wasmModule),
   authenticate: createJwtAuthenticator({ getSecret: env => env.JWT_SECRET }),
 });
-export const { SequencerDO, FanoutDO, ScopedRoomDO } = host;
+export const { SequencerDO, FanoutDO, ScopeDO } = host;
 export default { fetch: host.fetch, scheduled: host.scheduled };
 ```
 
@@ -1348,12 +1348,12 @@ name = "FANOUT"
 class_name = "FanoutDO"
 
 [[durable_objects.bindings]]
-name = "SCOPED_ROOM"
-class_name = "ScopedRoomDO"
+name = "SCOPE"
+class_name = "ScopeDO"
 
 [[migrations]]
 tag = "v1"
-new_sqlite_classes = ["SequencerDO", "FanoutDO", "ScopedRoomDO"]
+new_sqlite_classes = ["SequencerDO", "FanoutDO", "ScopeDO"]
 ```
 
 ```bash
@@ -1362,17 +1362,44 @@ wrangler secret put JWT_SECRET
 wrangler deploy
 ```
 
-### Your own object in a room
+### Upgrade from `ScopedRoomDO`
 
-A room often has something beside its rows that must not sync: the sandbox its agent works in, a connection, a key. Give `createCloudflareSyncbase` a `room` option and every `ScopedRoomDO` makes one object of yours, in the same Durable Object:
+Up to `0.0.16` the class of a scope was `ScopedRoomDO`, with the binding `SCOPED_ROOM`. An app that has it deployed exports `ScopeDO` instead, changes the binding, and renames the class in a new migration with its own next tag:
+
+```toml
+[[durable_objects.bindings]]
+name = "SCOPE"
+class_name = "ScopeDO"
+
+[[migrations]]
+tag = "v2"
+renamed_classes = [{ from = "ScopedRoomDO", to = "ScopeDO" }]
+```
+
+**Use `renamed_classes`, not `new_sqlite_classes`:** Cloudflare then keeps the data of every scope, and a new class would start empty. Keep the earlier migrations as they are. Without the `SCOPE` binding the scope routes answer 404. Requests to scopes can fail for a few seconds during this deploy, and Cloudflare cannot roll back to a version from before it.
+
+These names changed too:
+
+| Before | Now |
+| --- | --- |
+| `ScopedSyncRoom`, `ScopedRoomClient` | `SyncScope`, `ScopeClient` |
+| `getScopeRoom` of `createSyncbaseWorker` | `getScope` |
+| `server.scopeRoom()` on Bun | `server.getScope()` |
+| `deleteScope({ room })` | `deleteScope({ scope })` |
+| The `room` option of `createCloudflareSyncbase`, `ctx.room` | `scopeObject`, `ctx.scopeObject` |
+| `RoomHost`, `RoomObject`, `RoomStorage` | `ScopeHost`, `ScopeObject`, `ScopeStorage` |
+
+### Your own object in a scope
+
+A scope often has something beside its rows that must not sync: the sandbox its agent works in, a connection, a key. Give `createCloudflareSyncbase` a `scopeObject` option and every `ScopeDO` makes one object of yours, in the same Durable Object:
 
 ```ts
 import { RpcTarget } from "cloudflare:workers";
-import type { RoomHost, RoomObject } from "@syncbase/cf";
+import type { ScopeHost, ScopeObject } from "@syncbase/cf";
 
-class Sandbox extends RpcTarget implements RoomObject {
-  #host: RoomHost<Env>;
-  constructor(host: RoomHost<Env>) { super(); this.#host = host; }
+class Sandbox extends RpcTarget implements ScopeObject {
+  #host: ScopeHost<Env>;
+  constructor(host: ScopeHost<Env>) { super(); this.#host = host; }
   async run(command: string) {
     const id = await this.#host.storage.get<string>("sandbox") ?? await startSandbox();
     await this.#host.storage.put("sandbox", id);
@@ -1380,16 +1407,16 @@ class Sandbox extends RpcTarget implements RoomObject {
     return runIn(id, command);
   }
   async wake() { /* Nobody used it for five minutes: put it to sleep. */ }
-  async destroy() { /* The room is deleted: end the sandbox. */ }
+  async destroy() { /* The scope is deleted: end the sandbox. */ }
 }
 
-const host = createCloudflareSyncbase<Env>(app, { DurableObject, wasm, authenticate, room: host => new Sandbox(host) });
+const host = createCloudflareSyncbase<Env>(app, { DurableObject, wasm, authenticate, scopeObject: host => new Sandbox(host) });
 ```
 
-- **Reach it** as `ctx.room` in the room's [outbox handlers](#transactional-outbox), without a call to another object. It is `unknown` there, so cast it to your class. If the class extends `RpcTarget`, other Workers code calls it as `env.SCOPED_ROOM.getByName(JSON.stringify([workspaceId, scopeKey])).room.run("ls")`. **RPC exposes every public method of the class**, so keep internal ones `#private`.
+- **Reach it** as `ctx.scopeObject` in the scope's [outbox handlers](#transactional-outbox), without a call to another object. It is `unknown` there, so cast it to your class. If the class extends `RpcTarget`, other Workers code calls it as `env.SCOPE.getByName(JSON.stringify([workspaceId, scopeKey])).scopeObject.run("ls")`. **RPC exposes every public method of the class**, so keep internal ones `#private`.
 - **`host`** has `env`, `workspaceId`, `scopeKey`, `storage` and `wakeAt`. `storage` has `get`, `put`, `delete` and `list`, is private to the server and never syncs. Its writes are not part of a commit: use a command for what must change together with a row.
-- **`wakeAt(time)`** calls `wake()` at that time, also if the object was evicted by then. There is one time per room: a new one replaces it and `null` cancels it. It shares the Durable Object's only alarm with Syncbase, so never call `ctx.storage.setAlarm` yourself. If `wake()` throws, it is called again after a second, then after longer waits up to a minute.
-- **`destroy()`** runs when the room is deleted, after its jobs were told to stop. `destroyScope()` waits for it, fails if it throws, and tries again by itself. After it succeeds the storage is emptied, and a later `put` throws `scope_deleted`.
+- **`wakeAt(time)`** calls `wake()` at that time, also if the object was evicted by then. There is one time per scope: a new one replaces it and `null` cancels it. It shares the Durable Object's only alarm with Syncbase, so never call `ctx.storage.setAlarm` yourself. If `wake()` throws, it is called again after a second, then after longer waits up to a minute.
+- **`destroy()`** runs when the scope is deleted, after its jobs were told to stop. `destroyScope()` waits for it, fails if it throws, and tries again by itself. After it succeeds the storage is emptied, and a later `put` throws `scope_deleted`.
 - **Make it cheap to construct** and do nothing in the constructor: it is made each time the Durable Object starts, also for a message on a socket. Its memory is gone after an eviction or hibernation.
 
 ### `createSyncbaseWorker(config)`
@@ -1694,9 +1721,9 @@ await compactor.sweepOrphans();   // unreferenced objects, including what its ow
 
 The declarative POST routes accept JSON `{ spec: QuerySpec, syncGroups?, analyze? }`, with ordinary JavaScript-valued filters. `syncGroups` can narrow the caller's authorized groups, never expand them. `analyze` applies to explain.
 
-On the TypeScript Worker, Node and native servers, bootstrap, delta, partial reads and WebSocket routing use the intersection of authenticated and requested groups. Pass `syncGroups` as a comma-separated query parameter on GET requests and as an array in `hello` and each `partial-batch` request item. Omitting it keeps all memberships. An empty list requests only public rows, for every caller. **Every answer that carries rows names the groups it covers in `syncGroups`**: bootstrap, delta, each partial load, query and aggregate. For a scoped route those are the reader's narrowed groups, though the room's ACL decides what it reads. A Syncbase Cloud secret key or developer session may read every group: it gets the groups it names, also those no row has yet, and all groups when it omits `syncGroups`. An answer to it then names the groups of the whole workspace, also when a query reads one partition.
+On the TypeScript Worker, Node and native servers, bootstrap, delta, partial reads and WebSocket routing use the intersection of authenticated and requested groups. Pass `syncGroups` as a comma-separated query parameter on GET requests and as an array in `hello` and each `partial-batch` request item. Omitting it keeps all memberships. An empty list requests only public rows, for every caller. **Every answer that carries rows names the groups it covers in `syncGroups`**: bootstrap, delta, each partial load, query and aggregate. For a scoped route those are the reader's narrowed groups, though the scope's ACL decides what it reads. A Syncbase Cloud secret key or developer session may read every group: it gets the groups it names, also those no row has yet, and all groups when it omits `syncGroups`. An answer to it then names the groups of the whole workspace, also when a query reads one partition.
 
-**Sync group names must be non-empty and cannot contain commas.** `syncGroups=A,B` requests two groups. Use `[]` (`syncGroups=` in a URL) for public rows only. Both `[""]` and `["A,B"]` are invalid. Scoped reads check the current room ACL against the narrowed groups, including each batch item and each query, aggregate or explain request. If any item lacks access, the server rejects the whole batch with HTTP 403.
+**Sync group names must be non-empty and cannot contain commas.** `syncGroups=A,B` requests two groups. Use `[]` (`syncGroups=` in a URL) for public rows only. Both `[""]` and `["A,B"]` are invalid. Scoped reads check the current scope ACL against the narrowed groups, including each batch item and each query, aggregate or explain request. If any item lacks access, the server rejects the whole batch with HTTP 403.
 
 Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. The native server sends a commit group of more than 500 events as several batches, so that applying it does not hold up the client's queries. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`. When a connection's subscriptions hide everything its own write changed, the server sends the write's ID in `ackedClientEventIds` instead of an event. To receive the row too, subscribe to `(model, "id", rowId)` before sending the write.
 
@@ -1706,7 +1733,7 @@ Apply each live `delta` or HTTP page as one change: apply its events, remove the
 
 On reconnect, `hello_ack` supplies a durable target. Pass its `{ headSeq, partitionSeqs? }` as JSON in `through` to finish HTTP repair at that point even while writes continue. Drain buffered live frames before sending pending edits. The 10-second handshake deadline (`handshakeTimeoutMs`) starts when the socket is created and covers connecting, the acknowledgement, deltas and the buffer drain together. It pauses while a snapshot or slices load. Clients cancel the attempt and reconnect on timeout or if buffered frames exceed 1 MiB. A server that cannot read the current head, such as Syncbase Cloud, answers the `ackId: 0` probe with `subscribed` without the `hello_ack` capability, which selects ordinary HTTP catch-up. A cluster shard that cannot reach its owner closes with code `1012`.
 
-**A client notices a server that lost its data.** Each server gives its data a random ID when it creates it, one per partition on a split workspace. `hello_ack` and the bootstrap response carry it in `dataIds`, by partition ID (`""` without partitions). The client saves the ID with its rows. Say Alice's laptop has five changes from a server whose disk is then wiped, and Bob writes five new ones. Both servers are at change 5, but the ID differs, so Alice's client loads everything again instead of keeping her old rows. Her unsent edits stay. A room has an ID of its own. Syncbase Cloud sends no `hello_ack` and so no ID. A server restored from an old backup keeps its ID, so a client notices that only while the server has fewer changes than the client.
+**A client notices a server that lost its data.** Each server gives its data a random ID when it creates it, one per partition on a split workspace. `hello_ack` and the bootstrap response carry it in `dataIds`, by partition ID (`""` without partitions). The client saves the ID with its rows. Say Alice's laptop has five changes from a server whose disk is then wiped, and Bob writes five new ones. Both servers are at change 5, but the ID differs, so Alice's client loads everything again instead of keeping her old rows. Her unsent edits stay. A scope has an ID of its own. Syncbase Cloud sends no `hello_ack` and so no ID. A server restored from an old backup keeps its ID, so a client notices that only while the server has fewer changes than the client.
 
 A failed gap repair during the drain restarts the handshake before the client reports a connection. Even a filtered first broadcast signals a missed prefix. Each delta and point read has a 10-second deadline. A snapshot or slice load has no total limit and fails when no data arrives for `handshakeTimeoutMs`. React Native's `fetch` cannot report partial data, so there a load gets six times that long in all. A custom `SyncTransport` must fail stalled `fetchBootstrap` and `fetchPartial` calls itself, and can implement `whileLoading` to pause its own connection deadline. Closing or replacing a socket cancels its requests. If repair fails after connection, the TypeScript host drops queued successors and reconnects with bounded backoff from the last applied cursor. It needs no further broadcast to retry.
 
@@ -1718,7 +1745,7 @@ A failed gap repair during the drain restarts the handshake before the client re
 
 The saved replica is always a complete one. A first load is saved once it has finished. A client replacing its snapshot keeps the old copy on disk until the new one is complete, then switches with one write. If the app closes in between, it reopens with the old copy, or starts the first load again. Pending edits are kept either way.
 
-After a replacement snapshot, the client checks every target cursor again, even on the first room attach. It fetches the missing prefix or reconnects if repair stalls. Before it replaces a snapshot, a client fetches its loaded slices and followed rows again; the Swift client also fetches the rows of the pages it loaded. If that fails, it keeps the replica it has and tries again. A failed first `store.load` never blocks the socket.
+After a replacement snapshot, the client checks every target cursor again, even on the first scope attach. It fetches the missing prefix or reconnects if repair stalls. Before it replaces a snapshot, a client fetches its loaded slices and followed rows again; the Swift client also fetches the rows of the pages it loaded. If that fails, it keeps the replica it has and tries again. A failed first `store.load` never blocks the socket.
 
 The host fetches any missing base rows before applying a page. A failed or canceled read leaves all edits, evictions and cursors on that page unapplied, even after reopening OPFS. A row that the server takes away while a list or page is on its way stays out of that answer, and the other rows go in. So a list finishes loading however often rows leave. Only a clear, a lost group or a replacement snapshot makes the client fetch again.
 
@@ -1768,7 +1795,7 @@ If two partitions do hold a live row with the same ID, sync continues and every 
 
 The host saves each pending edit with its partition and its place in the queue, so edits made before a restart are sent before newer ones. When it cannot put a saved edit back after a restart, for example because the app no longer has the command, the edit is no longer valid, or the app went back to an older schema version or lacks a migration, it removes the edit from the saved queue, logs a warning, and lists it in `store.hostSyncStatus.droppedWrites` with the reason. A dropped edit is never sent later, so while the storage is full it is listed only once the saved queue is written again. The same list holds edits that a wipe of the local data dropped, and those the server had not confirmed when their row left the client because the app gave up a sync group (`setSyncGroups`), the server took one away, or the app called `evictRows`. If only the row moved out of the client's groups or was deleted, its edits stay queued while the row is hidden, and the server accepts or rejects them as usual. An edit that only moves a row into a group the user lost is dropped, and the row stays as it was. A rejection goes to `onReject` in the tab that made the edit. If that tab was closed, the rejected edit is listed in `droppedWrites` too. Only the user who made an edit finds it in the list. Syncbase Cloud keeps its own directory and fills in the partition of each write itself. A write to Cloud may name it too, and gets `cross-partition write` when the directory says otherwise.
 
-`syncGroupPartitionResolver` routes a row to its first group unless a model override applies. A reader who belongs only to a later group can miss the row. Use a single-partition workspace or `ScopedSyncRoom` for multi-group or public rows. In Syncbase Cloud, changing `fanoutShards` with `field` or `syncGroup` partitioning returns HTTP 409 because it would remap existing owner records.
+`syncGroupPartitionResolver` routes a row to its first group unless a model override applies. A reader who belongs only to a later group can miss the row. Use a single-partition workspace or `SyncScope` for multi-group or public rows. In Syncbase Cloud, changing `fanoutShards` with `field` or `syncGroup` partitioning returns HTTP 409 because it would remap existing owner records.
 
 The native server (`blood/server`) advertises `unsupported_command_host` in `hello_ack` and rejects command mutations with that reason. It has no v4 manifests and no outbox. It refuses to open a data directory whose WAL another version wrote.
 

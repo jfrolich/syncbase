@@ -36,9 +36,9 @@ function affected(op: MutationOp): RowKey[] {
 /** A socket owns its own inbox. Only publishing an answer waits on other sources. */
 export class ScopeSources {
   private slots = new Map<string, Slot>();
-  /** When the last tab left each room, saved with the replica: past `limit`, the one left first goes. */
+  /** When the last tab left each scope, saved with the replica: past `limit`, the one left first goes. */
   left: Record<string, number> = {};
-  /** Which data the rows of each room are of (`SyncHead.dataIds`), saved with them. */
+  /** Which data the rows of each scope are of (`SyncHead.dataIds`), saved with them. */
   dataIds: Record<string, string> = {};
   constructor(private deps: {
     transport(key: string): SyncTransport;
@@ -98,7 +98,7 @@ export class ScopeSources {
   stop() {
     for (const s of this.slots.values()) if (s.state !== "evicting" && s.state !== "revoked") this.close(s);
   }
-  /** The saved data was cleared: the rooms and their names were the last user's. */
+  /** The saved data was cleared: the scopes and their names were the last user's. */
   clear() {
     for (const s of this.slots.values()) this.close(s);
     this.slots.clear();
@@ -311,7 +311,7 @@ export class ScopeSources {
     }
   }
 
-  /** The server ended the user's access: the rooms that are open close until a tab attaches them again. */
+  /** The server ended the user's access: the scopes that are open close until a tab attaches them again. */
   revokeOpen() {
     for (const s of this.slots.values()) if (s.transport) this.remove(s, true);
   }

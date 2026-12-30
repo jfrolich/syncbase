@@ -469,7 +469,7 @@ export class SharedSyncbaseHost {
 
   /** A token from the first tab that answers: a tab in the background can be frozen. */
   private askToken(): string | Promise<string> {
-    // The workspace's connection and the rooms' can ask at the same time.
+    // The workspace's connection and the scopes' can ask at the same time.
     if (this._tokenRequest) return this._tokenRequest.answer;
     const owner = this._opfsHost?.userId ?? undefined;
     const known = [...this._tabs.values()].filter((t) => owner !== undefined && !this.refusal(t) && this._sync.mayGiveToken(t.id));

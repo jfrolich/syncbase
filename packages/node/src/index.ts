@@ -25,7 +25,7 @@ import {
   type AuthenticatedUser,
   type ScopeAuthorization, type ScopeAcl, type SearchProjectionOptions,
   type ProjectionTargets, type SearchProjectionEvent,
-  ScopedSyncRoom, createSyncbaseWorker, SearchProjectionIngestor, DoSqliteProjectionStateStore,
+  SyncScope, createSyncbaseWorker, SearchProjectionIngestor, DoSqliteProjectionStateStore,
   type BeforeWriteHook,
   type CrdtMergeFn,
   type DurableObjectStateLike,
@@ -396,7 +396,7 @@ export interface StandaloneServerOptions extends ReceiptRetention {
 }
 
 export interface StandaloneWsData {
-  room?: ScopedSyncRoom;
+  scope?: SyncScope;
   readOnly?: boolean;
   adapter?: HibernatableWebSocket;
   userId: string;
@@ -431,18 +431,18 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
   // sockets, then restore from the same database without waiting for traffic.
   function admission(scopeKey?: string) {
     return async <T>(run: () => Promise<T>) => {
-      const room = scopeKey ? rooms.get(scopeKey) : undefined;
-      const owner = room?.sequencer ?? sequencer;
+      const scope = scopeKey ? scopes.get(scopeKey) : undefined;
+      const owner = scope?.sequencer ?? sequencer;
       try {
         return await run();
       } finally {
         if (owner.walBroken && !closed) {
           await owner.waitForBackgroundWork();
-          if (!closed && scopeKey && room && rooms.get(scopeKey) === room) {
-            room.fanout.closeAllSockets();
-            room.dispose();
-            rooms.delete(scopeKey);
-            await scopeRoom(scopeKey, room.acl).ensureInitialized();
+          if (!closed && scopeKey && scope && scopes.get(scopeKey) === scope) {
+            scope.fanout.closeAllSockets();
+            scope.dispose();
+            scopes.delete(scopeKey);
+            await getScope(scopeKey, scope.acl).ensureInitialized();
           } else if (!closed && !scopeKey && sequencer === owner) {
             fanout.closeAllSockets();
             fanout.dispose();
@@ -481,7 +481,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
   fanout = new WorkspaceFanout(doState, sequencer, versions);
   await sequencer.ensureInitialized();
 
-  const rooms = new Map<string, ScopedSyncRoom>();
+  const scopes = new Map<string, SyncScope>();
   const databases = new Map<string, ReturnType<typeof openDiskSqlite>>();
   const searches = new Map<string, SearchProjectionIngestor>();
   function sourceDb(key: string) {
@@ -493,19 +493,19 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     return db.sql;
   }
   const common = { ...versions, schema, workspaceId: options.workspaceId, r2, segmentCodec: codec, flushThresholdEvents: options.flushThresholdEvents, autoCompaction: options.autoCompaction };
-  function scopeRoom(scopeKey: string, acl: ScopeAcl) {
-    let room = rooms.get(scopeKey);
-    if (!room) {
-      room = new ScopedSyncRoom({ ...common, acl, scopeKey, sql: sourceDb(`scope:${scopeKey}`), commands: options.commands,
+  function getScope(scopeKey: string, acl: ScopeAcl) {
+    let scope = scopes.get(scopeKey);
+    if (!scope) {
+      scope = new SyncScope({ ...common, acl, scopeKey, sql: sourceDb(`scope:${scopeKey}`), commands: options.commands,
         outbox: options.outbox, outboxHost: { admit: admission(scopeKey), workspaceCommand: (key, cmd) => sequencer.commitProjection(key, cmd) },
         serverCommands: options.serverCommands, policies: options.policies,
         beforeWrite: options.beforeWrite, crdtCompactors: options.crdtCompactors, rateLimitPerSec: options.rateLimitPerSec,
         searchProjection: options.searchProjection });
-      rooms.set(scopeKey, room);
+      scopes.set(scopeKey, scope);
     }
-    return room;
+    return scope;
   }
-  // Filenames are opaque. Only open a room when the database itself reports unfinished work.
+  // Filenames are opaque. Only open a scope when the database itself reports unfinished work.
   async function resumeScope(file: string) {
     const db = new Database(path.join(options.dataDir, file), { readonly: true });
     try {
@@ -517,7 +517,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       const deleting = tables.has("sb_scope_meta") && db.query(`SELECT 1 FROM sb_scope_meta WHERE key='meta' AND json_extract(value,'$.state') != 'active'
         AND NOT coalesce(json_extract(value,'$.sweepComplete'), 0)`).get();
       if (hasWork || deleting) {
-        await scopeRoom(source.scopeKey, { aclSeq: -1, syncGroups: [] }).ensureInitialized();
+        await getScope(source.scopeKey, { aclSeq: -1, syncGroups: [] }).ensureInitialized();
       }
     } finally { db.close(); }
   }
@@ -561,13 +561,13 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     getR2: () => r2, getSequencer: () => sequencer,
     getFanout: () => fanout,
     authorizeScope: options.authorizeScope,
-    getScopeRoom: (_, _ws, key) => scopeRoom(key, { aclSeq: -1, syncGroups: [] }),
+    getScope: (_, _ws, key) => getScope(key, { aclSeq: -1, syncGroups: [] }),
     resolveQueryOnlyPartitions: options.resolveQueryOnlyPartitions,
     readQueryOnlyTail: async (model, ids) => Object.assign({}, ...await Promise.all(ids.map(async id => (await searchOwner(id)).readDurableTail(model)))),
     upgradeToFanout: async () => new Response(null, { status: 400 }),
     upgradeToScope: async (req, env, auth, key, acl, readOnly) => {
       const clientId = new URL(req.url).searchParams.get("clientId") ?? crypto.randomUUID();
-      env.upgraded = env.upgrade({ room: scopeRoom(key, acl), readOnly, userId: auth.userId, syncGroups: auth.syncGroups, expiresAt: auth.expiresAt, clientId });
+      env.upgraded = env.upgrade({ scope: getScope(key, acl), readOnly, userId: auth.userId, syncGroups: auth.syncGroups, expiresAt: auth.expiresAt, clientId });
       return new Response(null, { status: env.upgraded ? 200 : 400 });
     },
   });
@@ -697,8 +697,8 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
           deserializeAttachment: () => att,
         };
         ws.data.adapter = adapter;
-        (ws.data.room?.fanout ?? fanout).acceptClient(adapter, {
-          scopeAuthorized: !!ws.data.room, readOnly: ws.data.readOnly,
+        (ws.data.scope?.fanout ?? fanout).acceptClient(adapter, {
+          scopeAuthorized: !!ws.data.scope, readOnly: ws.data.readOnly,
           clientId: ws.data.clientId,
           userId: ws.data.userId,
           syncGroups: ws.data.syncGroups,
@@ -709,11 +709,11 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       async message(ws, msg) {
         if (ws.data.adapter) {
           const frame = typeof msg === "string" ? msg : new Uint8Array(msg);
-          await (ws.data.room ?? fanout).onWebSocketMessage(ws.data.adapter, frame);
+          await (ws.data.scope ?? fanout).onWebSocketMessage(ws.data.adapter, frame);
         }
       },
       close(ws) {
-        if (ws.data.adapter) (ws.data.room ?? fanout).onWebSocketClose(ws.data.adapter);
+        if (ws.data.adapter) (ws.data.scope ?? fanout).onWebSocketClose(ws.data.adapter);
       },
     },
   });
@@ -725,7 +725,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     get sequencer() { return sequencer; },
     get fanout() { return fanout; },
     reader,
-    scopeRoom,
+    getScope,
     async ingestSearchProjection(partition: string, events: SearchProjectionEvent[]) {
       await searchOwner(partition);
       const ingestor = searches.get(partition);
@@ -733,7 +733,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       await ingestor.applyBatch(events);
     },
     async drain() {
-      const drained = await Promise.allSettled([sequencer, ...rooms.values()].map(source => source.outboxRunner.drain()));
+      const drained = await Promise.allSettled([sequencer, ...scopes.values()].map(source => source.outboxRunner.drain()));
       const failed = drained.find(result => result.status === "rejected");
       if (failed) throw failed.reason;
     },
@@ -741,7 +741,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       closed = true;
       server.stop(true);
       sequencer.outboxRunner.stop();
-      for (const room of rooms.values()) room.dispose();
+      for (const scope of scopes.values()) scope.dispose();
       for (const db of databases.values()) db.close();
       seqDb.close();
       fanoutDb.close();

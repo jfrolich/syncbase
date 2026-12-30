@@ -10,9 +10,9 @@
  * only for the next request whose path ends so. `/:id/disconnect?user=` ends a user's connections;
  * with `&refuse=1` the server refuses the user from then on.
  *
- * A standalone workspace has a room for each `Chat`, with its `Line` rows. The command `ask`
+ * A standalone workspace has a scope for each `Chat`, with its `Line` rows. The command `ask`
  * on a line starts a job that streams `He`, `Hell` and commits `Hello` once `/:id/finish` is
- * called. `/:id/close?user=&room=` ends a user's access to a room. The token `until:<ms>` is
+ * called. `/:id/close?user=&scope=` ends a user's access to a scope. The token `until:<ms>` is
  * valid until then. `/:id/reset` starts the server again with an empty workspace.
  */
 import { mkdtempSync, rmSync } from "node:fs";
@@ -84,7 +84,7 @@ const authenticator = (members: Members) => (req: Request): AuthenticatedUser | 
 };
 
 interface Workspace { url: string; members: Members; fanout(): WorkspaceFanout; flush(): Promise<unknown>; close(): void;
-  finish?(): void; reset?(): Promise<void>; closeRoom?(user: string, room: string): void }
+  finish?(): void; reset?(): Promise<void>; closeScope?(user: string, scope: string): void }
 
 async function standalone(): Promise<Workspace> {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-native-"));
@@ -118,9 +118,9 @@ async function standalone(): Promise<Workspace> {
       close();
       server = await open(port);
     },
-    closeRoom(user, room) {
-      closed.add(`${user} ${room}`);
-      server.scopeRoom(room, { aclSeq: 1, syncGroups: ["team:a"] }).fanout.disconnectUser(user);
+    closeScope(user, scope) {
+      closed.add(`${user} ${scope}`);
+      server.getScope(scope, { aclSeq: 1, syncGroups: ["team:a"] }).fanout.disconnectUser(user);
     } };
 }
 
@@ -191,7 +191,7 @@ const control = Bun.serve({
     }
     else if (action === "finish") workspace.finish!();
     else if (action === "reset") await workspace.reset!();
-    else if (action === "close") workspace.closeRoom!(url.searchParams.get("user")!, url.searchParams.get("room")!);
+    else if (action === "close") workspace.closeScope!(url.searchParams.get("user")!, url.searchParams.get("scope")!);
     else return new Response(null, { status: 404 });
     return Response.json({});
   },

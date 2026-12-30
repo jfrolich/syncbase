@@ -1,5 +1,5 @@
 import type { ModelClass, SchemaDescriptor } from "@syncbase/client";
-import type { ScopeAuthorization } from "./scoped-room.ts";
+import type { ScopeAuthorization } from "./sync-scope.ts";
 import type { ProjectionTargets, SearchProjectionOptions } from "./search-projection.ts";
 import type { WorkspaceSequencerOptions } from "./sequencer.ts";
 import type { AuthenticatedUser } from "./worker.ts";

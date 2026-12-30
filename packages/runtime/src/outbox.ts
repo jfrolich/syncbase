@@ -44,10 +44,10 @@ export interface OutboxCommand {
 }
 export interface WorkspaceCommand extends OutboxCommand {
   idempotencyKey: string;
-  /** The payload replaces what earlier jobs sent. Does nothing once a later job of this room ran the same command on the same row. */
+  /** The payload replaces what earlier jobs sent. Does nothing once a later job of this scope ran the same command on the same row. */
   latest?: boolean;
 }
-/** Where a job is in the order of its room. A room that lost its data counts from the start again, under another `dataId`. */
+/** Where a job is in the order of its scope. A scope that lost its data counts from the start again, under another `dataId`. */
 export type JobPosition = Pick<OutboxJob, "commitPosition" | "emitOrdinal"> & { dataId?: string };
 export interface OutboxWrite { operationId?: string; mutations?: MutationOp[]; command?: OutboxCommand }
 export interface NackOptions { deliverAt?: number; error?: string; countAttempt?: boolean }
@@ -70,15 +70,15 @@ export interface OutboxContext {
   nack(options?: NackOptions): Promise<void>;
   deadLetter(error: string): Promise<void>;
   readonly workspace?: { commitCommand(command: WorkspaceCommand): Promise<ServerBatch> };
-  /** The app's own object in this room, from the `room` option of `createCloudflareSyncbase`. */
-  readonly room?: unknown;
+  /** The app's own object in this scope, from the `scopeObject` option of `createCloudflareSyncbase`. */
+  readonly scopeObject?: unknown;
 }
 
 export interface OutboxWorker { userId: string; syncGroups: string[] }
 
 /**
  * Jobs that a signed-in client runs instead of the server, such as an agent on someone's own computer.
- * The worker holds the same lease as a handler here, and settles through the job route of its room.
+ * The worker holds the same lease as a handler here, and settles through the job route of its scope.
  */
 export interface RemoteJobs<Payload = unknown> {
   /** Whether this user may claim the job. Asked again on every call about it. */
@@ -99,7 +99,7 @@ export interface OutboxHandler<Payload = unknown> {
   classifyError?(error: unknown): FailureDisposition;
   /** Required, unless the job is `remote`. */
   run?(job: OutboxJob<Payload>, ctx: OutboxContext): Promise<OutboxRunOutcome | void>;
-  /** A client runs these jobs. The server only leases them and counts restarts. Rooms only. */
+  /** A client runs these jobs. The server only leases them and counts restarts. Scopes only. */
   remote?: RemoteJobs<Payload>;
   onInterrupted?(job: OutboxJob<Payload>, ctx: OutboxContext): Promise<OutboxRunOutcome | void>;
   /**

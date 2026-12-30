@@ -1573,7 +1573,7 @@ export class WorkspaceSequencer {
       terminal: tx.terminal }, undefined, tx);
   }
 
-  /** A later job of the same room already ran this command on this row. */
+  /** A later job of the same scope already ran this command on this row. */
   private replaced({ key, commitPosition, emitOrdinal }: NonNullable<CommandReceipt["latest"]>): boolean {
     for (const { latest } of this._receipts.values()) {
       if (latest?.key === key && (latest.commitPosition - commitPosition || latest.emitOrdinal - emitOrdinal) > 0) return true;

@@ -145,8 +145,8 @@ export interface StoreDiagnostics {
 const EMPTY_PAYLOAD = new Uint8Array(0);
 /** How long a tab that found a new host waits before it asks that to read the saved data again. */
 const REOPEN_MS = 100;
-/** How long a suspended read keeps its room open for a view to watch it, while it loads and after. */
-const UNWATCHED_ROOM_WAIT_MS = 30_000;
+/** How long a suspended read keeps its scope open for a view to watch it, while it loads and after. */
+const UNWATCHED_SCOPE_WAIT_MS = 30_000;
 
 /**
  * A tab's store (RFC 0004): the main-thread cache of an engine host. It owns the model object
@@ -720,7 +720,7 @@ export class SyncedStore {
    * to the server, so concurrent replays preserve user intent. A command with a `preview` shows
    * its field overwrites at once (RFC 0004 section 6.5). In a workspace whose writes name their
    * partition, `opts.partition` says where `target` is when the host does not hold its row, and
-   * `opts.scopeKey` (`"session:<id>"`) says which room it is in when this tab does not.
+   * `opts.scopeKey` (`"session:<id>"`) says which scope it is in when this tab does not.
    */
   async runCommand<TPayload>(
     cmd: CommandDefinition<TPayload>,
@@ -929,30 +929,30 @@ export class SyncedStore {
     return this._cache.write(op, { clientEventId: `${this.clientId}:${generateId()}`, scopeKey: this.sourceOf(op) });
   }
 
-  /** The room `op` writes to, if any. `room`: the one its rows are in, for a row this tab does not hold. */
-  private sourceOf(op: MutationOp, view?: string, room?: string): string | undefined {
+  /** The scope `op` writes to, if any. `scope`: the one its rows are in, for a row this tab does not hold. */
+  private sourceOf(op: MutationOp, view?: string, scope?: string): string | undefined {
     if (op.syncGroups !== undefined) checkedSyncGroups(op.syncGroups);
     const model = this.schema.models[op.model];
     const invalid = writeError(model, op);
     if (invalid) throw new Error(invalid);
     if (op.op === "batch") {
-      const sources = new Set(op.ops.map(child => this.sourceOf(child, view, room)));
+      const sources = new Set(op.ops.map(child => this.sourceOf(child, view, scope)));
       if (sources.size !== 1) throw new Error("Batch must target one sync source");
       return sources.values().next().value;
     }
     if (model?.syncMode === "query-only") throw new Error("Cannot write a query-only model");
     if (model?.syncMode === "server-only" && op.op !== "command") throw new Error("Cannot write a server-only model: use a server command");
     if (!model?.scope) {
-      if (room !== undefined) throw new Error(`${op.model} is not in ${room}`);
+      if (scope !== undefined) throw new Error(`${op.model} is not in ${scope}`);
       return;
     }
     const { kind, foreignKey } = model.scope;
     const before = (this._cache.row(view, op.model, op.id) ?? this._cache.row(undefined, op.model, op.id))?.fields[foreignKey]?.value;
-    const id = "fields" in op && Object.hasOwn(op.fields, foreignKey) ? op.fields[foreignKey] : before ?? room?.slice(room.indexOf(":") + 1);
+    const id = "fields" in op && Object.hasOwn(op.fields, foreignKey) ? op.fields[foreignKey] : before ?? scope?.slice(scope.indexOf(":") + 1);
     if (typeof id !== "string" || (before !== undefined && before !== id)) throw new Error(`Missing or changed scope field ${foreignKey}`);
     const key = `${kind}:${id}`;
     parseScopeKey(key);
-    if (room !== undefined && room !== key) throw new Error(`${op.model} '${op.id}' is not in ${room}`);
+    if (scope !== undefined && scope !== key) throw new Error(`${op.model} '${op.id}' is not in ${scope}`);
     if (this.scopeStatus(key).state === "revoked") throw new Error("scope_revoked");
     return key;
   }
@@ -1122,7 +1122,7 @@ export class SyncedStore {
     for (const scopeKey of this.leases.keys()) this.hostSync({ kind: "attachScope", scopeKey }).catch(() => {});
   }
 
-  /** Resolves once the room settles. While `retrying()`, a failed room has not: the host tries it again. */
+  /** Resolves once the scope settles. While `retrying()`, a failed scope has not: the host tries it again. */
   private waitForScope(key: string, retrying: () => boolean) {
     return new Promise<ScopeSyncStatus>((resolve) => {
       const check = () => {
@@ -1239,7 +1239,7 @@ export class SyncedStore {
     if (!suspend) {
       // Re-run when rows of the model arrive.
       this._modelVersions.get(meta.name)?.get();
-      // The host sends a row only to a tab that asked for it, and a room may still be loading.
+      // The host sends a row only to a tab that asked for it, and a scope may still be loading.
       if (this.schema.models[meta.name]?.scope) this.pointEntry(meta.name, id).version.get();
       return undefined;
     }
@@ -1459,11 +1459,11 @@ export class SyncedStore {
     let expected: ReturnType<typeof setTimeout> | undefined;
     const expectWatcher = () => {
       clearTimeout(expected);
-      expected = setTimeout(abandon, UNWATCHED_ROOM_WAIT_MS);
+      expected = setTimeout(abandon, UNWATCHED_SCOPE_WAIT_MS);
       (expected as { unref?: () => void }).unref?.();
     };
     const settleExpected = () => { clearTimeout(expected); expected = undefined; };
-    /** Nobody watches: a reader's load stops waiting for a room that fails, and the room can close. */
+    /** Nobody watches: a reader's load stops waiting for a scope that fails, and the scope can close. */
     const abandon = () => {
       settleExpected();
       for (const check of this.scopeWaiters) check();

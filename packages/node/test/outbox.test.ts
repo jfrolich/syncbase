@@ -61,15 +61,15 @@ for (const outbox of ["empty", "absent"]) test(`standalone resumes a pending sco
   const open = () => createStandaloneSyncbaseServer({ workspaceId: "org", schema: scoped, dataDir, objectStore, authenticate: () => null });
   let server = await open();
   try {
-    const room = server.scopeRoom("session:eng", acl);
-    await room.commitBatch(entry("a", [put(rid("a"), { teamId: "eng" }, [])]));
-    const segment = await room.flushL0ToR2();
+    const scope = server.getScope("session:eng", acl);
+    await scope.commitBatch(entry("a", [put(rid("a"), { teamId: "eng" }, [])]));
+    const segment = await scope.flushL0ToR2();
     const key = (await objectStore.list({ prefix: "" })).objects.find(o => o.key.includes(segment!.id))!.key;
     // Keep the sweep pending through shutdown, then reopen past its deadline.
     setSystemTime(new Date(Date.now() - 60_000));
     try {
-      await room.destroyScope(30_000);
-      await room.finishDeletion();
+      await scope.destroyScope(30_000);
+      await scope.finishDeletion();
       server.close();
     } finally { setSystemTime(); }
     if (outbox === "absent") {
@@ -83,7 +83,7 @@ for (const outbox of ["empty", "absent"]) test(`standalone resumes a pending sco
   } finally { server.close(); rmSync(dataDir, { recursive: true, force: true }); }
 });
 
-test("standalone boots a hashed room and schedules its still-live lease without a client", async () => {
+test("standalone boots a hashed scope and schedules its still-live lease without a client", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "sb-standalone-"));
   const running = deferred(), recovered = deferred<string>();
   let leaseEnds = 0;
@@ -95,7 +95,7 @@ test("standalone boots a hashed room and schedules its still-live lease without 
     } }] } });
   let server = await open();
   try {
-    await server.scopeRoom("session:one:two", acl).commitBatch(start("start", 0));
+    await server.getScope("session:one:two", acl).commitBatch(start("start", 0));
     await running.promise;
     server.close();
     server = await open();
@@ -160,7 +160,7 @@ test("a marker outage after a durable commit neither fails the commit nor hides 
   expect(await read()).toBe(tomorrow);
 });
 
-test("standalone drain settles every room, and one unreadable scope database cannot stop startup", async () => {
+test("standalone drain settles every scope, and one unreadable scope database cannot stop startup", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "sb-corrupt-")), reports: unknown[] = [];
   const running = deferred(), scope = (key: string) => join(dataDir, `${new Bun.CryptoHasher("sha256").update(`scope:${key}`).digest("hex")}.sqlite`);
   let recovered = 0;
@@ -171,7 +171,7 @@ test("standalone drain settles every room, and one unreadable scope database can
     } }] } });
   let server = await open();
   try {
-    await server.scopeRoom("session:good", acl).commitBatch(start("start", 0));
+    await server.getScope("session:good", acl).commitBatch(start("start", 0));
     await running.promise;
     server.sequencer.outboxRunner.drain = async () => { throw new Error("disk full"); };
     await expect(server.drain()).rejects.toThrow("disk full");
@@ -214,13 +214,13 @@ test("cluster recovers due work past a bad marker and spares a running handler o
     const scopeKey = "session:eng";
     const first = cluster.replicas[0]!;
     await first.updateScopeAcl("org", scopeKey, acl);
-    const owner = cluster.replicas.find(r => r.scopeRoom("org", scopeKey))!;
-    const room = owner.scopeRoom("org", scopeKey)!;
-    await room.commitBatch(start("later", tomorrow));
+    const owner = cluster.replicas.find(r => r.getScope("org", scopeKey))!;
+    const scope = owner.getScope("org", scopeKey)!;
+    await scope.commitBatch(start("later", tomorrow));
     expect(await owner.evictIdle({ idleMs: 0 })).toContain("org");
     await first.updateScopeAcl("org", scopeKey, acl);
-    const active = cluster.replicas.find(r => r.scopeRoom("org", scopeKey))!;
-    await active.scopeRoom("org", scopeKey)!.commitBatch(start("now", 0));
+    const active = cluster.replicas.find(r => r.getScope("org", scopeKey))!;
+    await active.getScope("org", scopeKey)!.commitBatch(start("now", 0));
     const ctx = await running.promise;
     expect(await active.evictIdle({ idleMs: 0 })).toBeEmpty();
     await cluster.store.put("_sb_work/!bad", "{");
@@ -228,7 +228,7 @@ test("cluster recovers due work past a bad marker and spares a running handler o
     const next = cluster.live()[0]!;
     await next.reconcileWork();
     expect(errors.length).toBeGreaterThan(0);
-    expect(next.scopeRoom("org", scopeKey)).toBeDefined();
+    expect(next.getScope("org", scopeKey)).toBeDefined();
     expect(ctx.signal.aborted).toBe(true);
   } finally { await cluster.close(); }
 });

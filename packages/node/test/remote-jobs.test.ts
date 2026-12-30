@@ -11,7 +11,7 @@ import { rid } from "../../client/test/rid.ts";
 
 const model = "Issue", id = rid("issue"), scope = "session:eng";
 
-test("a client on another machine runs a room's jobs over HTTP", async () => {
+test("a client on another machine runs a scope's jobs over HTTP", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "sb-remote-"));
   const server = await createStandaloneSyncbaseServer({ workspaceId: "org", schema: scoped, dataDir, objectStore: new MemoryObjectStore(), port: 0,
     authenticate: request => { const userId = request.headers.get("authorization")?.slice(7); return userId ? { workspaceId: "org", userId, syncGroups: acl.syncGroups } : null; },
@@ -25,8 +25,8 @@ test("a client on another machine runs a room's jobs over HTTP", async () => {
     outbox: { handlers: [{ topic: "turn", leaseMs: 200, remote: { allow: worker => worker.userId === "alice", commands: ["finish"] } }] } });
   const jobs: RemoteJob[] = [];
   try {
-    const room = server.scopeRoom(scope, acl), run = (name: string, payload: unknown) => room.commitBatch(entry(`${name}-${payload}`, [{ op: "command", model, id, name, payload }]));
-    const title = async () => (await room.sequencer.getAuthoritativeRow(model, id))?.fields.title?.value;
+    const source = server.getScope(scope, acl), run = (name: string, payload: unknown) => source.commitBatch(entry(`${name}-${payload}`, [{ op: "command", model, id, name, payload }]));
+    const title = async () => (await source.sequencer.getAuthoritativeRow(model, id))?.fields.title?.value;
     const worker = (userId: string) => new RemoteJobClient({ baseUrl: server.url, token: userId });
     const claim = async () => { const job = (await worker("alice").claim(scope, "turn"))!; jobs.push(job); return job; };
     await run("start", "one");

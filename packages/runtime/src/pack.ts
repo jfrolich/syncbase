@@ -659,7 +659,7 @@ export async function catchUpFromPacks(
     const fold = new DeltaFold(params.syncGroups, params.afterSeq, params);
     const until = Date.now() + CATCH_UP_MS;
     try {
-      // A busy room has a small pack for every few events. One after another, a hundred take longer than
+      // A busy scope has a small pack for every few events. One after another, a hundred take longer than
       // the 10 seconds a client waits.
       for (let at = 0; at < selected.length && !fold.full; at += CATCH_UP_READS) {
         const read = await Promise.all(selected.slice(at, at + CATCH_UP_READS).map((pack) =>
