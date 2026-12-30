@@ -21,6 +21,7 @@
  */
 
 import { encodeRows, decodeRow, decodeRows } from "./row-codec.ts";
+import { parseScopeKey } from "./decorators.ts";
 import { ScopeSources, type ScopeSyncStatus } from "./scope-sources.ts";
 import type { StreamRelayFrame } from "./types.ts";
 import type { DroppedWrite, HostAddress, OpfsWorkerHost, SavedSlice } from "./opfs-worker.ts";
@@ -182,7 +183,10 @@ export interface HostSyncDeps {
    * the replica holds only a part of are asked again when it can change their answer (RFC 0004
    * section 6.8, "windows"). Without a batch: every such query (rows left with their sync group).
    */
-  batchApplied?(batch: ServerBatch | null): void;
+  batchApplied?(batch: ServerBatch | null, scope?: string): void;
+  /** `ScopeSources`: the rows of a scope are about to be replaced, and the server can answer its queries. */
+  scopeReplacing?(key: string): void;
+  scopeLive?(key: string): void;
   /**
    * The replica holds the server's state as of a head the server gave this host (the bootstrap
    * or catch-up that precedes every connect answers with it) and what the connection delivered
@@ -268,6 +272,9 @@ export class HostSync {
     clear: (key, rows, seq) => this._deps.clearStream?.(key, rows, seq),
     limit: () => this._deps.maxCachedScopes ?? 32,
     grace: () => this._deps.scopeDetachMs ?? 15000,
+    replacing: key => { this.forgetScope(key); this._deps.scopeReplacing?.(key); },
+    removed: key => this.forgetScope(key),
+    live: key => this._deps.scopeLive?.(key),
   });
   private _upstream: UpstreamState = { status: "idle" };
   private _bootstrapped = false;
@@ -696,6 +703,26 @@ export class HostSync {
     });
   }
 
+  /** What the server said of a scope's queries goes with the rows it was about. */
+  private forgetScope(key: string): void {
+    const { kind, id } = parseScopeKey(key);
+    for (const [k, { slice }] of this._kept) {
+      const scope = this._schema?.models[slice.model]?.scope;
+      if (scope?.kind === kind && slice.indexName === scope.foreignKey && slice.keyValue === id) this._kept.delete(k);
+    }
+  }
+
+  /** `hydrateAnswer` for a query of a scope, which has a log of its own. `slice`: the scope, under which `saveWindowFacts` files it. */
+  async hydrateScopeAnswer(key: string, slice: SliceKey, token: bigint | undefined, { rows, headSeq }: { rows: Array<{ key: RowKey; row: RowState }>; headSeq: number }): Promise<void> {
+    const host = await this._deps.ready();
+    await this.scopes.hydrate(key, headSeq, async () => {
+      if (token !== this.readToken) return;
+      this.restoreSlices(host);
+      this.keep(host, slice);
+      if (rows.length > 0) await this.oneChange(host, async () => { await this.write(() => host.hydrateRows(this.encodeParts(rows))); });
+    });
+  }
+
   /** Rows for `hydrateRows` in parts of a bootstrap chunk: one ingest, of which the engine holds a part at a time. */
   private encodeParts(rows: Array<{ key: RowKey; row: RowState }>): Uint8Array[] {
     const parts: Uint8Array[] = [];
@@ -1121,7 +1148,8 @@ export class HostSync {
     this.restoreSlices(host);
     const hashes = new Set<number>(this._deps.subscriptions());
     for (const m of this.instantModels(host)) hashes.add(modelSubscriptionHash(m));
-    for (const { hash } of this._kept.values()) hashes.add(hash);
+    // A scope sends all its changes, over its own connection.
+    for (const { slice, hash } of this._kept.values()) if (!this.schema(host)?.models[slice.model]?.scope) hashes.add(hash);
     for (const { slice } of this._fetching.values()) hashes.add(this.hashOf(host, slice));
     return [...hashes].sort((a, b) => a - b);
   }
@@ -1683,7 +1711,7 @@ export class HostSync {
       if (batchJson) engine.applyServerBatch(batchJson, completions);
       advance();
       // In the same turn: no update goes out before the lists it changes are asked for.
-      if (!scope && into === host.engine) this._deps.batchApplied?.(b);
+      if (into === host.engine) this._deps.batchApplied?.(b, scope);
     }, into));
     if (into !== host.engine) return void this._refused.push(...refused);
     if (this._proving && host.livePendingCount < waiting) this.proven();
@@ -1812,7 +1840,7 @@ export class HostSync {
       const op =
         ev.op.op === "put" && (ev.op.syncGroups?.length ?? 0) === 0 && (ev.syncGroups?.length ?? 0) > 0
           ? { ...ev.op, syncGroups: [...ev.syncGroups!] }
-          : ev.op;
+          : scope ? this.inScope(host, scope, ev.op, engine) : ev.op;
       // An expanded command (one `batch` event, delivered by its own row's groups) can change
       // other rows, some outside this host's groups: a patch of a row the replica lacks makes an
       // incomplete row the engine shows no read (`sync loop, regression seed 1300514237`; RFC
@@ -1853,6 +1881,19 @@ export class HostSync {
         else c.workspace = cursor;
       }, engine);
     } };
+  }
+
+  /**
+   * A scope sends every change, also of rows that were not loaded, of which the replica then holds
+   * the changed fields alone. Those get the field that names the scope, so that they leave with it.
+   */
+  private inScope(host: OpfsWorkerHost, scope: string, op: MutationOp, engine: RustWasmEngineInstance): MutationOp {
+    if (op.op === "batch") return { ...op, ops: op.ops.map((o) => this.inScope(host, scope, o, engine)) };
+    const source = this.schema(host)?.models[op.model]?.scope;
+    if (source?.load !== "partial" || op.op === "put" || op.op === "delete" || engine.getRawConfirmed?.(op.model, op.id)) return op;
+    const fields = { [source.foreignKey]: parseScopeKey(scope).id };
+    if (op.op === "patch") return { ...op, fields: { ...op.fields, ...fields } };
+    return { op: "batch", model: op.model, id: op.id, ops: [{ op: "patch", model: op.model, id: op.id, fields }, op] };
   }
 
   evictRows(keys: RowKey[], atSeq?: number): Promise<number> {

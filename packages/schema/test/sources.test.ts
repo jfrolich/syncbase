@@ -23,6 +23,11 @@ test("source defaults survive schema compilation and changing a source breaks co
   const other = compileSchemaToIR(defineSchema({ version: 2, models: { Team, Message, Secret, Other: Team, Reply: Message,
     Doc: m.model({ fields: Doc.fields, loadStrategy: "explicit" }) } }));
   expect(diffSchemaIR(ir, other).breaking).toContain("Changed scope or syncMode on 'Doc'");
+  // Loading a scope in parts moves no rows.
+  const parts = structuredClone(ir);
+  parts.models.find((x) => x.name === "Message")!.scope!.load = "partial";
+  expect(diffSchemaIR(ir, parts).breaking).toEqual([]);
+  expect(() => m.model({ scope: { ...scope, load: "partial" }, syncMode: "server-only", fields: {} })).toThrow("load \"partial\"");
   const opts = { source: "schema.ts" };
   expect(createLockfile(ir, opts).schemaHash).not.toBe(createLockfile(other, opts).schemaHash);
 });

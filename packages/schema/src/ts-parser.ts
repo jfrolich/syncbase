@@ -418,6 +418,7 @@ async function extractModelIR(
     kind: getStringProp(scopeExpr, "kind") ?? "",
     parent: getStringProp(scopeExpr, "parent") ?? "",
     foreignKey: getStringProp(scopeExpr, "foreignKey") ?? "",
+    ...(getStringProp(scopeExpr, "load") !== undefined && { load: getStringProp(scopeExpr, "load") as "partial" }),
   } : undefined;
   const allowedSyncGroupPrefixes =
     (optsObj ? getStringArrayProp(optsObj, "allowedSyncGroupPrefixes") : undefined) ?? [];

@@ -1082,10 +1082,10 @@ public final class SyncbaseClient {
         }
         let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
         var schema = try parseJSON(config.schemaJSON) as? [String: Any] ?? [:]
-        // A bootstrap brings all rows of a scope.
+        // A bootstrap brings all rows of a scope, except of the models that load in parts.
         let models = (schema["models"] as? [String: [String: Any]] ?? [:])
             .filter { ($0.value["scope"] as? [String: Any])?["kind"] as? String == parts.first }
-            .mapValues { $0.merging(["loadStrategy": "instant"]) { $1 } }
+            .mapValues { ($0["scope"] as? [String: Any])?["load"] as? String == "partial" ? $0 : $0.merging(["loadStrategy": "instant"]) { $1 } }
         guard parts.count == 2, !parts[1].contains("/"), !models.isEmpty else {
             throw SyncbaseError.invalidArgument("unknown scope \(key)")
         }
@@ -1472,12 +1472,14 @@ public final class SyncbaseClient {
     }
 
     /// Replace the replica with the server's rows, once all are read: a failed read leaves the old ones.
-    private func bootstrap() async throws {
+    func bootstrap() async throws {
         let deadline = handshakeDeadline
         deadline?.pause()
         defer { deadline?.resume() }
         let load = try await read { try $0.beginLoad() }
-        try await fill(load, body: try await fetch("bootstrap", query: groupsParam, idleTimeout: 10, once: true))
+        // A server from before scopes loaded in parts ignores this and sends all rows, which is only slower.
+        let parts = scopeKey != nil && !partialModels.isEmpty ? [URLQueryItem(name: "partial", value: "1")] : []
+        try await fill(load, body: try await fetch("bootstrap", query: groupsParam + parts, idleTimeout: 10, once: true))
         // Bootstrap carries instant models only: fetch the rows of partial ones held here too.
         let held = Array(slices.union(followed).union(try await read { try $0.heldSlices().map(SyncbaseSlice.init) }))
         let lists = try await fetchSlices(held, for: load)
@@ -1883,6 +1885,8 @@ public final class SyncbaseClient {
     /// sends this client the events of these and filters out the rest.
     private func subscriptions() -> [UInt32] {
         var set = Set(instantModels.map { subscriptionHash(model: $0, indexName: "*", keyValue: "") })
+        // A scope sends everyone in it all changes.
+        if scopeKey != nil { return set.sorted() }
         set.formUnion(slices.union(followed).map(\.subscription))
         set.formUnion(windows)
         return set.sorted()
@@ -1890,6 +1894,7 @@ public final class SyncbaseClient {
 
     /// Send the subscription set; resolves once the server filters by it.
     private func syncSubscriptions() async {
+        guard scopeKey == nil else { return }
         // The hello of a connection being made may have gone out with the set of before.
         _ = await handshake?.result
         guard socket != nil, connectionState == .connected else { return }
@@ -2281,7 +2286,7 @@ public final class SyncbaseClient {
                 guard let model = row["model"], let id = row["id"] else { return nil }
                 return SyncbaseSlice(model: model, field: "id", value: id)
             }
-            if !followed.isSuperset(of: rows) {
+            if scopeKey == nil, !followed.isSuperset(of: rows) {
                 followed.formUnion(rows)
                 await syncSubscriptions()
                 continue

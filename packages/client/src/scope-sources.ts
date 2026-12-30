@@ -24,6 +24,8 @@ class Slot implements ScopeSyncStatus {
   since = Infinity;
   timer?: ReturnType<typeof setTimeout>;
   retry?: ReturnType<typeof setTimeout>;
+  /** Reads the scope's log up to there, while it is live. */
+  catchUp?: (target: number) => Promise<void>;
   constructor(readonly key: string, readonly host: OpfsWorkerHost) {}
   pending() { return this.host.liveWrites().filter(p => p.scopeKey === this.key); }
   drafts() { return this.host.draftWrites().filter(p => p.scopeKey === this.key); }
@@ -52,7 +54,34 @@ export class ScopeSources {
     clear(key: string, rows?: RowKey[], seq?: number): void;
     limit(): number;
     grace(): number;
+    /** The rows of a scope are about to be replaced: those of models that load in parts leave. */
+    replacing(key: string): void;
+    /** Its rows left the replica. */
+    removed(key: string): void;
+    /** The server can answer queries of the scope from now on. */
+    live(key: string): void;
   }) {}
+
+  /** The connection that answers queries of a live scope. */
+  live(key: string): SyncTransport | undefined {
+    const s = this.slots.get(key);
+    return s?.state === "live" ? s.transport : undefined;
+  }
+
+  /**
+   * An answer of the server joins the rows of its scope. The scope first follows its log up to the
+   * answer: an older event would otherwise come after the rows it is already in.
+   */
+  async hydrate(key: string, headSeq: number, write: () => Promise<void>): Promise<void> {
+    const s = this.slots.get(key), gen = s?.generation;
+    if (!s?.catchUp || s.state !== "live") throw new Error("the scope closed");
+    await s.catchUp(headSeq);
+    await this.deps.publish(async () => {
+      // Its rows may have left with the access to it.
+      if (gen !== s.generation) throw new Error("the scope closed");
+      await write();
+    });
+  }
 
   status(): Record<string, ScopeSyncStatus> {
     return Object.fromEntries([...this.slots].map(([key, { state, error }]) => [key, { state, error }]));
@@ -146,6 +175,7 @@ export class ScopeSources {
     for (const off of s.unsub.splice(0)) off();
     s.transport?.disconnect();
     s.transport = undefined;
+    s.catchUp = undefined;
     s.sent.clear();
     this.deps.clear(s.key);
     this.set(s, "detached");
@@ -181,11 +211,12 @@ export class ScopeSources {
     const inbox: (ServerBatch | StreamRelayFrame)[] = [];
     const load = async () => {
       const request = syncFetchSignal(signal, undefined, false);
-      const boot = await transport.fetchBootstrap(params.syncGroups, host.schemaVersion, request);
+      const boot = await transport.fetchBootstrap(params.syncGroups, host.schemaVersion, request, host.scopeModels(key).some(m => m.scope!.load === "partial"));
       request.throwIfAborted();
       if (!current()) return;
       await this.deps.publish(async () => {
         if (!current()) return;
+        this.deps.replacing(key);
         await host.replaceScopeConfirmed(key, encodeRows(boot.rows), boot.headSeq);
         this.deps.clear(key);
         this.deps.flush();
@@ -243,8 +274,11 @@ export class ScopeSources {
       }
       draining = false;
       if (!current() || handshake) return;
-      if (s.state !== "live") s.since = Date.now();
+      const opened = s.state !== "live";
+      if (opened) s.since = Date.now();
+      s.catchUp = catchUp;
       this.set(s, "live");
+      if (opened) this.deps.live(key);
       this.send(s);
     };
     // A preview can arrive before the durable row update reaches the tabs.
@@ -342,6 +376,7 @@ export class ScopeSources {
       if (generation !== s.generation) return;
       const writes = [...s.pending(), ...s.drafts()];
       if (!writes.length || revoke) {
+        this.deps.removed(key);
         const { id } = parseScopeKey(key);
         const fks = new Map(host.scopeModels(key).map(m => [m.name, m.scope!.foreignKey]));
         const keys = writes.flatMap(w => affected(w.op));

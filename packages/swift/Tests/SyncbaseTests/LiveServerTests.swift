@@ -411,6 +411,72 @@ final class LiveServerTests: XCTestCase {
         try await until("the scope after a reconnect") { again.row("Line", line)?["text"] == "while away" }
     }
 
+    func testAScopeLoadsAModelInPartsAndKeepsAllOfItCurrent() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let made = try await workspace()
+        let ann = try client(made, "ann"), bob = try client(made, "bob", storage: dir)
+        try await ann.connect()
+        try await bob.connect()
+        let chat = id(), key = "chat:\(chat)", line = id()
+        try ann.create("Chat", id: chat, fields: ["title": "one"], syncGroups: ["team:a"])
+        let theirs = try ann.openScope(key)
+        let notes = (0 ..< 40).map { _ in id() }
+        func write(_ n: Int, _ note: String) throws {
+            try theirs.create("Note", id: note, fields: ["chatId": .string(chat), "text": .string("n\(n)"), "at": .double(Double(n))])
+        }
+        try theirs.create("Line", id: line, fields: ["chatId": .string(chat), "text": "whole"])
+        for (n, note) in notes.enumerated() { try write(n, note) }
+        try await until("all are confirmed") { theirs.pendingCount == 0 && theirs.connectionState == .connected }
+
+        // The scope is open without its notes, but with the rows of the other model.
+        let mine = try bob.openScope(key)
+        try await until("the scope") { mine.connectionState == .connected && mine.row("Line", line) != nil }
+        XCTAssertEqual(mine.rowCount("Note"), 0)
+
+        let newest = SyncbaseQuery("Note").where("chatId", .string(chat)).orderBy("at", descending: true).withTotal()
+        let page = mine.liveQuery(newest.limit(10))
+        func texts() -> [String] { page.rows.compactMap { $0["text"]?.stringValue } }
+        func expected(_ from: Int, _ count: Int) -> [String] { (0 ..< count).map { "n\(from - $0)" } }
+        try await until("the newest page") { texts() == expected(39, 10) && page.total == 40 }
+        XCTAssertTrue(page.hasMore)
+        XCTAssertEqual(mine.rowCount("Note"), 10)
+        page.query = newest.limit(25)
+        try await until("the page before") { texts() == expected(39, 25) }
+        XCTAssertEqual(mine.rowCount("Note"), 25)
+
+        // Every change arrives, also of a row that is not here, which stays hidden until it is loaded.
+        try theirs.update("Note", id: notes[2], fields: ["text": "changed"])
+        try theirs.update("Note", id: notes[39], fields: ["text": "seen"])
+        try write(40, id())
+        try await until("the live changes") { texts().prefix(2) == ["n40", "seen"] }
+        XCTAssertNil(mine.row("Note", notes[2]))
+        // A write goes out without the row being here, and is confirmed.
+        try mine.update("Note", id: notes[1], fields: ["text": "by bob"])
+        try await until("bob's change") { theirs.row("Note", notes[1])?["text"] == "by bob" && mine.pendingCount == 0 }
+        page.query = newest.limit(100)
+        try await until("all of them") { page.rows.count == 41 }
+        XCTAssertEqual(mine.row("Note", notes[2])?["text"], "changed")
+        XCTAssertEqual(mine.row("Note", notes[1])?["text"], "by bob")
+        XCTAssertFalse(page.hasMore)
+
+        // What was loaded is there offline, and what came meanwhile after connecting.
+        bob.closeScope(key)
+        bob.disconnect()
+        for n in 41 ..< 45 { try write(n, id()) }
+        try theirs.delete("Note", id: notes[38])
+        try await until("confirmed") { theirs.pendingCount == 0 }
+        let again = try client(made, "bob", storage: dir), scope = try again.openScope(key)
+        try await until("the saved rows") { scope.rowCount("Note") == 41 }
+        try await again.connect()
+        try await until("what was missed") { scope.rowCount("Note") == 44 && scope.row("Note", notes[38]) == nil }
+
+        // A server that lost its log sends the scope to a new snapshot: the rows that were loaded come with it.
+        scope.disconnect()
+        try await scope.bootstrap()
+        XCTAssertEqual(scope.rowCount("Note"), 44)
+    }
+
     func testScopesReadFromDiskAndSendPendingWritesEvenWhenNotReopened() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
         defer { try? FileManager.default.removeItem(at: dir) }

@@ -230,12 +230,14 @@ export function parseScopeKey(key: string): { kind: string; id: string } {
 export function modelSource({ scope, syncMode, loadStrategy }: { scope?: ModelSource["scope"]; syncMode?: string; loadStrategy?: LoadStrategy }): ModelSource & { loadStrategy: LoadStrategy } {
   if (syncMode !== undefined && syncMode !== "query-only" && syncMode !== "server-only" && syncMode !== "sync") throw new Error("invalid syncMode");
   if (scope && syncMode === "query-only") throw new Error("scoped model cannot be query-only");
+  if (scope?.load !== undefined && scope.load !== "partial") throw new Error("invalid scope load: only \"partial\"");
+  if (scope?.load && (syncMode === "server-only" || (loadStrategy ?? "partial") !== "partial")) throw new Error("a scope with load \"partial\" needs a synced model with loadStrategy \"partial\"");
   if ((scope || syncMode === "query-only") && loadStrategy === "instant") throw new Error("scoped and query-only models cannot be instant");
   const serverOnly = syncMode === "server-only";
   if (serverOnly && loadStrategy !== undefined && loadStrategy !== "explicit") throw new Error("a server-only model has no loadStrategy: clients never load it");
   return {
     loadStrategy: loadStrategy ?? (serverOnly ? "explicit" : scope ? "partial" : syncMode === "query-only" ? "explicit" : "instant"),
-    ...(scope && { scope: { kind: scope.kind, parent: scope.parent, foreignKey: scope.foreignKey } }),
+    ...(scope && { scope: { kind: scope.kind, parent: scope.parent, foreignKey: scope.foreignKey, ...(scope.load && { load: scope.load }) } }),
     ...(syncMode && { syncMode }),
   };
 }

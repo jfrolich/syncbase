@@ -355,11 +355,32 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           return Response.json(answer, { status: !error ? 200 : error === "forbidden" ? 403 : error === "lease_lost" ? 409 : 400 });
         }
         if (url.pathname === "/sync/bootstrap" && request.method === "GET") {
+          const all = async () => {
+            const hot = scope ? await scope.readScopeHotRows() : [];
+            const result = await reader.readScopeBootstrap(auth.workspaceId, hot, scopeGroups!);
+            result.rows = result.rows.filter(r => config.schema.models[r.key.model]?.syncMode !== "server-only");
+            return result;
+          };
+          const models = Object.entries(config.schema.models).filter(([, m]) => m.scope?.kind === scopeKind && m.syncMode !== "server-only");
+          const parts = models.flatMap(([name, m]) => m.scope!.load === "partial" ? [name] : []);
+          // Only a client that loads the rest itself says `partial=1`: others need every row.
+          if (parts.length && url.searchParams.get("partial") === "1") {
+            const result = await readInstantBootstrap({
+              reader, workspaceId: auth.workspaceId, schema: config.schema,
+              models: { whole: models.flatMap(([name]) => parts.includes(name) ? [] : [name]), parts },
+              tail: model => scope ? scope.readScopeTail(model).then(snapshot => ({ "": snapshot })) : {},
+              ...(scope && { head: () => scope!.getHeadSeq() }),
+              fallback: async () => {
+                const result = await all();
+                return { ...result, rows: result.rows.filter(r => !parts.includes(r.key.model)) };
+              },
+            });
+            for (const r of result.rows) r.row = { ...r.row, syncGroups: scopeGroups };
+            return wireOrJsonResponse({ ...result, schemaVersion: serverSchemaVersion, partitionSeqs: { [`$scope:${scopeKey}`]: result.headSeq }, syncGroups: auth.syncGroups }, wantsBinary);
+          }
           // The ID before the rows, as in `readInstantBootstrap`.
           const ids = scope ? await dataIdsOf(() => scope!.getHeadSeq()) : {};
-          const hot = scope ? await scope.readScopeHotRows() : [];
-          const result = await reader.readScopeBootstrap(auth.workspaceId, hot, scopeGroups);
-          result.rows = result.rows.filter(r => config.schema.models[r.key.model]?.syncMode !== "server-only");
+          const result = await all();
           return wireOrJsonResponse({ ...result, ...ids, partitionSeqs: { [`$scope:${scopeKey}`]: result.headSeq }, syncGroups: auth.syncGroups }, wantsBinary);
         }
         if (url.pathname === "/sync/delta" && (request.method === "GET" || request.method === "POST")) {

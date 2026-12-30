@@ -87,6 +87,8 @@ A scope is a `SyncbaseClient` of its own: read, write, run commands and show pre
 
 With a `storageDirectory` per workspace, `openScope` returns with the saved rows ready to read, even before `connect()`. Each scope catches up from its own cursor. The 500 scopes opened last stay on disk, and any with unsent writes; an older one loads from the server when it is opened. On restart the workspace also opens scopes with unsent writes until those writes settle. Without a directory, scopes live only in memory. A server revocation sets `isRevoked` and forgets the scope. If the workspace tells you a closed scope was deleted or access ended, call `try client.forgetScope(key)` to discard its rows and pending writes.
 
+**Scopes in parts.** A scope opens with all its rows, except those of a model whose scope has `load: "partial"`. The server answers the queries of such a model page by page, as for a partial model of the workspace: raise the `limit` of a live query for older rows, or call `loadQuery`. Every change in the scope arrives, also of rows that are not loaded, which stay hidden until they are.
+
 **Closed scopes.** `try await client.syncScope(key)` brings a scope that is not open up to date on disk with one HTTP catch-up, without a connection, so it opens with what the server has now. Call it for the scopes people are likely to open next, for example when a parent row says that its scope changed.
 
 **Rows in memory.** Pass `keepsRowsInMemory: true` to never make the main thread wait for the disk or the engine. The client and its scopes then hold every row in memory:

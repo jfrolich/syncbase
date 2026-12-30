@@ -598,7 +598,9 @@ export function diffSchemaIR(prev: SchemaIR, next: SchemaIR): SchemaDiffResult {
       continue;
     }
 
-    if (JSON.stringify(pm.scope) !== JSON.stringify(nm.scope) || pm.syncMode !== nm.syncMode) {
+    // `scope.load` only says what a client fetches first: the rows stay where they are.
+    const source = ({ scope }: ModelIR) => JSON.stringify(scope && [scope.kind, scope.parent, scope.foreignKey]);
+    if (source(pm) !== source(nm) || pm.syncMode !== nm.syncMode) {
       breaking.push(`Changed scope or syncMode on '${pm.name}'`);
     }
     // Check syncGroups routing templates

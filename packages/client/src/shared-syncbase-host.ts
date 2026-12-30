@@ -9,6 +9,7 @@
  * SharedWorker), or in-process (`createInProcessHost`).
  */
 
+import { parseScopeKey } from "./decorators.ts";
 import type { AwarenessFrame, CrdtRelayFrame, MutationOp, PendingMutation, RowKey, RowState, SchemaDescriptor, ServerBatch } from "./types.ts";
 import type { StreamRelayFrame, SyncHead } from "./types.ts";
 import type { WebSocketSyncTransportOptions } from "./transport.ts";
@@ -39,7 +40,8 @@ import { HostSync, type HostSyncStatus, type HostSyncTabParams, type SliceKey, t
  * messages, never rows.
  */
 export type HostSyncRequest =
-  | { kind: "attachScope" | "detachScope"; scopeKey: string }
+  /** `scopeAnswers` resolves once the server answered the queries of a scope that are being asked. */
+  | { kind: "attachScope" | "detachScope" | "scopeAnswers"; scopeKey: string }
   | { kind: "connect"; params: HostSyncTabParams }
   | { kind: "setSyncGroups"; syncGroups: SyncGroups }
   | { kind: "loadPartial"; slices: SliceKey[] }
@@ -428,7 +430,11 @@ export class SharedSyncbaseHost {
       boundSlices: () => this.boundSlices(),
       slicesDropped: (slices) => this.slicesDropped(slices),
       slicesReady: (slices) => this.slicesReady(slices),
-      batchApplied: (batch) => this.refreshWindows(batch),
+      batchApplied: (batch, scope) => this.refreshWindows(batch, scope),
+      scopeReplacing: (key) => this.holdScope(key),
+      scopeLive: (key) => {
+        for (const [tab, w] of this.scopeSubs(key)) if (w.due || !w.answered) this.askWindow(tab, w);
+      },
       trace: this.trace,
       releaseModel: (model) => {
         this._loadingModels.delete(model);
@@ -1144,7 +1150,7 @@ export class SharedSyncbaseHost {
     // A query of a named overlay that the server cannot answer runs on the rows the replica holds.
     else if (!loaded && !windowEligible(req, this._transport)) return;
     const tabId = tab.liveTab!;
-    const facts = loaded || loads || byScore(req) ? null : this._sync.windowFacts(this._opfsHost, slice, windowQueryKey(req));
+    const facts = loaded || loads || byScore(req) ? null : this._sync.windowFacts(this._opfsHost, this.factsOf(req) ?? slice, windowQueryKey(req));
     if (facts) {
       if (!engine.liveWindowAnswer?.(tabId, req.subId, JSON.stringify({ ...facts, subId: req.subId }))) return;
     } else if (!loaded) {
@@ -1206,7 +1212,8 @@ export class SharedSyncbaseHost {
     w.failures = (w.failures ?? 0) + 1;
     setTimeout(() => {
       // Still subscribed, and neither a change nor a reconnect asked meanwhile.
-      if (this._transport === transport && tab.remoteSubs.get(w.req.subId) === w && tab.liveTab !== undefined && w.due && !w.asking) this.askWindow(tab, w);
+      // The query of a scope goes over a connection of its own.
+      if ((this._transport === transport || this.scopeKeyOf(w.req)) && tab.remoteSubs.get(w.req.subId) === w && tab.liveTab !== undefined && w.due && !w.asking) this.askWindow(tab, w);
     }, delay);
   }
 
@@ -1219,16 +1226,25 @@ export class SharedSyncbaseHost {
    * the page was reloaded. A query the server refuses (400) is not asked again.
    */
   private askWindow(tab: TabSession, w: WaitingSub, first = false): void {
-    const transport = this._transport;
     const host = this._opfsHost;
     const req = w.req;
-    if (!transport || !host || w.catchUp) return;
+    if (!this._transport || !host || w.catchUp) return;
     if (this._sync.sliceLoaded(host, w.slice)) return;
     const unanswered = () => this.unanswered(tab, w);
-    if (this._schema?.models[req.spec.model]?.scope) return unanswered();
     if (!this._sync.wantsOnline()) {
       w.due = true;
       return unanswered();
+    }
+    const scoped = this.isScoped(req);
+    const scopeKey = scoped ? this.scopeKeyOf(req) : undefined;
+    // Only a query that names its scope can be asked: others run on the rows that are here.
+    if (scoped && !scopeKey) return unanswered();
+    const transport = scopeKey ? this._sync.scopes.live(scopeKey) : this._transport;
+    if (!transport) {
+      // Asked once the scope is live (`scopeLive`).
+      w.due = true;
+      if (this._sync.scopes.status()[scopeKey!]?.state === "revoked") return unanswered();
+      return this.answerWithin(tab, w);
     }
     if (!w.loads && !transport.remoteQuery) return unanswered();
     host.engine?.liveAsked?.(tab.liveTab!, req.subId);
@@ -1252,7 +1268,7 @@ export class SharedSyncbaseHost {
     const token = this._sync.readToken;
     w.asking = (async () => {
       // Subscribed to the slice first: a change committed after the server read is delivered.
-      await this._sync.trackWindow(w.slice);
+      if (!scopeKey) await this._sync.trackWindow(w.slice);
       const done = await this.askSlot();
       let answer: Awaited<ReturnType<typeof remoteAnswer>>;
       try {
@@ -1272,14 +1288,16 @@ export class SharedSyncbaseHost {
       this.trace.add("remote.answer", t0, { n: answer.rows.length });
       if (!current()) return;
       const counts = req.mode === "count" || answer.facts.total !== undefined;
-      await this._sync.hydrateAnswer(token, answer, counts ? req.spec.model : undefined);
+      if (scopeKey) await this._sync.hydrateScopeAnswer(scopeKey, this.factsOf(req)!, token, answer);
+      else await this._sync.hydrateAnswer(token, answer, counts ? req.spec.model : undefined);
       await this._queue.run(0, async () => {
         const engine = host.engine;
         if (!current() || token !== this._sync.readToken || !engine || this._sync.sliceLoaded(host, w.slice)) return;
         // A change applied here that the answer has not seen (it was asked again for it): the
         // answer would take the view back. The first answer is shown all the same.
-        if (w.again && w.answered && answer.headSeq < Number(engine.headSeq())) return;
-        if (answer.whole && !w.again) {
+        if (w.again && w.answered && answer.headSeq < (scopeKey ? host.scopeSeqs[scopeKey] ?? 0 : Number(engine.headSeq()))) return;
+        // A scope's snapshot takes its rows out again, so its lists are never the engine's alone.
+        if (answer.whole && !w.again && !scopeKey) {
           // Every row of the slice is in the replica now: its queries are the engine's alone.
           this._sync.windowIsWhole(host, w.slice);
           this.slicesReady([w.slice]);
@@ -1296,7 +1314,7 @@ export class SharedSyncbaseHost {
         w.failures = 0;
         w.page = answer.page;
         // Not an aggregate's groups: asked again in the next session.
-        if (req.mode !== "aggregate") this._sync.saveWindowFacts(host, w.slice, windowQueryKey(req), answer.facts);
+        if (req.mode !== "aggregate") this._sync.saveWindowFacts(host, this.factsOf(req) ?? w.slice, windowQueryKey(req), answer.facts);
       });
     })()
       .then(
@@ -1364,14 +1382,49 @@ export class SharedSyncbaseHost {
    * it may change is asked again. A patch of fields a query neither filters nor sorts by
    * cannot move its answer; the rows themselves reach the tab through the engine.
    */
-  private refreshWindows(batch: ServerBatch | null): void {
+  private refreshWindows(batch: ServerBatch | null, scope?: string): void {
     const touched = batch ? touchedFields(batch) : null;
     if (touched && touched.size === 0) return;
     for (const tab of this._tabs.values()) {
       for (const w of tab.remoteSubs.values()) {
+        // A scope has a log of its own.
+        if (this.scopeKeyOf(w.req) !== scope) continue;
         if (!batch) w.page = undefined;
         if (!w.loads && (!touched || touches(touched, w.req))) this.askWindow(tab, w);
       }
+    }
+  }
+
+  private isScoped(req: LiveSubscribeRequest): boolean {
+    return this._schema?.models[req.spec.model]?.scope !== undefined;
+  }
+
+  /** The scope a query of a scoped model is of: its filter says which. */
+  private scopeKeyOf({ spec }: LiveSubscribeRequest): string | undefined {
+    const scope = this._schema?.models[spec.model]?.scope;
+    if (!scope) return undefined;
+    const clauses = spec.filter?.type === "and" ? spec.filter.clauses : spec.filter ? [spec.filter] : [];
+    for (const c of clauses) if (c.type === "eq" && c.field === scope.foreignKey && typeof c.value === "string") return `${scope.kind}:${c.value}`;
+    return undefined;
+  }
+
+  /** Where the facts of a scope's query are kept: with the scope, whichever list the query names first. */
+  private factsOf(req: LiveSubscribeRequest): SliceKey | undefined {
+    const scopeKey = this.scopeKeyOf(req);
+    return scopeKey === undefined ? undefined : { model: req.spec.model, indexName: this._schema!.models[req.spec.model]!.scope!.foreignKey, keyValue: parseScopeKey(scopeKey).id };
+  }
+
+  private scopeSubs(key: string): Array<[TabSession, WaitingSub]> {
+    return [...this._tabs.values()].flatMap((tab) => [...tab.remoteSubs.values()].flatMap((w): Array<[TabSession, WaitingSub]> => this.scopeKeyOf(w.req) === key ? [[tab, w]] : []));
+  }
+
+  /** The rows of a scope are about to leave the replica: its queries keep what they show until they are answered again. */
+  private holdScope(key: string): void {
+    for (const [tab, w] of this.scopeSubs(key)) {
+      w.page = undefined;
+      w.due = true;
+      if (tab.liveTab !== undefined && w.answered) this._opfsHost?.engine?.liveHoldRemote?.(tab.liveTab, w.req.subId);
+      this.answerWithin(tab, w);
     }
   }
 
@@ -1452,11 +1505,15 @@ export class SharedSyncbaseHost {
   }
 
   /** The server's answers still due for queries waiting for `slices` (at most `ANSWER_WAIT_MS`). */
-  private async remoteAnswersFor(slices: SliceKey[]): Promise<void> {
+  private remoteAnswersFor(slices: SliceKey[]): Promise<void> {
     const keys = new Set(slices.map(sliceKey));
+    return this.answersOf((w) => keys.has(sliceKey(w.slice)));
+  }
+
+  private async answersOf(waited: (w: WaitingSub) => boolean): Promise<void> {
     const due: Promise<void>[] = [];
     for (const tab of this._tabs.values()) {
-      for (const w of tab.remoteSubs.values()) if (w.asking && keys.has(sliceKey(w.slice))) due.push(w.asking);
+      for (const w of tab.remoteSubs.values()) if (w.asking && waited(w)) due.push(w.asking);
     }
     if (due.length === 0) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1472,6 +1529,9 @@ export class SharedSyncbaseHost {
         return null;
       case "detachScope":
         this._sync.scopes.detach(tab.id, req.scopeKey);
+        return null;
+      case "scopeAnswers":
+        await this.answersOf((w) => this.scopeKeyOf(w.req) === req.scopeKey);
         return null;
       case "connect":
         await this._sync.connect(tab.id, req.params);

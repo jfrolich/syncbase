@@ -1876,6 +1876,7 @@ class SyncWorld extends CacheWorld {
     const sync: Record<Exclude<HostSyncRequest["kind"], "connect">, HostSyncRequest> = {
       attachScope: { kind: "attachScope", scopeKey: "session:a" },
       detachScope: { kind: "detachScope", scopeKey: "session:a" },
+      scopeAnswers: { kind: "scopeAnswers", scopeKey: "session:a" },
       setSyncGroups: { kind: "setSyncGroups", syncGroups: this.r7.pick([[], ["g:9"], "all"]) },
       loadPartial: { kind: "loadPartial", slices: [{ model: "Comment", indexName: "issueId", keyValue: rid("of no one") }] },
       rebootstrap: { kind: "rebootstrap" },
