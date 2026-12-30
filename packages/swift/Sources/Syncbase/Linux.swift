@@ -10,7 +10,7 @@ func CFGetTypeID(_ number: NSNumber) -> CFTypeID { CFTypeID(isBoolean: String(cS
 func CFBooleanGetTypeID() -> CFTypeID { CFTypeID(isBoolean: true) }
 func CFNumberIsFloatType(_ number: NSNumber) -> Bool { ["d", "f"].contains(String(cString: number.objCType)) }
 
-/// Not SHA-256: it only names the folders of a test's rooms, so four short hashes of the same size do.
+/// Not SHA-256: it only names the folders of a test's scopes, so four short hashes of the same size do.
 enum SHA256 {
     static func hash(data: Data) -> [UInt8] {
         (UInt64(0) ..< 4).flatMap { part in

@@ -208,7 +208,7 @@ public final class YrsTextDocument {
     }
 }
 
-/// The token requests carry. The workspace's client and its rooms share one.
+/// The token requests carry. The workspace's client and its scopes share one.
 @MainActor
 private final class TokenSource {
     private var current: String?
@@ -398,7 +398,7 @@ private struct EngineChange: Sendable {
 /// One engine and the queue its work runs on, in order. Each change leaves an `EngineChange` for the
 /// main actor, which takes them in the same order whoever made them.
 private final class EngineBox: @unchecked Sendable {
-    /// The boxes of one folder share its queue, and only the latest writes: a room can open again
+    /// The boxes of one folder share its queue, and only the latest writes: a scope can open again
     /// while work of the last time still runs.
     private final class Folder: @unchecked Sendable {
         let queue = DispatchQueue(label: "org.syncbase.engine", qos: .userInitiated)
@@ -611,7 +611,7 @@ public final class SyncbaseClient {
     /// Peers on each awareness channel, by client id.
     public private(set) var awarenessPeers: [String: [String: SyncbaseAwarenessPeer]] = [:]
 
-    /// The saved rows are read. Always so on return from `init` and `openRoom`, except with `keepsRowsInMemory`.
+    /// The saved rows are read. Always so on return from `init` and `openScope`, except with `keepsRowsInMemory`.
     public private(set) var isLoaded = false
 
     @ObservationIgnored private let engineBox: EngineBox
@@ -625,7 +625,7 @@ public final class SyncbaseClient {
     @ObservationIgnored private var queuedWrites = 0
     /// The replica is open. Its rows may still come (`isLoaded`).
     @ObservationIgnored private var isOpen = false
-    /// Set in a room that only `syncRoom` uses: it has no connection and no rows in memory.
+    /// Set in a scope that only `syncScope` uses: it has no connection and no rows in memory.
     @ObservationIgnored private var isCatchingUp = false
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private var socket: (any SyncSocket)?
@@ -674,34 +674,34 @@ public final class SyncbaseClient {
     @ObservationIgnored private var trackers: [WeakTracker] = []
     @ObservationIgnored private var instantModels: [String] = []
     @ObservationIgnored private let partialModels: Set<String>
-    /// The models that this client leaves to its rooms.
-    @ObservationIgnored private let roomModels: Set<String>
+    /// The models that this client leaves to its scopes.
+    @ObservationIgnored private let scopedModels: Set<String>
     @ObservationIgnored private let indexedFields: [String: Set<String>]
     @ObservationIgnored private let tokens: TokenSource
     @ObservationIgnored private let commands: [SyncbaseCommand]
 
-    /// The room this client syncs (`openRoom`): `nil` for the workspace.
-    public let roomKey: String?
-    /// The server ended this user's access to the room, or the room was deleted: its rows are gone.
+    /// The scope this client syncs (`openScope`): `nil` for the workspace.
+    public let scopeKey: String?
+    /// The server ended this user's access to the scope, or the scope was deleted: its rows are gone.
     public private(set) var isRevoked = false
     @ObservationIgnored private var previews: [RowKey: [String: Preview]] = [:]
-    /// What the workspace's client keeps of each open room.
-    @ObservationIgnored private var rooms: [String: (client: SyncbaseClient, uses: Int)] = [:]
+    /// What the workspace's client keeps of each open scope.
+    @ObservationIgnored private var scopes: [String: (client: SyncbaseClient, uses: Int)] = [:]
     @ObservationIgnored private var pruning: Task<Void, Never>?
-    /// Set in a room: runs when its last write is answered or its access ends.
+    /// Set in a scope: runs when its last write is answered or its access ends.
     @ObservationIgnored private var settled: (() -> Void)?
 
     /// `commands` are the app's commands ported to Swift (`SyncbaseCommand`):
     /// fixed for the client's life, and registered before a saved replica's
     /// pending commands are replayed.
     public convenience init(config: SyncbaseClientConfig, commands: [SyncbaseCommand] = [], session: URLSession = .shared) throws {
-        try self.init(config: config, commands: commands, session: session, roomKey: nil, tokens: TokenSource(config))
+        try self.init(config: config, commands: commands, session: session, scopeKey: nil, tokens: TokenSource(config))
     }
 
-    private init(config: SyncbaseClientConfig, commands: [SyncbaseCommand], session: URLSession, roomKey: String?, tokens: TokenSource, isCatchingUp: Bool = false) throws {
+    private init(config: SyncbaseClientConfig, commands: [SyncbaseCommand], session: URLSession, scopeKey: String?, tokens: TokenSource, isCatchingUp: Bool = false) throws {
         try Self.validateGroups(config.syncGroups ?? [])
         if config.userId.isEmpty { throw SyncbaseError.invalidArgument("a client needs the ID of its user") }
-        self.roomKey = roomKey
+        self.scopeKey = scopeKey
         self.tokens = tokens
         self.commands = commands
         self.config = config
@@ -715,17 +715,19 @@ public final class SyncbaseClient {
         }
         #endif
         let models = (try? parseJSON(config.schemaJSON) as? [String: Any])?["models"] as? [String: [String: Any]] ?? [:]
-        let scoped = models.filter { roomKey == nil && $0.value["scope"] is [String: Any] }.keys
-        roomModels = Set(scoped)
+        let scoped = models.filter { scopeKey == nil && $0.value["scope"] is [String: Any] }.keys
+        scopedModels = Set(scoped)
         partialModels = Set(models.filter { $0.value["loadStrategy"] as? String == "partial" }.keys).subtracting(scoped)
         indexedFields = models.mapValues { m in
             Set((m["fields"] as? [[String: Any]] ?? []).filter { $0["indexed"] as? Bool == true }.compactMap { $0["name"] as? String })
         }
         let dir = config.storageDirectory
         // Before this returns, also when the engine opens later, so the app can do without the folder.
-        if let dir { try Self.hold(roomKey == nil ? dir : Self.workspace(of: dir)) }
-        // Index only rooms with unsent writes, so connecting never has to open every saved room.
-        let marker = roomKey.flatMap { key in
+        if let dir { try Self.hold(scopeKey == nil ? dir : Self.workspace(of: dir)) }
+        // Versions up to 0.0.16 saved scopes in `rooms`.
+        if scopeKey == nil, let dir { try? FileManager.default.moveItem(at: dir.appendingPathComponent("rooms"), to: dir.appendingPathComponent("scopes")) }
+        // Index only scopes with unsent writes, so connecting never has to open every saved scope.
+        let marker = scopeKey.flatMap { key in
             dir.map { (file: $0.deletingLastPathComponent().appendingPathComponent("pending").appendingPathComponent($0.lastPathComponent), key: key) }
         }
         engineBox = EngineBox(folder: dir, models: models.keys.filter { !scoped.contains($0) }, marker: marker) {
@@ -733,7 +735,7 @@ public final class SyncbaseClient {
                 // What was left without a user is nobody's.
                 if try Self.owner(dir) == nil { try Self.clear(storageDirectory: dir) }
                 try Self.claim(dir, for: config.userId)
-                // `pruneRooms` keeps the ones opened last.
+                // `pruneScopes` keeps the ones opened last.
                 try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: dir.path)
             }
             let engine = try SyncbaseNativeEngine.openWithCommands(
@@ -787,8 +789,8 @@ public final class SyncbaseClient {
             try Task.checkCancellation()
             try await applied()
             try Task.checkCancellation()
-            for room in rooms.values where !room.client.isCatchingUp || room.client.pendingCount > 0 { room.client.stayConnected() }
-            try await resumePendingRooms()
+            for scope in scopes.values where !scope.client.isCatchingUp || scope.client.pendingCount > 0 { scope.client.stayConnected() }
+            try await resumePendingScopes()
             try await serial { [self] in
                 if try await !read({ try $0.isComplete() }) { try await bootstrap() }
             }
@@ -811,13 +813,13 @@ public final class SyncbaseClient {
         }
     }
 
-    /// Call it when this device wakes or its network changes. Lost connections, those of the open rooms
+    /// Call it when this device wakes or its network changes. Lost connections, those of the open scopes
     /// too, are made again now and not after their backoff. One that seems open has 5 seconds to answer,
     /// because a network that went away does not always say so.
     public func reconnectNow() { reconnectNow(within: .seconds(5)) }
 
     func reconnectNow(within limit: Duration) {
-        for room in rooms.values { room.client.reconnectNow(within: limit) }
+        for scope in scopes.values { scope.client.reconnectNow(within: limit) }
         if connectionState == .reconnecting {
             reconnectAttempt = 0
             resting?.cancel()
@@ -837,7 +839,7 @@ public final class SyncbaseClient {
     }
 
     public func disconnect() {
-        for room in rooms.values { room.client.disconnect() }
+        for scope in scopes.values { scope.client.disconnect() }
         generation += 1
         initialLoad?.cancel()
         initialLoad = nil
@@ -863,7 +865,7 @@ public final class SyncbaseClient {
     }
 
     /// Forget everything saved, for example when the user signs out: the rows, the unsent writes,
-    /// which `rejections` reports, those of the open rooms, and the token from `tokenProvider`.
+    /// which `rejections` reports, those of the open scopes, and the token from `tokenProvider`.
     /// The client is offline after it, and loads and writes nothing until `connect()`. Another user
     /// may open the `storageDirectory` now. A `connect()` made meanwhile waits for it.
     public func clear() async throws {
@@ -876,11 +878,11 @@ public final class SyncbaseClient {
             // Opening it takes the folder for the user, so that goes first.
             _ = try await read { _ in }
             if let dir = config.storageDirectory { try Self.remove("owner", in: dir) }
-            for room in rooms.values where !room.client.isRevoked { try await room.client.clear() }
-            if roomKey == nil, let dir = config.storageDirectory {
+            for scope in scopes.values where !scope.client.isRevoked { try await scope.client.clear() }
+            if scopeKey == nil, let dir = config.storageDirectory {
                 // An open engine still needs its (now empty) storage directories on reconnect.
-                let open = Set(rooms.values.compactMap { $0.client.config.storageDirectory?.lastPathComponent })
-                let saved = dir.appendingPathComponent("rooms")
+                let open = Set(scopes.values.compactMap { $0.client.config.storageDirectory?.lastPathComponent })
+                let saved = dir.appendingPathComponent("scopes")
                 for name in try Self.contents(saved) where !open.contains(name) {
                     do { try await Self.replacing(saved.appendingPathComponent(name)) { try Self.remove(name, in: saved) }.read { _ in } } catch is CancellationError {}
                 }
@@ -903,7 +905,7 @@ public final class SyncbaseClient {
     /// open it. No client may use the directory.
     public nonisolated static func clear(storageDirectory: URL) throws {
         // Rows without an owner count as deleted, so the owner goes first.
-        for name in ["owner", "wal", "objects", "rooms"] { try remove(name, in: storageDirectory) }
+        for name in ["owner", "wal", "objects", "scopes", "rooms"] { try remove(name, in: storageDirectory) }
     }
 
     private nonisolated static func contents(_ dir: URL) throws -> [String] {
@@ -966,22 +968,22 @@ public final class SyncbaseClient {
         #endif
     }
 
-    // MARK: - Rooms
+    // MARK: - Scopes
 
-    /// The `storageDirectory` that the room directory `dir` is in.
+    /// The `storageDirectory` that the scope directory `dir` is in.
     private nonisolated static func workspace(of dir: URL) -> URL { dir.deletingLastPathComponent().deletingLastPathComponent() }
 
-    /// How many rooms stay on disk.
-    static var savedRooms = 500
+    /// How many scopes stay on disk.
+    static var savedScopes = 500
 
-    /// Delete the saved rooms opened longest ago, except those in use or with unsent writes.
-    private func pruneRooms() {
-        guard let dir = config.storageDirectory?.appendingPathComponent("rooms") else { return }
-        let limit = Self.savedRooms
+    /// Delete the saved scopes opened longest ago, except those in use or with unsent writes.
+    private func pruneScopes() {
+        guard let dir = config.storageDirectory?.appendingPathComponent("scopes") else { return }
+        let limit = Self.savedScopes
         pruning?.cancel()
         pruning = Task {
             let old = await Task.detached { () -> [String] in
-                // An app may keep files of its own beside the rooms.
+                // An app may keep files of its own beside the scopes.
                 let names = ((try? Self.contents(dir)) ?? []).filter { $0.count == 64 }
                 guard names.count > limit else { return [] }
                 let opened = names.map { name in
@@ -990,13 +992,13 @@ public final class SyncbaseClient {
                 return opened.sorted { $0.1 > $1.1 }.dropFirst(limit).map(\.0)
             }.value
             guard !Task.isCancelled, !cleared else { return }
-            let used = Set(rooms.values.compactMap { $0.client.config.storageDirectory?.lastPathComponent })
+            let used = Set(scopes.values.compactMap { $0.client.config.storageDirectory?.lastPathComponent })
             for name in old where !used.contains(name) {
-                let room = dir.appendingPathComponent(name)
-                let box = Self.replacing(room) {
+                let scope = dir.appendingPathComponent(name)
+                let box = Self.replacing(scope) {
                     guard !FileManager.default.fileExists(atPath: dir.appendingPathComponent("pending").appendingPathComponent(name).path) else { return }
                     // Cut short, what is left still counts as deleted.
-                    try Self.clear(storageDirectory: room)
+                    try Self.clear(storageDirectory: scope)
                     try Self.remove(name, in: dir)
                 }
                 box.queue.async { _ = try? box.engine() }
@@ -1005,16 +1007,16 @@ public final class SyncbaseClient {
     }
 
     /// The key is server data, not a path. Different keys must also stay distinct on case-insensitive disks.
-    private func roomDirectory(_ key: String) -> URL? {
+    private func scopeDirectory(_ key: String) -> URL? {
         config.storageDirectory.map { dir in
             let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-            return dir.appendingPathComponent("rooms").appendingPathComponent(name)
+            return dir.appendingPathComponent("scopes").appendingPathComponent(name)
         }
     }
 
-    private func resumePendingRooms() async throws {
-        guard roomKey == nil, let dir = config.storageDirectory else { return }
-        let pending = dir.appendingPathComponent("rooms/pending")
+    private func resumePendingScopes() async throws {
+        guard scopeKey == nil, let dir = config.storageDirectory else { return }
+        let pending = dir.appendingPathComponent("scopes/pending")
         let keys = try await Task.detached {
             try Self.contents(pending).filter { !$0.hasPrefix(".") }.compactMap { name in
                 // One that is gone since: its writes were just confirmed, or it was a file still being written.
@@ -1022,105 +1024,105 @@ public final class SyncbaseClient {
             }
         }.value
         try Task.checkCancellation()
-        for key in keys where rooms[key] == nil {
+        for key in keys where scopes[key] == nil {
             // A crash can leave a marker just before a write or just after its confirmation: opening removes it.
-            _ = try openRoom(key)
-            closeRoom(key)
+            _ = try openScope(key)
+            closeScope(key)
         }
     }
 
-    /// Open the room `key` (`"session:<id>"`): the rows of the models whose `scope` has that kind,
+    /// Open the scope `key` (`"session:<id>"`): the rows of the models whose `scope` has that kind,
     /// for the parent row with that ID. With `storageDirectory` its saved rows are ready on return, or
     /// with `keepsRowsInMemory` once `isLoaded`. Read, write
     /// and show presence through it. It connects and disconnects with this client. Each call needs
-    /// one `closeRoom`; calls for an open room return the same client.
-    public func openRoom(_ key: String) throws -> SyncbaseClient {
-        let room = try holdRoom(key, catchingUp: false)
-        guard room.isCatchingUp else { return room }
-        room.isCatchingUp = false
+    /// one `closeScope`; calls for an open scope return the same client.
+    public func openScope(_ key: String) throws -> SyncbaseClient {
+        let scope = try holdScope(key, catchingUp: false)
+        guard scope.isCatchingUp else { return scope }
+        scope.isCatchingUp = false
         if config.keepsRowsInMemory {
-            room.isLoaded = false
-            room.engineBox.readRows()
-            Task { try? await room.applied() }
+            scope.isLoaded = false
+            scope.engineBox.readRows()
+            Task { try? await scope.applied() }
         }
-        if generation > 0, !isDisposed { room.stayConnected() }
-        return room
+        if generation > 0, !isDisposed { scope.stayConnected() }
+        return scope
     }
 
-    /// Bring a room that is not open up to date on disk, so that it opens with what the server has now.
-    /// One request does it, without a connection. For an open room there is nothing to do.
-    public func syncRoom(_ key: String) async throws {
-        if let open = rooms[key], !open.client.isRevoked {
+    /// Bring a scope that is not open up to date on disk, so that it opens with what the server has now.
+    /// One request does it, without a connection. For an open scope there is nothing to do.
+    public func syncScope(_ key: String) async throws {
+        if let open = scopes[key], !open.client.isRevoked {
             if open.client.isCatchingUp { try await open.client.initialLoad?.value }
             return
         }
-        let room = try holdRoom(key, catchingUp: true)
-        defer { closeRoom(key) }
-        let attempt = room.generation
+        let scope = try holdScope(key, catchingUp: true)
+        defer { closeScope(key) }
+        let attempt = scope.generation
         let load = Task {
-            try await room.applied()
-            try await room.serial {
-                if try await room.read({ try $0.isComplete() }) { try await room.catchUp() } else { try await room.bootstrap() }
+            try await scope.applied()
+            try await scope.serial {
+                if try await scope.read({ try $0.isComplete() }) { try await scope.catchUp() } else { try await scope.bootstrap() }
             }
         }
-        room.initialLoad = load
-        defer { if room.generation == attempt { room.initialLoad = nil } }
+        scope.initialLoad = load
+        defer { if scope.generation == attempt { scope.initialLoad = nil } }
         try await withTaskCancellationHandler { try await load.value } onCancel: { load.cancel() }
-        // Only a connection sends writes. The room closes once they are answered.
-        if room.isCatchingUp, room.pendingCount > 0, generation > 0, !isDisposed { room.stayConnected() }
+        // Only a connection sends writes. The scope closes once they are answered.
+        if scope.isCatchingUp, scope.pendingCount > 0, generation > 0, !isDisposed { scope.stayConnected() }
     }
 
-    private func holdRoom(_ key: String, catchingUp: Bool) throws -> SyncbaseClient {
-        guard roomKey == nil else { throw SyncbaseError.invalidArgument("a room has no rooms") }
-        guard !cleared else { throw SyncbaseError.invalidArgument("the replica was cleared: connect before opening a room") }
-        if let open = rooms[key], !open.client.isRevoked {
-            rooms[key] = (open.client, open.uses + 1)
+    private func holdScope(_ key: String, catchingUp: Bool) throws -> SyncbaseClient {
+        guard scopeKey == nil else { throw SyncbaseError.invalidArgument("a scope has no scopes") }
+        guard !cleared else { throw SyncbaseError.invalidArgument("the replica was cleared: connect before opening a scope") }
+        if let open = scopes[key], !open.client.isRevoked {
+            scopes[key] = (open.client, open.uses + 1)
             open.client.settled = nil
             return open.client
         }
         let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
         var schema = try parseJSON(config.schemaJSON) as? [String: Any] ?? [:]
-        // A bootstrap brings all rows of a room.
+        // A bootstrap brings all rows of a scope.
         let models = (schema["models"] as? [String: [String: Any]] ?? [:])
             .filter { ($0.value["scope"] as? [String: Any])?["kind"] as? String == parts.first }
             .mapValues { $0.merging(["loadStrategy": "instant"]) { $1 } }
         guard parts.count == 2, !parts[1].contains("/"), !models.isEmpty else {
-            throw SyncbaseError.invalidArgument("unknown room \(key)")
+            throw SyncbaseError.invalidArgument("unknown scope \(key)")
         }
         schema["models"] = models
-        let room = try SyncbaseClient(config: SyncbaseClientConfig(
+        let scope = try SyncbaseClient(config: SyncbaseClientConfig(
             baseURL: config.baseURL, schemaJSON: try jsonString(schema), userId: config.userId, syncGroups: config.syncGroups,
-            storageDirectory: roomDirectory(key), schemaVersion: config.schemaVersion, syncGroupTemplates: config.syncGroupTemplates, commandsJSON: config.commandsJSON, keepsRowsInMemory: config.keepsRowsInMemory
-        ), commands: commands, session: session, roomKey: key, tokens: tokens, isCatchingUp: catchingUp)
-        rooms[key] = (room, (rooms[key]?.uses ?? 0) + 1)
-        if !catchingUp, generation > 0, !isDisposed { room.stayConnected() }
-        return room
+            storageDirectory: scopeDirectory(key), schemaVersion: config.schemaVersion, syncGroupTemplates: config.syncGroupTemplates, commandsJSON: config.commandsJSON, keepsRowsInMemory: config.keepsRowsInMemory
+        ), commands: commands, session: session, scopeKey: key, tokens: tokens, isCatchingUp: catchingUp)
+        scopes[key] = (scope, (scopes[key]?.uses ?? 0) + 1)
+        if !catchingUp, generation > 0, !isDisposed { scope.stayConnected() }
+        return scope
     }
 
-    /// Undo one `openRoom`. After the last one the room disconnects, once the server answered its
-    /// writes, and its memory is free when the app lets go of it. The 500 rooms opened last stay on disk.
-    public func closeRoom(_ key: String) {
-        guard let open = rooms[key] else { return }
-        rooms[key]!.uses = max(0, open.uses - 1)
+    /// Undo one `openScope`. After the last one the scope disconnects, once the server answered its
+    /// writes, and its memory is free when the app lets go of it. The 500 scopes opened last stay on disk.
+    public func closeScope(_ key: String) {
+        guard let open = scopes[key] else { return }
+        scopes[key]!.uses = max(0, open.uses - 1)
         guard open.uses <= 1 else { return }
         let end = { [weak self, weak client = open.client] in
-            guard let self, let client, self.rooms[key]?.client === client else { return }
-            self.rooms[key] = nil
+            guard let self, let client, self.scopes[key]?.client === client else { return }
+            self.scopes[key] = nil
             client.settled = nil
             client.disconnect()
-            self.pruneRooms()
+            self.pruneScopes()
         }
         // Until its replica is read, or that failed, nobody knows whether it holds unsent writes.
-        let room = open.client, isKnown = room.isLoaded || room.isRevoked || room.lastError != nil
-        if room.pendingCount == 0, isKnown { end() } else { room.settled = end }
+        let scope = open.client, isKnown = scope.isLoaded || scope.isRevoked || scope.lastError != nil
+        if scope.pendingCount == 0, isKnown { end() } else { scope.settled = end }
     }
 
-    /// The workspace confirmed that a room was deleted or access ended while it was closed.
-    /// Discard its saved rows and unsent writes. For ordinary navigation use `closeRoom`.
-    public func forgetRoom(_ key: String) throws {
-        guard roomKey == nil, !cleared else { throw SyncbaseError.invalidArgument("expected a workspace") }
-        rooms[key]?.client.endAccess()
-        guard let dir = roomDirectory(key) else { return }
+    /// The workspace confirmed that a scope was deleted or access ended while it was closed.
+    /// Discard its saved rows and unsent writes. For ordinary navigation use `closeScope`.
+    public func forgetScope(_ key: String) throws {
+        guard scopeKey == nil, !cleared else { throw SyncbaseError.invalidArgument("expected a workspace") }
+        scopes[key]?.client.endAccess()
+        guard let dir = scopeDirectory(key) else { return }
         let box = Self.replacing(dir) {
             try Self.remove(dir.lastPathComponent, in: dir.deletingLastPathComponent().appendingPathComponent("pending"))
             try Self.remove(dir.lastPathComponent, in: dir.deletingLastPathComponent())
@@ -1138,7 +1140,7 @@ public final class SyncbaseClient {
         }
     }
 
-    /// `connect`, again until it works: nobody waits for a room's first connection.
+    /// `connect`, again until it works: nobody waits for a scope's first connection.
     private func stayConnected() {
         guard !isRevoked else { return }
         let scheduled = generation
@@ -1158,9 +1160,9 @@ public final class SyncbaseClient {
         }
     }
 
-    /// The server says that this user may not read the room any more, or that it is deleted.
+    /// The server says that this user may not read the scope any more, or that it is deleted.
     private func endAccess() {
-        guard roomKey != nil, !isRevoked else { return }
+        guard scopeKey != nil, !isRevoked else { return }
         isRevoked = true
         disconnect()
         // Also forget the cursor and pending commands so a later grant starts with a fresh bootstrap.
@@ -1250,7 +1252,7 @@ public final class SyncbaseClient {
     private func showChanges() {
         for change in engineBox.takeChanges() {
             if let opened = change.opened {
-                instantModels = opened.instantModels.filter { !roomModels.contains($0) }
+                instantModels = opened.instantModels.filter { !scopedModels.contains($0) }
                 slices.formUnion(opened.slices.filter { $0.field != "id" })
                 followed.formUnion(opened.slices.filter { $0.field == "id" })
             }
@@ -1300,9 +1302,9 @@ public final class SyncbaseClient {
 
     // MARK: - HTTP
 
-    /// The URL of a `sync/` route, in a room that of the room.
+    /// The URL of a `sync/` route: the workspace's, or that of this client's scope.
     private func url(_ path: String) -> URL {
-        config.baseURL.appendingPathComponent(roomKey.map { "sync/scopes/\($0)/" } ?? "sync/").appendingPathComponent(path)
+        config.baseURL.appendingPathComponent(scopeKey.map { "sync/scopes/\($0)/" } ?? "sync/").appendingPathComponent(path)
     }
 
     private static let headerCharacters = CharacterSet(charactersIn: "!" ... "~").subtracting(CharacterSet(charactersIn: "%"))
@@ -1414,7 +1416,7 @@ public final class SyncbaseClient {
 
     /// Refuse an answer that covers fewer sync groups than `target` holds, and connect again.
     private func check(_ answer: [String: Any], path: String, on load: SyncbaseNativeEngine? = nil) async throws {
-        guard roomKey == nil, let given = answer["syncGroups"] as? [String], try await !read(on: load, { try $0.coversGroups(given: given) }) else { return }
+        guard scopeKey == nil, let given = answer["syncGroups"] as? [String], try await !read(on: load, { try $0.coversGroups(given: given) }) else { return }
         let error = ShortAnswer(path: path)
         if let task = socket, handshake == nil { socketClosed(task, error: error) }
         throw error
@@ -1608,7 +1610,7 @@ public final class SyncbaseClient {
         announceAwareness()
     }
 
-    /// Act on why the server did not open `task` or closed it: the token, or the access to this room.
+    /// Act on why the server did not open `task` or closed it: the token, or the access to this scope.
     private func refused(_ task: any SyncSocket) {
         guard let task = task as? URLSessionWebSocketTask else { return }
         let status = (task.response as? HTTPURLResponse)?.statusCode
@@ -1633,7 +1635,7 @@ public final class SyncbaseClient {
             "schemaVersion": config.schemaVersion,
         ]
         hello["syncGroups"] = config.syncGroups
-        if roomKey != nil { hello["capabilities"] = ["stream_relay"] }
+        if scopeKey != nil { hello["capabilities"] = ["stream_relay"] }
         try await task.send(.data(try encodeWireJson(json: try jsonString(hello))))
         let probe: [String: Any] = ["type": "subscribe", "subscriptions": subscriptions(), "ackId": 0]
         try await task.send(.data(try encodeWireJson(json: try jsonString(probe))))
@@ -1687,10 +1689,10 @@ public final class SyncbaseClient {
         }
         try await serial { [self, target, partitions, dataIds, groups] in
             let lost = partitions.map { !Set(partitionSeqs.keys).isSubset(of: $0.keys) } ?? false
-            // The user may have lost or gained groups since the replica was saved. A room is open to the
+            // The user may have lost or gained groups since the replica was saved. A scope is open to the
             // user or not, whatever groups its rows name.
             var lacks = false
-            if roomKey == nil {
+            if scopeKey == nil {
                 granted = groups
                 let box = engineBox
                 lacks = try await read { _ in
@@ -1862,7 +1864,7 @@ public final class SyncbaseClient {
             case "revoke":
                 // `"all"`: the server closes this connection too. The next one asks for the same groups again.
                 let removed = msg["removedGroups"] as? [String], all = msg["removedGroups"] as? String == "all"
-                if roomKey == nil, all || removed != nil, let allowed = granted?.filter({ !all && !removed!.contains($0) }) {
+                if scopeKey == nil, all || removed != nil, let allowed = granted?.filter({ !all && !removed!.contains($0) }) {
                     granted = allowed
                     try await change { Self.affected(try parseJSON($0.purgeUnauthorizedRows(allowedGroups: allowed))) }
                 }
@@ -2228,8 +2230,8 @@ public final class SyncbaseClient {
 
     private func write(model: String?, _ op: @escaping @Sendable (SyncbaseNativeEngine) throws -> String) throws -> String {
         try checkWritable()
-        if let model, roomModels.contains(model) {
-            throw SyncbaseError.invalidArgument("\(model) lives in rooms: write it through openRoom")
+        if let model, scopedModels.contains(model) {
+            throw SyncbaseError.invalidArgument("\(model) is a scoped model: write it through openScope")
         }
         let cid = "\(clientId):\(UUID().uuidString.lowercased())"
         try submit(write: cid) { Self.written(try $0.applyLocal(clientEventId: cid, opJson: try op($0))) }
@@ -2244,7 +2246,7 @@ public final class SyncbaseClient {
     /// After a clear a write would be nobody's.
     private func checkWritable() throws {
         if cleared { throw SyncbaseError.invalidArgument("the replica was cleared: connect before writing") }
-        if isRevoked { throw SyncbaseError.invalidArgument("access to the room ended") }
+        if isRevoked { throw SyncbaseError.invalidArgument("access to the scope ended") }
     }
 
     /// The pending writes after the one numbered `after` (0: from the first), one message of them:

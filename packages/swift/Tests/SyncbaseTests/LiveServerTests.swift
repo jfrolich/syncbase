@@ -350,7 +350,7 @@ final class LiveServerTests: XCTestCase {
         XCTAssertEqual(page.total, 2)
     }
 
-    func testARoomShowsAnAnswerAsItIsWrittenAndIsFreeOnceClosed() async throws {
+    func testAScopeShowsAnAnswerAsItIsWrittenAndIsFreeOnceClosed() async throws {
         let made = try await workspace()
         let ann = try client(made, "ann"), bob = try client(made, "bob")
         try await ann.connect()
@@ -360,18 +360,18 @@ final class LiveServerTests: XCTestCase {
         try ann.create("Chat", id: chat, fields: ["title": "one"], syncGroups: ["team:a"])
         try await until("the chat") { bob.row("Chat", chat) != nil }
 
-        let theirs = try ann.openRoom("chat:\(chat)")
-        var mine: SyncbaseClient? = try bob.openRoom("chat:\(chat)")
-        XCTAssertTrue(try bob.openRoom("chat:\(chat)") === mine)
-        let elsewhere = try bob.openRoom("chat:\(other)")
-        XCTAssertThrowsError(try bob.openRoom("nothing:\(chat)"))
+        let theirs = try ann.openScope("chat:\(chat)")
+        var mine: SyncbaseClient? = try bob.openScope("chat:\(chat)")
+        XCTAssertTrue(try bob.openScope("chat:\(chat)") === mine)
+        let elsewhere = try bob.openScope("chat:\(other)")
+        XCTAssertThrowsError(try bob.openScope("nothing:\(chat)"))
         XCTAssertThrowsError(try bob.create("Line", id: id(), fields: ["chatId": .string(chat)]))
         try theirs.create("Line", id: line, fields: ["chatId": .string(chat), "text": "?"])
         var lines: SyncbaseLiveQuery<SyncbaseRow>? = mine!.liveQuery(SyncbaseQuery("Line"))
         func text() -> String? { lines?.rows.first?["text"]?.stringValue }
         try await until("the line") { text() == "?" && theirs.pendingCount == 0 }
         theirs.setAwareness(Data("typing".utf8), channel: "typing")
-        try await until("presence in the room") { mine!.peers(channel: "typing").map(\.userId) == ["ann"] }
+        try await until("presence in the scope") { mine!.peers(channel: "typing").map(\.userId) == ["ann"] }
         XCTAssertEqual(bob.peers(channel: "typing"), [])
 
         let changes = mine!.trackChanges(), delayed = mine!.trackChanges()
@@ -388,67 +388,69 @@ final class LiveServerTests: XCTestCase {
         XCTAssertEqual(delayed.take().rows, ["Line": [line: .refresh]])
         XCTAssertEqual(elsewhere.rowCount("Line"), 0)
 
-        // The workspace goes on by its own cursor, below that of the room.
+        // The workspace goes on by its own cursor, below that of the scope.
         for n in 0 ..< 3 { try ann.create("Task", id: id(), fields: ["title": .string("u\(n)")], syncGroups: ["team:a"]) }
         try await until("the workspace") { bob.rowCount("Task") == 8 }
 
         weak var freed = mine
-        bob.closeRoom("chat:\(chat)")
+        bob.closeScope("chat:\(chat)")
         XCTAssertEqual(mine!.connectionState, .connected)
         try mine!.update("Line", id: line, fields: ["text": "last"])
-        bob.closeRoom("chat:\(chat)")
+        bob.closeScope("chat:\(chat)")
         try await until("the last write") { theirs.row("Line", line)?["text"] == "last" && mine!.connectionState == .disconnected }
         mine = nil
         lines = nil
-        try await until("the room is free") { freed == nil }
-        let again = try bob.openRoom("chat:\(chat)")
-        try await until("the room again") { again.row("Line", line)?["text"] == "last" }
+        try await until("the scope is free") { freed == nil }
+        let again = try bob.openScope("chat:\(chat)")
+        try await until("the scope again") { again.row("Line", line)?["text"] == "last" }
 
         bob.disconnect()
         XCTAssertEqual(again.connectionState, .disconnected)
         try theirs.update("Line", id: line, fields: ["text": "while away"])
         try await bob.connect()
-        try await until("the room after a reconnect") { again.row("Line", line)?["text"] == "while away" }
+        try await until("the scope after a reconnect") { again.row("Line", line)?["text"] == "while away" }
     }
 
-    func testRoomsReadFromDiskAndSendPendingWritesEvenWhenNotReopened() async throws {
+    func testScopesReadFromDiskAndSendPendingWritesEvenWhenNotReopened() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
         defer { try? FileManager.default.removeItem(at: dir) }
         let made = try await workspace(), chat = id(), line = id(), key = "chat:\(chat)"
         let ann = try client(made, "ann", storage: dir), bob = try client(made, "bob")
         try await ann.connect()
         try await bob.connect()
-        let mine = try ann.openRoom(key), theirs = try bob.openRoom(key)
+        let mine = try ann.openScope(key), theirs = try bob.openScope(key)
         try mine.create("Line", id: line, fields: ["chatId": .string(chat), "text": "saved"])
         try await until("confirmed") { mine.pendingCount == 0 && theirs.row("Line", line)?["text"] == "saved" }
-        ann.closeRoom(key)
+        ann.closeScope(key)
         ann.disconnect()
 
         let next = try client(made, "ann", storage: dir)
-        let offline = try next.openRoom(key)
+        let offline = try next.openScope(key)
         XCTAssertEqual(offline.row("Line", line)?["text"], "saved")
-        XCTAssertEqual(try next.openRoom("chat:\(id())").rowCount("Line"), 0)
+        XCTAssertEqual(try next.openScope("chat:\(id())").rowCount("Line"), 0)
         try offline.update("Line", id: line, fields: ["text": "offline"])
         next.disconnect()
+        // As version 0.0.16 left it.
+        try FileManager.default.moveItem(at: dir.appendingPathComponent("scopes"), to: dir.appendingPathComponent("rooms"))
 
         let restarted = try client(made, "ann", storage: dir)
         try await restarted.connect()
-        try await until("the closed room's write") { theirs.row("Line", line)?["text"] == "offline" }
-        let restored = try restarted.openRoom(key)
+        try await until("the closed scope's write") { theirs.row("Line", line)?["text"] == "offline" }
+        let restored = try restarted.openScope(key)
         try await until("the reply") { restored.pendingCount == 0 }
         XCTAssertEqual(restored.row("Line", line)?["text"], "offline")
-        restarted.closeRoom(key)
+        restarted.closeScope(key)
         restarted.disconnect()
         let removed = "chat:\(id())"
-        try restarted.openRoom(removed).create("Line", id: line, fields: ["text": "removed"])
-        restarted.closeRoom(removed)
-        try restarted.forgetRoom(removed)
-        let forgotten = try restarted.openRoom(removed)
+        try restarted.openScope(removed).create("Line", id: line, fields: ["text": "removed"])
+        restarted.closeScope(removed)
+        try restarted.forgetScope(removed)
+        let forgotten = try restarted.openScope(removed)
         XCTAssertEqual(forgotten.pendingCount, 0)
         XCTAssertNil(forgotten.row("Line", line))
         try await restarted.clear()
         let empty = try client(made, "ann", storage: dir)
-        XCTAssertNil(try empty.openRoom(key).row("Line", line))
+        XCTAssertNil(try empty.openScope(key).row("Line", line))
     }
 
     func testRowsInMemoryShowWritesServerChangesAndWhatWasSaved() async throws {
@@ -481,7 +483,7 @@ final class LiveServerTests: XCTestCase {
         let found = try await bob.query(SyncbaseQuery("Task").where("title", "b"))
         XCTAssertEqual(found.count, 1)
 
-        let theirs = try ann.openRoom(key), mine = try bob.openRoom(key), changes = mine.trackChanges()
+        let theirs = try ann.openScope(key), mine = try bob.openScope(key), changes = mine.trackChanges()
         XCTAssertFalse(mine.isLoaded)
         try mine.create("Line", id: line, fields: ["chatId": .string(chat), "text": "?"])
         try await until("the line") { theirs.row("Line", line) != nil && mine.pendingCount == 0 }
@@ -494,8 +496,8 @@ final class LiveServerTests: XCTestCase {
 
         // Closed and opened again at once, while its last write is on its way.
         try mine.update("Line", id: line, fields: ["text": "last"])
-        bob.closeRoom(key)
-        let again = try bob.openRoom(key)
+        bob.closeScope(key)
+        let again = try bob.openScope(key)
         try await again.applied()
         XCTAssertEqual(again.row("Line", line)?["text"], "last")
         try await until("the last write") { theirs.row("Line", line)?["text"] == "last" && again.pendingCount == 0 }
@@ -507,14 +509,14 @@ final class LiveServerTests: XCTestCase {
         try await restarted.applied()
         XCTAssertEqual(try restarted.rows(of: "Task").count, 4)
         try await restarted.connect()
-        try await until("the closed room's write") { theirs.row("Line", line)?["text"] == "unsent" }
+        try await until("the closed scope's write") { theirs.row("Line", line)?["text"] == "unsent" }
         try await restarted.clear()
         XCTAssertEqual(try restarted.rows(of: "Task").count, 0)
         try await restarted.connect()
         try await until("the rows again") { (try? restarted.rows(of: "Task").count) == 4 }
     }
 
-    func testARoomThatIsNotOpenCatchesUp() async throws {
+    func testAScopeThatIsNotOpenCatchesUp() async throws {
         for memory in [false, true] {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
             defer { try? FileManager.default.removeItem(at: dir) }
@@ -522,7 +524,7 @@ final class LiveServerTests: XCTestCase {
             let ann = try client(made, "ann"), bob = try client(made, "bob", storage: dir, memory: memory)
             try await ann.connect()
             try await bob.connect()
-            let theirs = try ann.openRoom(key)
+            let theirs = try ann.openScope(key)
             func write(_ text: String) async throws {
                 if theirs.row("Line", line) == nil { try theirs.create("Line", id: line, fields: ["chatId": .string(String(key.dropFirst(5))), "text": .string(text)]) }
                 else { try theirs.update("Line", id: line, fields: ["text": .string(text)]) }
@@ -530,91 +532,91 @@ final class LiveServerTests: XCTestCase {
             }
             /// What a client without a connection shows.
             func saved() async throws -> SyncbaseValue? {
-                let offline = try client(made, "bob", storage: dir, memory: memory), room = try offline.openRoom(key)
-                try await room.applied()
-                return room.row("Line", line)?["text"]
+                let offline = try client(made, "bob", storage: dir, memory: memory), scope = try offline.openScope(key)
+                try await scope.applied()
+                return scope.row("Line", line)?["text"]
             }
             // It was never open here, and then it missed more than one page of changes.
             try await write("first")
-            try await bob.syncRoom(key)
+            try await bob.syncScope(key)
             let first = try await saved()
             XCTAssertEqual(first, "first")
             for n in 0 ..< 300 { try theirs.create("Line", id: id(), fields: ["chatId": .string(String(key.dropFirst(5))), "text": .string("\(n)")]) }
             try await write("second")
-            try await bob.syncRoom(key)
+            try await bob.syncScope(key)
             let second = try await saved()
             XCTAssertEqual(second, "second")
 
             // Opened while it catches up: it goes on with a connection and its rows.
             try await write("third")
-            let sync = Task { try await bob.syncRoom(key) }
+            let sync = Task { try await bob.syncScope(key) }
             await Task.yield()
-            let mine = try bob.openRoom(key)
+            let mine = try bob.openScope(key)
             _ = await sync.result
-            try await until("the open room") { mine.connectionState == .connected && mine.row("Line", line)?["text"] == "third" }
+            try await until("the open scope") { mine.connectionState == .connected && mine.row("Line", line)?["text"] == "third" }
             XCTAssertEqual(try mine.rows(of: "Line").count, 301)
             try await write("fourth")
             try await until("a live change") { mine.row("Line", line)?["text"] == "fourth" }
-            bob.closeRoom(key)
+            bob.closeScope(key)
             XCTAssertEqual(mine.connectionState, .disconnected)
 
             _ = try await Self.post("/\(made.id)/close?user=bob&room=\(key)")
             do {
-                try await bob.syncRoom(key)
-                XCTFail("read a room without access")
+                try await bob.syncScope(key)
+                XCTFail("read a scope without access")
             } catch {}
             let gone = try await saved()
             XCTAssertNil(gone)
         }
     }
 
-    func testTheRoomsOpenedLastStayOnDiskAndThoseWithUnsentWrites() async throws {
-        let limit = SyncbaseClient.savedRooms
-        SyncbaseClient.savedRooms = 5
-        defer { SyncbaseClient.savedRooms = limit }
+    func testTheScopesOpenedLastStayOnDiskAndThoseWithUnsentWrites() async throws {
+        let limit = SyncbaseClient.savedScopes
+        SyncbaseClient.savedScopes = 5
+        defer { SyncbaseClient.savedScopes = limit }
         for memory in [false, true] {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
             defer { try? FileManager.default.removeItem(at: dir) }
             let made = try await workspace(), ann = try client(made, "ann", storage: dir, memory: memory), bob = try client(made, "bob")
             try await ann.connect()
             try await bob.connect()
-            func saved() -> Int { ((try? FileManager.default.contentsOfDirectory(atPath: dir.path + "/rooms")) ?? []).filter { $0.count == 64 }.count }
+            func saved() -> Int { ((try? FileManager.default.contentsOfDirectory(atPath: dir.path + "/scopes")) ?? []).filter { $0.count == 64 }.count }
             func visit(_ chat: String, writing: Bool = false) async throws {
-                let room = try ann.openRoom("chat:\(chat)")
-                try await room.applied()
-                if writing { try room.create("Line", id: id(), fields: ["chatId": .string(chat), "text": "t"]) }
-                if ann.connectionState == .connected { try await until("confirmed") { room.pendingCount == 0 } }
-                try await room.applied()
-                ann.closeRoom("chat:\(chat)")
+                let scope = try ann.openScope("chat:\(chat)")
+                try await scope.applied()
+                if writing { try scope.create("Line", id: id(), fields: ["chatId": .string(chat), "text": "t"]) }
+                if ann.connectionState == .connected { try await until("confirmed") { scope.pendingCount == 0 } }
+                try await scope.applied()
+                ann.closeScope("chat:\(chat)")
             }
             let old = id(), again = id(), unsent = id(), open = id()
             try await visit(old, writing: true)
             try await visit(again, writing: true)
             ann.disconnect()
             try await visit(unsent, writing: true)
-            let shown = try ann.openRoom("chat:\(open)")
+            let shown = try ann.openScope("chat:\(open)")
             // An app's own file.
-            try Data().write(to: dir.appendingPathComponent("rooms/news.json"))
+            try Data().write(to: dir.appendingPathComponent("scopes/news.json"))
             for n in 0 ..< 12 {
                 if n % 3 == 0 { try await visit(again) }
                 try await visit(id())
             }
             // The last five, and the unsent and the open one.
-            try await until("the old rooms go") { saved() == 7 }
-            XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path + "/rooms/news.json"))
+            try await until("the old scopes go") { saved() == 7 }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path + "/scopes/news.json"))
             func rows(_ chat: String) async throws -> Int {
-                let room = try ann.openRoom("chat:\(chat)")
-                try await room.applied()
-                return room.rowCount("Line")
+                let scope = try ann.openScope("chat:\(chat)")
+                try await scope.applied()
+                return scope.rowCount("Line")
             }
             let kept = try await rows(again), gone = try await rows(old)
             XCTAssertEqual([kept, gone], [1, 0])
 
             try shown.create("Line", id: id(), fields: ["chatId": .string(open), "text": "t"])
             try await ann.connect()
-            let first = try bob.openRoom("chat:\(unsent)"), second = try bob.openRoom("chat:\(open)")
+            let first = try bob.openScope("chat:\(unsent)"), second = try bob.openScope("chat:\(open)")
             try await until("what was unsent") { first.rowCount("Line") == 1 && second.rowCount("Line") == 1 }
-            let back = try ann.openRoom("chat:\(old)")
+            let back = try ann.openScope("chat:\(old)")
             try await until("its rows from the server") { back.rowCount("Line") == 1 }
         }
     }
@@ -666,7 +668,7 @@ final class LiveServerTests: XCTestCase {
     }
     #endif
 
-    func testARoomIsEmptyOnceAccessEnds() async throws {
+    func testAScopeIsEmptyOnceAccessEnds() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id())
         defer { try? FileManager.default.removeItem(at: dir) }
         let made = try await workspace()
@@ -674,7 +676,7 @@ final class LiveServerTests: XCTestCase {
         try await ann.connect()
         try await bob.connect()
         let key = "chat:\(id())"
-        let theirs = try ann.openRoom(key), mine = try bob.openRoom(key)
+        let theirs = try ann.openScope(key), mine = try bob.openScope(key)
         try theirs.create("Line", id: id(), fields: ["chatId": .string(String(key.dropFirst(5))), "text": "secret"])
         try await until("the line") { mine.rowCount("Line") == 1 }
         _ = try await Self.post("/\(made.id)/close?user=bob&room=\(key)")
@@ -683,13 +685,13 @@ final class LiveServerTests: XCTestCase {
         XCTAssertEqual(bob.connectionState, .connected)
         XCTAssertFalse(theirs.isRevoked)
         // Refused at the door this time.
-        let again = try bob.openRoom(key)
+        let again = try bob.openScope(key)
         XCTAssertFalse(again === mine)
         XCTAssertEqual(again.rowCount("Line"), 0)
         try await until("the refusal") { again.isRevoked }
     }
 
-    func testClearForgetsTheRoomsAndTheToken() async throws {
+    func testClearForgetsTheScopesAndTheToken() async throws {
         actor Backend {
             var asked = 0
             func token() -> String {
@@ -702,20 +704,20 @@ final class LiveServerTests: XCTestCase {
         try await ann.connect()
         try await bob.connect()
         let open = id(), closing = id(), line = id()
-        let stays = try ann.openRoom("chat:\(open)"), goes = try ann.openRoom("chat:\(closing)")
-        let theirs = try bob.openRoom("chat:\(closing)")
+        let stays = try ann.openScope("chat:\(open)"), goes = try ann.openScope("chat:\(closing)")
+        let theirs = try bob.openScope("chat:\(closing)")
         try stays.create("Line", id: line, fields: ["chatId": .string(open), "text": "saved"])
-        try await until("the rooms") { stays.pendingCount == 0 && stays.connectionState == .connected && goes.connectionState == .connected }
+        try await until("the scopes") { stays.pendingCount == 0 && stays.connectionState == .connected && goes.connectionState == .connected }
         ann.disconnect()
         let unsent = try goes.create("Line", id: id(), fields: ["chatId": .string(closing), "text": "unsent"])
         // It waits for the answer to its write.
-        ann.closeRoom("chat:\(closing)")
+        ann.closeScope("chat:\(closing)")
         try await ann.clear()
         XCTAssertEqual(goes.rejections.map(\.clientEventId), [unsent])
         XCTAssertEqual([goes.rowCount("Line"), stays.rowCount("Line")], [0, 0])
 
         try await ann.connect()
-        try await until("the open room") { stays.row("Line", line)?["text"] == "saved" }
+        try await until("the open scope") { stays.row("Line", line)?["text"] == "saved" }
         let asked = await backend.asked
         XCTAssertEqual(asked, 2)
         XCTAssertEqual(goes.connectionState, .disconnected)
@@ -735,7 +737,7 @@ final class LiveServerTests: XCTestCase {
         try await ann.connect()
         try await until("confirmed") { ann.pendingCount == 0 }
         let bob = try client(made, "bob", storage: dir)
-        let rooms = try (0 ..< 3).map { _ in try bob.openRoom("chat:\(id())") }
+        let scopes = try (0 ..< 3).map { _ in try bob.openScope("chat:\(id())") }
         for _ in 0 ..< 20 {
             try await bob.connect()
             let clear = Task { try await bob.clear() }
@@ -744,7 +746,7 @@ final class LiveServerTests: XCTestCase {
             try await clear.value
             XCTAssertEqual(try String(contentsOf: owner, encoding: .utf8), "bob")
             XCTAssertNotNil(bob.row("Task", task))
-            try await until("the rooms are open again") { rooms.allSatisfy { $0.connectionState == .connected } }
+            try await until("the scopes are open again") { scopes.allSatisfy { $0.connectionState == .connected } }
 
             // A connect from before the clear must not take the folder again.
             let late = Task { try? await bob.connect() }
@@ -835,14 +837,14 @@ final class LiveServerTests: XCTestCase {
         let made = try await workspace(), backend = Backend()
         let ann = try client(made, "ann", token: { await backend.token() })
         try await ann.connect()
-        let room = try ann.openRoom("chat:\(id())")
-        try await until("the room") { room.connectionState == .connected }
+        let scope = try ann.openScope("chat:\(id())")
+        try await until("the scope") { scope.connectionState == .connected }
         var asked = await backend.asked
         XCTAssertEqual(asked, 1)
         try await Task.sleep(for: .seconds(1.6))
         let task = id()
         try ann.create("Task", id: task, fields: ["title": "later"], syncGroups: ["team:a"])
-        try await until("the write is confirmed") { ann.pendingCount == 0 && ann.connectionState == .connected && room.connectionState == .connected }
+        try await until("the write is confirmed") { ann.pendingCount == 0 && ann.connectionState == .connected && scope.connectionState == .connected }
         asked = await backend.asked
         XCTAssertEqual(asked, 2)
         XCTAssertEqual(ann.rejections, [])

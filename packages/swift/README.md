@@ -74,31 +74,31 @@ Bundle the example's `syncbase.lock.json` with the app: the config reads the sch
 
 **Tokens.** Pass `token`, or `tokenProvider`, a function that gets one from your backend. The client calls it for the first connection, and again when the server refuses the token or ends the connection because it expired. An answer may take 10 seconds. With a fixed `token` the client cannot connect again after it expires.
 
-**Rooms.** A model with a `scope` lives in rooms, one for each parent row. Open the room of a chat session when its screen appears and close it when it goes:
+**Scopes.** The rows of a model with a `scope` are synced by scope, one for each parent row (see [On-demand scopes](https://syncbase.org/docs#on-demand-scopes)). Open the scope of a chat session when its screen appears and close it when it goes:
 
 ```swift
-let room = try client.openRoom("session:\(session.id)")
-let messages = room.liveQuery(Message.self, SyncbaseQuery(Message.self).orderBy("createdAt"))
+let scope = try client.openScope("session:\(session.id)")
+let messages = scope.liveQuery(Message.self, SyncbaseQuery(Message.self).orderBy("createdAt"))
 // When the screen closes:
-client.closeRoom("session:\(session.id)")
+client.closeScope("session:\(session.id)")
 ```
 
-A room is a `SyncbaseClient` of its own: read, write, run commands and show presence through it, not through the workspace's client. It shares the token, and connects, disconnects and clears with the workspace's client. Rows of a room show the text a job streams (`ctx.stream`) until the job commits it. After the last `closeRoom` the room disconnects once the server answered its writes, and its memory is free when the app lets go of it.
+A scope is a `SyncbaseClient` of its own: read, write, run commands and show presence through it, not through the workspace's client. It shares the token, and connects, disconnects and clears with the workspace's client. Rows of a scope show the text a job streams (`ctx.stream`) until the job commits it. After the last `closeScope` the scope disconnects once the server answered its writes, and its memory is free when the app lets go of it.
 
-With a `storageDirectory` per workspace, `openRoom` returns with the saved rows ready to read, even before `connect()`. Each room catches up from its own cursor. The 500 rooms opened last stay on disk, and any with unsent writes; an older one loads from the server when it is opened. On restart the workspace also opens rooms with unsent writes until those writes settle. Without a directory, rooms live only in memory. A server revocation sets `isRevoked` and forgets the room. If the workspace tells you a closed room was deleted or access ended, call `try client.forgetRoom(key)` to discard its rows and pending writes.
+With a `storageDirectory` per workspace, `openScope` returns with the saved rows ready to read, even before `connect()`. Each scope catches up from its own cursor. The 500 scopes opened last stay on disk, and any with unsent writes; an older one loads from the server when it is opened. On restart the workspace also opens scopes with unsent writes until those writes settle. Without a directory, scopes live only in memory. A server revocation sets `isRevoked` and forgets the scope. If the workspace tells you a closed scope was deleted or access ended, call `try client.forgetScope(key)` to discard its rows and pending writes.
 
-**Closed rooms.** `try await client.syncRoom(key)` brings a room that is not open up to date on disk with one HTTP catch-up, without a connection, so it opens with what the server has now. Call it for the rooms people are likely to open next, for example when a parent row says that its room changed.
+**Closed scopes.** `try await client.syncScope(key)` brings a scope that is not open up to date on disk with one HTTP catch-up, without a connection, so it opens with what the server has now. Call it for the scopes people are likely to open next, for example when a parent row says that its scope changed.
 
-**Rows in memory.** Pass `keepsRowsInMemory: true` to never make the main thread wait for the disk or the engine. The client and its rooms then hold every row in memory:
+**Rows in memory.** Pass `keepsRowsInMemory: true` to never make the main thread wait for the disk or the engine. The client and its scopes then hold every row in memory:
 
-- `init` and `openRoom` return at once. `isLoaded` turns true when the saved rows are there. A replica that cannot open, or is another user's, fails `connect()` and sets `lastError`.
+- `init` and `openScope` return at once. `isLoaded` turns true when the saved rows are there. A replica that cannot open, or is another user's, fails `connect()` and sets `lastError`.
 - `row`, `readRow`, `get` and `rows(of: "Message")` answer from memory. Filter and sort them in Swift, or ask `try await client.query(...)`. Live queries refresh in the background.
 - A write returns at once and shows a moment later, in order. `try await client.applied()` waits for it. One the engine refuses, such as a malformed ID, is in `rejections` instead of thrown.
 - Overlays, `rows(_ query)` and the raw reads still work, but make the caller wait for the engine.
 
 Leave it off for a replica too large to hold in memory.
 
-**Sign out.** `try await client.clear()` forgets everything saved: the rows, the named overlays, the unsent writes, which `rejections` reports, those of its rooms, and the token from `tokenProvider`. The client is offline after it, and nothing loads until `connect()`, which asks for a new token and loads the rooms still open again. Until then it also refuses writes. A `connect()` made while `clear()` runs waits for it. A client is of one user (`userId`): make a new one for the next user, after `clear()`.
+**Sign out.** `try await client.clear()` forgets everything saved: the rows, the named overlays, the unsent writes, which `rejections` reports, those of its scopes, and the token from `tokenProvider`. The client is offline after it, and nothing loads until `connect()`, which asks for a new token and loads the scopes still open again. Until then it also refuses writes. A `connect()` made while `clear()` runs waits for it. A client is of one user (`userId`): make a new one for the next user, after `clear()`.
 
 **One running app per folder.** On macOS a second running copy of the app cannot open a `storageDirectory` that the first one has: making the client throws `SyncbaseError.inUse` and changes nothing. Show that, or open a client without a `storageDirectory`, which keeps nothing on disk. The lock ends with the process, also after a crash.
 
@@ -108,16 +108,16 @@ Leave it off for a replica too large to hold in memory.
 
 **Read.** `liveQuery(Model.self, query)` returns a `SyncbaseLiveQuery`: its `items` (typed), `rows` (`SyncbaseRow`), `total`, `hasMore`, `isLoading` and `error` stay current as writes, server batches and loads change its model. It is `useQuery`: keep it in `@State` while it is shown, and set its `query` to change what it shows (a search, a longer page). `row(model, id)`, `get(Model.self, id:)` and `rows(query)` read once and redraw the view that called them on any change.
 
-**Update by ID.** For a collection you already hold, keep one `let changes = room.trackChanges()` per reader. Call `changes.take()` once and whenever `room.revision` changes. Apply the result on the main actor without suspending. If a read fails, rebuild from a snapshot before applying further changes. Dropping the tracker stops tracking.
+**Update by ID.** For a collection you already hold, keep one `let changes = scope.trackChanges()` per reader. Call `changes.take()` once and whenever `scope.revision` changes. Apply the result on the main actor without suspending. If a read fails, rebuild from a snapshot before applying further changes. Dropping the tracker stops tracking.
 
 ```swift
 let update = changes.take()
 if update.reset { // First read, replacement snapshot or clear
-    messages = Dictionary(uniqueKeysWithValues: try room.rows(SyncbaseQuery("Message")).map { ($0.id, $0) })
+    messages = Dictionary(uniqueKeysWithValues: try scope.rows(SyncbaseQuery("Message")).map { ($0.id, $0) })
 } else {
     for (id, change) in update.rows["Message"] ?? [:] {
         switch change {
-        case .refresh: messages[id] = try room.readRow("Message", id) // nil removes it
+        case .refresh: messages[id] = try scope.readRow("Message", id) // nil removes it
         case .preview(let fields):
             guard let row = messages[id] else { continue }
             messages[id] = SyncbaseRow(model: row.model, id: id,
