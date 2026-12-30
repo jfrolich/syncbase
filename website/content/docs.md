@@ -1241,7 +1241,7 @@ Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow }` and
 
 Host protocol 3 keeps older tabs from rebinding to a SharedWorker that uses the new preview format. Reload those tabs. Room, workspace and partition cursors remain separate. A host discards an OPFS replica saved in another layout, takes fresh snapshots and reapplies the pending local edits.
 
-On Cloudflare, the room uses the earliest pending deadline for the single Durable Object alarm. Call `room.onAlarm()` to service both consolidation and projection. On a Node cluster, only a completed handoff allows cold reads. If a flush fails, the next owner recovers the write-ahead log.
+On Cloudflare, the room uses the earliest pending deadline for the single Durable Object alarm. Call `room.onAlarm()` to service both consolidation and projection. It consolidates only once the write-ahead log has reached its threshold. On a Node cluster, only a completed handoff allows cold reads. If a flush fails, the next owner recovers the write-ahead log.
 
 Node clusters record unfinished deletions under `scope-deletions/` outside the scope prefix. Keep this prefix in the shared object store. Startup and non-dry-run manifest GC resume terminal search delivery and the remaining grace period, even without another client request. A late authorized request still returns 410 and can resume an interrupted deletion. The sink must tolerate repeat delivery.
 

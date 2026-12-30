@@ -24,7 +24,7 @@ const later = defineServerCommand({ name: "later", model: "Issue",
   execute: ({ id }) => ({ mutations: [], outbox: [{ id, topic: "later", payload: null, deliverAt: Date.now() + 1e9 }] }) });
 const quiet = (id: string) => entry(id, [{ op: "command", name: "later", model: "Issue", id: rid(id), payload: null }]);
 
-test("a cold read sees earlier staged writes, but readers and an alarm cannot see the staged prefix", async () => {
+test("a cold read sees earlier staged writes, but readers and a flush cannot see the staged prefix", async () => {
   const sql = bunSqlite();
   const store = new MemoryObjectStore();
   const segmentCodec = createWasmSegmentCodec(wasm);
@@ -50,7 +50,7 @@ test("a cold read sees earlier staged writes, but readers and an alarm cannot se
     entry("three", [{ op: "command", model: "Issue", id: rid("b"), name: "copy", payload: null }], ["team:a"])]);
   await started.promise;
   let flushed = false;
-  const alarm = seq.onAlarm().then(() => { flushed = true; });
+  const flush = seq.flushL0ToR2().then(() => { flushed = true; });
   expect(await seq.getHeadSeq()).toMatchObject({ headSeq: 1 });
   expect((await seq.readDelta(1, undefined)).events).toEqual([]);
   expect(seq.readHotRows(undefined)).toEqual([]);
@@ -63,7 +63,7 @@ test("a cold read sees earlier staged writes, but readers and an alarm cannot se
   expect(batch.rejected).toEqual([{ clientEventId: "two-0", reason: "negative" }]);
   expect(batch.events.map(e => e.seq)).toEqual([2, 3]);
   expect(batch.events[1]!.op).toMatchObject({ fields: { votes: 8 } });
-  await alarm;
+  await flush;
   expect(seq.manifest.flushedSeq).toBe(3);
   expect(sql.count("sb_receipts")).toBe(2);
 });

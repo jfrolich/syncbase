@@ -400,19 +400,25 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #3 par
       workspaceId: "ws-alarm",
       schema,
       r2: new MemoryR2Bucket(),
-      flushThresholdEvents: 1,
+      flushThresholdEvents: 2,
       flushMode: "alarm",
       scheduleAlarm: (ts) => {
         alarms.push(ts);
       },
     });
-    await alarmSeq.commitBatch({
+    const commit = (id: string) => alarmSeq.commitBatch({
       userId: "alice",
       syncGroups: ["team:eng"],
       mutations: [
-        { localSeq: 1, clientEventId: "a1", op: { op: "put", model: "Issue", id: rid("i1"), fields: { title: "Alarm", teamId: "eng" }, syncGroups: ["team:eng"] } },
+        { localSeq: 1, clientEventId: id, op: { op: "put", model: "Issue", id: rid(id), fields: { title: "Alarm", teamId: "eng" }, syncGroups: ["team:eng"] } },
       ],
     });
+    await commit("a1");
+    // An alarm for something else, such as a job, leaves a WAL below the threshold alone.
+    await alarmSeq.onAlarm();
+    expect(alarms.length).toBe(0);
+    expect(alarmSeq.manifest.segments.length).toBe(0);
+    await commit("a2");
     expect(alarms.length).toBe(1);
     expect(alarmSeq.manifest.segments.length).toBe(0);
     await alarmSeq.onAlarm();

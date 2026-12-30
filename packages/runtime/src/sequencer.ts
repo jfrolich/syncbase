@@ -2103,10 +2103,15 @@ export class WorkspaceSequencer {
     this._waitUntil?.(send);
   }
 
-  /** Handler to call from Cloudflare DO `alarm()` when `flushMode === "alarm"`. */
+  /**
+   * Handler to call from Cloudflare DO `alarm()` when `flushMode === "alarm"`. The object has one alarm for
+   * everything, so most are not for a flush: below the thresholds the WAL stays where it is. A flush at each
+   * would leave a pack for every few events, which clients that catch up have to read.
+   */
   async onAlarm(): Promise<SegmentMeta | null> {
     this._alarm = "unscheduled";
-    return this.flushL0ToR2();
+    await this.ensureInitialized();
+    return this.shouldFlush() ? this.flushL0ToR2() : null;
   }
 
   /** Await any in-flight background L0 flush and queued background fan-out broadcasts. */
