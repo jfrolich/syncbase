@@ -319,6 +319,15 @@ public struct SyncbaseAwarenessPeer: Identifiable, Hashable, Sendable {
     public let timestampMs: Int64
 }
 
+/// Whether the same request may well succeed in a moment.
+func isPassing(_ error: any Error) -> Bool {
+    switch error {
+    case let SyncbaseError.http(status, _, _): [429, 502, 503, 504].contains(status)
+    case let error as URLError: error.code != .cancelled
+    default: false
+    }
+}
+
 public enum SyncbaseError: Error, CustomStringConvertible {
     case http(status: Int, path: String, body: String)
     case upgradeRequired(String)
@@ -1315,21 +1324,43 @@ public final class SyncbaseClient {
         return req
     }
 
+    /// Read from the server, for 10 seconds again when that fails for the moment: the server restarts, is busy
+    /// or builds an index. Not when `once`, for reads of a connection that is being made: that is itself made again.
     /// `idleTimeout`: seconds without a byte before the request fails. `URLSession` restarts it as data arrives.
-    private func fetch(_ path: String, query: [URLQueryItem] = [], body: Data? = nil, idleTimeout: TimeInterval? = nil) async throws -> Data {
-        func send() async throws -> (Data, Int, String?) {
+    private func fetch(_ path: String, query: [URLQueryItem] = [], body: Data? = nil, idleTimeout: TimeInterval? = nil, once: Bool = false) async throws -> Data {
+        let end = ContinuousClock.now + .seconds(10)
+        var wait = 250.0
+        while true {
+            var asked: Double?
+            do {
+                return try await fetchOnce(path, query: query, body: body, idleTimeout: idleTimeout, retryAfter: &asked)
+            } catch {
+                let pause = Duration.milliseconds(max((asked ?? 0) * 1000, wait * .random(in: 0.5 ... 1)))
+                // Offline it fails at once.
+                guard !once, isPassing(error), !(error is URLError) || connectionState == .connected, ContinuousClock.now + pause < end else { throw error }
+                try await Task.sleep(for: pause)
+                wait = min(wait * 2, 4000)
+            }
+        }
+    }
+
+    /// `retryAfter`: the seconds that a server which refuses asks to wait.
+    private func fetchOnce(_ path: String, query: [URLQueryItem], body: Data?, idleTimeout: TimeInterval?, retryAfter: inout Double?) async throws -> Data {
+        func send() async throws -> (Data, HTTPURLResponse?, String?) {
             let token = try await tokens.token()
             var req = request(path, query: query, body: body, token: token)
             if let idleTimeout { req.timeoutInterval = idleTimeout }
             let (data, resp) = try await session.data(for: req)
             try Task.checkCancellation()
-            return (data, (resp as? HTTPURLResponse)?.statusCode ?? 0, token)
+            return (data, resp as? HTTPURLResponse, token)
         }
-        var (data, status, token) = try await send()
-        if status == 401, tokens.refused(token) { (data, status, token) = try await send() }
+        var (data, response, token) = try await send()
+        if response?.statusCode == 401, tokens.refused(token) { (data, response, token) = try await send() }
+        let status = response?.statusCode ?? 0
         if status == 403 || status == 410 { endAccess() }
         if status == 426 { throw SyncbaseError.upgradeRequired(String(decoding: data, as: UTF8.self)) }
         guard (200 ..< 300).contains(status) else {
+            retryAfter = response?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
             throw SyncbaseError.http(status: status, path: path, body: String(decoding: data, as: UTF8.self))
         }
         return data
@@ -1444,7 +1475,7 @@ public final class SyncbaseClient {
         deadline?.pause()
         defer { deadline?.resume() }
         let load = try await read { try $0.beginLoad() }
-        try await fill(load, body: try await fetch("bootstrap", query: groupsParam, idleTimeout: 10))
+        try await fill(load, body: try await fetch("bootstrap", query: groupsParam, idleTimeout: 10, once: true))
         // Bootstrap carries instant models only: fetch the rows of partial ones held here too.
         let held = Array(slices.union(followed).union(try await read { try $0.heldSlices().map(SyncbaseSlice.init) }))
         let lists = try await fetchSlices(held, for: load)
@@ -1466,7 +1497,7 @@ public final class SyncbaseClient {
         let hashes = subscriptions()
         let body = hashes.count > 500 ? Data(try jsonString(["subscriptions": hashes]).utf8) : nil
         let set = URLQueryItem(name: "subscriptions", value: hashes.map(String.init).joined(separator: ","))
-        let work = Task { try await fetch("delta", query: body == nil ? query + [set] : query, body: body) }
+        let work = Task { try await fetch("delta", query: body == nil ? query + [set] : query, body: body, once: true) }
         let deadline = Deadline(after: .seconds(10)) { work.cancel() }
         defer { deadline.stop() }
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
@@ -1694,6 +1725,7 @@ public final class SyncbaseClient {
         // Switch the receiver to live delivery without yielding after the empty check.
         handshake = nil
         setState(.connected)
+        for live in liveQueries { live.query?.askIfFailed() }
         proving = Task { [weak self] in
             try await Task.sleep(for: .seconds(30))
             self?.proven()

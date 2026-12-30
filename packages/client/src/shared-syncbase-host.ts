@@ -18,11 +18,13 @@ import {
   type SyncTransport,
   type AnswerHead,
   RemoteQueryError,
+  SyncHttpError,
   type SyncGroups,
   UpgradeRequiredError,
   type UpgradeRequiredInfo,
   WebSocketSyncTransport,
 } from "./transport.ts";
+import { passing, retried } from "./retry.ts";
 import { OpfsWorkerHost, SavedDataError, yieldMacrotask, type HostAddress, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
 import { rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
 import { DEFAULT_QUERY_LIMITS, jsValueToWireValue, toWireCursor, toWireQuerySpec, type FilterExpr, type QueryCursor, type QuerySpec } from "./query-types.ts";
@@ -899,9 +901,9 @@ export class SharedSyncbaseHost {
       }
       const call = transport[msg.method];
       if (!call) throw new Error(`Upstream transport does not support ${msg.method}`);
-      return msg.method === "remoteExplain"
+      return retried(() => msg.method === "remoteExplain"
         ? transport.remoteExplain!(msg.spec, { analyze: msg.analyze ?? false, ...(msg.schemaVersion !== undefined ? { schemaVersion: msg.schemaVersion } : {}) })
-        : (call as (spec: QuerySpec, v?: number) => Promise<unknown>).call(transport, msg.spec, msg.schemaVersion);
+        : (call as (spec: QuerySpec, v?: number) => Promise<unknown>).call(transport, msg.spec, msg.schemaVersion));
     });
   }
 
@@ -1185,11 +1187,27 @@ export class SharedSyncbaseHost {
     if (!this._sync.wantsOnline()) return;
     void this._sync.loadPartial([slice]).then(
       () => this.slicesReady([slice]),
-      () => {
-        for (const [subId, w] of tab.remoteSubs) if (w.loads && tab.liveTab !== undefined) this._opfsHost?.engine?.liveUnanswered?.(tab.liveTab, subId);
-        this.scheduleLiveFlush();
+      (err) => {
+        for (const w of tab.remoteSubs.values()) {
+          if (!w.loads || sliceKey(w.slice) !== sliceKey(slice)) continue;
+          this.unanswered(tab, w);
+          w.due = true;
+          if (!(err instanceof SyncHttpError) || passing(err)) this.askLater(tab, w, err);
+        }
       },
     );
+  }
+
+  /** Ask again for a query whose request failed, later after each failure. */
+  private askLater(tab: TabSession, w: WaitingSub, err: unknown): void {
+    const transport = this._transport;
+    const asked = err instanceof SyncHttpError ? err.retryAfterMs ?? 0 : 0;
+    const delay = Math.max(asked, Math.min(WINDOW_RETRY_MAX_MS, this._windowRetryMs * 2 ** (w.failures ?? 0)));
+    w.failures = (w.failures ?? 0) + 1;
+    setTimeout(() => {
+      // Still subscribed, and neither a change nor a reconnect asked meanwhile.
+      if (this._transport === transport && tab.remoteSubs.get(w.req.subId) === w && tab.liveTab !== undefined && w.due && !w.asking) this.askWindow(tab, w);
+    }, delay);
   }
 
   /**
@@ -1215,7 +1233,10 @@ export class SharedSyncbaseHost {
     if (!w.loads && !transport.remoteQuery) return unanswered();
     host.engine?.liveAsked?.(tab.liveTab!, req.subId);
     this.answerWithin(tab, w);
-    if (w.loads) return this.loadSlice(w.slice, tab);
+    if (w.loads) {
+      w.due = false;
+      return this.loadSlice(w.slice, tab);
+    }
     if (w.asking) {
       w.again = true;
       return;
@@ -1283,13 +1304,7 @@ export class SharedSyncbaseHost {
         (err) => {
           if (token !== this._sync.readToken) return;
           w.due = true;
-          if (err instanceof RemoteQueryError) return;
-          const delay = Math.min(WINDOW_RETRY_MAX_MS, this._windowRetryMs * 2 ** (w.failures ?? 0));
-          w.failures = (w.failures ?? 0) + 1;
-          setTimeout(() => {
-            // Still subscribed, and neither a change nor a reconnect asked meanwhile.
-            if (this._transport === transport && current() && w.due && !w.asking) this.askWindow(tab, w);
-          }, delay);
+          if (!(err instanceof RemoteQueryError)) this.askLater(tab, w, err);
         },
       )
       .finally(() => {

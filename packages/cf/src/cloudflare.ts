@@ -432,7 +432,15 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
           return upgrade(e.SCOPED_ROOM!.getByName(JSON.stringify([auth.workspaceId, key])), req, auth, readOnly);
         },
       });
-      return worker.fetch(request, env);
+      try {
+        return await worker.fetch(request, env);
+      } catch (err) {
+        // A deploy or a move restarts an object while it answers. An upload may have arrived: it is not sent again.
+        const { retryable, overloaded } = (err ?? {}) as { retryable?: boolean; overloaded?: boolean };
+        if (!retryable || overloaded || (request.method === "POST" && new URL(request.url).pathname === "/sync/files")) throw err;
+        console.warn("An object restarted:", String(err));
+        return Response.json({ error: "The server restarts: try again", retryable: true }, { status: 503, headers: { "retry-after": "1" } });
+      }
     },
     revokeAccess: (env: Env, { workspaceId, userId, syncGroups }) => env.FANOUT.getByName(workspaceId).revokeUser(userId, syncGroups),
     async scheduled(_event: unknown, env: Env) {

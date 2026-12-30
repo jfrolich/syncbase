@@ -487,6 +487,23 @@ class SyncbaseSyncTest {
     }
 
     @Test
+    fun `loading a list goes on when a request for it is lost`() = sync {
+        val ann = client("ann")
+        ann.connect()
+        val card = ann.card("card", "todo")
+        until("confirmed") { ann.pendingCount.value == 0 }
+        var lose = 0
+        val paths = CopyOnWriteArrayList<String>()
+        val bob = client("bob", paths = paths) { if (lose > 0) { lose--; throw IOException("lost") } }
+        bob.connect()
+        paths.clear()
+        lose = 2
+        bob.loadSlice("Card", "list", "todo")
+        assertNotNull(bob.row("Card", card))
+        assertEquals(3, paths.size)
+    }
+
+    @Test
     fun `a partial model loads by slice, and rows written here stay current`() = sync {
         val ann = client("ann")
         val bob = client("bob")

@@ -862,6 +862,35 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(todo.total, 38)
     }
 
+    @MainActor
+    func testAQueryIsAskedAgainWhileTheServerIsBusy() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubServer.self]
+        let lockfile = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/linear/syncbase.lock.json")
+        defer { StubServer.refusals = [] }
+        // One that passes within the request, and one for longer than a request waits: the live query asks again.
+        for (retryAfter, fails) in [("1", false), ("60", true)] {
+            StubServer.requests = []
+            StubServer.refusals = [retryAfter]
+            let client = try SyncbaseClient(
+                config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!, lockfile: try Data(contentsOf: lockfile), userId: "me", syncGroups: ["team:eng"]),
+                session: URLSession(configuration: config)
+            )
+            let live = client.liveQuery(SyncbaseQuery("Issue").where("teamId", "eng").orderBy("sortOrder").limit(2))
+            var failed = false
+            for _ in 0 ..< 400 where live.rows.isEmpty {
+                failed = failed || live.error != nil
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(live.rows.map(\.id), ["i1", "i2"].map(rid))
+            XCTAssertNil(live.error)
+            XCTAssertEqual(failed, fails)
+            XCTAssertEqual(StubServer.requests.count, 1)
+        }
+    }
+
     /// A board's layer order: two people restack different items at once and both moves apply.
     /// The spreadsheet's `adjustQuarter`, as the server's JS expands it.
     private static let adjustQuarter = SyncbaseCommand("adjustQuarter") { ctx in
@@ -1053,11 +1082,16 @@ private final class StubServer: URLProtocol {
     /// Deltas ask for a snapshot, which takes this long.
     nonisolated(unsafe) static var snapshotDelay: TimeInterval?
     nonisolated(unsafe) static var requests: [[String: Any]] = []
+    /// The `Retry-After` of the next answers, each a 503.
+    nonisolated(unsafe) static var refusals: [String] = []
 
     override class func canInit(with _: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        if !StubServer.refusals.isEmpty {
+            return answer([:], status: 503, headers: ["Retry-After": StubServer.refusals.removeFirst()])
+        }
         if request.url?.path == "/sync/bootstrap", let started = StubServer.bootstrapStarted {
             started.fulfill()
             return
@@ -1103,9 +1137,9 @@ private final class StubServer: URLProtocol {
         answer(page)
     }
 
-    private func answer(_ body: [String: Any]) {
+    private func answer(_ body: [String: Any], status: Int = 200, headers: [String: String]? = nil) {
         let data = try! JSONSerialization.data(withJSONObject: body)
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
     }

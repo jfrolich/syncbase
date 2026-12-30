@@ -143,7 +143,8 @@ data class SyncbaseRejection(val clientEventId: String, val reason: String)
  */
 data class SyncbaseIdClash(val model: String, val id: String, val shown: String, val hidden: String)
 
-class SyncbaseHttpException(val status: Int, path: String, body: String) :
+/** `retryAfterMs`: the wait the server asked for. */
+class SyncbaseHttpException(val status: Int, path: String, body: String, val retryAfterMs: Long? = null) :
     IOException("$path failed ($status): ${body.take(300)}")
 
 /**
@@ -588,6 +589,30 @@ class SyncbaseClient(
 
     private fun url(path: String): HttpUrl = "${config.baseUrl.trimEnd('/')}/$path".toHttpUrl()
 
+    /**
+     * `read`, for 10 seconds again when it fails for the moment: the server restarts, is busy or builds an index.
+     * Offline it fails at once. Not for the reads of a connection that is being made: that is itself made again.
+     */
+    private suspend fun <T> retried(read: suspend () -> T): T {
+        val end = System.nanoTime() + 10_000_000_000
+        var wait = 250L
+        while (true) {
+            try {
+                return read()
+            } catch (e: IOException) {
+                val passing = when (e) {
+                    is SyncbaseHttpException -> e.status in setOf(429, 502, 503, 504)
+                    is ShortAnswerException, is SyncbaseUpgradeRequiredException -> false
+                    else -> connectionState.value == SyncbaseConnectionState.CONNECTED
+                }
+                val pause = maxOf((e as? SyncbaseHttpException)?.retryAfterMs ?: 0, (wait * Random.nextDouble(0.5, 1.0)).toLong())
+                if (!passing || cleared || System.nanoTime() + pause * 1_000_000 > end) throw e
+                delay(pause)
+                wait = minOf(wait * 2, 4000)
+            }
+        }
+    }
+
     /** `wholeMs`: a limit for the whole request. Without one, only silence ends it (OkHttp's read timeout). */
     private suspend fun fetch(
         path: String,
@@ -623,7 +648,9 @@ class SyncbaseClient(
     private fun decode(path: String, response: Response): JSONObject {
         val bytes = response.body?.bytes() ?: ByteArray(0)
         if (response.code == 426) throw SyncbaseUpgradeRequiredException(bytes.toString(Charsets.UTF_8))
-        if (!response.isSuccessful) throw SyncbaseHttpException(response.code, path, bytes.toString(Charsets.UTF_8))
+        if (!response.isSuccessful) {
+            throw SyncbaseHttpException(response.code, path, bytes.toString(Charsets.UTF_8), response.header("Retry-After")?.toLongOrNull()?.times(1000))
+        }
         val binary = response.header("Content-Type")?.contains(SBW1_MIME) == true
         return JSONObject(if (binary) decodeWireJson(bytes) else bytes.toString(Charsets.UTF_8))
     }
@@ -847,9 +874,11 @@ class SyncbaseClient(
                     // waits for them (`replica`). Again each time, for the case that `clear` emptied the set.
                     synchronized(followed) { followed.add(slice) }
                     syncSubscriptions()
-                    replica.withLock {
-                        fetchSlices(listOf(slice), engine)
-                        changed()
+                    retried {
+                        replica.withLock {
+                            fetchSlices(listOf(slice), engine)
+                            changed()
+                        }
                     }
                     return
                 } catch (_: FfiException.Stale) {

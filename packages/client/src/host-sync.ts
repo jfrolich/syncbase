@@ -37,7 +37,7 @@ import {
   UpgradeRequiredError,
   type UpgradeRequiredInfo,
 } from "./transport.ts";
-import { RETRY_RESET_MS, retryDelay } from "./retry.ts";
+import { RETRY_RESET_MS, passing, retried, retryDelay } from "./retry.ts";
 import {
   type CommittedEvent,
   type IdClash,
@@ -1917,7 +1917,7 @@ export class HostSync {
       const request = this.fetchSignal(signal, false);
       const p = this.defaultParams();
       const reqs: PartialLoadRequest[] = slices.map((s) => ({ ...s, syncGroups: this.sliceGroups(), schemaVersion: p.schemaVersion }));
-      const results = await this.partials(transport, reqs, request);
+      const results = await retried(() => this.partials(transport, reqs, request), passing, request);
       trace?.add("slice.fetch", t, { n: results.reduce((a, r) => a + r.rows.length, 0) });
       await this.enqueue(async () => {
         request.throwIfAborted();

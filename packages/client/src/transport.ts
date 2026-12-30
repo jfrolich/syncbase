@@ -1,4 +1,4 @@
-import { retryDelay } from "./retry.ts";
+import { notTaken, passing, retried, retryAfterMs, retryDelay } from "./retry.ts";
 import type {
   AggregateResult,
   ExplainReport,
@@ -128,7 +128,7 @@ export interface SyncbaseFile {
 }
 
 export class FileTransferError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly retryAfterMs?: number) {
     super(`${message} (${status})`);
     this.name = "FileTransferError";
   }
@@ -278,7 +278,7 @@ export class SyncbaseFiles {
     const contentType = options.contentType || (body instanceof Blob && body.type) || "application/octet-stream";
     const { signal } = options;
     const post = async (query: URLSearchParams, body: Blob | ArrayBuffer | Uint8Array<ArrayBuffer> | string) =>
-      (await this.request(`?${query}`, { method: "POST", headers: { "content-type": contentType }, body, signal })).json() as Promise<SyncbaseFile>;
+      (await this.request(`?${query}`, { method: "POST", headers: { "content-type": contentType }, body, signal }, notTaken)).json() as Promise<SyncbaseFile>;
     const size = body instanceof ReadableStream ? options.size : body instanceof Blob ? body.size : body.byteLength;
     const partSize = Math.max(FILE_PART_BYTES, Math.ceil((size ?? 0) / MAX_FILE_PARTS));
     if (!(body instanceof ReadableStream) && size! <= partSize) return post(params, body);
@@ -317,12 +317,15 @@ export class SyncbaseFiles {
     await this.request(`/${encodeURIComponent(id)}`, { method: "DELETE", signal });
   }
 
-  private async request(path: string, init: RequestInit): Promise<Response> {
-    const res = await this.token.request((token) =>
-      fetch(this.url + path, { ...init, headers: { ...httpAuthHeaders(token, this.userId), ...init.headers } }));
-    if (res.ok) return res;
-    const body = await res.json().catch(() => null) as { error?: string } | null;
-    throw new FileTransferError(res.status, body?.error ?? `File ${init.method} failed`);
+  /** `again`: when a failed one is sent again. An upload that may have arrived is not: it would be there twice. */
+  private request(path: string, init: RequestInit, again = passing): Promise<Response> {
+    return retried(async () => {
+      const res = await this.token.request((token) =>
+        fetch(this.url + path, { ...init, headers: { ...httpAuthHeaders(token, this.userId), ...init.headers } }));
+      if (res.ok) return res;
+      const body = await res.json().catch(() => null) as { error?: string } | null;
+      throw new FileTransferError(res.status, body?.error ?? `File ${init.method} failed`, retryAfterMs(res));
+    }, again, init.signal);
   }
 }
 
@@ -501,7 +504,8 @@ export interface WebSocketSyncTransportOptions {
 }
 
 export class SyncHttpError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  /** `retryAfterMs`: the wait the server asked for. */
+  constructor(readonly status: number, message: string, readonly retryAfterMs?: number) { super(message); }
 }
 
 export class WebSocketSyncTransport implements SyncTransport {
@@ -1182,7 +1186,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       for (const l of this._upgradeListeners) l(info);
       throw new UpgradeRequiredError(info);
     }
-    throw new SyncHttpError(res.status, `${label} failed (${res.status})`);
+    throw new SyncHttpError(res.status, `${label} failed (${res.status})`, retryAfterMs(res));
   }
 
   private async decodeResponse<T>(res: Response): Promise<T> {

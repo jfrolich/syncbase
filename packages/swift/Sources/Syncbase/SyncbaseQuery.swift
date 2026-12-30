@@ -179,6 +179,8 @@ protocol LiveQueryRefreshing: AnyObject {
     func refresh(loaded: Bool)
     /// Ask the server again; what is shown stays until it answers.
     func askAgain()
+    /// The client is connected: a request that failed need not wait longer.
+    func askIfFailed()
     /// The replica was cleared: forget what the server answered.
     func forget()
 }
@@ -220,6 +222,8 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
     @ObservationIgnored private var again: Bool?
     /// The server's cursor after the last row loaded: the next page starts there.
     @ObservationIgnored private var cursor: String?
+    /// Requests that failed in a row: the next one waits longer.
+    @ObservationIgnored private var failures = 0
 
     var model: String { query.model }
 
@@ -236,6 +240,7 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
 
     private func start(previous: SyncbaseQuery?) {
         generation += 1
+        failures = 0
         let grown = previous.flatMap { nextPage(after: $0) }
         if grown == nil {
             remoteTotal = nil
@@ -251,8 +256,13 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
         ask(grown: nil)
     }
 
+    func askIfFailed() {
+        if failures > 0 { askAgain() }
+    }
+
     func forget() {
         generation += 1
+        failures = 0
         cursor = nil
         remoteTotal = nil
         isLoading = false
@@ -262,7 +272,7 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
         guard let client, client.needsServer(query) else { return }
         let gen = generation
         let q = grown ?? query
-        isLoading = true
+        if failures == 0 { isLoading = true }
         Task { @MainActor [weak self, weak client] in
             do {
                 guard let client else { return }
@@ -270,6 +280,7 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
                 guard let self, gen == self.generation else { return }
                 self.cursor = cursor
                 self.isLoading = false
+                if self.failures > 0 { (self.failures, self.error) = (0, nil) }
                 // A next page's rows refreshed this query as they loaded.
                 if grown == nil {
                     self.remoteTotal = total
@@ -280,6 +291,14 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
                 guard let self, gen == self.generation else { return }
                 self.isLoading = false
                 self.error = error
+                guard isPassing(error) else { return }
+                self.failures = min(self.failures + 1, 5)
+                let wait = 500 * pow(2, Double(self.failures)) * Double.random(in: 0.5 ... 1)
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(wait))
+                    guard let self, gen == self.generation else { return }
+                    self.ask(grown: grown)
+                }
             }
         }
     }

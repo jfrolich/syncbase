@@ -96,7 +96,7 @@ export class RemoteJob<Payload = unknown> {
   private async retried(call: RemoteJobCall): Promise<RemoteJobAnswer> {
     for (let wait = 250; ; wait = Math.min(wait * 2, 5000)) {
       try { return await this.call(call); } catch (err) {
-        if (err instanceof RemoteJobError && err.status < 500 || this.over || Date.now() - this.heard > this.leaseMs) throw err;
+        if (err instanceof RemoteJobError && err.status < 500 && err.status !== 429 || this.over || Date.now() - this.heard > this.leaseMs) throw err;
         await new Promise(resolve => setTimeout(resolve, wait));
       }
     }

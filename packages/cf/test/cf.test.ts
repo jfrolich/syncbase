@@ -109,6 +109,18 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     expect(await owner.getHeadSeq!([])).toMatchObject({ headSeq: 1 });
   });
 
+  test("a request whose object restarts gets a 503 to send again, unless the object is overloaded", async () => {
+    const host = createCloudflareSyncbase({ schema }, { DurableObject: class {}, wasm: await loadSyncbaseWasm(), authenticate: async () => ({ workspaceId: "w", userId: "alice", syncGroups: [] }) });
+    const ask = (reason: object) => host.fetch(
+      new Request("https://example.org/sync/delta?sinceSeq=0"),
+      { SYNCBASE_R2: new MemoryR2Bucket(), SEQUENCER: { getByName: () => { throw Object.assign(new Error("reset"), reason); } }, FANOUT: {} } as unknown as CloudflareBindings);
+    const res = await ask({ retryable: true });
+    expect([res.status, res.headers.get("retry-after")]).toEqual([503, "1"]);
+    // One with too much to do gets no more.
+    await expect(ask({ retryable: true, overloaded: true })).rejects.toThrow("reset");
+    await expect(ask({})).rejects.toThrow("reset");
+  });
+
   test("revokeAccess ends a user's connections to the workspace and its rooms, or takes groups from them", async () => {
     const host = createCloudflareSyncbase({ schema }, { DurableObject: class {}, wasm: await loadSyncbaseWasm(), authenticate: async () => null });
     const room = { revoked: [] as unknown[], revokeUser: async (...args: unknown[]) => { room.revoked.push(args); } };
