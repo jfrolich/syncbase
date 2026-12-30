@@ -8,7 +8,7 @@ import { createHighlighter, type ThemeRegistration } from "shiki";
 const ROOT = import.meta.dir;
 const OUT = join(ROOT, "dist");
 const ORIGIN = process.env.SITE_ORIGIN ?? "https://syncbase.org";
-const VERSION = "0.0.16";
+const VERSION = "0.0.17";
 
 const read = (p: string) => readFileSync(join(ROOT, p), "utf8");
 
