@@ -409,7 +409,8 @@ export interface SyncTransport {
    * once the server filters by it, or once the connection is gone (the next `connect` carries it).
    */
   updateSubscriptions(subscriptions: number[]): Promise<void>;
-  fetchBootstrap(syncGroups: SyncGroups, schemaVersion?: number, signal?: AbortSignal): Promise<BootstrapResult>;
+  /** `partial`: of a scope, without the rows of models with `scope.load: "partial"`. A server from before that sends them all. */
+  fetchBootstrap(syncGroups: SyncGroups, schemaVersion?: number, signal?: AbortSignal, partial?: boolean): Promise<BootstrapResult>;
   fetchPartial(params: PartialLoadRequest, signal?: AbortSignal): Promise<PartialLoadResult>;
   /**
    * Optional per-tick batched partial load (`POST /sync/partial-batch`) collapsing
@@ -978,8 +979,8 @@ export class WebSocketSyncTransport implements SyncTransport {
     await acked;
   }
 
-  async fetchBootstrap(syncGroups: SyncGroups, schemaVersion?: number, signal?: AbortSignal): Promise<BootstrapResult> {
-    const url = `${this._baseUrl}/bootstrap?${new URLSearchParams(groupsParam(syncGroups))}`;
+  async fetchBootstrap(syncGroups: SyncGroups, schemaVersion?: number, signal?: AbortSignal, partial = false): Promise<BootstrapResult> {
+    const url = `${this._baseUrl}/bootstrap?${new URLSearchParams({ ...groupsParam(syncGroups), ...(partial && { partial: "1" }) })}`;
     const res = await this._token.request((token) =>
       fetchWhileReceiving(url, { headers: this.authHeaders(token, schemaVersion), signal }, this.handshakeTimeoutMs));
     signal?.throwIfAborted();

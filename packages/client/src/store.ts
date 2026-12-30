@@ -1200,7 +1200,8 @@ export class SyncedStore {
    */
   _sliceOf(ModelCtor: ModelClass, indexName?: string, keyValue?: string): SliceKey | null {
     const meta = getModelMeta(ModelCtor);
-    if (!this._upstream || meta.loadStrategy !== "partial" || this.schema.models[meta.name]?.scope) return null;
+    const scope = this.schema.models[meta.name]?.scope;
+    if (!this._upstream || meta.loadStrategy !== "partial" || (scope && scope.load !== "partial")) return null;
     return indexName === undefined || keyValue === undefined ? modelSlice(meta.name) : { model: meta.name, indexName, keyValue };
   }
 
@@ -1505,6 +1506,8 @@ export class SyncedStore {
               const { state, error } = await this.waitForScope(scopeKey, () => !failFast && (watched || expected !== undefined));
               if (state === "error" && failFast) throw new Error(error ?? state);
               if (state === "error" || unavailable()) return;
+              // The page is of the server once the scope is live, not of the rows that were here.
+              if (scope?.load === "partial") await this.hostSync({ kind: "scopeAnswers", scopeKey });
               await cache.client.sync();
             }
             await e.ready();

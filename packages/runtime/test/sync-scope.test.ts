@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { PnCounterCrdtCodec } from "@syncbase/client";
+import { PnCounterCrdtCodec, type SchemaDescriptor } from "@syncbase/client";
 import { MemoryObjectStore, SyncScope, createSyncbaseWorker, deleteScope, objectStoreAsR2Bucket, scopeStoragePrefix, scopeTombstoneKey, workspaceStoragePrefix } from "../src/index.ts";
 import { DoSqliteScopeStateStore, type ScopeMeta } from "../src/scope-state.ts";
 import { bunSqlite, del, entry, patch, put } from "./phase3-helpers.ts";
@@ -68,6 +68,35 @@ test.each([true, false])("every narrowed read must pass the scope ACL (cold: %s)
       expect((await read(path, { spec: { model: "Issue" }, syncGroups })).status).toBe(403);
     }
   }
+  scope.dispose();
+});
+
+test.each([true, false])("a scope opens without the rows of a model that loads in parts, only for a client that asks (cold: %s)", async cold => {
+  const issue = common.schema.models.Issue!;
+  const schema: SchemaDescriptor = { models: { ...common.schema.models,
+    Issue: { ...issue, scope: { ...issue.scope!, load: "partial" } }, Label: { ...issue, name: "Label" } } };
+  const objectStore = new MemoryObjectStore();
+  const scope = new SyncScope({ ...common, schema, acl, objectStore, scopeKey: source.scopeKey, sql: bunSqlite() });
+  const issues = Array.from({ length: 30 }, (_, i) => put(rid(`part-${i}`), { teamId: "eng", title: `t${i}` }, acl.syncGroups));
+  const label = { ...put(rid("label"), { teamId: "eng", title: "label" }, acl.syncGroups), model: "Label" };
+  await scope.commitBatch(entry("a", [label, ...issues.slice(0, 20)]));
+  await scope.flushL0ToR2();
+  // The newest are only in the log of a scope that runs.
+  if (!cold) await scope.commitBatch(entry("b", issues.slice(20)));
+  const count = cold ? 20 : 30;
+  const worker = createSyncbaseWorker({ ...common, schema, authenticate: async () => ({ workspaceId: "org", userId: "u", syncGroups: acl.syncGroups }),
+    authorizeScope: () => ({ allowed: true, cold, acl }), getR2: () => objectStoreAsR2Bucket(objectStore), getObjectStore: () => objectStore,
+    getScope: () => scope, getSequencer: () => { throw Error("workspace"); }, upgradeToFanout: async () => new Response() });
+  const boot = async (query = "") => (await worker.fetch(new Request(`https://app/sync/scopes/session%3Aeng/bootstrap${query}`), undefined)).json() as Promise<any>;
+  const all = await boot(), parts = await boot("?partial=1");
+  expect(all.rows).toHaveLength(count + 1);
+  expect(parts.rows.map((r: any) => [r.key.model, r.row.syncGroups])).toEqual([["Label", acl.syncGroups]]);
+  // From the same place in the log, so no change is missed between it and the pages.
+  expect([parts.headSeq, parts.dataIds, parts.partitionSeqs]).toEqual([all.headSeq, all.dataIds, all.partitionSeqs]);
+  const page = await (await worker.fetch(new Request("https://app/sync/scopes/session%3Aeng/query", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ spec: { model: "Issue", limit: 5 } }) }), undefined)).json() as any;
+  expect(page.hits).toHaveLength(5);
+  expect(page).toMatchObject({ hasNext: true, headSeq: all.headSeq });
   scope.dispose();
 });
 

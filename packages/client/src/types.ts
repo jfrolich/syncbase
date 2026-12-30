@@ -33,6 +33,8 @@ export interface ModelScopeSchema {
   kind: string;
   parent: string;
   foreignKey: string;
+  /** `"partial"`: opening the scope does not bring these rows. Queries and slices load them, and every change made meanwhile arrives. */
+  load?: "partial";
 }
 
 /** `"server-only"`: no client ever receives the rows, whatever their sync groups. Only server commands and trusted code write them. */

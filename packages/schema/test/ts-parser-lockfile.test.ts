@@ -398,6 +398,8 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
     expect(await parse(`const options = { scope: ${literal} };`, `options`)).toEqual(scope);
     expect(await parse(`const shared = { scope: { kind: "x", parent: "X", foreignKey: "x" } };`, `{ ...shared, scope: ${literal} }`)).toEqual(scope);
     expect(await parse(`const shared = { loadStrategy: "partial" };`, `{ ...shared }`)).toBeUndefined();
+    const parts = { ...scope, load: "partial" };
+    expect(await parse("", `{ scope: ${JSON.stringify(parts)} }`)).toEqual(parts as never);
     for (const options of ["{ scope: room() }", "{ ...shared() }"]) {
       await expect(parse(`const room = () => (${literal}); const shared = () => ({ scope: room() });`, options)).rejects.toThrow("The scope of 'Message' must be");
     }

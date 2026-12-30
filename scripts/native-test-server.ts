@@ -10,7 +10,7 @@
  * only for the next request whose path ends so. `/:id/disconnect?user=` ends a user's connections;
  * with `&refuse=1` the server refuses the user from then on.
  *
- * A standalone workspace has a scope for each `Chat`, with its `Line` rows. The command `ask`
+ * A standalone workspace has a scope for each `Chat`, with its `Line` rows, and `Note` rows that load in parts. The command `ask`
  * on a line starts a job that streams `He`, `Hell` and commits `Hello` once `/:id/finish` is
  * called. `/:id/close?user=&scope=` ends a user's access to a scope. The token `until:<ms>` is
  * valid until then. `/:id/reset` starts the server again with an empty workspace.
@@ -51,7 +51,14 @@ class Line extends Model {
   @field() accessor text = "";
 }
 
-const models = [Task, Card, Chat, Line];
+@model({ name: "Note", scope: { kind: "chat", parent: "Chat", foreignKey: "chatId", load: "partial" } })
+class Note extends Model {
+  @field({ indexed: true }) accessor chatId = "";
+  @field() accessor text = "";
+  @field({ type: "number", indexed: true }) accessor at = 0;
+}
+
+const models = [Task, Card, Chat, Line, Note];
 const schema = buildSchemaDescriptor(models);
 const GROUPS = ["team:a", "team:b"];
 const commands = [defineCommand<number>({

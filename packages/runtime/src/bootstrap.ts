@@ -14,7 +14,10 @@ export interface InstantBootstrapOptions {
   reader: EdgeSegmentReader;
   workspaceId: string;
   schema: SchemaDescriptor;
-  syncGroups: string[];
+  /** Not given for a scope, whose access is checked as a whole. */
+  syncGroups?: string[];
+  /** The models to read, when not the instant ones: all rows of `whole`, and of `parts` only the head. */
+  models?: { whole: string[]; parts: string[] };
   tail?: TailSource;
   /** The sequencer's `getHeadSeq`, for the ID of the data the rows are of. A client without it loads twice at first. */
   head?: () => Promise<SyncHead>;
@@ -56,15 +59,16 @@ export async function dataIdsOf(head?: () => Promise<SyncHead>): Promise<Pick<Sy
 }
 
 async function readRows(opts: InstantBootstrapOptions): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; headSeq: number }> {
-  const models = instantModelNames(opts.schema);
+  const { whole, parts } = opts.models ?? { whole: instantModelNames(opts.schema), parts: [] };
+  const models = [...whole, ...parts];
   if (models.length === 0) return opts.fallback();
   try {
     const results = await Promise.all(
-      models.map((model) =>
+      models.map((model, i) =>
         opts.reader.readDeclarativeQuery({
           workspaceId: opts.workspaceId,
           schema: opts.schema,
-          spec: { model },
+          spec: { model, ...(i >= whole.length && { limit: 1 }) },
           syncGroups: opts.syncGroups,
           ...(opts.tail ? { tail: opts.tail } : {}),
         }),
@@ -74,7 +78,7 @@ async function readRows(opts: InstantBootstrapOptions): Promise<{ rows: Array<{ 
     let headSeq = Number.POSITIVE_INFINITY;
     results.forEach((r, i) => {
       headSeq = Math.min(headSeq, r.headSeq);
-      for (const h of r.hits) if (h.row) rows.push({ key: { model: models[i]!, id: h.id }, row: h.row });
+      if (i < whole.length) for (const h of r.hits) if (h.row) rows.push({ key: { model: models[i]!, id: h.id }, row: h.row });
     });
     return { rows, headSeq: Number.isFinite(headSeq) ? headSeq : 0 };
   } catch (err) {

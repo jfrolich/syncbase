@@ -299,7 +299,7 @@ Added HTTP / WebSocket endpoints on `createSyncbaseWorker`:
 | `GET /sync/scopes/:scopeKey/bootstrap` | Read scope rows from R2 + room hot rows (returns `{ rows, headSeq, partitionSeqs: { [scopeKey]: headSeq } }`). |
 | `GET /sync/scopes/:scopeKey/delta?lastSeq=...` | Delta catch-up from room hot-tail / WAL / delta packs for `scopeKey`. |
 | `POST /sync/scopes/:scopeKey/mutate` | HTTP mutation fallback routed to `ScopedSyncRoom`. |
-| `GET /sync/scopes/:scopeKey/partial` | Optional paginated partial load within a large scope (e.g. last 50 messages). |
+| `GET /sync/scopes/:scopeKey/partial` | Optional paginated partial load within a large scope (e.g. last 50 messages). Clients page with `/sync/scopes/:scopeKey/query`; `/bootstrap?partial=1` leaves out the models whose `scope.load` is `"partial"`. |
 
 **Authorization & revocation flow:**
 

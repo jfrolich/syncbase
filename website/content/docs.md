@@ -357,6 +357,25 @@ Register the workspace `Session` model too. All models of one kind must share a 
 
 `store.scopeStatus(key)` reports `state` and `error`. States are `detached`, `bootstrapping`, `catchingUp`, `live`, `error`, `evicting` and `revoked`. React's `useScope(Message, id)` or `useScope("session", id)` holds a lease until unmount and returns the status. Watching a collection on the scope foreign key holds a lease automatically. A read that suspends holds one for up to 30 seconds after it loads, so the scope is still open when its view mounts. A one-shot `.load()` releases its lease after loading. When a scope fails to load, `state` is `error` and the host retries, first within 250 ms and then at growing intervals of up to 30 seconds. A collection that is being read keeps waiting meanwhile and shows its rows once a retry succeeds; `.load()` rejects with the error. The host shares one socket per scope across tabs. `scopeDetachMs` defaults to 15,000; `maxCachedScopes` defaults to 32. Eviction skips open scopes, pending writes and drafts. Revocation also purges detached data and discards edits for that scope.
 
+#### Large scopes
+
+Opening a scope loads all its rows, whatever `loadStrategy` says. That suits a session of a few hundred messages. For a scope that keeps growing, such as a chat channel, load a model in parts:
+
+```ts
+@model({ name: "Post", scope: { kind: "channel", parent: "Channel", foreignKey: "channelId", load: "partial" } })
+class Post extends Model {
+  @field({ indexed: true }) accessor channelId = "";
+  @field({ type: "number", indexed: true }) accessor at = 0;
+}
+
+const release = store.attachScope(`channel:${channel.id}`);
+const newest = store.query(Post).where("channelId", channel.id).orderBy("at", "desc").limit(50);
+```
+
+The scope then opens without the rows of `Post`, and with those of its other models. The server answers each query that names the scope (`where` on the foreign key) while the scope is attached, and its rows stay on the device. Raise `limit` for older ones. Every change in the scope still arrives, also of rows that are not loaded: a change alone shows nothing, until a query loads the row. A query that does not name the scope, and `store.load(Post, id)`, read only what is on the device. When a scope has to load again, for example because its log no longer reaches back far enough, the loaded rows leave and the queries on screen are asked again.
+
+Adding or removing `load` is a compatible schema change. Deploy the server first: an older one ignores the request and sends all rows. An older client keeps getting all rows.
+
 When a follower tab reloads or closes, it releases its BroadcastChannel leases on `pagehide` unless the browser keeps the page in its back/forward cache. A watched `@hasMany` collection becomes empty on revocation without suspending again. Use `useScope` to distinguish revocation from an empty session.
 
 To run a command on a row this tab has not loaded, name its scope: `store.runCommand(cmd, messageId, payload, { scopeKey: "session:<id>" })`. Without it the call rejects, because the ID alone does not say which scope the row is in.
