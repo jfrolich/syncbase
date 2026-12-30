@@ -206,13 +206,12 @@ priv fn consolidation_rows(data: [u8]) -> Vec<syncbase.core.ConsolidationRow> fa
 priv fn consolidate_rows(mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
     let schema = schema_arg(arg(mut r)?, "schema")?
     let index = index_arg(arg(mut r)?)?
-    let fingerprint = arg_text(mut r)?
     let rows = consolidation_rows(arg(mut r)?) catch { _ => fail bad_json("rows") }
     let segment = arg_text(mut r)?
     let file = arg_text(mut r)?
     let options = syncbase.core.SegmentOptions { schema_version: r.word()? }
     if arg_opt_u32(mut r)? is .Some(n) { options.block_size = n }
-    let c = syncbase.core.consolidate(schema, index, fingerprint, rows, segment, options, file) catch {
+    let c = syncbase.core.consolidate(schema, index, rows, segment, options, file) catch {
         syncbase.core.StoreError.Invalid => fail refused_rows(rows)
         e => fail e
     }
@@ -278,14 +277,14 @@ priv fn rebased(mut r: syncbase.core.Input) needs { Js } fails { Refused, syncba
 
 priv fn reindexed_of(data: [u8]) -> syncbase.core.Reindexed fails { std.json.Bad } {
     let p = syncbase.core.json_pull(data)
-    let out = syncbase.core.Reindexed { stats: std.BTreeMap.new<str, std.BTreeMap<str, syncbase.core.FieldStats>>(), next_doc_id: std.BTreeMap.new<str, u64>(), schema: "" }
+    let out = syncbase.core.Reindexed { stats: std.BTreeMap.new<str, std.BTreeMap<str, syncbase.core.FieldStats>>(), next_doc_id: std.BTreeMap.new<str, u64>(), schemas: std.BTreeMap.new<str, str>() }
     let seen: u64 = 0
     p.enter_object()?
-    while syncbase.core.json_field(mut p, ["stats", "nextDocId", "schema"], mut seen)? is .Some(i) {
+    while syncbase.core.json_field(mut p, ["stats", "nextDocId", "schemas"], mut seen)? is .Some(i) {
         match i {
             0 => { out.stats = syncbase.core.json_stats(mut p)? }
             1 => { out.next_doc_id = syncbase.core.json_counts(mut p)? }
-            _ => { out.schema = p.read_str()? }
+            _ => { out.schemas = syncbase.core.json_texts(mut p)? }
         }
     }
     syncbase.core.json_require(p, seen, 3)?
@@ -335,7 +334,7 @@ priv fn rule_text(r: syncbase.core.CheckRule) -> str {
 
 priv fn index_op(op: u32, mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     match op {
-        200 => put_text(syncbase.core.schema_fingerprint(schema_arg(arg(mut r)?, "schema")?, r.word()?))
+        200 => put_json(syncbase.core.schema_fingerprints(schema_arg(arg(mut r)?, "schema")?, r.word()?))
         201 => consolidate_rows(mut r)?
         202 => updated_index(mut r)?
         203 => {
@@ -590,7 +589,7 @@ priv fn builder_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) 
     if op == 263 { put_flag(s.builders.at(id)?.job.is_full()); return }
     if op == 265 {
         let b = s.builders.at(id)?
-        let x = b.job.result("")
+        let x = b.job.result(std.BTreeMap.new<str, str>())
         put_text("{\"docs\":${b.job.docs},\"nextDocId\":${syncbase.core.utf8(syncbase.core.to_json(x.next_doc_id))?},\"runs\":${b.runs},\"stats\":${syncbase.core.utf8(syncbase.core.to_json(x.stats))?}}")
         return
     }

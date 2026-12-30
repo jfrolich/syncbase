@@ -392,7 +392,7 @@ export class WorkspaceSequencer {
   private readonly _autoCompaction: LeveledCompactionOptions | null;
   private readonly _indexCompaction: IndexCompactionStepOptions;
   /** Fingerprint of `schema` + `schemaVersion` (RFC 0003 reindex), once the WASM codec is known. */
-  private _indexFingerprint: string | null = null;
+  private _indexFingerprints: Record<string, string> | null = null;
   private _lastIndexCompaction: IndexCompactionResult[] = [];
   private readonly _tombstoneRetentionMs: number | null;
   private readonly _checkpointLifetimeMs: number;
@@ -700,9 +700,8 @@ export class WorkspaceSequencer {
     return (this._codec as { searchIndex?: SyncbaseIndexWasm }).searchIndex;
   }
 
-  private indexFingerprint(wasm: SyncbaseIndexWasm): string {
-    this._indexFingerprint ??= wasm.indexSchemaFingerprint(JSON.stringify(this.schema), this.schemaVersion);
-    return this._indexFingerprint;
+  private indexFingerprints(wasm: SyncbaseIndexWasm): Record<string, string> {
+    return (this._indexFingerprints ??= JSON.parse(wasm.indexSchemaFingerprints(JSON.stringify(this.schema), this.schemaVersion)) as Record<string, string>);
   }
 
   /** Index steps the last `compactLeveled()` / `compactIndex()` ran. */
@@ -1465,7 +1464,7 @@ export class WorkspaceSequencer {
       (this._root.l0.length >= Math.max(1, auto.l0FanIn ?? DEFAULT_L0_FAN_IN) ||
         (wasm !== undefined &&
           (wasm.indexJobDue(JSON.stringify(this._root.index), indexCompactionOptionsJson(this._indexCompaction)) ||
-            indexNeedsReindex(this._root.index, this.indexFingerprint(wasm), this._manifest.segments.length > 0))));
+            indexNeedsReindex(this._root.index, this.indexFingerprints(wasm), this._manifest.segments))));
     if (!due && !hasExpiredCheckpoints(this._root)) return null;
     const run = (due ? this.runCompaction(this.embeddedCompactor(false)) : this.reclaimCheckpoints())
       .catch((err: unknown) => {
@@ -2373,7 +2372,6 @@ export class WorkspaceSequencer {
       const out = consolidateIndex(wasm, {
         schemaJson: JSON.stringify(this.schema),
         index: this._root!.index,
-        fingerprint: this.indexFingerprint(wasm),
         rows: rows.map(({ key, row }) => {
           const base = bases.get(`${key.model}\x1f${key.id}`) ?? null;
           return { key, row, old: base?.row ?? null, oldDocId: base?.docId ?? null };

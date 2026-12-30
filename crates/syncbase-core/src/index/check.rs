@@ -22,7 +22,7 @@
 //!   and `nextDocId` is above every id stored with a row or in a file.
 //!
 //! With `exact` (the index was built for the rows' schema, see
-//! [`super::schema_fingerprint`]) also:
+//! [`super::schema_fingerprints`]) also:
 //! - the index minus the delete set equals a recomputation from the flushed
 //!   rows for every posting key and payload, `__doc` included (invariants 2
 //!   and 5a), and holds every row the segment posting blocks name;

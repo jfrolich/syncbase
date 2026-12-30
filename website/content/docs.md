@@ -820,7 +820,7 @@ Once a source keeps receipts it always does. Commands from before then have only
 
 Each coalesced group commits once. Commands see earlier accepted changes; a rejected command rolls back only its own changes. Other readers see the previous state until storage succeeds. An ambiguous append or failed publication stops the owner so recovery can replay durable state. `speculativeRelay` is incompatible with server commands and durable receipts. Commits serialize through the durability round trip; fan-out groups concurrent submissions to amortize it.
 
-**After a change to the models the search index has to be built again,** and queries fail with `index-building` until it is. Set `autoCompaction: true` on the app or the standalone server to build it when a workspace or room wakes, and to compact after flushes. A cluster does this by default. Without it, call `compactIndex()` yourself.
+**After a change to what a model indexes, its search index has to be built again,** and queries of that model fail with a 503, `index-building`, until it is. Those of other models keep answering, also from servers that still run the version before. A new model needs no build. A new `schemaVersion` changes every model. Set `autoCompaction: true` on the app or the standalone server to build it when a workspace or room wakes, and to compact after flushes. A cluster does this by default. Without it, call `compactIndex()` yourself.
 
 SQLite adapters must provide `transactionSync`. One transaction writes the domain log (`sb_wal`), receipts (`sb_receipts`), jobs (`sb_outbox`) and source identity and clock (`sb_meta`). Standalone Bun uses `synchronous = FULL` by default. `sqliteSynchronous: "NORMAL"` opts into weaker power-loss durability.
 

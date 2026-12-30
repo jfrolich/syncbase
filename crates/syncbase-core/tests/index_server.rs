@@ -16,7 +16,7 @@ use syncbase_core::index::check::check_index;
 use syncbase_core::index::server::{
     apply_update, consolidate, executor_manifest, index_after_job, index_after_reindex,
     job_merge_spec, pick_index_job, rebase_index, resolve_runs, runs_merge_spec,
-    schema_fingerprint, ConsolidationRow, IndexCompactionOptions, IndexLevels, IndexRunBuilder,
+    schema_fingerprints, ConsolidationRow, IndexCompactionOptions, IndexLevels, IndexRunBuilder,
     ServerIndex,
 };
 use syncbase_core::index::{
@@ -530,7 +530,6 @@ struct Server {
     store: MemoryObjectStore,
     schema: SchemaDescriptor,
     variant: bool,
-    version: u32,
     seq: u64,
     hot: BTreeMap<RowKey, RowState>,
     dirty: BTreeSet<RowKey>,
@@ -549,7 +548,6 @@ impl Server {
             store: MemoryObjectStore::new(),
             schema: schema(false),
             variant: false,
-            version: 1,
             seq: 0,
             hot: BTreeMap::new(),
             dirty: BTreeSet::new(),
@@ -616,11 +614,9 @@ impl Server {
             .collect();
         let seg_id = self.id("seg-l0");
         let idx_id = self.id("idx-c");
-        let fp = schema_fingerprint(&self.schema, self.version);
         let c = consolidate(
             &self.schema,
             &self.index,
-            &fp,
             rows,
             &seg_id,
             &idx_id,
@@ -758,7 +754,7 @@ impl Server {
             .collect();
         let replaced: BTreeSet<String> = base.runs.iter().map(|r| r.id.clone()).collect();
         let layout = index_after_reindex(&base, outputs);
-        let fp = schema_fingerprint(&self.schema, self.version);
+        let fp = schema_fingerprints(&self.schema, 1);
         let key = layout.levels.as_ref().map(|_| format!("lv-{}", self.n));
         let next = rebase_index(
             &base,
@@ -783,10 +779,11 @@ impl Server {
             &self.index,
             self.levels.as_ref(),
             self.seq,
-            self.version,
+            1,
         )
         .map_err(|e| e.to_string())?;
-        let exact = self.index.schema == schema_fingerprint(&self.schema, self.version);
+        let fps = schema_fingerprints(&self.schema, 1);
+        let exact = self.index.next_doc_id.keys().all(|m| self.index.schemas[m].keys().eq([&fps[m]]));
         check_index(&self.store, &m, &self.schema, exact).map(|_| ())
     }
 }
@@ -842,7 +839,6 @@ proptest! {
                     s.consolidate();
                     s.variant = !s.variant;
                     s.schema = schema(s.variant);
-                    s.version += 1;
                     // Inexact until the reindex, but structurally sound.
                     if let Err(e) = s.check() { prop_assert!(false, "step {step} before reindex: {e}"); }
                     s.reindex();
@@ -1023,7 +1019,7 @@ fn a_term_lookup_reads_one_file_per_run() {
     s.consolidate();
     s.compact_index(false, false);
     s.check().unwrap();
-    let m = executor_manifest(s.segments.clone(), &s.index, s.levels.as_ref(), s.seq, s.version).unwrap();
+    let m = executor_manifest(s.segments.clone(), &s.index, s.levels.as_ref(), s.seq, 1).unwrap();
     assert!(m.index.runs.len() >= 2, "{:?}", m.index.runs);
     assert!(m.index.runs.iter().any(|r| r.files.len() >= 2), "{:?}", m.index.runs);
     let store = RangeOnly { inner: MemoryObjectStore::new(), reads: Default::default() };

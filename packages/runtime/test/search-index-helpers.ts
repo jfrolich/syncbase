@@ -13,6 +13,7 @@ import {
   hasSearchIndex,
   indexFilesOf,
   indexObjectKey,
+  indexedFor,
   resolveAllSegments,
   resolveIndexLevels,
   segmentObjectKey,
@@ -130,8 +131,8 @@ export async function checkRoot(
     keys.push(`index/${f.id}.sbidx`);
     blobs.push(new Uint8Array(await obj.arrayBuffer()));
   }
-  const fingerprint = wasm.indexSchemaFingerprint(JSON.stringify(schema), schemaVersion);
-  const exact = manifest.index.schema === fingerprint || (manifest.index.runs.length === 0 && manifest.index.levels === null);
+  const fingerprints = JSON.parse(wasm.indexSchemaFingerprints(JSON.stringify(schema), schemaVersion)) as Record<string, string>;
+  const exact = Object.keys(manifest.index.nextDocId).every((m) => indexedFor(manifest.index, m, fingerprints[m]));
   const manifestJson = executorManifestJson(wasm, {
     segments: segments.all,
     index: manifest.index,

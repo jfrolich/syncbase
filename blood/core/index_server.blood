@@ -12,9 +12,12 @@ pub struct ServerIndex {
     levels: Option<str> = .None
     next_doc_id: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
     stats: std.BTreeMap<str, std.BTreeMap<str, FieldStats>> = std.BTreeMap.new<str, std.BTreeMap<str, FieldStats>>()
-    /// `schema_fingerprint` of what the files were built for. A server with another
-    /// fingerprint rebuilds the index.
-    schema: str = ""
+    /// What the documents of each model were indexed for: by model and by the writer's
+    /// fingerprint (`schema_fingerprints`, empty for a schema without the model), the writes
+    /// since its index was last built. The index of a model with documents answers for a
+    /// schema when that schema's fingerprint is the only one here; else the server rebuilds
+    /// it. Counted, so that a rebuild can tell which writes landed while it ran.
+    schemas: std.BTreeMap<str, std.BTreeMap<str, u64>> = std.BTreeMap.new<str, std.BTreeMap<str, u64>>()
 }
 
 pub const INDEX_LEVELS_FORMAT: u32 = 2
@@ -39,13 +42,13 @@ pub fn ServerIndex.resolve_runs(x: ServerIndex, levels: Option<IndexLevels>) -> 
     runs
 }
 
-/// Changes with everything that decides what the index says of a row: indexed and full-text
-/// fields, the analyzer, declared indexes, the version of index files, and the version of
-/// the schema, since its migrations may rewrite values.
-pub fn schema_fingerprint(schema: SchemaDescriptor, schema_version: u32) -> str {
-    let text = "v$schema_version;k$INDEX_VERSION;"
-    schema.models.for_each { _, m =>
-        text.push("m:${m.name};")
+/// By model. One changes with everything that decides what the index says of the model's rows:
+/// indexed and full-text fields, the analyzer, declared indexes, the version of index files,
+/// and the version of the schema, since its migrations may rewrite values.
+pub fn schema_fingerprints(schema: SchemaDescriptor, schema_version: u32) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    schema.models.for_each { name, m =>
+        let text = "v$schema_version;k$INDEX_VERSION;"
         let fields: Vec<u64> = [i for i in 0..m.fields.len() if m.fields[i].indexed || m.fields[i].full_text]
         fields.sort_by { a, b => m.fields[a].name.cmp(m.fields[b].name) }
         for i in fields {
@@ -56,9 +59,10 @@ pub fn schema_fingerprint(schema: SchemaDescriptor, schema_version: u32) -> str 
         let indexes: Vec<u64> = [i for i in 0..m.indexes.len()]
         indexes.sort_by { a, b => m.indexes[a].name.cmp(m.indexes[b].name) }
         for i in indexes { text.push("i:${m.indexes[i].name}:${std.text.join(m.indexes[i].fields, ",")};") }
+        let fingerprint = "v$schema_version-"
+        fingerprint.push_hex_u64(std.hash.fnv1a(text), 16)
+        out.insert(name.clone(), fingerprint)
     }
-    let out = "v$schema_version-"
-    out.push_hex_u64(std.hash.fnv1a(text), 16)
     out
 }
 
@@ -132,8 +136,9 @@ pub struct IndexUpdate {
     deleted: std.BTreeMap<str, DocSet64> = std.BTreeMap.new<str, DocSet64>()
     /// Its file, a new run of tier 0, unless it changes no entry.
     file: Option<IndexFileMeta> = .None
-    /// The fingerprint of the writer's schema. The first write records it.
-    schema: str
+    /// The writer's fingerprint of every model it wrote a row of, also when no index entry
+    /// changed: under another schema one may have. Empty for a model it does not know.
+    schemas: std.BTreeMap<str, str>
 }
 
 pub struct Consolidated {
@@ -148,15 +153,18 @@ pub struct Consolidated {
 /// Build the segment and the index file of a consolidation. Rows of system models get no
 /// document. Fails `Invalid` for a row given twice, and for a live flushed row without a
 /// document id, which no segment of such a store holds.
-pub fn consolidate(schema: SchemaDescriptor, index: ServerIndex, fingerprint: str, rows: Vec<ConsolidationRow>, segment_id: str, options: SegmentOptions, index_file_id: str) -> Consolidated needs { BlockHost } fails { Error, StoreError } {
+pub fn consolidate(schema: SchemaDescriptor, index: ServerIndex, rows: Vec<ConsolidationRow>, segment_id: str, options: SegmentOptions, index_file_id: str) -> Consolidated needs { BlockHost } fails { Error, StoreError } {
     let changes = DocChanges.new(index.next_doc_id, index.stats)
     let docs: Vec<Option<u64>> = []
     let new_docs: Vec<Option<u64>> = []
+    let fingerprints = schema_fingerprints(schema, options.schema_version)
+    let schemas = std.BTreeMap.new<str, str>()
     for r in rows {
         let doc: Option<u64> = .None
         let old_doc: Option<u64> = .None
         if r.old is .Some(old) { old_doc = old.1 }
         if !is_system_model(r.key.model) {
+            if !schemas.contains(r.key.model) { schemas.insert(r.key.model.clone(), fingerprints.get_cloned(r.key.model) ?? "") }
             let before: Option<(RowState, u64)> = .None
             if r.old is .Some(old) && !old.0.is_deleted() {
                 let .Some(id) = old.1 else { fail StoreError.Invalid }
@@ -174,7 +182,7 @@ pub fn consolidate(schema: SchemaDescriptor, index: ServerIndex, fingerprint: st
     let segment = w.finish()?
     let update = IndexUpdate {
         base_next_doc_id: index.next_doc_id.clone(), next_doc_id: changes.next_doc_id(), stats_delta: stats_delta(index.stats, changes.stats())?,
-        deleted: changes.deleted(), schema: fingerprint.clone()
+        deleted: changes.deleted(), schemas
     }
     let index_file: Option<Vec<u8>> = .None
     if changes.build_file(index_file_id, schema, options.transformer)? is .Some(f) {
@@ -191,9 +199,14 @@ pub fn ServerIndex.apply_update(x: ServerIndex, u: IndexUpdate) -> ServerIndex f
     models.append_move(u.next_doc_id.keys_cloned())
     for m in models { if (x.next_doc_id.get_cloned(m) ?? 0) != (u.base_next_doc_id.get_cloned(m) ?? 0) { fail .Invalid } }
     let next = x.clone()
-    let used = false
-    x.next_doc_id.for_each { _, n => if n != 0 { used = true } }
-    if x.runs.is_empty() && x.levels.is_none() && !used && x.schema.is_empty() { next.schema = u.schema.clone() }
+    u.schemas.for_each { m, fingerprint =>
+        let writers = next.schemas.get_cloned(m) ?? std.BTreeMap.new<str, u64>()
+        let writes = (writers.get_cloned(fingerprint) ?? 0) + 1
+        // Without a document of an earlier writer, only this one counts.
+        if (x.next_doc_id.get_cloned(m) ?? 0) == 0 { writers = std.BTreeMap.new<str, u64>() }
+        writers.insert(fingerprint.clone(), writes)
+        next.schemas.insert(m.clone(), writers)
+    }
     u.next_doc_id.for_each { m, n => next.next_doc_id.insert(m.clone(), n) }
     next.stats = add_stats_delta(x.stats, u.stats_delta)?
     add_dead_sets(mut next.runs, u.deleted)
@@ -214,9 +227,14 @@ pub fn ServerIndex.to_manifest(x: ServerIndex, levels: Option<IndexLevels>, move
 /// positions in `runs`; the delete lists of all runs apply.
 pub fn RunJob.merge_spec(job: RunJob, runs: Vec<IndexRun>, schema: SchemaDescriptor, id_prefix: str, target_file_bytes: u64 = INDEX_FILE_BYTES) -> IndexMergeSpec {
     let spec = IndexMergeSpec {
-        inputs: [], models: schema.models.keys_cloned(), target_file_bytes, analyzers: job.analyzers(runs),
+        inputs: [], models: [], target_file_bytes, analyzers: job.analyzers(runs),
         keep_deletes: .Some(job.keep_deletes.clone()), id_prefix: id_prefix.clone()
     }
+    // Also those of a newer schema: their deleted documents must go too.
+    let models = std.BTreeSet.new<str>()
+    for m in schema.models.keys_cloned() { models.insert(m.clone()) }
+    for r in runs { for d in r.doc_ranges { models.insert(d.model.clone()) } }
+    models.for_each { m => spec.models.push(m.clone()) }
     for i in job.first..job.end { spec.inputs.push([MergeFile.of(f) for f in runs[i].files]) }
     for r in runs { for f in r.files { if f.deletes > 0 { spec.delete_sources.push(MergeFile.of(f)) } } }
     spec
@@ -246,16 +264,17 @@ pub fn ServerIndex.after_reindex(x: ServerIndex, move outputs: Vec<IndexFileMeta
     IndexLayout.new(runs, [])
 }
 
-/// What a rebuild counted, and the fingerprint of the schema it was made for.
-pub struct Reindexed { stats: std.BTreeMap<str, std.BTreeMap<str, FieldStats>>, next_doc_id: std.BTreeMap<str, u64>, schema: str }
+/// What a rebuild counted, and the `schema_fingerprints` it was made for.
+pub struct Reindexed { stats: std.BTreeMap<str, std.BTreeMap<str, FieldStats>>, next_doc_id: std.BTreeMap<str, u64>, schemas: std.BTreeMap<str, str> }
 
 /// `current` after a compaction or rebuild that read `base` and laid its runs out as
 /// `layout`, whose files the object `levels` lists. Consolidations may have landed since:
 /// their runs stay, and documents they superseded in the runs `replaced` count for the new
-/// run. `None` if `current` changed in another way; the work is then lost.
+/// run. A write of another schema since then stays in `schemas`, so the next rebuild is due.
+/// `None` if `current` changed in another way; the work is then lost.
 pub fn rebase_index(base: ServerIndex, current: ServerIndex, layout: Vec<IndexRun>, replaced: Vec<str>, levels: Option<str>, reindexed: Option<Reindexed>) -> Option<ServerIndex> fails { StoreError } {
     let n = base.runs.len()
-    if current.levels != base.levels || current.runs.len() < n || (reindexed.is_none() && current.schema != base.schema) { return .None }
+    if current.levels != base.levels || current.runs.len() < n { return .None }
     let landed: u64 = 0
     for i in 0..n {
         let was = base.runs[i].clone()
@@ -277,7 +296,21 @@ pub fn rebase_index(base: ServerIndex, current: ServerIndex, layout: Vec<IndexRu
     if reindexed is .Some(x) {
         next.stats = add_stats_delta(x.stats, stats_delta(base.stats, current.stats)?)?
         x.next_doc_id.for_each { m, id => next.next_doc_id.insert(m.clone(), std.num.max(next.next_doc_id.get_cloned(m) ?? 0, id)) }
-        next.schema = x.schema.clone()
+        let models = std.BTreeSet.new<str>()
+        for m in x.schemas.keys_cloned() { models.insert(m.clone()) }
+        for m in next.next_doc_id.keys_cloned() { models.insert(m.clone()) }
+        next.schemas = std.BTreeMap.new<str, std.BTreeMap<str, u64>>()
+        models.for_each { m =>
+            let writers = std.BTreeMap.new<str, u64>()
+            writers.insert(x.schemas.get_cloned(m) ?? "", 1)
+            let before = base.schemas.get_cloned(m) ?? std.BTreeMap.new<str, u64>()
+            let now = current.schemas.get_cloned(m) ?? std.BTreeMap.new<str, u64>()
+            now.for_each { f, n =>
+                let had = before.get_cloned(f) ?? 0
+                if n > had { writers.insert(f.clone(), (writers.get_cloned(f) ?? 0) + (n - had)) }
+            }
+            next.schemas.insert(m.clone(), writers)
+        }
     }
     .Some(next)
 }
@@ -329,8 +362,8 @@ pub fn Reindex.take_file(mut x: Reindex, id: str, schema: SchemaDescriptor, tran
 }
 
 /// Statistics and counters of the rows added, for `rebase_index`.
-pub fn Reindex.result(x: Reindex, fingerprint: str) -> Reindexed {
-    Reindexed { stats: x.counts.stats(), next_doc_id: x.counts.next_doc_id(), schema: fingerprint.clone() }
+pub fn Reindex.result(x: Reindex, schemas: std.BTreeMap<str, str>) -> Reindexed {
+    Reindexed { stats: x.counts.stats(), next_doc_id: x.counts.next_doc_id(), schemas: schemas.clone() }
 }
 
 /// The merge that joins the files of a rebuild. Each of `inputs` is one file, or the

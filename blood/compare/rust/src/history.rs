@@ -175,8 +175,7 @@ fn flush(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         }
         rows.push(ConsolidationRow { key, row, old });
     }
-    let fingerprint = schema_fingerprint(&s.schema, s.version);
-    let mut c = consolidate(&s.schema, &s.index, &fingerprint, rows, &segment_id, &file_id, s.version, Some(block))?;
+    let mut c = consolidate(&s.schema, &s.index, rows, &segment_id, &file_id, s.version, Some(block))?;
     if !s.t.is_identity() {
         let plain = MemoryObjectStore::new();
         plain.put(&segment_id, c.segment)?;
@@ -348,7 +347,8 @@ fn rebase(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     let replaced = texts(r)?.into_iter().collect();
     let levels = opt(r, |r| r.read_str())?;
     let built: Option<ServerIndex> = opt(r, json)?;
-    let built = built.as_ref().map(|x| (&x.stats, &x.next_doc_id, &*x.schema));
+    let fingerprints = built.iter().flat_map(|x| &x.schemas).filter_map(|(m, w)| Some((m.clone(), w.keys().last()?.clone()))).collect();
+    let built = built.as_ref().map(|x| (&x.stats, &x.next_doc_id, &fingerprints));
     if let Some(x) = rebase_index(&base, &current, &layout.runs, &replaced, levels, built)? { put_json(w, &x) }
     Ok(())
 }
@@ -393,7 +393,7 @@ fn reindex(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     w.write_u64(b.docs);
     put_layout(w, &index_after_reindex(&s.index, outputs));
     put_json(w, &ServerIndex {
-        next_doc_id: b.next_doc_id().clone(), stats: b.stats().clone(), schema: schema_fingerprint(&s.schema, s.version), ..ServerIndex::default()
+        next_doc_id: b.next_doc_id().clone(), stats: b.stats().clone(), schemas: schema_fingerprints(&s.schema, s.version).into_iter().map(|(m, f)| (m, [(f, 1)].into())).collect(), ..ServerIndex::default()
     });
     Ok(())
 }
@@ -483,7 +483,7 @@ fn evict(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     let file = changes.build_file(&file_id)?;
     let p = publish_index_file(&S, &runs, &deleted, file, changes.deleted())?;
     put_sets(w, &p.deleted);
-    put_json(w, &ServerIndex { runs: p.runs, levels: None, next_doc_id: changes.next_doc_id.clone(), stats: changes.stats.clone(), schema: s.index.schema.clone() });
+    put_json(w, &ServerIndex { runs: p.runs, levels: None, next_doc_id: changes.next_doc_id.clone(), stats: changes.stats.clone(), schemas: s.index.schemas.clone() });
     put_json(w, &recount_stats(&s.schema, kept.iter().map(|(k, r)| (k, r))));
     Ok(())
 }

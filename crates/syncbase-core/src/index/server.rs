@@ -41,13 +41,23 @@ use super::maintain::{schema_analyzers, DocChanges, DocEntries, ANALYZER_ID};
 use super::merge_job::{IndexMergeSpec, MergeFile, DEFAULT_MERGE_READ_AHEAD_BYTES};
 use crate::error::{Error, Result};
 use crate::manifest::{FieldStats, IndexManifest, Manifest, SegmentMeta};
-use crate::schema::SchemaDescriptor;
+use crate::schema::{ModelSchema, SchemaDescriptor};
 use crate::segment::{PostingKey, SegmentBuilder};
 use crate::value::{RowKey, RowState};
 
 pub type Stats = BTreeMap<String, BTreeMap<String, FieldStats>>;
 /// Signed change of `{ docs, tokens }` per model and full-text field.
 pub type StatsDelta = BTreeMap<String, BTreeMap<String, [i64; 2]>>;
+
+/// Per model and writer's fingerprint ([`schema_fingerprints`], empty for a
+/// schema without the model): writes to the model since its index was last
+/// built. The index of a model with documents answers for a schema when that
+/// schema's fingerprint is the only one here; else the server reindexes.
+/// Counted, so that a reindex can tell which writes landed while it ran.
+pub type IndexedFor = BTreeMap<String, BTreeMap<String, u64>>;
+
+/// A fingerprint per model ([`schema_fingerprints`]).
+pub type Fingerprints = BTreeMap<String, String>;
 
 /// The `index` part of `manifest.json` v3 (RFC 0003 section 7).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,16 +75,9 @@ pub struct ServerIndex {
     pub next_doc_id: BTreeMap<String, u64>,
     #[serde(default)]
     pub stats: Stats,
-    /// [`schema_fingerprint`] of the schema (and schema version) the files
-    /// were built for. A server whose fingerprint differs reindexes.
+    /// What the documents of each model were indexed for.
     #[serde(default)]
-    pub schema: String,
-}
-
-impl ServerIndex {
-    fn is_fresh(&self) -> bool {
-        self.runs.is_empty() && self.levels.is_none() && self.next_doc_id.values().all(|&n| n == 0)
-    }
+    pub schemas: IndexedFor,
 }
 
 /// Contents of the immutable `manifests/idx-<id>.json` object named by
@@ -122,15 +125,14 @@ pub fn resolve_runs(index: &ServerIndex, levels: Option<&IndexLevels>) -> Result
 /// have no documents.
 pub const SYSTEM_MODEL_PREFIX: &str = "__sb_";
 
-/// Fingerprint of everything in `schema` that decides index entries (per
-/// model: indexed, full-text fields and their analyzer, declared indexes)
+/// Per model, a fingerprint of everything in `schema` that decides its index
+/// entries (indexed, full-text fields and their analyzer, declared indexes)
 /// plus `schema_version`, whose migrations may rewrite indexed values.
-pub fn schema_fingerprint(schema: &SchemaDescriptor, schema_version: u32) -> String {
-    // The index file version names which lists an index keeps: a store
-    // built by another one is built again.
-    let mut canon = format!("v{schema_version};k{};", super::file::INDEX_VERSION);
-    for m in schema.models.values() {
-        canon.push_str(&format!("m:{};", m.name));
+pub fn schema_fingerprints(schema: &SchemaDescriptor, schema_version: u32) -> Fingerprints {
+    let of = |m: &ModelSchema| {
+        // The index file version names which lists an index keeps: a store
+        // built by another one is built again.
+        let mut canon = format!("v{schema_version};k{};", super::file::INDEX_VERSION);
         let mut fields: Vec<_> = m
             .fields
             .iter()
@@ -150,14 +152,15 @@ pub fn schema_fingerprint(schema: &SchemaDescriptor, schema_version: u32) -> Str
         for i in idx {
             canon.push_str(&format!("i:{}:{};", i.name, i.fields.join(",")));
         }
-    }
-    // FNV-1a 64.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in canon.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("v{schema_version}-{h:016x}")
+        // FNV-1a 64.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in canon.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("v{schema_version}-{h:016x}")
+    };
+    schema.models.iter().map(|(name, m)| (name.clone(), of(m))).collect()
 }
 
 fn stats_delta(base: &Stats, next: &Stats) -> StatsDelta {
@@ -238,8 +241,10 @@ pub struct IndexUpdate {
     /// The consolidation's file (a new run of tier 0), absent when no row's
     /// entries changed.
     pub file: Option<IndexFileMeta>,
-    /// Fingerprint of the writer's schema, recorded by the first write.
-    pub schema: String,
+    /// The writer's [`schema_fingerprints`] of every model it wrote a row of,
+    /// also when no index entry changed: under another schema one may have.
+    /// Empty for a model it does not know.
+    pub schemas: Fingerprints,
 }
 
 pub struct Consolidated {
@@ -261,7 +266,6 @@ pub struct Consolidated {
 pub fn consolidate(
     schema: &SchemaDescriptor,
     index: &ServerIndex,
-    fingerprint: &str,
     rows: Vec<ConsolidationRow>,
     segment_id: &str,
     index_file_id: &str,
@@ -277,10 +281,16 @@ pub fn consolidate(
     let mut doc_ids = BTreeMap::new();
     let mut merged_ids = Vec::with_capacity(rows.len());
     let mut by_key = BTreeMap::new();
+    let fingerprints = schema_fingerprints(schema, schema_version);
+    let mut schemas = BTreeMap::new();
     for r in rows {
         let new_id = if r.key.model.starts_with(SYSTEM_MODEL_PREFIX) {
             None
         } else {
+            if !schemas.contains_key(&r.key.model) {
+                let fingerprint = fingerprints.get(&r.key.model).cloned().unwrap_or_default();
+                schemas.insert(r.key.model.clone(), fingerprint);
+            }
             let old = match &r.old {
                 Some((row, Some(id))) if !row.is_deleted() => Some((row, *id)),
                 Some((row, None)) if DocEntries::of(schema, &r.key.model, row).is_some() => {
@@ -326,7 +336,7 @@ pub fn consolidate(
         stats_delta: stats_delta(&index.stats, &changes.stats),
         deleted: changes.deleted().clone(),
         file,
-        schema: fingerprint.to_string(),
+        schemas,
     };
     Ok(Consolidated {
         segment,
@@ -356,8 +366,13 @@ pub fn apply_update(current: &ServerIndex, update: &IndexUpdate) -> Result<Serve
         }
     }
     let mut next = current.clone();
-    if next.is_fresh() && next.schema.is_empty() {
-        next.schema = update.schema.clone();
+    for (m, fingerprint) in &update.schemas {
+        let writers = next.schemas.entry(m.clone()).or_default();
+        if current.next_doc_id.get(m).copied().unwrap_or(0) == 0 {
+            // No document of an earlier writer.
+            writers.retain(|f, _| f == fingerprint);
+        }
+        *writers.entry(fingerprint.clone()).or_default() += 1;
     }
     for (m, n) in &update.next_doc_id {
         next.next_doc_id.insert(m.clone(), *n);
@@ -472,6 +487,8 @@ pub fn job_merge_spec(
     read_ahead_bytes: Option<u64>,
 ) -> IndexMergeSpec {
     let file = MergeFile::of;
+    // Also those of a newer schema: their deleted documents must go too.
+    let models: BTreeSet<&String> = schema.models.keys().chain(all.iter().flat_map(|r| r.doc_ranges.keys())).collect();
     IndexMergeSpec {
         inputs: job
             .inputs
@@ -479,7 +496,7 @@ pub fn job_merge_spec(
             .map(|r| r.files.iter().map(file).collect())
             .collect(),
         delete_sources: run_files(all).filter(|f| f.deletes > 0).map(file).collect(),
-        models: schema.models.keys().cloned().collect(),
+        models: models.into_iter().cloned().collect(),
         target_file_bytes: max_file_bytes,
         analyzers: job.analyzers(),
         keep_deletes: Some(job.keep_deletes.clone()),
@@ -558,16 +575,18 @@ pub fn index_after_reindex(index: &ServerIndex, outputs: Vec<IndexFileMeta>) -> 
 /// runs: `base`'s runs become `layout` (with `levels` its object key), and
 /// every run of `layout` not in `base` (the output) counts as superseded
 /// what `current` counts beyond `base` in the runs `replaced`. `None` when
-/// `current` changed otherwise (another compaction or reindex swapped, or
-/// the schema changed): the step is aborted. `reindex` replaces the
-/// statistics by `stats + (current.stats - base.stats)`.
+/// `current` changed otherwise (another compaction or reindex swapped): the
+/// step is aborted. `reindex` (statistics, counters and the schema's
+/// [`schema_fingerprints`]) replaces the statistics by
+/// `stats + (current.stats - base.stats)`. A write of another schema since
+/// `base` stays in [`ServerIndex::schemas`], so the next reindex is due.
 pub fn rebase_index(
     base: &ServerIndex,
     current: &ServerIndex,
     layout: &[IndexRun],
     replaced: &BTreeSet<String>,
     new_levels: Option<String>,
-    reindex: Option<(&Stats, &BTreeMap<String, u64>, &str)>,
+    reindex: Option<(&Stats, &BTreeMap<String, u64>, &Fingerprints)>,
 ) -> Result<Option<ServerIndex>> {
     let n = base.runs.len();
     let same = |a: &IndexRun, b: &IndexRun| a.dead >= b.dead && a.clone().with_dead(0) == b.clone().with_dead(0);
@@ -575,7 +594,6 @@ pub fn rebase_index(
         || current.runs.len() < n
         || !current.runs[..n].iter().zip(&base.runs).all(|(c, b)| same(c, b))
         || current.runs[n..].iter().any(|r| r.tier != 0 || r.files.is_empty())
-        || (reindex.is_none() && current.schema != base.schema)
     {
         return Ok(None);
     }
@@ -602,14 +620,27 @@ pub fn rebase_index(
         .collect();
     next.runs.extend(current.runs[n..].iter().cloned());
     next.levels = new_levels;
-    if let Some((recount, max_next, fingerprint)) = reindex {
+    if let Some((recount, max_next, fingerprints)) = reindex {
         let since = stats_delta(&base.stats, &current.stats);
         next.stats = add_stats_delta(recount, &since)?;
         for (m, n) in max_next {
             let e = next.next_doc_id.entry(m.clone()).or_insert(0);
             *e = (*e).max(*n);
         }
-        next.schema = fingerprint.to_string();
+        let models: BTreeSet<&String> = fingerprints.keys().chain(next.next_doc_id.keys()).collect();
+        next.schemas = models
+            .into_iter()
+            .map(|m| {
+                let mut writers = BTreeMap::from([(fingerprints.get(m).cloned().unwrap_or_default(), 1)]);
+                for (f, n) in current.schemas.get(m).into_iter().flatten() {
+                    let landed = n.saturating_sub(base.schemas.get(m).and_then(|b| b.get(f)).copied().unwrap_or(0));
+                    if landed > 0 {
+                        *writers.entry(f.clone()).or_default() += landed;
+                    }
+                }
+                (m.clone(), writers)
+            })
+            .collect();
     }
     Ok(Some(next))
 }

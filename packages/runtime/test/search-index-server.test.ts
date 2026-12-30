@@ -143,6 +143,27 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
     ]);
   });
 
+  test("a write of the old version while the new one reindexes makes another reindex due", async () => {
+    const { wasm, codec } = await loadIndexWasm();
+    const store = new MemoryObjectStore();
+    const seq = new WorkspaceSequencer({
+      workspaceId: "ws-two", schema: issueSchema(), sql: bunSqlite(), objectStore: store, segmentCodec: codec,
+      flushThresholdEvents: 1_000_000, flushThresholdBytes: 0,
+    });
+    const prefix = workspaceStoragePrefix("ws-two"), next = issueSchema(true);
+    const put = async (id: string) => {
+      await seq.commitBatch(entry(uniqueTag("r"), [{ op: "put", model: "Issue", id: rid(id), fields: { title: id, body: "rust", votes: 1, teamId: "a" }, syncGroups: ["team:a"] } as MutationOp]));
+      await seq.flushL0ToR2();
+    };
+    await put("a");
+    const step = (beforeSwap?: (attempt: number) => Promise<void>) => compactIndexOnce({ store, prefix, schema: next, codec, beforeSwap });
+    // Its row has no entry for `body`, which only the new version indexes.
+    expect((await step(async (attempt) => { if (attempt === 1) await put("b"); }))?.kind).toBe("reindex");
+    expect((await step())?.kind).toBe("reindex");
+    await checkRoot(wasm, store, prefix, next, 1);
+    expect((await step())?.kind).not.toBe("reindex");
+  });
+
   /** Actions the randomized runs took, and how many checks were exact. */
   test("the sweeper removes the files and the levels object of an index merge that died before its swap, and nothing the manifest names", async () => {
     const { wasm, codec } = await loadIndexWasm();

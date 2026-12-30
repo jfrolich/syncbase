@@ -34,7 +34,6 @@ import {
   readResolvedManifest,
 } from "./manifest-v2.ts";
 import { MemorySegmentBlockCache, type SegmentBlockCache } from "./object-store.ts";
-import { isDedupOnlySegment } from "./row-source.ts";
 import {
   IndexLevelsCache,
   IndexObjectMissingError,
@@ -49,9 +48,12 @@ import {
   type WasmFooterCacheLike,
   type WasmTailLike,
   decodedCachesFor,
+  emptyManifestIndex,
   executorManifestJson,
   fetchRanges,
   indexFilesOf,
+  indexedFor,
+  neverIndexed,
   resolveIndexLevels,
   splitPartitionKey,
   storeKeyOf,
@@ -116,10 +118,10 @@ export class EdgeIndexCaches {
   private readonly _footers = new Map<string, WasmFooterCacheLike>();
   /** Per resolved manifest (`manifests` returns one object per manifest version): what executions need of it. */
   private readonly _loaded = new WeakMap<ResolvedManifest, { key: string; loaded: LoadedPartition }>();
-  private readonly _schemas = new WeakMap<SchemaDescriptor, { json: string; fingerprints: Map<number, string> }>();
+  private readonly _schemas = new WeakMap<SchemaDescriptor, { json: string; fingerprints: Map<number, Record<string, string>> }>();
   /** Least recently used first; `rows` is the array `tail` was last updated with. */
   private readonly _tails = new Map<string, { tail: WasmTailLike; rows: readonly IndexTailRow[] }>();
-  private readonly _roots = new Map<string, { loaded: LoadedPartition; fingerprint: string; at: number }>();
+  private readonly _roots = new Map<string, { loaded: LoadedPartition; at: number }>();
   private readonly _rootMaxAgeMs: number;
   private readonly _segmentFooterBytes: number;
   private readonly _onRoot: ((prefix: string, objects: readonly EdgeRootObject[]) => void) | undefined;
@@ -157,18 +159,18 @@ export class EdgeIndexCaches {
     this._onRoot = options.onRoot;
   }
 
-  /** The root of `prefix` a query loaded for this schema at most `rootMaxAgeMs` ago. */
-  root(prefix: string, fingerprint: string): LoadedPartition | undefined {
+  /** The root of `prefix` a query loaded at most `rootMaxAgeMs` ago. */
+  root(prefix: string): LoadedPartition | undefined {
     const hit = this._roots.get(prefix);
-    if (!hit || hit.fingerprint !== fingerprint || Date.now() - hit.at >= this._rootMaxAgeMs) return undefined;
+    if (!hit || Date.now() - hit.at >= this._rootMaxAgeMs) return undefined;
     return hit.loaded;
   }
 
-  keepRoot(prefix: string, fingerprint: string, loaded: LoadedPartition): void {
+  keepRoot(prefix: string, loaded: LoadedPartition): void {
     this._onRoot?.(prefix, loaded.objects);
     if (this._rootMaxAgeMs <= 0) return;
     this._roots.delete(prefix);
-    this._roots.set(prefix, { loaded, fingerprint, at: Date.now() });
+    this._roots.set(prefix, { loaded, at: Date.now() });
     if (this._roots.size > 64) this._roots.delete(this._roots.keys().next().value!);
   }
 
@@ -182,24 +184,23 @@ export class EdgeIndexCaches {
     return c;
   }
 
-  /** `schema` as JSON and its index fingerprint for `schemaVersion`, computed once per schema object. */
-  schema(wasm: SyncbaseIndexWasm, schema: SchemaDescriptor, schemaVersion: number): { json: string; fingerprint: string } {
+  /** `schema` as JSON and the index fingerprint of each model for `schemaVersion`, computed once per schema object. */
+  schema(wasm: SyncbaseIndexWasm, schema: SchemaDescriptor, schemaVersion: number): { json: string; fingerprints: Record<string, string> } {
     let entry = this._schemas.get(schema);
     if (!entry) {
       entry = { json: JSON.stringify(schema), fingerprints: new Map() };
       this._schemas.set(schema, entry);
     }
-    let fingerprint = entry.fingerprints.get(schemaVersion);
-    if (fingerprint === undefined) {
-      fingerprint = wasm.indexSchemaFingerprint(entry.json, schemaVersion);
-      entry.fingerprints.set(schemaVersion, fingerprint);
+    let fingerprints = entry.fingerprints.get(schemaVersion);
+    if (!fingerprints) {
+      fingerprints = JSON.parse(wasm.indexSchemaFingerprints(entry.json, schemaVersion)) as Record<string, string>;
+      entry.fingerprints.set(schemaVersion, fingerprints);
     }
-    return { json: entry.json, fingerprint };
+    return { json: entry.json, fingerprints };
   }
 
   /**
-   * The unflushed `rows` of `model` under `prefix`, indexed for the schema with `fingerprint`
-   * (`schemaJson`). The array a tail source returns again while nothing changed
+   * The unflushed `rows` of `model` under `prefix`, indexed for the model of `schema`. The array a tail source returns again while nothing changed
    * (`WorkspaceSequencer.readTail`) costs nothing; a `delta` from the array the tail was last
    * updated with writes only the rows it names; another array indexes its rows that differ
    * from the last one's. `undefined` without rows, or for a bundle that keeps no tails.
@@ -235,7 +236,7 @@ export class EdgeIndexCaches {
     return entry.tail;
   }
 
-  /** What `load` derived from `resolved` for `key` (the reader's schema), derived once per manifest version. */
+  /** What `load` derived from `resolved` for `key` (its storage prefix), derived once per manifest version. */
   async loaded(resolved: ResolvedManifest, key: string, load: () => Promise<LoadedPartition>): Promise<LoadedPartition> {
     const hit = this._loaded.get(resolved);
     if (hit?.key === key) return hit.loaded;
@@ -309,6 +310,8 @@ export interface EdgeQueryOutcome {
 
 interface LoadedPartition {
   part: EdgePartition;
+  /** Whether its index answers queries of `model` for this fingerprint. */
+  answers: (model: string, fingerprint: string | undefined) => boolean;
   manifestJson: string;
   /** `manifestJson` parsed in the engine, when the bundle keeps it (freed with this object). */
   parsed?: WasmExecutorManifestLike;
@@ -329,7 +332,9 @@ export async function runEdgeQuery(p: EdgeQueryParams): Promise<EdgeQueryOutcome
   } catch (err) {
     throw new DeclarativeQueryError(err instanceof Error ? err.message : String(err), true);
   }
-  const { json: schemaJson, fingerprint } = p.caches.schema(p.wasm, p.schema, p.schemaVersion);
+  const { json: schemaJson, fingerprints } = p.caches.schema(p.wasm, p.schema, p.schemaVersion);
+  // Without one the model is unknown, which the engine refuses.
+  const fingerprint = fingerprints[p.spec.model] ?? "";
   const store = p.store ?? (p.r2 as RangeReadStore);
   let restarts = 0;
   for (;;) {
@@ -361,13 +366,19 @@ async function loadConsistent(
   const kept = new Set<LoadedPartition>();
   const held = !fresh && p.partitions.length === 1 ? p.manifest : undefined;
   const read = async (part: EdgePartition, owner?: () => ResolvedManifest | null): Promise<LoadedPartition> => {
-    const loaded = await loadPartition(p, part, fingerprint, owner?.() ?? undefined);
-    p.caches.keepRoot(part.prefix, fingerprint, loaded);
+    const loaded = await loadPartition(p, part, owner?.() ?? undefined);
+    // A reindex or row migration is pending: the index cannot answer for the running schema yet.
+    if (fingerprint && !loaded.answers(p.spec.model, fingerprint)) {
+      throw new IndexBuildingError(
+        `${p.spec.model} in partition ${part.id || "(workspace)"} is indexed for another schema version; retry once the reindex finished`,
+      );
+    }
+    p.caches.keepRoot(part.prefix, loaded);
     return loaded;
   };
   const load = (part: EdgePartition): LoadedPartition | Promise<LoadedPartition> => {
-    const hit = fresh ? undefined : p.caches.root(part.prefix, fingerprint);
-    if (!hit) return read(part, held);
+    const hit = fresh ? undefined : p.caches.root(part.prefix);
+    if (!hit?.answers(p.spec.model, fingerprint)) return read(part, held);
     kept.add(hit);
     return hit;
   };
@@ -396,7 +407,6 @@ async function loadConsistent(
 async function loadPartition(
   p: EdgeQueryParams,
   part: EdgePartition,
-  fingerprint: string,
   held?: ResolvedManifest,
 ): Promise<LoadedPartition> {
   const resolved =
@@ -408,9 +418,10 @@ async function loadPartition(
   if (!resolved) {
     return {
       part,
+      answers: () => true,
       manifestJson: executorManifestJson(p.wasm, {
         segments: [],
-        index: { runs: [], levels: null, nextDocId: {}, stats: {}, schema: "" },
+        index: emptyManifestIndex(),
         levels: null,
         flushedSeq: 0,
         schemaVersion: p.schemaVersion,
@@ -421,9 +432,9 @@ async function loadPartition(
       objects: [],
     };
   }
-  // Derived once per manifest version and schema; `part` is this request's.
-  const loaded = await p.caches.loaded(resolved, `${part.prefix}\n${fingerprint}\n${p.schemaVersion}`, () =>
-    derivePartition(p, part, fingerprint, resolved),
+  // Derived once per manifest version; `part` is this request's.
+  const loaded = await p.caches.loaded(resolved, part.prefix, () =>
+    derivePartition(p, part, resolved),
   );
   return { ...loaded, part };
 }
@@ -431,23 +442,12 @@ async function loadPartition(
 async function derivePartition(
   p: EdgeQueryParams,
   part: EdgePartition,
-  fingerprint: string,
   resolved: ResolvedManifest,
 ): Promise<LoadedPartition> {
   const { manifest, segments, view } = resolved;
   const index = manifest.index;
   const rowSegments = segments.all;
-  // Built for another schema (a reindex or row migration is pending): the
-  // index cannot answer for the running schema yet. A workspace that never
-  // consolidated user rows has no index at all.
-  if (index.schema !== fingerprint) {
-    const never = index.schema === "" && index.runs.length === 0 && rowSegments.every(isDedupOnlySegment);
-    if (!never) {
-      throw new IndexBuildingError(
-        `partition ${part.id || "(workspace)"} is indexed for another schema version; retry once the reindex finished`,
-      );
-    }
-  }
+  const never = neverIndexed(index, rowSegments);
   const levels = await resolveIndexLevels(p.r2 as R2BucketLike, index, p.caches.indexLevels);
   const indexFiles = indexFilesOf(index, levels);
   const liveKeys = [...rowSegments.map((s) => s.id), ...indexFiles.map((f) => `index/${f.id}.sbidx`)];
@@ -465,6 +465,7 @@ async function derivePartition(
   });
   return {
     part,
+    answers: (model, fingerprint) => !never && indexedFor(index, model, fingerprint),
     manifestJson,
     ...(p.wasm.WasmExecutorManifest ? { parsed: new p.wasm.WasmExecutorManifest(manifestJson) } : {}),
     flushedSeq: manifest.flushedSeq,

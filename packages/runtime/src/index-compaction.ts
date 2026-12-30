@@ -24,8 +24,8 @@
  *   query that loaded the previous manifest still finds them.
  * - A merge keeps a `__del` entry only when its id lies in the range of a
  *   run outside the merge; a merge of every run drops them all.
- * - A reindex (section 8.3) runs when `manifest.index.schema` is not the
- *   fingerprint of the server's schema and schema version and no row
+ * - A reindex (section 8.3) runs when a model of the server's schema has
+ *   documents indexed for another fingerprint (`indexedFor`) and no row
  *   migration is pending: every flushed row is streamed with its stored
  *   document id (k-way merge over range reads, as row compaction) into sorted
  *   runs that an interleaving merge joins. Ids are kept, so consolidations
@@ -82,6 +82,8 @@ import {
   footerCacheFor,
   indexFilesOf,
   indexObjectKey,
+  indexedFor,
+  neverIndexed,
   parseManifestIndex,
   putIndexFile,
   resolveIndexLevels,
@@ -202,10 +204,12 @@ function caches(params: CompactIndexParams): { cache?: LevelsManifestCache; inde
   };
 }
 
-/** True when the index was built for another schema (or version) than `fingerprint`. */
-export function indexNeedsReindex(index: ManifestIndex, fingerprint: string, hasRows: boolean): boolean {
-  if (index.schema === fingerprint) return false;
-  return hasRows || index.runs.length > 0 || index.levels !== null;
+/**
+ * True when the index of a model was built for another schema (or version) than the one with these
+ * fingerprints (`indexSchemaFingerprints`). A model this schema lacks is left to a server that has it.
+ */
+export function indexNeedsReindex(index: ManifestIndex, fingerprints: Readonly<Record<string, string>>, segments: readonly SegmentMeta[]): boolean {
+  return neverIndexed(index, segments) || Object.keys(fingerprints).some((model) => !indexedFor(index, model, fingerprints[model]));
 }
 
 /** Rust `IndexCompactionOptions` JSON with the host defaults. */
@@ -261,7 +265,6 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
     const stillValid =
       current.compactorEpoch === resume.compactorEpoch &&
       current.index.levels === resume.baseIndex.levels &&
-      current.index.schema === resume.baseIndex.schema &&
       current.index.runs.length >= resume.baseIndex.runs.length &&
       resume.baseIndex.runs.every((r, i) => current.index.runs[i]?.id === r.id);
     if (!stillValid) {
@@ -299,7 +302,7 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
     maxFileBytes = resume.maxFileBytes;
     readAheadBytes = resume.readAheadBytes;
   } else {
-    const fingerprint = wasm.indexSchemaFingerprint(schemaJson, targetVersion);
+    const fingerprints = JSON.parse(wasm.indexSchemaFingerprints(schemaJson, targetVersion)) as Record<string, string>;
     const segments = await resolveAllSegments(
       store,
       prefix,
@@ -311,8 +314,7 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
     const migrationPending = segments.all.some(
       (s) => (s.schemaVersion ?? 1) < targetVersion && registry.canMigrate(s.schemaVersion ?? 1, targetVersion),
     );
-    const hasRows = segments.all.length > 0;
-    if (!migrationPending && indexNeedsReindex(current.index, fingerprint, hasRows)) {
+    if (!migrationPending && indexNeedsReindex(current.index, fingerprints, segments.all)) {
       return reindex({
         ...params,
         codec,
@@ -321,7 +323,7 @@ export async function compactIndexOnce(params: CompactIndexParams): Promise<Inde
         etag: loaded.etag,
         segments: segments.all,
         levels,
-        fingerprint,
+        fingerprints,
         schemaJson,
       });
     }
@@ -595,7 +597,7 @@ async function reindex(
     etag: string;
     segments: SegmentMeta[];
     levels: IndexLevelsObject | null;
-    fingerprint: string;
+    fingerprints: Record<string, string>;
     schemaJson: string;
   },
 ): Promise<IndexCompactionResult> {
@@ -706,7 +708,7 @@ async function reindex(
     layout,
     replaced: base.index.runs.map((r) => r.id),
     levelsKey,
-    reindexJson: JSON.stringify({ stats: result.stats, nextDocId: result.nextDocId, schema: p.fingerprint }),
+    reindexJson: JSON.stringify({ stats: result.stats, nextDocId: result.nextDocId, schemas: p.fingerprints }),
     pin: replacedPin(p, [
       ...inputs.map((f) => indexObjectKey(prefix, f.id)),
       ...(base.index.levels ? [base.index.levels] : []),

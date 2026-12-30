@@ -1,7 +1,7 @@
 /// The JSON of `ServerIndex` and what goes with it, as serde_json writes it.
 namespace syncbase.core
 
-priv const SERVER_INDEX_FIELDS: [str; 5] = ["runs", "levels", "nextDocId", "stats", "schema"]
+priv const SERVER_INDEX_FIELDS: [str; 5] = ["runs", "levels", "nextDocId", "stats", "schemas"]
 
 pub fn json_server_index(mut p: JsonReader) -> ServerIndex fails { std.json.Bad } {
     let out = ServerIndex {}
@@ -13,9 +13,19 @@ pub fn json_server_index(mut p: JsonReader) -> ServerIndex fails { std.json.Bad 
             1 => { out.levels = if json_null(mut p)? { .None } else { .Some(p.read_str()?) } }
             2 => { out.next_doc_id = json_counts(mut p)? }
             3 => { out.stats = json_stats(mut p)? }
-            _ => { out.schema = p.read_str()? }
+            _ => {
+                let inside = false
+                while json_key(mut p, mut inside)? is .Some(model) { out.schemas.insert(model, json_counts(mut p)?) }
+            }
         }
     }
+    out
+}
+
+/// Texts by name.
+pub fn json_texts(mut p: JsonReader) -> std.BTreeMap<str, str> fails { std.json.Bad } {
+    let (out, inside) = (std.BTreeMap.new<str, str>(), false)
+    while json_key(mut p, mut inside)? is .Some(name) { out.insert(name, p.read_str()?) }
     out
 }
 
@@ -26,7 +36,7 @@ impl ToJson for ServerIndex {
         put_field(mut w, "levels", x.levels)
         put_field(mut w, "nextDocId", x.next_doc_id)
         put_field(mut w, "stats", x.stats)
-        put_field(mut w, "schema", x.schema)
+        put_field(mut w, "schemas", x.schemas)
         w.end_object()
     }
 }
@@ -113,10 +123,10 @@ priv fn json_stats_delta(mut p: JsonReader) -> std.BTreeMap<str, std.BTreeMap<st
     out
 }
 
-priv const INDEX_UPDATE_FIELDS: [str; 6] = ["baseNextDocId", "nextDocId", "statsDelta", "schema", "deleted", "file"]
+priv const INDEX_UPDATE_FIELDS: [str; 6] = ["baseNextDocId", "nextDocId", "statsDelta", "schemas", "deleted", "file"]
 
 pub fn json_index_update(mut p: JsonReader) -> IndexUpdate fails { std.json.Bad } {
-    let out = IndexUpdate { base_next_doc_id: std.BTreeMap.new<str, u64>(), next_doc_id: std.BTreeMap.new<str, u64>(), stats_delta: std.BTreeMap.new<str, std.BTreeMap<str, (i64, i64)>>(), schema: "" }
+    let out = IndexUpdate { base_next_doc_id: std.BTreeMap.new<str, u64>(), next_doc_id: std.BTreeMap.new<str, u64>(), stats_delta: std.BTreeMap.new<str, std.BTreeMap<str, (i64, i64)>>(), schemas: std.BTreeMap.new<str, str>() }
     let seen: u64 = 0
     p.enter_object()?
     while json_field(mut p, INDEX_UPDATE_FIELDS, mut seen)? is .Some(i) {
@@ -124,7 +134,7 @@ pub fn json_index_update(mut p: JsonReader) -> IndexUpdate fails { std.json.Bad 
             0 => { out.base_next_doc_id = json_counts(mut p)? }
             1 => { out.next_doc_id = json_counts(mut p)? }
             2 => { out.stats_delta = json_stats_delta(mut p)? }
-            3 => { out.schema = p.read_str()? }
+            3 => { out.schemas = json_texts(mut p)? }
             4 => {
                 let inside = false
                 while json_key(mut p, mut inside)? is .Some(model) {
@@ -148,7 +158,7 @@ impl ToJson for IndexUpdate {
         put_field(mut w, "statsDelta", x.stats_delta)
         put_field(mut w, "deleted", x.deleted)
         put_field(mut w, "file", x.file)
-        put_field(mut w, "schema", x.schema)
+        put_field(mut w, "schemas", x.schemas)
         w.end_object()
     }
 }

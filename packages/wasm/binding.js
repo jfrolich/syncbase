@@ -1233,8 +1233,8 @@ export function indexApplyUpdate(current_json, update_json) {
   return run(202);
 }
 
-export function indexConsolidate(schema_json, index_json, fingerprint, rows_json, segment_id, index_file_id, schema_version, block_size) {
-  start(); addStr(schema_json); addStr(index_json); addStr(fingerprint); addStr(rows_json); addStr(segment_id); addStr(index_file_id);
+export function indexConsolidate(schema_json, index_json, rows_json, segment_id, index_file_id, schema_version, block_size) {
+  start(); addStr(schema_json); addStr(index_json); addStr(rows_json); addStr(segment_id); addStr(index_file_id);
   addU32(schema_version); addOpt(block_size, addU32);
   return call(201, 0);
 }
@@ -1270,7 +1270,7 @@ export function indexRunsMergeSpec(chains_json, schema_json, id_prefix, max_file
   return run(206);
 }
 
-export function indexSchemaFingerprint(schema_json, schema_version) {
+export function indexSchemaFingerprints(schema_json, schema_version) {
   start(); addStr(schema_json); addU32(schema_version);
   return run(200);
 }

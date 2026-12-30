@@ -21,6 +21,7 @@ import { type RowKey, type RowState, rowStateToRustJson } from "@syncbase/client
 import type { FooterLoc, SegmentMeta } from "./bindings.ts";
 import { type CacheRole, type SegmentBlockCache, cacheForRole } from "./object-store.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
+import { isDedupOnlySegment } from "./row-source.ts";
 
 // -----------------------------------------------------------------------------
 // Manifest part
@@ -87,12 +88,30 @@ export interface ManifestIndex {
   nextDocId: Record<string, number>;
   /** Exact `{ docs, tokens }` per model and full-text field over live documents. */
   stats: Record<string, Record<string, FieldStats>>;
-  /** Fingerprint of the schema and schema version the files were built for. */
-  schema: string;
+  /** What the documents of each model were indexed for (`indexedFor`). */
+  schemas: IndexedFor;
+}
+
+/**
+ * Per model and writer's fingerprint (`indexSchemaFingerprints`, empty for a schema without the
+ * model): writes to the model since its index was last built.
+ */
+export type IndexedFor = Record<string, Record<string, number>>;
+
+/** Whether rows were written that no index was made for (or one whose manifest did not say for which schema). */
+export function neverIndexed(index: ManifestIndex, segments: readonly SegmentMeta[]): boolean {
+  return Object.keys(index.schemas).length === 0 && !segments.every(isDedupOnlySegment);
+}
+
+/** Whether the index of `model` answers for a schema with this fingerprint of the model: it has no document, or all were indexed for it. */
+export function indexedFor(index: ManifestIndex, model: string, fingerprint: string | undefined): boolean {
+  if (!index.nextDocId[model]) return true;
+  const writers = Object.keys(index.schemas[model] ?? {});
+  return writers.length === 1 && writers[0] === fingerprint;
 }
 
 export function emptyManifestIndex(): ManifestIndex {
-  return { runs: [], levels: null, nextDocId: {}, stats: {}, schema: "" };
+  return { runs: [], levels: null, nextDocId: {}, stats: {}, schemas: {} };
 }
 
 /** Normalize a parsed `index` part (missing fields default). */
@@ -103,7 +122,7 @@ export function parseManifestIndex(raw: unknown): ManifestIndex {
     levels: typeof r.levels === "string" ? r.levels : null,
     nextDocId: r.nextDocId && typeof r.nextDocId === "object" ? r.nextDocId : {},
     stats: r.stats && typeof r.stats === "object" ? r.stats : {},
-    schema: typeof r.schema === "string" ? r.schema : "",
+    schemas: r.schemas && typeof r.schemas === "object" ? r.schemas : {},
   };
 }
 
@@ -115,7 +134,8 @@ export interface IndexUpdate {
   /** Ids superseded, per model (counted against the runs holding them). */
   deleted: Record<string, number[]>;
   file: IndexFileMeta | null;
-  schema: string;
+  /** The writer's fingerprint of every model it wrote a row of. */
+  schemas: Record<string, string>;
 }
 
 /** One compaction step over runs (Rust `RunJob`). */
@@ -253,11 +273,11 @@ export interface WasmIndexExecutionLike {
 
 /** The `syncbase-wasm` exports of the server's search index. */
 export interface SyncbaseIndexWasm {
-  indexSchemaFingerprint(schemaJson: string, schemaVersion: number): string;
+  /** JSON `{ [model]: fingerprint }`. */
+  indexSchemaFingerprints(schemaJson: string, schemaVersion: number): string;
   indexConsolidate(
     schemaJson: string,
     indexJson: string,
-    fingerprint: string,
     rowsJson: string,
     segmentId: string,
     indexFileId: string,
@@ -749,7 +769,6 @@ export function consolidateIndex(
   params: {
     schemaJson: string;
     index: ManifestIndex;
-    fingerprint: string;
     rows: readonly ConsolidationInput[];
     segmentId: string;
     indexFileId: string;
@@ -768,7 +787,6 @@ export function consolidateIndex(
   const [segment, indexFile, json] = wasm.indexConsolidate(
     params.schemaJson,
     JSON.stringify(params.index),
-    params.fingerprint,
     rowsJson,
     params.segmentId,
     params.indexFileId,

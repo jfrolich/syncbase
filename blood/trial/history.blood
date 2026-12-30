@@ -113,8 +113,7 @@ priv fn flush(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncba
         }
         rows.push(syncbase.core.ConsolidationRow { key, row, old })
     }
-    let fingerprint = syncbase.core.schema_fingerprint(s.schema, s.version)
-    let c = syncbase.core.consolidate(s.schema, s.index, fingerprint, rows, segment_id, options, file_id)?
+    let c = syncbase.core.consolidate(s.schema, s.index, rows, segment_id, options, file_id)?
     syncbase.core.ObjectStore.put(segment_id, c.segment.bytes)?
     if c.index_file is .Some(bytes) { syncbase.core.ObjectStore.put(syncbase.core.index_object_key(file_id), bytes)? }
     put_json(mut w, c.segment.meta)
@@ -286,7 +285,9 @@ priv fn rebase(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncb
     let built: Option<syncbase.core.Reindexed> = .None
     if r.flag()? {
         let x = syncbase.core.ServerIndex.from_json(r.blob()?)?
-        built = .Some(syncbase.core.Reindexed { stats: x.stats.clone(), next_doc_id: x.next_doc_id.clone(), schema: x.schema.clone() })
+        let schemas = std.BTreeMap.new<str, str>()
+        x.schemas.for_each { m, writers => writers.for_each { f, _ => schemas.insert(m.clone(), f.clone()) } }
+        built = .Some(syncbase.core.Reindexed { stats: x.stats.clone(), next_doc_id: x.next_doc_id.clone(), schemas })
     }
     if syncbase.core.rebase_index(base, current, layout.runs, replaced, levels, built)? is .Some(x) { put_json(mut w, x) }
 }
@@ -326,8 +327,14 @@ priv fn reindex(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { sync
     let outputs = run_index_merge(spec, interrupt)?
     w.push_u64_le(x.docs)
     put_layout(mut w, s.index.after_reindex(outputs))
-    let made = x.result(syncbase.core.schema_fingerprint(s.schema, s.version))
-    put_json(mut w, syncbase.core.ServerIndex { next_doc_id: made.next_doc_id.clone(), stats: made.stats.clone(), schema: made.schema.clone() })
+    let made = x.result(syncbase.core.schema_fingerprints(s.schema, s.version))
+    let schemas = std.BTreeMap.new<str, std.BTreeMap<str, u64>>()
+    made.schemas.for_each { m, f =>
+        let writers = std.BTreeMap.new<str, u64>()
+        writers.insert(f.clone(), 1)
+        schemas.insert(m.clone(), writers)
+    }
+    put_json(mut w, syncbase.core.ServerIndex { next_doc_id: made.next_doc_id.clone(), stats: made.stats.clone(), schemas })
 }
 
 priv fn rule_number(x: syncbase.core.CheckRule) -> u8 {
@@ -406,7 +413,7 @@ priv fn evict(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncba
     let made = changes.build_file(file_id, s.schema, s.transformer)?
     syncbase.core.publish_index_file(mut runs, mut deleted, made, gone)?
     put_json(mut w, deleted)
-    put_json(mut w, syncbase.core.ServerIndex { runs, next_doc_id: changes.next_doc_id(), stats: changes.stats(), schema: s.index.schema.clone() })
+    put_json(mut w, syncbase.core.ServerIndex { runs, next_doc_id: changes.next_doc_id(), stats: changes.stats(), schemas: s.index.schemas.clone() })
     put_json(mut w, syncbase.core.recount_stats(s.schema, kept)?)
 }
 

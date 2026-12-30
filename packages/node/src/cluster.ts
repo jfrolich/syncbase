@@ -633,7 +633,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   }
 
   const l0FanIn = Math.max(1, (typeof autoCompaction === "object" ? autoCompaction.l0FanIn : undefined) ?? DEFAULT_L0_FAN_IN);
-  let indexFingerprint: string | undefined;
+  let indexFingerprints: Record<string, string> | undefined;
 
   /** The sequencer's own trigger for `autoCompaction`: enough `l0` segments, or an index step or reindex due. */
   function compactionDue(sequencer: WorkspaceSequencer): boolean {
@@ -642,8 +642,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     if (root.l0.length >= l0FanIn) return true;
     if (!indexWasm) return false;
     if (indexWasm.indexJobDue(JSON.stringify(root.index), indexCompactionOptionsJson())) return true;
-    indexFingerprint ??= indexWasm.indexSchemaFingerprint(JSON.stringify(schema), Math.max(1, options.schemaVersion ?? 1));
-    return indexNeedsReindex(root.index, indexFingerprint, sequencer.manifest.segments.length > 0);
+    indexFingerprints ??= JSON.parse(indexWasm.indexSchemaFingerprints(JSON.stringify(schema), Math.max(1, options.schemaVersion ?? 1))) as Record<string, string>;
+    return indexNeedsReindex(root.index, indexFingerprints, sequencer.manifest.segments);
   }
 
   const nodeId = `${options.nodeName ?? "node"}-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;

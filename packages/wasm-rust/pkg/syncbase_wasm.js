@@ -3614,7 +3614,6 @@ export function indexApplyUpdate(current_json, update_json) {
  * (`docIds` per input row: the id its versions carry after this write).
  * @param {string} schema_json
  * @param {string} index_json
- * @param {string} fingerprint
  * @param {string} rows_json
  * @param {string} segment_id
  * @param {string} index_file_id
@@ -3622,25 +3621,22 @@ export function indexApplyUpdate(current_json, update_json) {
  * @param {number | null} [block_size]
  * @returns {Array<any>}
  */
-export function indexConsolidate(schema_json, index_json, fingerprint, rows_json, segment_id, index_file_id, schema_version, block_size) {
-    const val7 = +schema_version;
-    const val8 = +(isLikeNone(block_size) ? Number.MAX_SAFE_INTEGER : (block_size) >>> 0);
-    let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5;
+export function indexConsolidate(schema_json, index_json, rows_json, segment_id, index_file_id, schema_version, block_size) {
+    const val6 = +schema_version;
+    const val7 = +(isLikeNone(block_size) ? Number.MAX_SAFE_INTEGER : (block_size) >>> 0);
+    let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
     try {
         ptr0 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         len0 = WASM_VECTOR_LEN;
         ptr1 = passStringToWasm0(index_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         len1 = WASM_VECTOR_LEN;
-        ptr2 = passStringToWasm0(fingerprint, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        ptr2 = passStringToWasm0(rows_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         len2 = WASM_VECTOR_LEN;
-        ptr3 = passStringToWasm0(rows_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        ptr3 = passStringToWasm0(segment_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         len3 = WASM_VECTOR_LEN;
-        ptr4 = passStringToWasm0(segment_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        ptr4 = passStringToWasm0(index_file_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         len4 = WASM_VECTOR_LEN;
-        ptr5 = passStringToWasm0(index_file_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        len5 = WASM_VECTOR_LEN;
     } catch (e) {
-        if (ptr5) { wasm.__wbindgen_free(ptr5, len5 * 1, 1); }
         if (ptr4) { wasm.__wbindgen_free(ptr4, len4 * 1, 1); }
         if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
         if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
@@ -3648,7 +3644,7 @@ export function indexConsolidate(schema_json, index_json, fingerprint, rows_json
         if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
         throw e;
     }
-    const ret = wasm.indexConsolidate(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, val7, val8);
+    const ret = wasm.indexConsolidate(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, val6, val7);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -3825,7 +3821,7 @@ export function indexPickJob(index_json, levels_json, options_json) {
  * other than by gaining runs from consolidation (the job must be aborted).
  * `runs_json` is the `runs` of `indexAfterJob` / `indexAfterReindex`,
  * `replaced_json` the ids of the runs the step read as inputs.
- * `reindex_json` (`{ stats, nextDocId, schema }`) marks a reindex.
+ * `reindex_json` (`{ stats, nextDocId, schemas }`) marks a reindex.
  * @param {string} base_json
  * @param {string} current_json
  * @param {string} runs_json
@@ -3921,20 +3917,21 @@ export function indexRunsMergeSpec(chains_json, schema_json, id_prefix, max_file
 }
 
 /**
- * [`schema_fingerprint`]: changes when indexed or full-text fields,
- * declared indexes, analyzers or the schema version change.
+ * [`schema_fingerprints`]: JSON `{ [model]: fingerprint }`. One changes when the
+ * model's indexed or full-text fields, declared indexes, analyzers or the
+ * schema version change.
  * @param {string} schema_json
  * @param {number} schema_version
  * @returns {string}
  */
-export function indexSchemaFingerprint(schema_json, schema_version) {
+export function indexSchemaFingerprints(schema_json, schema_version) {
     let deferred4_0;
     let deferred4_1;
     try {
         const val2 = +schema_version;
         const ptr0 = passStringToWasm0(schema_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.indexSchemaFingerprint(ptr0, len0, val2);
+        const ret = wasm.indexSchemaFingerprints(ptr0, len0, val2);
         var ptr3 = ret[0];
         var len3 = ret[1];
         if (ret[3]) {

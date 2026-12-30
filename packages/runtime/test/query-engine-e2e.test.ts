@@ -786,6 +786,57 @@ describe("client remote transport <-> local Rust engine parity", () => {
 });
 
 describe("schema upgrades, HTTP 426, and HTTP 400", () => {
+  test("a changed or added model leaves the others answering, for the old and the new server of a deploy", async () => {
+    @model({ name: "Session", loadStrategy: "instant" })
+    class Session extends Model {
+      @field({ indexed: true }) accessor branch = "";
+    }
+    @model({ name: "Note", loadStrategy: "instant" })
+    class Note extends Model {
+      @field({ indexed: true }) accessor branch = "";
+      @field() accessor kind = "";
+    }
+    @model({ name: "File", loadStrategy: "partial" })
+    class File extends Model {
+      @field({ indexed: true }) accessor branch = "";
+    }
+    const before = buildSchemaDescriptor([Session, Note]);
+    const after = buildSchemaDescriptor([Session, Note, File]);
+    after.models.Note!.fields.find((f) => f.name === "kind")!.indexed = true;
+    const r2 = new MemoryR2Bucket();
+    const codec = createWasmSegmentCodec(wasm);
+    const sequencer = (schema: typeof before) => new WorkspaceSequencer({ workspaceId: WS, schema, sql: createMemorySql(), r2, wasm, segmentCodec: codec });
+    const seq = sequencer(before);
+    await seq.commitBatch({
+      userId: "admin",
+      syncGroups: USERS.admin!,
+      mutations: ["Session", "Note"].map((name, i) => (
+        { localSeq: i + 1, clientEventId: name, op: { op: "put", model: name, id: rid(name), fields: { branch: "main" }, syncGroups: ["team:eng"] } })),
+    });
+    await seq.flushL0ToR2();
+    const answers = async (schema: typeof before) => {
+      const worker = createSyncbaseWorker({
+        schema,
+        segmentCodec: codec,
+        hotReadSource: "r2-only",
+        authenticate: async () => ({ workspaceId: WS, userId: "admin", syncGroups: USERS.admin! }),
+        getR2: () => r2,
+        getSequencer: () => seq,
+        upgradeToFanout: async () => new Response("ws"),
+      });
+      const of = async (name: string) => {
+        const res = await post<QueryResult>(worker, "/sync/query", { model: name, filter: { type: "eq", field: "branch", value: "main" } }, { user: "admin" });
+        return res.status === 200 ? ids(res.body).length : res.status;
+      };
+      return { Session: await of("Session"), Note: await of("Note"), ...(schema.models.File ? { File: await of("File") } : {}) };
+    };
+    expect(await answers(before)).toEqual({ Session: 1, Note: 1 });
+    expect(await answers(after)).toEqual({ Session: 1, Note: 503, File: 0 });
+    await sequencer(after).compactIndex();
+    expect(await answers(before)).toEqual({ Session: 1, Note: 503 });
+    expect(await answers(after)).toEqual({ Session: 1, Note: 1, File: 0 });
+  });
+
   test("queries answer 503 index-building until the sequencer migrated and reindexed schemaVersion 1 segments", async () => {
     @model({ name: "Task", loadStrategy: "instant" })
     class TaskV1 extends Model {

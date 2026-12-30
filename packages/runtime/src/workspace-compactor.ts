@@ -237,8 +237,8 @@ export class WorkspaceCompactor {
             return true;
           }
           const targetVersion = Math.max(1, o.schemaVersion ?? manifest.schemaVersion ?? 1);
-          const fp = wasm.indexSchemaFingerprint(JSON.stringify(o.schema), targetVersion);
-          if (indexNeedsReindex(manifest.index, fp, resolved.all.length > 0)) return true;
+          const fingerprints = JSON.parse(wasm.indexSchemaFingerprints(JSON.stringify(o.schema), targetVersion)) as Record<string, string>;
+          if (indexNeedsReindex(manifest.index, fingerprints, resolved.all)) return true;
         }
         return false;
       };

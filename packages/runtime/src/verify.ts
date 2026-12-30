@@ -39,6 +39,7 @@ import {
   hasSearchIndex,
   indexFilesOf,
   indexObjectKey,
+  indexedFor,
   resolveIndexLevels,
   type SyncbaseIndexWasm,
 } from "./search-index.ts";
@@ -380,13 +381,8 @@ export async function verifyWorkspace(
   if (options.schema && hasSearchIndex(wasm) && !missingIndexFile && issues.length === 0) {
     try {
       const schemaVersion = options.schemaVersion ?? manifest.schemaVersion;
-      const fingerprint = wasm.indexSchemaFingerprint(
-        JSON.stringify(options.schema),
-        schemaVersion,
-      );
-      const exact =
-        manifest.index.schema === fingerprint ||
-        (manifest.index.runs.length === 0 && manifest.index.levels === null);
+      const fingerprints = JSON.parse(wasm.indexSchemaFingerprints(JSON.stringify(options.schema), schemaVersion)) as Record<string, string>;
+      const exact = Object.keys(manifest.index.nextDocId).every((m) => indexedFor(manifest.index, m, fingerprints[m]));
       const manifestJson = executorManifestJson(wasm, {
         segments: allSegments,
         index: manifest.index,

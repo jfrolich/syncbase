@@ -13,7 +13,7 @@ use syncbase_core::index::check::check_index;
 use syncbase_core::index::server::{
     apply_update, consolidate, executor_manifest, index_after_job, index_after_reindex,
     index_job_due, job_merge_spec, pick_index_job, rebase_index, resolve_runs, runs_merge_spec,
-    schema_fingerprint, ConsolidationRow, IndexCompactionOptions, IndexLevels, IndexRunBuilder,
+    schema_fingerprints, ConsolidationRow, IndexCompactionOptions, IndexLevels, IndexRunBuilder,
     IndexUpdate, ServerIndex, Stats,
 };
 use syncbase_core::index::{IndexFileMeta, IndexMergeJob, IndexMergeSpec, IndexRun, MergeStep, RunJob};
@@ -63,12 +63,13 @@ fn arr(items: &[JsValue]) -> Array {
     items.iter().collect()
 }
 
-/// [`schema_fingerprint`]: changes when indexed or full-text fields,
-/// declared indexes, analyzers or the schema version change.
-#[wasm_bindgen(js_name = indexSchemaFingerprint)]
-pub fn index_schema_fingerprint(schema_json: &str, schema_version: u32) -> Result<String, JsValue> {
+/// [`schema_fingerprints`]: JSON `{ [model]: fingerprint }`. One changes when the
+/// model's indexed or full-text fields, declared indexes, analyzers or the
+/// schema version change.
+#[wasm_bindgen(js_name = indexSchemaFingerprints)]
+pub fn index_schema_fingerprints(schema_json: &str, schema_version: u32) -> Result<String, JsValue> {
     let schema: SchemaDescriptor = parse(schema_json, "schema")?;
-    Ok(schema_fingerprint(&schema, schema_version))
+    to_json(&schema_fingerprints(&schema, schema_version))
 }
 
 /// One consolidation (RFC 0003 section 8.1). `rows_json` is
@@ -82,7 +83,6 @@ pub fn index_schema_fingerprint(schema_json: &str, schema_version: u32) -> Resul
 pub fn index_consolidate(
     schema_json: &str,
     index_json: &str,
-    fingerprint: &str,
     rows_json: &str,
     segment_id: &str,
     index_file_id: &str,
@@ -104,7 +104,6 @@ pub fn index_consolidate(
     let c = consolidate(
         &schema,
         &index,
-        fingerprint,
         rows,
         segment_id,
         index_file_id,
@@ -235,14 +234,14 @@ pub fn index_after_reindex_js(index_json: &str, outputs_json: &str) -> Result<St
 struct ReindexResult {
     stats: Stats,
     next_doc_id: BTreeMap<String, u64>,
-    schema: String,
+    schemas: BTreeMap<String, String>,
 }
 
 /// [`rebase_index`]: JSON `ServerIndex`, or `null` when `current` changed
 /// other than by gaining runs from consolidation (the job must be aborted).
 /// `runs_json` is the `runs` of `indexAfterJob` / `indexAfterReindex`,
 /// `replaced_json` the ids of the runs the step read as inputs.
-/// `reindex_json` (`{ stats, nextDocId, schema }`) marks a reindex.
+/// `reindex_json` (`{ stats, nextDocId, schemas }`) marks a reindex.
 #[wasm_bindgen(js_name = indexRebase)]
 pub fn index_rebase(
     base_json: &str,
@@ -268,7 +267,7 @@ pub fn index_rebase(
         new_levels,
         reindex
             .as_ref()
-            .map(|r| (&r.stats, &r.next_doc_id, r.schema.as_str())),
+            .map(|r| (&r.stats, &r.next_doc_id, &r.schemas)),
     )
     .map_err(err)?;
     to_json(&next)

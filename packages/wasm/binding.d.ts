@@ -753,7 +753,7 @@ export function indexApplyUpdate(current_json: string, update_json: string): str
  * json]`, `json` = `{ update: IndexUpdate, docIds: (number | null)[] }`
  * (`docIds` per input row: the id its versions carry after this write).
  */
-export function indexConsolidate(schema_json: string, index_json: string, fingerprint: string, rows_json: string, segment_id: string, index_file_id: string, schema_version: number, block_size?: number | null): Array<any>;
+export function indexConsolidate(schema_json: string, index_json: string, rows_json: string, segment_id: string, index_file_id: string, schema_version: number, block_size?: number | null): Array<any>;
 
 /**
  * [`executor_manifest`]: the engine manifest `WasmIndexExecution` and
@@ -784,7 +784,7 @@ export function indexPickJob(index_json: string, levels_json: string, options_js
  * other than by gaining runs from consolidation (the job must be aborted).
  * `runs_json` is the `runs` of `indexAfterJob` / `indexAfterReindex`,
  * `replaced_json` the ids of the runs the step read as inputs.
- * `reindex_json` (`{ stats, nextDocId, schema }`) marks a reindex.
+ * `reindex_json` (`{ stats, nextDocId, schemas }`) marks a reindex.
  */
 export function indexRebase(base_json: string, current_json: string, runs_json: string, replaced_json: string, new_levels?: string | null, reindex_json?: string | null): string;
 
@@ -794,10 +794,11 @@ export function indexRebase(base_json: string, current_json: string, runs_json: 
 export function indexRunsMergeSpec(chains_json: string, schema_json: string, id_prefix: string, max_file_bytes: number, read_ahead_bytes?: number | null): string;
 
 /**
- * [`schema_fingerprint`]: changes when indexed or full-text fields,
- * declared indexes, analyzers or the schema version change.
+ * [`schema_fingerprints`]: JSON `{ [model]: fingerprint }`. One changes when the
+ * model's indexed or full-text fields, declared indexes, analyzers or the
+ * schema version change.
  */
-export function indexSchemaFingerprint(schema_json: string, schema_version: number): string;
+export function indexSchemaFingerprints(schema_json: string, schema_version: number): string;
 
 /**
  * Merge full-state `SBW1` updates of a built-in CRDT codec (`pn_counter`,
