@@ -638,6 +638,8 @@ public final class SyncbaseClient {
     @ObservationIgnored private var waiting: [CheckedContinuation<Void, Never>] = []
     /// The connections in a row that failed or ended before one was `proven`.
     @ObservationIgnored private var reconnectAttempt = 0
+    /// The wait before the next attempt, which `reconnectNow` ends.
+    @ObservationIgnored private var resting: Task<Void, Never>?
     /// Why the server closed the last connection, until a later one is `proven`.
     @ObservationIgnored private var ended: String?
     @ObservationIgnored private var proving: Task<Void, any Error>?
@@ -798,6 +800,31 @@ public final class SyncbaseClient {
             lastError = String(describing: error)
             throw error
         }
+    }
+
+    /// Call it when this device wakes or its network changes. Lost connections, those of the open rooms
+    /// too, are made again now and not after their backoff. One that seems open has 5 seconds to answer,
+    /// because a network that went away does not always say so.
+    public func reconnectNow() { reconnectNow(within: .seconds(5)) }
+
+    func reconnectNow(within limit: Duration) {
+        for room in rooms.values { room.client.reconnectNow(within: limit) }
+        if connectionState == .reconnecting {
+            reconnectAttempt = 0
+            resting?.cancel()
+        } else if connectionState == .connected, let task = socket {
+            let answer = Deadline(after: limit) { [weak self] in self?.socketClosed(task, error: URLError(.timedOut)) }
+            Task {
+                await syncSubscriptions()
+                answer.stop()
+            }
+        }
+    }
+
+    private func rest(_ milliseconds: Double) async {
+        let wait = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(milliseconds)) }
+        resting = wait
+        await wait.value
     }
 
     public func disconnect() {
@@ -1114,7 +1141,7 @@ public final class SyncbaseClient {
                     guard !self.isDisposed else { return }
                     self.setState(.reconnecting)
                     let attempt = self.generation
-                    try? await Task.sleep(for: .milliseconds(delay))
+                    await self.rest(Double(delay))
                     guard self.generation == attempt else { return }
                     delay = min(delay * 2, 16_000)
                 }
@@ -1716,16 +1743,20 @@ public final class SyncbaseClient {
         refused(task)
         guard !isRevoked else { return }
         let attempt = generation
+        // Its token ended, as every token does: nothing is wrong, so there is nothing to wait for.
+        let expired = reconnectAttempt == 0 && (task as? URLSessionWebSocketTask)?.closeCode.rawValue == 4401
         closeSocket()
         awarenessPeers = awarenessPeers.mapValues { $0.filter { $0.value.connectionId == nil } }
         setState(.reconnecting)
         ended = Self.closeReason(task) ?? ended
         lastError = Self.closeReason(task) ?? String(describing: error)
         Task {
+            var rests = !expired
             while !isDisposed {
                 reconnectAttempt = min(reconnectAttempt + 1, 6)
                 // Random, so that clients which lost one server do not come back together.
-                try? await Task.sleep(for: .milliseconds(Double(250 << reconnectAttempt) * .random(in: 0.5 ... 1)))
+                if rests { await rest(Double(250 << reconnectAttempt) * .random(in: 0.5 ... 1)) }
+                rests = true
                 guard generation == attempt, !isDisposed, socket == nil else { return }
                 do {
                     try await openSocket()

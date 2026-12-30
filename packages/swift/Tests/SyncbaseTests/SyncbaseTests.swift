@@ -127,6 +127,38 @@ final class SyncbaseTests: XCTestCase {
     }
 
     @MainActor
+    func testReconnectNowFindsADeadConnectionAndEndsTheBackoff() async throws {
+        // Every new connection asks for a token first, and gets none.
+        let (asked, ask) = AsyncStream<Void>.makeStream()
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            schemaJSON: Self.schemaJSON, userId: "me", tokenProvider: { ask.yield(); throw URLError(.notConnectedToInternet) }))
+        try await client.hydrate(body: Data(#"{"rows":[],"headSeq":0}"#.utf8), setHead: true)
+        let ack = #"{"type":"hello_ack","headSeq":0}"#
+        // A connection that answers stays.
+        try await client.openSocket(ScriptedSocket([ack]))
+        client.reconnectNow(within: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(client.connectionState, .connected)
+
+        // One that takes what is sent and says nothing does not.
+        try await client.openSocket(ScriptedSocket([ack], answers: false))
+        client.reconnectNow(within: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(client.connectionState, .reconnecting)
+
+        // The third wait is one of a second or more. It ends when asked.
+        var tries = asked.makeAsyncIterator()
+        await tries.next()
+        await tries.next()
+        try await Task.sleep(for: .milliseconds(50))
+        let start = ContinuousClock.now
+        client.reconnectNow()
+        await tries.next()
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(300))
+        client.disconnect()
+    }
+
+    @MainActor
     func testSnapshotDuringRepairPausesHandshakeDeadline() async throws {
         let session = URLSessionConfiguration.ephemeral
         session.protocolClasses = [StubServer.self]
@@ -995,11 +1027,12 @@ private actor ScriptedSocket: SyncSocket {
     var messages: [String]
     /// The writes of each `mutate` message the client sent.
     var mutates: [[String]] = []
-    init(_ messages: [String]) { self.messages = messages }
+    let answers: Bool
+    init(_ messages: [String], answers: Bool = true) { (self.messages, self.answers) = (messages, answers) }
     func send(_ message: URLSessionWebSocketTask.Message) async throws {
         guard case let .data(data) = message,
               let msg = try JSONSerialization.jsonObject(with: Data(try decodeWireJson(bytes: data).utf8)) as? [String: Any] else { return }
-        if msg["type"] as? String == "subscribe", let ack = msg["ackId"] as? Int, ack > 0 {
+        if answers, msg["type"] as? String == "subscribe", let ack = msg["ackId"] as? Int, ack > 0 {
             messages.append(#"{"type":"subscribed","ackId":\#(ack)}"#)
         }
         if let writes = msg["mutations"] as? [[String: Any]] { mutates.append(writes.compactMap { $0["clientEventId"] as? String }) }
