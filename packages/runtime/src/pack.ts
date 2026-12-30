@@ -35,6 +35,12 @@ export const DEFAULT_PACK_BLOCK_TARGET_BYTES = 24 * 1024;
 export const DEFAULT_MAX_BLOCK_SYNC_GROUPS = 64;
 /** Bytes read from the end of a pack in the hope of getting trailer and footer in one request. */
 const TAIL_READ_BYTES = 8 * 1024;
+/** A pack up to this size is read whole while catching up: its footer and blocks would be two requests. */
+const WHOLE_PACK_BYTES = 256 * 1024;
+/** Packs read at the same time while catching up. A Worker has six connections. */
+const CATCH_UP_READS = 6;
+/** After this long a page ends with what it has. A client gives one 10 seconds, and would ask for the same again. */
+const CATCH_UP_MS = 4_000;
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -280,6 +286,7 @@ export class DeltaFold {
   private readonly _allowed: Set<string>;
   private readonly _evicted = new Map<string, Eviction>();
   private _lastSeq: number;
+  private _ended = false;
 
   private readonly _unfiltered: boolean;
 
@@ -300,8 +307,14 @@ export class DeltaFold {
     return Array.from(this._evicted.values(), key => partitionId ? { ...key, partitionId } : key);
   }
 
+  /** The page has its `limit`, or was ended before that. */
   get full(): boolean {
-    return this.limit > 0 && this.events.length >= this.limit;
+    return this._ended || (this.limit > 0 && this.events.length >= this.limit);
+  }
+
+  /** Take no more: the client asks for the rest from `lastSeq`. */
+  end(): void {
+    this._ended = true;
   }
 
   private sees(route: { groups: string[]; hashes: number[] }): boolean {
@@ -420,30 +433,32 @@ async function readPackBlocks(
   return blocks.map((block) => decodeBlock(bytesByBlock.get(block)!, block.crc32));
 }
 
-/** Push the events of one pack after `fold.lastSeq` (and `<= upToSeq`) into `fold`, reading only the blocks needed. */
-export async function foldPackEvents(
+/**
+ * The events of one pack in `afterSeq + 1 ..= upToSeq`, for a `DeltaFold` to filter. Reads only the blocks
+ * needed, or a pack of a known small `size` whole: one request instead of two.
+ */
+async function readPackEvents(
   store: ObjectStoreLike,
   key: string,
-  fold: DeltaFold,
+  afterSeq: number,
   syncGroups: readonly string[] | undefined,
-  options: { cache?: SegmentBlockCache; upToSeq?: number } = {},
-): Promise<void> {
+  options: { cache?: SegmentBlockCache; upToSeq?: number; size?: number } = {},
+): Promise<CommittedEvent[]> {
+  const upToSeq = options.upToSeq ?? Number.MAX_SAFE_INTEGER;
+  const wanted = (e: CommittedEvent) => e.seq > afterSeq && e.seq <= upToSeq;
+  if (!options.cache && options.size !== undefined && options.size <= WHOLE_PACK_BYTES) {
+    return decodeDeltaPack(await getBytes(store, key)).events.filter(wanted);
+  }
   const footer = await readPackFooter(store, key, options.cache);
   const allowed = new Set(syncGroups);
-  const afterSeq = fold.lastSeq;
-  const upToSeq = options.upToSeq ?? Number.MAX_SAFE_INTEGER;
-  const wanted = footer.blocks.filter(
+  const blocks = footer.blocks.filter(
     (b) =>
       b.lastSeq > afterSeq &&
       b.firstSeq <= upToSeq &&
       (!syncGroups || b.syncGroups.length === 0 || b.syncGroups.some((g) => allowed.has(g))),
   );
-  if (wanted.length === 0) return;
-  for (const events of await readPackBlocks(store, key, wanted, options.cache)) {
-    for (const ev of events) {
-      if (ev.seq <= upToSeq) fold.push(ev);
-    }
-  }
+  if (blocks.length === 0) return [];
+  return (await readPackBlocks(store, key, blocks, options.cache)).flat().filter(wanted);
 }
 
 /**
@@ -460,7 +475,7 @@ export async function readPackEventsRange(
   cache?: SegmentBlockCache,
 ): Promise<{ events: CommittedEvent[]; evictedKeys: Eviction[]; lastSeq: number }> {
   const fold = new DeltaFold(syncGroups, afterSeq);
-  await foldPackEvents(store, key, fold, syncGroups, { cache });
+  for (const ev of await readPackEvents(store, key, afterSeq, syncGroups, { cache })) fold.push(ev);
   const footer = await readPackFooter(store, key, cache);
   const covered = parsePackKey(key)?.lastSeq ?? 0;
   return {
@@ -624,14 +639,19 @@ export async function catchUpFromPacks(
       return { status: "rebootstrap", reason: "cutoff", packBytes: selectedBytes };
     }
     const fold = new DeltaFold(params.syncGroups, params.afterSeq, params);
+    const until = Date.now() + CATCH_UP_MS;
     try {
-      for (const pack of selected) {
-        if (fold.full) break;
-        if (pack.lastSeq <= fold.lastSeq) continue;
-        await foldPackEvents(store, pack.key, fold, params.syncGroups, {
-          cache: params.cache,
-          upToSeq: params.flushedSeq,
-        });
+      // A busy room has a small pack for every few events. One after another, a hundred take longer than
+      // the 10 seconds a client waits.
+      for (let at = 0; at < selected.length && !fold.full; at += CATCH_UP_READS) {
+        const read = await Promise.all(selected.slice(at, at + CATCH_UP_READS).map((pack) =>
+          readPackEvents(store, pack.key, params.afterSeq, params.syncGroups, {
+            cache: params.cache,
+            upToSeq: params.flushedSeq,
+            size: pack.size,
+          })));
+        for (const events of read) for (const ev of events) fold.push(ev);
+        if (fold.lastSeq > params.afterSeq && fold.lastSeq < params.flushedSeq && Date.now() >= until) fold.end();
       }
     } catch (err) {
       if (!(err instanceof PackObjectMissingError)) throw err;

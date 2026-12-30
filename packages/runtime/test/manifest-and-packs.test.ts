@@ -1,5 +1,5 @@
 import { loadSyncbaseWasm } from "@syncbase/wasm";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import type { CommittedEvent, MutationOp, RowKey, ServerBatch } from "@syncbase/client";
 import { createInProcessHost, decodeRow, modelSubscriptionHash, subscriptionHash } from "@syncbase/client";
 import { emittingTransport, hostWasm, memoryOpfs } from "./host-helpers.ts";
@@ -491,6 +491,67 @@ describe("RFC 0002 Phase 3: delta packs", () => {
       factor: Number.POSITIVE_INFINITY,
     });
     expect(gap).toMatchObject({ status: "rebootstrap", reason: "gap" });
+  });
+
+  test("many small packs are read side by side, one request each, and still fold in order", async () => {
+    const store = new MemoryObjectStore();
+    const prefix = "workspaces/ws";
+    for (let seq = 1; seq <= 40; seq++) {
+      await store.put(packObjectKey(prefix, seq, seq), encodeDeltaPack([ev(seq, rid(`i-${seq}`), ["team:a"])]));
+    }
+    let gets = 0, open = 0, most = 0;
+    const slow = new FaultInjectingObjectStore(store);
+    const get = slow.get.bind(slow);
+    slow.get = async (key, options) => {
+      const nth = gets++;
+      most = Math.max(most, ++open);
+      // Later requests of a window answer first.
+      await new Promise((resolve) => setTimeout(resolve, 6 - (nth % 6)));
+      open--;
+      return get(key, options);
+    };
+    const read = async (limit?: number) => {
+      gets = most = 0;
+      const caught = await catchUpFromPacks(slow, prefix, {
+        afterSeq: 3, flushedSeq: 38, syncGroups: ["team:a"], visibleSegmentBytes: 1, factor: Number.POSITIVE_INFINITY, limit,
+      });
+      if (caught.status !== "ok") throw new Error("expected ok");
+      return caught.fold.events.map((e) => e.seq);
+    };
+    expect(await read()).toEqual(Array.from({ length: 35 }, (_, i) => 4 + i));
+    expect(gets).toBe(35);
+    expect(most).toBe(6);
+    // A page that is full stops asking for more.
+    expect(await read(5)).toEqual([4, 5, 6, 7, 8]);
+    expect(gets).toBeLessThanOrEqual(11);
+  });
+
+  test("a slow store gives a client pages that move on, never one that takes too long", async () => {
+    const store = new MemoryObjectStore(), sql = bunSqlite(), write = v2Sequencer(store, sql);
+    for (let i = 1; i <= 30; i++) {
+      await write.commitBatch(entry(`c${i}`, [put(rid(`i-${i}`), { title: `t${i}` }, ["team:a"])]));
+      if (i <= 28) await write.flushL0ToR2();
+    }
+    const slow = new FaultInjectingObjectStore(store);
+    const get = slow.get.bind(slow);
+    let now = Date.now();
+    const seq = v2Sequencer(slow, sql, { catchUpFactor: Number.POSITIVE_INFINITY });
+    await seq.ensureInitialized();
+    slow.get = async (key, options) => { setSystemTime(new Date(now += 500)); return get(key, options); };
+    try {
+      const seqs: number[] = [];
+      let pages = 0;
+      for (let at = 0, more = true; more; pages++) {
+        const before = now, page = await seq.readDelta(at, ["team:a"], { limit: 250, through: { headSeq: 30 } });
+        expect(page.rebootstrapRequired).toBe(false);
+        expect(now - before).toBeLessThan(8_000);
+        expect(page.headSeq).toBeGreaterThan(at);
+        seqs.push(...page.events.map((e) => e.seq));
+        [at, more] = [page.headSeq, page.hasMore!];
+      }
+      expect(seqs).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
+      expect(pages).toBeGreaterThan(1);
+    } finally { setSystemTime(); }
   });
 
   test("mergeAdjacentPacks merges a run of small packs, deletes inputs afterwards, and leaves the manifest alone", async () => {
