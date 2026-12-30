@@ -16,6 +16,11 @@ pub struct LoadedSchema {
 
 pub fn load(bytes: &[u8]) -> Result<LoadedSchema, String> {
     let raw: Json = serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON: {e}"))?;
+    if let Some(name) = server_only_model(&raw) {
+        return Err(format!(
+            "model '{name}' is server-only, and this server runs no server commands to write it"
+        ));
+    }
     let version = |v: Option<&Json>| v.and_then(Json::as_u64).map_or(1, |n| n.max(1) as u32);
     if raw.get("lockfileVersion").is_some() {
         let ir = raw.get("ir").ok_or("a lockfile without `ir`")?;
@@ -39,6 +44,17 @@ pub fn load(bytes: &[u8]) -> Result<LoadedSchema, String> {
         schema_version: 1,
         min_client_version: 1,
     })
+}
+
+/// A model whose rows no client may see. This server would serve it like any other.
+fn server_only_model(raw: &Json) -> Option<String> {
+    let models = raw.get("ir").unwrap_or(raw).get("models")?;
+    let of = |m: &Json, name: &str| (m["syncMode"] == "server-only").then(|| name.to_string());
+    match models {
+        Json::Array(ir) => ir.iter().find_map(|m| of(m, m["name"].as_str().unwrap_or_default())),
+        Json::Object(descriptor) => descriptor.iter().find_map(|(name, m)| of(m, name)),
+        _ => None,
+    }
 }
 
 /// `fieldTypeOfKind`.
@@ -122,4 +138,25 @@ fn descriptor_of_ir(ir: &Json) -> Result<SchemaDescriptor, String> {
         );
     }
     serde_json::from_value(json!({ "models": models })).map_err(|e| format!("schema IR: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_a_server_only_model_in_every_form() {
+        for mode in ["server-only", "sync"] {
+            let ir = json!({ "irVersion": 1, "models": [{ "name": "Note", "syncMode": mode }] });
+            let lock = json!({ "lockfileVersion": 1, "ir": ir });
+            let descriptor = json!({ "models": { "Note": { "name": "Note", "fields": [], "syncMode": mode } } });
+            for schema in [ir, lock, descriptor] {
+                let loaded = load(schema.to_string().as_bytes());
+                match mode {
+                    "sync" => assert!(loaded.is_ok(), "{schema}: {loaded:?}"),
+                    _ => assert!(loaded.unwrap_err().contains("'Note' is server-only"), "{schema}"),
+                }
+            }
+        }
+    }
 }

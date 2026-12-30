@@ -564,9 +564,9 @@ export class WorkspaceSequencer {
     this.outboxRunner = new OutboxRunner({ workspaceId: this.workspaceId, scopeKey: options.scopeKey, jobs: this._jobs, get dataId() { return dataId(); },
       transact: tx => this.commitOutbox(tx), snapshot: fn => this.withDurableSnapshot(fn), waitUntil: options.waitUntil,
       getRow: (model, id) => this.getAuthoritativeRow(model, id),
-      query: spec => {
+      query: (spec, options) => {
         reader ??= new EdgeSegmentReader(r2, this._codec, { storagePrefix: this.r2Prefix(), schemaVersion: this.schemaVersion });
-        return reader.readDeclarativeQuery({ workspaceId: this.workspaceId, schema: this.schema, spec, syncGroups: undefined,
+        return reader.readDeclarativeQuery({ workspaceId: this.workspaceId, schema: this.schema, spec, syncGroups: options?.syncGroups,
           tail: async model => ({ "": (await this.readDurableTail(model))[this.partitionId ?? ""]! }) });
       },
     }, options.outbox, options.outboxHost);
@@ -2639,7 +2639,7 @@ export class WorkspaceSequencer {
   async readDelta(
     afterSeq: number,
     syncGroups: string[] | undefined,
-    options?: import("@syncbase/client").DeltaOptions & { evictionPartition?: string },
+    options?: import("@syncbase/client").DeltaOptions & { evictionPartition?: string; serverOnly?: boolean },
   ): Promise<ServerBatch> {
     await this.ensureInitialized();
     const partitionFields = this.partitionId
@@ -2661,7 +2661,7 @@ export class WorkspaceSequencer {
       const flushedSeq = Math.min(this._manifest.flushedSeq, target);
       const caughtUp = this._deltaPacks
         ? await catchUpFromPacks(this._objectStore!, this.r2Prefix(), {
-            limit: options?.limit, subscriptions: options?.subscriptions,
+            limit: options?.limit, subscriptions: options?.subscriptions, serverOnly: options?.serverOnly,
             afterSeq,
             flushedSeq,
             syncGroups,

@@ -35,7 +35,8 @@ export interface ModelScopeSchema {
   foreignKey: string;
 }
 
-export type ModelSyncMode = "sync" | "query-only";
+/** `"server-only"`: no client ever receives the rows, whatever their sync groups. Only server commands and trusted code write them. */
+export type ModelSyncMode = "sync" | "query-only" | "server-only";
 
 export interface ModelSource {
   scope?: ModelScopeSchema;
@@ -200,6 +201,8 @@ export interface DeltaOptions {
 
 /** Server-side history. Removed before a delta crosses the client boundary. */
 export interface RowRoute extends RowKey {
+  /** The model is `server-only`: no client sees the row. */
+  serverOnly?: true;
   full?: MutationOp;
   before: { groups: string[]; hashes: number[] } | null;
   after: { groups: string[]; hashes: number[] };

@@ -178,6 +178,8 @@ A row can carry labels called *sync groups*, such as `team:eng` or `proj:42`. Yo
 
 The same check runs on first load, on paging and on live changes. If a public row becomes private, devices that lose access remove it on the live connection or when they catch up. For writing, the sequencer also refuses edits to rows outside the writer's groups, and you can add your own rules in code, such as "only the creator may delete" or "agents cannot approve".
 
+Some data belongs with your rows but not on a device, such as a key or a job's bookkeeping. Mark its model `syncMode: "server-only"` and no device ever receives a row of it, whatever its groups say. Server commands and jobs read and write it. See [Server-only models]({{origin}}/docs#server-only-models).
+
 Syncbase Cloud keeps project metadata in a separate, reserved `__control` workspace. The dashboard subscribes to it with `@syncbase/client`. Only the server writes to it: after an HTTP change or webhook delivery, it compares the project revision and publishes changed or removed rows. The first read also catches up existing projects. Application tokens cannot open this workspace.
 
 ```ts

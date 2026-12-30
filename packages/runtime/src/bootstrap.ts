@@ -26,10 +26,10 @@ export interface InstantBootstrapOptions {
   fallback: () => Promise<{ rows: Array<{ key: RowKey; row: RowState }>; headSeq: number }>;
 }
 
-/** The instant models of a schema, by name. */
+/** The instant models of a schema, by name: what a bootstrap carries. Never a `server-only` one, whatever a hand-written schema says. */
 export function instantModelNames(schema: SchemaDescriptor): string[] {
   return Object.entries(schema.models)
-    .filter(([, m]) => m.loadStrategy === "instant")
+    .filter(([, m]) => m.loadStrategy === "instant" && m.syncMode !== "server-only")
     .map(([name]) => name)
     .sort();
 }

@@ -20,7 +20,7 @@ import { loadDefaultWasmModule } from "./wasm-codec.ts";
 import type { FanoutBus } from "./host-adapters.ts";
 import type { CommitBatchEntry, FanoutTarget } from "./sequencer.ts";
 import type { RequestResult } from "./commit-pipeline.ts";
-import { DeltaFold } from "./pack.ts";
+import { clientEvents, DeltaFold } from "./pack.ts";
 import { resolveEffectiveGroups, validSyncGroups } from "./sync-groups.ts";
 import { scopeAclAllows, stampScopeOp, type ScopeAcl } from "./commit-pipeline.ts";
 
@@ -518,20 +518,19 @@ export class WorkspaceFanout implements FanoutTarget {
     const boundaries = [...touchedPids].map(pid => [pid,
       Math.max(batch.prevPartitionSeqs?.[pid] ?? 0, this._hotStreams.get(pid)?.repairThrough ?? 0)] as const);
 
+    const scopeEvents = this.scope ? clientEvents(batch.events) : [];
     for (const ws of this.allSockets()) {
       const att = this.readAttachment(ws);
       const matching: CommittedEvent[] = [];
       const evictedKeys: Eviction[] = [];
       const folds = new Map<string, DeltaFold>();
-      for (const ev of batch.events) {
-        if (att.scopeAuthorized && this.scope) {
-          const acl = this.scope.acl();
-          if (!scopeAclAllows(acl, att.syncGroups)) continue;
-          const syncGroups = acl.public ? [] : acl.syncGroups;
-          const { routes: _, ...event } = ev;
-          matching.push({ ...event, syncGroups, op: stampScopeOp(ev.op, syncGroups) });
-          continue;
+      if (att.scopeAuthorized && this.scope) {
+        const acl = this.scope.acl();
+        const syncGroups = acl.public ? [] : acl.syncGroups;
+        if (scopeAclAllows(acl, att.syncGroups)) {
+          matching.push(...scopeEvents.map(ev => ({ ...ev, syncGroups, op: stampScopeOp(ev.op, syncGroups) })));
         }
+      } else for (const ev of batch.events) {
         const pid = ev.partitionId ?? batch.partitionId ?? "";
         let fold = folds.get(pid);
         if (!fold) folds.set(pid, fold = new DeltaFold(att.allSyncGroups ? undefined : att.syncGroups, 0, att));
@@ -1072,7 +1071,7 @@ export class WorkspaceFanout implements FanoutTarget {
     const folds = new Map<HibernatableWebSocket, Map<string, DeltaFold>>();
     return (ws: HibernatableWebSocket, ev: CommittedEvent): boolean => {
       const att = this.readAttachment(ws);
-      if (att.scopeAuthorized) return false;
+      if (att.scopeAuthorized) return !clientEvents([ev]).length;
       let own = folds.get(ws);
       if (!own) folds.set(ws, own = new Map());
       const pid = ev.partitionId ?? "";

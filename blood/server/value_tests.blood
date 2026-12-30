@@ -20,6 +20,15 @@ test "lockfile codecs and ordered JSON and SBW1 mutations" {
     assert (try parse_json("{\"__u8\":[256]}")) is .Err(_)
 }
 
+test "a server-only model is found in every form of a schema" {
+    for text in ["{\"irVersion\":1,\"models\":[{\"name\":\"Note\",\"syncMode\":\"MODE\"}]}",
+        "{\"lockfileVersion\":1,\"ir\":{\"models\":[{\"name\":\"Note\",\"syncMode\":\"MODE\"}]}}",
+        "{\"models\":{\"Note\":{\"name\":\"Note\",\"syncMode\":\"MODE\"}}}"] {
+        assert server_only_model(std.text.replace(text,"MODE","server-only"))? is .Some(name) && name == "Note"
+        assert server_only_model(std.text.replace(text,"MODE","sync"))? is .None
+    }
+}
+
 priv fn shown(b: Batch) -> str {
     let o = Out.message(false)
     o.batch(b)

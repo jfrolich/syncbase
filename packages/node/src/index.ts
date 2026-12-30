@@ -30,6 +30,7 @@ import {
   type CrdtMergeFn,
   type DurableObjectStateLike,
   EdgeSegmentReader,
+  instantModelNames,
   readInstantBootstrap,
   deltaOptions,
   requestedSyncGroups,
@@ -571,11 +572,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     },
   });
 
-  const instantModels = new Set(
-    Object.values(schema.models)
-      .filter((m) => m.loadStrategy === "instant")
-      .map((m) => m.name),
-  );
+  const instantModels = new Set(instantModelNames(schema));
 
   function respond(req: Request, payload: unknown, status = 200): Response {
     if ((req.headers.get("accept") ?? "").includes(SYNCBASE_BINARY_MIME)) {

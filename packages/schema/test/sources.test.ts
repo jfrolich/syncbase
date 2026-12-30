@@ -8,15 +8,19 @@ test("source defaults survive schema compilation and changing a source breaks co
   const Doc = m.model({ syncMode: "query-only", fields: { title: f.string() } });
   expect(Message.loadStrategy).toBe("partial");
   expect(Doc.loadStrategy).toBe("explicit");
+  const Secret = m.model({ scope, syncMode: "server-only", fields: { teamId: f.string().indexed() } });
+  expect(Secret).toMatchObject({ scope, loadStrategy: "explicit" });
+  expect(() => m.model({ syncMode: "server-only", loadStrategy: "instant", fields: {} })).toThrow("clients never load it");
   const compile = (parent: string) => compileSchemaToIR(defineSchema({ version: 1, models: {
-    Team, Message, Doc, Other: Team, Reply: m.model({ scope: { ...scope, parent }, fields: Message.fields }),
+    Team, Message, Doc, Secret, Other: Team, Reply: m.model({ scope: { ...scope, parent }, fields: Message.fields }),
   } }));
   expect(() => compile("Other")).toThrow("one workspace parent");
   const ir = compile("Team");
   const descriptor = schemaIRToDescriptor(ir);
   expect(descriptor.models.Message?.scope).toEqual(scope);
   expect(descriptor.models.Doc?.syncMode).toBe("query-only");
-  const other = compileSchemaToIR(defineSchema({ version: 2, models: { Team, Message, Other: Team, Reply: Message,
+  expect(descriptor.models.Secret).toMatchObject({ scope, syncMode: "server-only" });
+  const other = compileSchemaToIR(defineSchema({ version: 2, models: { Team, Message, Secret, Other: Team, Reply: Message,
     Doc: m.model({ fields: Doc.fields, loadStrategy: "explicit" }) } }));
   expect(diffSchemaIR(ir, other).breaking).toContain("Changed scope or syncMode on 'Doc'");
   const opts = { source: "schema.ts" };

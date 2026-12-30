@@ -228,11 +228,13 @@ export function parseScopeKey(key: string): { kind: string; id: string } {
 }
 
 export function modelSource({ scope, syncMode, loadStrategy }: { scope?: ModelSource["scope"]; syncMode?: string; loadStrategy?: LoadStrategy }): ModelSource & { loadStrategy: LoadStrategy } {
-  if (syncMode !== undefined && syncMode !== "query-only" && syncMode !== "sync") throw new Error("invalid syncMode");
+  if (syncMode !== undefined && syncMode !== "query-only" && syncMode !== "server-only" && syncMode !== "sync") throw new Error("invalid syncMode");
   if (scope && syncMode === "query-only") throw new Error("scoped model cannot be query-only");
   if ((scope || syncMode === "query-only") && loadStrategy === "instant") throw new Error("scoped and query-only models cannot be instant");
+  const serverOnly = syncMode === "server-only";
+  if (serverOnly && loadStrategy !== undefined && loadStrategy !== "explicit") throw new Error("a server-only model has no loadStrategy: clients never load it");
   return {
-    loadStrategy: loadStrategy ?? (scope ? "partial" : syncMode === "query-only" ? "explicit" : "instant"),
+    loadStrategy: loadStrategy ?? (serverOnly ? "explicit" : scope ? "partial" : syncMode === "query-only" ? "explicit" : "instant"),
     ...(scope && { scope: { kind: scope.kind, parent: scope.parent, foreignKey: scope.foreignKey } }),
     ...(syncMode && { syncMode }),
   };
@@ -245,7 +247,7 @@ export function validateModelSources(descriptor: SchemaDescriptor): SchemaDescri
     const { kind, parent, foreignKey } = model.scope;
     if (!/^[a-z][a-z0-9_-]{0,31}$/.test(kind)) throw new Error(`invalid scope kind: ${kind}`);
     const p = descriptor.models[parent];
-    if (!p || p.scope || p.syncMode === "query-only" || (parents.has(kind) && parents.get(kind) !== parent)) {
+    if (!p || p.scope || p.syncMode === "query-only" || p.syncMode === "server-only" || (parents.has(kind) && parents.get(kind) !== parent)) {
       throw new Error(`scope ${kind} requires one workspace parent`);
     }
     parents.set(kind, parent);

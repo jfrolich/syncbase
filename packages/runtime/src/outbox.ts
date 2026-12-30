@@ -59,7 +59,8 @@ export interface OutboxContext {
   readonly signal: AbortSignal;
   now(): number;
   getRow(model: string, id: string): Promise<RowState | null>;
-  query(spec: QuerySpec): Promise<QueryResult>;
+  /** Reads every row, also of `server-only` models. `syncGroups` keeps to the rows in one of them and those in none. */
+  query(spec: QuerySpec, options?: { syncGroups?: string[] }): Promise<QueryResult>;
   /** Pass the original row.updatedSeq across retries to reject previews after a durable change. */
   stream(model: string, id: string, field: string, value: string, expectedBaseSeq?: number): Promise<void>;
   commit(write: OutboxWrite & { operationId: string }): Promise<ServerBatch>;

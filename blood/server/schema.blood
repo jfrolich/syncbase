@@ -21,6 +21,19 @@ priv fn list_or_empty(j: syncbase.core.Json) -> Vec<str> fails { syncbase.core.E
     if j is .Missing { return [] }
     j.strings()?
 }
+/// A model whose rows no client may see. This server would serve it like any other.
+pub fn server_only_model(data: [u8]) -> Option<str> fails { syncbase.core.Error } {
+    let raw = syncbase.core.Json.parse(data)?
+    let ir = raw.get("ir")
+    let models = if ir is .Missing { raw.get("models") } else { ir.get("models") }
+    if models is .Array(items) {
+        for m in items { if m.get("syncMode").is_text("server-only") { return .Some(m.string_field("name") ?? "") } }
+    }
+    if models is .Object(entries) {
+        for e in entries { if e.1.get("syncMode").is_text("server-only") { return .Some(e.0.clone()) } }
+    }
+    .None
+}
 pub fn load_schema(data: [u8]) -> LoadedSchema fails { syncbase.core.Error } {
     let raw = syncbase.core.Json.parse(data)?
     let locked = !(raw.get("lockfileVersion") is .Missing)

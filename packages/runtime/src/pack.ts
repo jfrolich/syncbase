@@ -24,7 +24,7 @@
  * because readers skip seqs they have already seen.
  */
 
-import { type CommittedEvent, type Eviction, type RowKey, decodeWire, encodeWire } from "@syncbase/client";
+import { type CommittedEvent, type Eviction, type RowKey, type RowRoute, decodeWire, encodeWire } from "@syncbase/client";
 import type { SegmentMeta } from "./bindings.ts";
 import { type ObjectStoreLike, type SegmentBlockCache, segmentBlockCacheKey } from "./object-store.ts";
 import { isDedupOnlySegment } from "./row-source.ts";
@@ -278,6 +278,8 @@ export function decodeDeltaPack(bytes: Uint8Array): { footer: PackFooter; events
  * (by the event's `routes`) and were not made visible again by a later event.
  * This is the filter `WorkspaceSequencer.readDelta` applies to the hot WAL.
  * Seqs at or below the last one pushed are skipped, which dedups overlapping packs.
+ * Rows of `server-only` models are left out for every reader, unless `serverOnly` asks for them:
+ * only for code on the server.
  */
 export class DeltaFold {
   private readonly subscriptions: Set<number>;
@@ -289,8 +291,10 @@ export class DeltaFold {
   private _ended = false;
 
   private readonly _unfiltered: boolean;
+  private readonly _serverOnly: boolean;
 
-  constructor(syncGroups: Iterable<string> | undefined, afterSeq = 0, options?: { limit?: number; subscriptions?: number[] }) {
+  constructor(syncGroups: Iterable<string> | undefined, afterSeq = 0, options?: { limit?: number; subscriptions?: number[]; serverOnly?: boolean }) {
+    this._serverOnly = options?.serverOnly ?? false;
     this.subscriptions = new Set(options?.subscriptions);
     this.limit = options?.limit ?? 0;
     this._unfiltered = syncGroups === undefined;
@@ -317,7 +321,7 @@ export class DeltaFold {
     this._ended = true;
   }
 
-  private sees(route: { groups: string[]; hashes: number[] }): boolean {
+  private sees(route: RowRoute["after"]): boolean {
     return (this._unfiltered || !route.groups.length || route.groups.some(g => this._allowed.has(g))) &&
       (!this.subscriptions.size || route.hashes.some(h => this.subscriptions.has(h)));
   }
@@ -330,7 +334,12 @@ export class DeltaFold {
     const visible = new Set<string>();
     const gains = new Map<string, CommittedEvent["op"]>();
     const primaryVisibleKey = JSON.stringify([op.model, op.id]);
-    for (const { model, id, before, after, full } of routes!) {
+    let hidden = false;
+    for (const { model, id, before, after, full, serverOnly } of routes!) {
+      if (serverOnly && !this._serverOnly) {
+        hidden ||= model === op.model && id === op.id;
+        continue;
+      }
       const key = JSON.stringify([model, id]);
       if (this.sees(after)) {
         visible.add(key);
@@ -351,11 +360,19 @@ export class DeltaFold {
     if (ops.length) {
       const groups = primaryVisible && syncGroups ? { syncGroups } : {};
       const filtered = op.op !== "batch" && ops.length === 1 ? ops[0]! :
-        { op: "batch" as const, model: op.model, id: op.id, ops, ...groups };
+        // Not even the ID of a server-only row leaves the server.
+        { op: "batch" as const, model: (hidden ? ops[0]! : op).model, id: (hidden ? ops[0]! : op).id, ops, ...groups };
       this.events.push({ ...rest, ...groups, op: filtered });
     }
     return true;
   }
+}
+
+/** What a client that may read every group gets of `events`. */
+export function clientEvents(events: readonly CommittedEvent[]): CommittedEvent[] {
+  const fold = new DeltaFold(undefined);
+  for (const ev of events) fold.push(ev);
+  return fold.events;
 }
 
 // -----------------------------------------------------------------------------
@@ -609,6 +626,7 @@ export async function catchUpFromPacks(
     syncGroups: readonly string[] | undefined;
     subscriptions?: number[];
     limit?: number;
+    serverOnly?: boolean;
     walBytes?: number;
     visibleSegmentBytes: number;
     factor?: number;

@@ -24,7 +24,7 @@ import { scopeAclAllows, type ScopeAcl } from "./commit-pipeline.ts";
 import { stampScopeDelta, type ScopeAuthorization, type ScopedRoomClient } from "./scoped-room.ts";
 import { scopeStoragePrefix, scopeTombstoneKey } from "./object-store.ts";
 import { EdgeIndexCaches, IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
-import { dataIdsOf, readInstantBootstrap } from "./bootstrap.ts";
+import { dataIdsOf, instantModelNames, readInstantBootstrap } from "./bootstrap.ts";
 import { asNamed } from "./auth.ts";
 import { requestedSyncGroups, resolveEffectiveGroups, validSyncGroups } from "./sync-groups.ts";
 export { requestedSyncGroups, resolveEffectiveGroups, resolveEffectiveGroups as narrowSyncGroups } from "./sync-groups.ts";
@@ -359,6 +359,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           const ids = room ? await dataIdsOf(() => room!.getHeadSeq()) : {};
           const hot = room ? await room.readScopeHotRows() : [];
           const result = await reader.readScopeBootstrap(auth.workspaceId, hot, scopeGroups);
+          result.rows = result.rows.filter(r => config.schema.models[r.key.model]?.syncMode !== "server-only");
           return wireOrJsonResponse({ ...result, ...ids, partitionSeqs: { [`$scope:${scopeKey}`]: result.headSeq }, syncGroups: auth.syncGroups }, wantsBinary);
         }
         if (url.pathname === "/sync/delta" && (request.method === "GET" || request.method === "POST")) {
@@ -376,7 +377,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       }
       const validModel = (name: string, query = false) => {
         const m = config.schema.models[name];
-        return Object.hasOwn(config.schema.models, name) && m?.scope?.kind === scopeKind && (query || m?.syncMode !== "query-only");
+        return Object.hasOwn(config.schema.models, name) && m?.scope?.kind === scopeKind && m?.syncMode !== "server-only" && (query || m?.syncMode !== "query-only");
       };
 
       if (url.pathname === "/sync/migration-status" && request.method === "GET") {
@@ -470,9 +471,10 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         const head = seq.getHeadSeq && (() => seq.getHeadSeq!(auth.syncGroups));
         // A bootstrap carries the instant models (a client holds them whole and subscribes to
         // them with their model hash); the others load by slice (`/sync/partial`).
+        const instant = new Set(instantModelNames(config.schema));
         const instantOnly = <T extends { rows: Array<{ key: RowKey }> }>(result: T): T => ({
           ...result,
-          rows: result.rows.filter((r) => config.schema.models[r.key.model]?.loadStrategy === "instant"),
+          rows: result.rows.filter((r) => instant.has(r.key.model)),
         });
         if (partitions && partitions.length > 0) {
           // The ID before the rows, as in `readInstantBootstrap`.
@@ -828,7 +830,7 @@ export async function answerDeclarativeRead(
   const aggregate = new URL(request.url).pathname.endsWith("/aggregate");
   try {
     const body = await readDeclarativeBody(request);
-    if (!Object.hasOwn(opts.schema.models, body.spec.model)) throw new Error(`unknown model: ${body.spec.model}`);
+    if (!Object.hasOwn(opts.schema.models, body.spec.model) || opts.schema.models[body.spec.model]!.syncMode === "server-only") throw new Error(`unknown model: ${body.spec.model}`);
     if (aggregate && !body.spec.aggregate) throw new Error("invalid query: POST /sync/aggregate requires spec.aggregate");
     const syncGroups = resolveEffectiveGroups(opts.syncGroups, body.syncGroups);
     const base = {

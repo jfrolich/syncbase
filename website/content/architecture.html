@@ -403,6 +403,7 @@
           <h3>Groups are one line on the model</h3>
           <p>A function on the model says which groups a row belongs to. Your server puts a person's groups into their token when they sign in.</p>
           <p>Groups decide reading. For writing, the sequencer also refuses edits to rows outside the writer's groups, and you can add your own rules in code, such as “only the creator may delete” or “agents cannot approve”.</p>
+          <p>Some data belongs with your rows but not on a device, such as a key or a job's bookkeeping. Mark its model <code>syncMode: "server-only"</code> and no device ever receives a row of it, whatever its groups say. Server commands and jobs read and write it. See <a class="inline" href="/docs#server-only-models">Server-only models</a>.</p>
           <button class="tab" data-tab="0" aria-selected="true"><span class="label">1</span><strong>The model</strong><small>Which groups a row belongs to</small></button>
           <button class="tab" data-tab="1" aria-selected="false"><span class="label">2</span><strong>The token</strong><small>Which groups a person or agent holds</small></button>
         </div>

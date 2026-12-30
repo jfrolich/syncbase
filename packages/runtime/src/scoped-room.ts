@@ -93,6 +93,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     const options: WorkspaceSequencerOptions = {
       ...opts, sql, partitionId: `$scope:${scopeKey}`, storagePrefix, scopeAcl: () => this.meta.acl,
       outboxHost: { ...opts.outboxHost, relay: frame => {
+        if (opts.schema.models[frame.model]?.syncMode === "server-only") throw new Error("forbidden: server-only model");
         this.fanout.broadcastStreamRelay(frame);
         opts.onStreamRelay?.(frame);
       } },
@@ -139,7 +140,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     this.fanout.kickUnauthorizedSockets(this.meta.acl);
     if (!this.opts.searchProjection) return;
     if (this.state instanceof ObjectScopeStateStore && this.sequencer.durableSeq > this.meta.projectedSeq) {
-      const delta = await this.sequencer.readDelta(this.meta.projectedSeq, undefined);
+      const delta = await this.sequencer.readDelta(this.meta.projectedSeq, undefined, { serverOnly: true });
       if (delta.rebootstrapRequired || delta.events.length !== this.sequencer.durableSeq - this.meta.projectedSeq) throw new Error("scope projection log gap");
       this.state.record(delta.events);
     }

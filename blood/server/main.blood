@@ -170,6 +170,7 @@ pub fn main() -> u8 {
         let .Some(path) = arg(args,"schema") else { return usage("--schema <schema.json | syncbase.lock.json> is required") }
         let .Ok(data) = try std.sys.Fs.read(path) else { return usage("--schema $path: cannot read schema") }
         let .Ok(loaded) = try load_schema(data) else { return usage("--schema $path: invalid schema") }
+        if (server_only_model(data) ?? .None) is .Some(name) { return usage("--schema $path: model '$name' is server-only, and this server runs no server commands to write it") }
         let secret = arg(args,"jwt-secret") ?? ""
         let dev = flag(args,"dev-auth")
         if dev && secret != "" { return usage("--dev-auth and a JWT secret exclude each other") }

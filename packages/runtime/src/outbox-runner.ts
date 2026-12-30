@@ -1,4 +1,5 @@
 import { isRowDeleted, parseScopeKey, type RemoteJobAnswer, type RemoteJobRequest, type ServerBatch, type StreamRelayFrame } from "@syncbase/client";
+import { clientEvents } from "./pack.ts";
 import type { CommandReceipt } from "./host-adapters.ts";
 import { encodeTuple, fingerprint, LeaseLostError, truncateError, type OutboxContext, type OutboxFilter,
   type OutboxHandler, type OutboxOptions, type OutboxRunOutcome, type OutboxStage, type OutboxWrite,
@@ -313,7 +314,7 @@ export class OutboxRunner {
       }
       default: throw new Error("invalid job action");
     }
-    return { aborted: !!this.source.jobs.get(request.id)?.aborted, ...(batch && { batch }) };
+    return { aborted: !!this.source.jobs.get(request.id)?.aborted, ...(batch && { batch: { ...batch, events: clientEvents(batch.events) } }) };
   }
 
   /** Leases the first job of a topic that this worker may run. */

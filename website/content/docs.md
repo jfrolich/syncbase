@@ -234,6 +234,7 @@ A browser replica is saved with a hash of its schema. One saved under another sc
 | `loadStrategy` | `"instant" \| "partial" \| "placeholder" \| "explicit" \| "local"` | `"instant"` | When rows are loaded. See below. |
 | `indexes` | `{ name: string; fields: string[] }[]` | `[]` | Extra indexes over one or more fields. `store.where(Model, name, encodeCompositeIndexKey([…]))` and `GET /sync/partial` read one of its slices by key, a value per field, and live updates follow that slice like one of an indexed field. |
 | `syncGroups` | `(row) => string[]` | — | Computes the sync groups a row belongs to. Authorization and routing derive from this. |
+| `syncMode` | `"sync" \| "query-only" \| "server-only"` | `"sync"` | `query-only` rows are only for [server search](#serving-scopes-and-search). `server-only` rows [never leave the server](#server-only-models). |
 | `syncGroupTemplates` | `string[]` | `[]` | Declarative form of `syncGroups`, e.g. `["team:{teamId}"]`: each `{field}` is replaced by the row's value. Schema extraction and diffing read it too. `syncGroups` wins when both are set. |
 | `allowedSyncGroupPrefixes` | `string[]` | `[]` | Restrict which group prefixes a row may carry. |
 
@@ -242,7 +243,35 @@ A browser replica is saved with a hash of its schema. One saved under another sc
 - `instant` (the default) — loaded with the bootstrap, so every query is answered on the device. Right for most models; change it for a table too large to download whole.
 - `partial` — for large tables (issues, messages, events): queries ask the server for an answer over the model's rows in the caller's sync groups, using `/sync/query` or `/sync/aggregate`. The client keeps the returned rows and evaluates ordinary row queries locally, so your own writes show at once, also offline. It asks again when server changes can affect the answer. Counts and totals start from the server's number and adjust for changes the client sees; grouped aggregates and pages sorted by `_score` keep the server's answer until refreshed. A collection (`team.issues`, `store.where(Issue, "teamId", id)`) is a row query too: a page that `loadMore()` grows. Row queries without `.limit(n)` read the first 100 rows (`DEFAULT_PAGE_SIZE`); counts and aggregates cover all matches. Queries do not download the model or a whole indexed slice. See [How partial queries run](#how-partial-queries-run) for exceptions and refresh behavior.
 - `placeholder`, `explicit` — loaded only when your code asks.
-- `local` — never synced; lives only in this client.
+- `local` — never synced; lives only in this client. For rows that live only on the server, see [Server-only models](#server-only-models).
+
+### Server-only models
+
+Use `syncMode: "server-only"` for data that belongs with your rows but that clients may not see or do not need. Examples are a key, or bookkeeping such as a retry count or the last event a job processed:
+
+```ts
+@model({
+  name: "SessionSecret",
+  syncMode: "server-only",
+  scope: { kind: "session", parent: "Session", foreignKey: "sessionId" },
+})
+class SessionSecret extends Model {
+  @field({ indexed: true }) accessor sessionId = "";
+  @field() accessor apiKey = "";
+}
+```
+
+**No client receives a row of it, whatever its sync groups say.** Rows without groups stay hidden too. Bootstrap, live updates and delta leave the rows out, and partial loads and queries answer `unknown model`. A client that declares the model finds no rows.
+
+- **Write it** in a [server command](#server-commands), an outbox handler's `ctx.commit` or `commitTrusted`, in one commit with other rows if you like. A direct client write or a shared command fails with `forbidden: server-only model`. A client can still call a server command whose `model` is server-only. If the row has sync groups, the caller must be in one of them.
+- **Read it** with `ctx.getRow(model, id)` in a server command or [outbox handler](#transactional-outbox), and with `ctx.query(spec)` in a handler. A search projector gets its rows too, so leave them out of the documents it returns.
+- **Segment it** with a `scope` or with sync groups. With a `scope`, the rows live in that session's room and are deleted with it. Without one, `ctx.query({ model: "Note" }, { syncGroups: ["session:42"] })` reads the rows in that group and the rows in no group.
+
+What a server command returns in `reject(reason)`, or copies to a field of another model, does reach clients. The model's name and fields are in the schema, which your app's bundle contains. Leave out `loadStrategy`.
+
+Choose this when you add the model. Changing an existing model to `server-only` breaks schema compatibility. It does not remove rows from devices that have them, and a device that catches up can still receive changes from before.
+
+The native server runs no server commands, so it refuses to start with a schema that has a server-only model. Syncbase Cloud does not accept `syncMode` in a schema yet.
 
 ### `@field(options)`
 
@@ -324,7 +353,7 @@ const messages = await store.where(Message, "sessionId", session.id).load();
 release();
 ```
 
-Register the workspace `Session` model too. All models of one kind must share a single workspace parent and use an indexed string foreign key. The kind matches `[a-z][a-z0-9_-]{0,31}`. Parent IDs are [row IDs](#row-ids): immutable and never reused. A row ID must be unique across scopes, as generated ones are. Do not change the foreign key or mix sources in a batch. Scoped models default to `partial`; query-only models default to `explicit`. Neither supports `instant`, and the two declarations are mutually exclusive. Changing a model's source breaks schema compatibility.
+Register the workspace `Session` model too. All models of one kind must share a single workspace parent and use an indexed string foreign key. The kind matches `[a-z][a-z0-9_-]{0,31}`. Parent IDs are [row IDs](#row-ids): immutable and never reused. A row ID must be unique across scopes, as generated ones are. Do not change the foreign key or mix sources in a batch. Scoped models default to `partial`; query-only models default to `explicit`. Neither supports `instant`, and a model cannot be both. A scoped model can be [`server-only`](#server-only-models). Changing a model's source breaks schema compatibility.
 
 `store.scopeStatus(key)` reports `state` and `error`. States are `detached`, `bootstrapping`, `catchingUp`, `live`, `error`, `evicting` and `revoked`. React's `useScope(Message, id)` or `useScope("session", id)` holds a lease until unmount and returns the status. Watching a collection on the scope foreign key holds a lease automatically. A read that suspends holds one for up to 30 seconds after it loads, so the scope is still open when its view mounts. A one-shot `.load()` releases its lease after loading. When a scope fails to load, `state` is `error` and the host retries, first within 250 ms and then at growing intervals of up to 30 seconds. A collection that is being read keeps waiting meanwhile and shows its rows once a retry succeeds; `.load()` rejects with the error. The host shares one socket per scope across tabs. `scopeDetachMs` defaults to 15,000; `maxCachedScopes` defaults to 32. Eviction skips open scopes, pending writes and drafts. Revocation also purges detached data and discards edits for that scope.
 
@@ -1212,6 +1241,8 @@ Importing a file and restoring a snapshot check every row ID first. One ID that 
 ### Write policies
 
 The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. **The same rule covers what `beforeWrite` returns**: a hook cannot add a group the caller lacks. It also covers the `syncGroups` of a `batch`. They go to the row the batch names or, when the batch does not write that row, to each row it writes without groups of its own. `beforeWrite` sees them on those writes. Such a write fails with `cannot assign sync group`. Use a [server command](#server-commands) or `commitTrusted` to assign other groups.
+
+These policies limit writes only. To keep rows from being read, use a [server-only model](#server-only-models).
 
 **A `beforeWrite` hook must have no side effects.** It runs before the commit is durable, and the commit can still fail or be retried after it. Send email, call another service or charge a card from an [outbox job](#transactional-outbox) instead.
 

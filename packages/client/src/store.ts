@@ -941,6 +941,7 @@ export class SyncedStore {
       return sources.values().next().value;
     }
     if (model?.syncMode === "query-only") throw new Error("Cannot write a query-only model");
+    if (model?.syncMode === "server-only" && op.op !== "command") throw new Error("Cannot write a server-only model: use a server command");
     if (!model?.scope) {
       if (room !== undefined) throw new Error(`${op.model} is not in ${room}`);
       return;
@@ -957,7 +958,8 @@ export class SyncedStore {
   }
 
   private loadPartialSlice(modelName: string, indexName: string, keyValue: string): Promise<void> {
-    if (this.schema.models[modelName]?.scope || this.schema.models[modelName]?.syncMode === "query-only") return Promise.resolve();
+    const source = this.schema.models[modelName];
+    if (source?.scope || source?.syncMode === "query-only" || source?.syncMode === "server-only") return Promise.resolve();
     if (!this._upstream) {
       this.markSlice(modelName, indexName, keyValue);
       return Promise.resolve();
@@ -1268,7 +1270,8 @@ export class SyncedStore {
 
   /** A row of a model that is not loaded whole, which the server was not asked for yet: its fetch. */
   private pointSlice(meta: ReturnType<typeof getModelMeta>, id: string): Promise<void> | null {
-    if (this.schema.models[meta.name]?.scope || this.schema.models[meta.name]?.syncMode === "query-only") return null;
+    const source = this.schema.models[meta.name];
+    if (source?.scope || source?.syncMode === "query-only" || source?.syncMode === "server-only") return null;
     if (!this._upstream || meta.loadStrategy === "instant" || meta.loadStrategy === "local") return null;
     if (this.isSliceLoaded(meta.name, "id", id)) return null;
     const loadKey = `id:${meta.name}:${id}`;

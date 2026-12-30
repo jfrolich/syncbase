@@ -156,14 +156,16 @@ function shapeError(op: MutationOp, inner = false): string | undefined {
   if (op.op === "batch") return firstError(op.ops, child => shapeError(child, true));
 }
 
-/** Why this source does not take `op`, which is in the source's own schema version. */
-function sourceError(ctx: CommitPipelineContext, op: MutationOp): string | undefined {
+/** Why this source does not take `op`, which is in the source's own schema version. `server`: a server command made it. */
+function sourceError(ctx: CommitPipelineContext, op: MutationOp, server = false): string | undefined {
   const shape = shapeError(op);
   if (shape) return shape;
   const model = ctx.schema.models[op.model];
   const invalid = writeError(model, op);
   if (invalid) return invalid;
   if (model?.syncMode === "query-only" && !ctx.allowQueryOnlyWrites) return "forbidden: query-only model";
+  // A client may name such a row in a command, which only a server command can then write.
+  if (model?.syncMode === "server-only" && op.op !== "command" && !server && !ctx.trusted) return "forbidden: server-only model";
   if (ctx.authMode === "scope") {
     const { kind, id } = parseScopeKey(ctx.scopeKey!);
     if (model?.scope?.kind !== kind) return "forbidden: model outside scope";
@@ -171,7 +173,7 @@ function sourceError(ctx: CommitPipelineContext, op: MutationOp): string | undef
     if (op.op === "put" && op.fields[fk] !== id) return "scope foreign key mismatch";
     if (op.op === "patch" && fk in op.fields && op.fields[fk] !== id) return "scope foreign key is immutable";
   } else if (model?.scope) return "forbidden: scoped model must be written to its scope room";
-  if (op.op === "batch") return firstError(op.ops, child => sourceError(ctx, child));
+  if (op.op === "batch") return firstError(op.ops, child => sourceError(ctx, child, server));
 }
 
 function firstError(ops: MutationOp[], check: (op: MutationOp) => string | undefined): string | undefined {
@@ -432,7 +434,7 @@ export async function planCommit(
       // A delete goes to the last live audience, even if the tombstone has no fields.
       const groups = live?.syncGroups ?? before?.groups ?? raw?.syncGroups ?? extractOpSyncGroups(primitives[0]!);
       const after = { groups, hashes: computeRowSubHashes(ctx.schema, model, id, live ?? prev) };
-      ev.routes.push({ model, id, before, after });
+      ev.routes.push({ model, id, before, after, ...(ctx.schema.models[model]?.syncMode === "server-only" && { serverOnly: true }) });
       const own = model === primary.model && id === primary.id;
       if (own && groups.length) ev.syncGroups = groups;
       const gainedHash = before && after.hashes.some(h => !before.hashes.includes(h));
@@ -750,7 +752,7 @@ export async function planCommit(
         }
       }
 
-      const error = sourceError(ctx, opToApply);
+      const error = sourceError(ctx, opToApply, !!server);
       if (error) {
         rejected.push({ clientEventId: id, reason: error });
         continue;

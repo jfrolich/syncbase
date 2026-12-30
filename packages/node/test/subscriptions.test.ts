@@ -12,6 +12,7 @@ import {
   type CommittedEvent,
   type CrdtFieldController,
   Model,
+  type MutationOp,
   type ServerBatch,
   SimpleTextCrdtCodec,
   SimpleTextDoc,
@@ -359,6 +360,37 @@ test("a command that changes rows only the server knows of is acknowledged", asy
     expect((await a.store.load(Issue, rid("added")))?.title).toBe("added");
     a.dispose();
   });
+}, 30_000);
+
+test("a client that declares a server-only model gets no row of it and cannot write one", async () => {
+  @model({ name: "Secret", syncMode: "server-only" })
+  class Secret extends Model {
+    @field() accessor title = "";
+  }
+  const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-server-only-"));
+  const fill = defineCommand({ name: "fill", model: "Team", serverOnly: true });
+  const srv = await createStandaloneSyncbaseServer({ workspaceId: WS, models: [Team, Secret], dataDir: dir, port: 0,
+    authenticate: () => ({ workspaceId: WS, userId: "alice", syncGroups: GROUPS }),
+    serverCommands: [{ name: "fill", model: "Team", execute: ({ id }): MutationOp[] => [
+      { op: "put", model: "Team", id, fields: { name: "filled" }, syncGroups: GROUPS },
+      { op: "put", model: "Secret", id: rid("secret"), fields: { title: "hidden" }, syncGroups: GROUPS }] }] });
+  const { store, dispose } = hostStore({ models: [Team, Secret], commands: [fill], userId: "alice", syncGroups: GROUPS, clientId: "c", opfs: memoryOpfs(),
+    transport: new WebSocketSyncTransport({ baseUrl: srv.url, token: "alice", userId: "alice" }) });
+  try {
+    await store.connect();
+    await store.runCommand(fill, rid("team"), null);
+    await until(() => store.pendingCount === 0, "the command's result");
+    expect((await store.load(Team, rid("team")))?.name).toBe("filled");
+    expect(await srv.sequencer.getAuthoritativeRow("Secret", rid("secret"))).toBeTruthy();
+    expect(await store.load(Secret, rid("secret"))).toBeUndefined();
+    expect(store.query(Secret).all()).toEqual([]);
+    await expect(store.remoteQuery({ model: "Secret" })).rejects.toThrow("unknown model: Secret");
+    expect(() => store.create(Secret, { title: "mine" }).save()).toThrow("Cannot write a server-only model");
+  } finally {
+    dispose();
+    srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 }, 30_000);
 
 test("a command shows once on its sender when the server keeps receipts, also when only a catch-up brings its result", async () => {
