@@ -1,6 +1,7 @@
 import { createSyncbaseWorker, responseJson } from "@syncbase/cf";
 import { decodeWire, encodeWire, SYNCBASE_BINARY_MIME } from "@syncbase/client";
 import { z } from "zod";
+import hostingGuide from "../../hosting.md";
 import guide from "../../integration.md";
 import { generateOpenApiSpec } from "../shared/codegen.ts";
 import { CONTROL_WORKSPACE_ID } from "../shared/control-schema.ts";
@@ -11,6 +12,8 @@ import { controlConfig } from "./control-sync.ts";
 import { exportRows, importRows } from "./explorer.ts";
 import type { Client } from "./fanout.ts";
 import { deleteObject, getObject, listObjects, putObject, signObjectUrl, verifySignedToken } from "./files.ts";
+import { forget, hosted } from "./hosted.ts";
+import { putFile } from "./hosting.ts";
 import { ApiFailure, check, credentials, found, id, ok, permit, requireAuth, respond } from "./http.ts";
 import { queryPartition, resolver } from "./partitions.ts";
 import { engineConfig, migrations, root, sequencer, shardName, type Context, type DirectoryEntry, type EngineConfig, type Env, type Identity, type Principal, type Runtime } from "./platform.ts";
@@ -22,6 +25,7 @@ export { ProjectDO } from "./project.ts";
 export { SequencerDO } from "./sequencer.ts";
 export { FanoutDO } from "./fanout.ts";
 export { ReaderDO } from "./reader.ts";
+export { AppDO, AppLogs, AppObjects, HostnameDO } from "./hosted.ts";
 
 interface Cached {
   runtime: Runtime; until: number; workspaces: Map<string, DirectoryEntry>; sessions: Set<string>;
@@ -292,6 +296,12 @@ async function project(request: Request, env: Env, ctx: Context, url: URL) {
       category = "admin";
       return Response.json(generateOpenApiSpec(r.schema, r.project, url.origin));
     }
+    const upload = method === "PUT" && route.match(/^hosting\/files\/([^/]+)$/)?.[1];
+    if (upload) {
+      need("projects:write");
+      category = "admin";
+      return putFile(env, projectId, upload, request);
+    }
     const storageMatch = route.match(/^workspaces\/([^/]+)\/storage\/([^/]+)\/(objects|sign)(?:\/(.+))?$/);
     if (storageMatch) {
       ws = workspaceId.parse(storageMatch[1]);
@@ -501,7 +511,10 @@ async function project(request: Request, env: Env, ctx: Context, url: URL) {
     category = route.startsWith("auth/") ? "auth" : "admin";
     return control.handle(method, route, await json(request), Object.fromEntries(params));
   });
-  if (!sync && !controlAction && method !== "GET") cache.delete(projectId);
+  if (!sync && !controlAction && method !== "GET") {
+    cache.delete(projectId);
+    forget(projectId);
+  }
   // Recording also projects the completed operation. Replica reads must never produce their own deltas.
   if (!controlAction && route !== "logs" && !(method === "DELETE" && !route)) ctx.waitUntil(control.record({
     workspaceId: ws, userId, category, level: result.status >= 500 ? "error" : result.status >= 400 ? "warn" : "info",
@@ -518,7 +531,13 @@ async function project(request: Request, env: Env, ctx: Context, url: URL) {
 export default {
   async fetch(request: Request, env: Env, ctx: Context): Promise<Response> {
     const url = new URL(request.url);
+    const app = await hosted(request, env, ctx, url).catch(error => {
+      console.error({ category: "app", message: "Hosted app failed", cause: String(error) });
+      return new Response("This app is not available at the moment. Try again.", { status: 503 });
+    });
+    if (app) return app;
     const path = url.pathname;
+    if (path === "/hosting.md") return new Response(hostingGuide, { headers: { "content-type": "text/markdown; charset=utf-8" } });
     if (path === "/integration.md") return new Response(guide, { headers: { "content-type": "text/markdown; charset=utf-8" } });
     if (!/^\/(api|sync|v1|p)\//.test(path) && path !== "/projects") {
       if (env.ASSETS) {

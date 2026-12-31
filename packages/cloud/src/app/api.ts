@@ -209,6 +209,19 @@ export const api = {
     return `/v1/storage/public/${id}/${encodeURIComponent(ws)}/${encodeURIComponent(bucket)}/${encodedKey}`;
   },
 
+  // Hosting
+  hosting: (id: string) => req<ApiResults["hosting"]>(`/api/projects/${id}/hosting`),
+  updateHosting: (id: string, body: ApiInputs["hosting"]) => req<ApiResults["hosting"]>(`/api/projects/${id}/hosting`, { method: "PATCH", body }),
+  activateDeployment: (id: string, deployment: string) =>
+    req<ApiResults["deployment"]>(`/api/projects/${id}/hosting/deployments/${deployment}/activate`, { method: "POST", body: {} }),
+  updateHostingSecrets: (id: string, body: ApiInputs["hostingSecrets"]) =>
+    req<ApiResults["hostingSecrets"]>(`/api/projects/${id}/hosting/secrets`, { method: "PATCH", body }),
+  addDomain: (id: string, body: ApiInputs["addDomain"]) => req<ApiResults["domain"]>(`/api/projects/${id}/hosting/domains`, { method: "POST", body }),
+  verifyDomain: (id: string, host: string) =>
+    req<ApiResults["domain"]>(`/api/projects/${id}/hosting/domains/${encodeURIComponent(host)}/verify`, { method: "POST", body: {} }),
+  removeDomain: (id: string, host: string) =>
+    req<ApiResults["delete"]>(`/api/projects/${id}/hosting/domains/${encodeURIComponent(host)}`, { method: "DELETE" }),
+
   // Webhooks
   webhooks: (id: string) => req<ApiResults["webhooks"]>(`/api/projects/${id}/webhooks`),
   createWebhook: (id: string, body: ApiInputs["createWebhook"]) =>

@@ -28,6 +28,7 @@ Check `rejected` even on HTTP 200. One write can hold 1 MB and one request 500 w
 POST `/sync/query` with `{"model":"Message","filter":{"type":"text","field":"body","query":"reply"},"limit":50}`. Pass `nextCursor` as `after` on the next page. POST the same query to `/sync/explain` with `analyze:true`, or include `aggregate.measures` for `/sync/aggregate`. The SDK manages `/sync/bootstrap`, `/sync/partial`, `/sync/partial-batch`, `/sync/delta` and `/sync/ws`. Check `/sync/migration-status` during reindexing. Retry a temporary 503 after the Sync Engine finishes rebuilding indexes.
 
 6. Fetch the generated OpenAPI 3.1 schema at `GET /v1/projects/<projectId>/openapi.json` (with the server key). Manage Blob Storage buckets (`GET/POST /api/projects/<projectId>/storage/buckets`, object upload/download/signed URLs under `/api/projects/<projectId>/workspaces/<ws>/storage/<bucket>/...`, and public reads at `/v1/storage/public/<projectId>/<ws>/<bucket>/<key>`), Database Webhooks (`GET/POST /api/projects/<projectId>/webhooks`, see below), Workspace Snapshots (`GET/POST /api/projects/<projectId>/workspaces/<ws>/snapshots`, `POST .../<snapId>/restore`), and Workspace Cloning (`POST /api/projects/<projectId>/workspaces/<ws>/clone`) from the console or API.
+7. A project can also host the app itself: a site, server code or both. Read `/hosting.md` at this origin.
 
 ## Webhooks
 

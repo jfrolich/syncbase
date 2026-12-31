@@ -26,7 +26,7 @@ syncbase is a local-first sync engine. Your app reads and writes a local replica
 | `@syncbase/node` | Bun host: `createClusterSyncbaseServer` (multi-node), `createStandaloneSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore` |
 | `@syncbase/react-native` | React Native bridge (MMKV/AsyncStorage persistence, AppState/NetInfo) |
 | `@syncbase/vite` | Vite plugin: Stage 3 decorators in Rollup/esbuild builds, ES-module workers |
-| `@syncbase/cli` | `syncbase serve`, `diagnose`, `gc`, `lock`, `codegen`, `diff`, `migrate`, `inspect`, `token` |
+| `@syncbase/cli` | `syncbase serve`, `diagnose`, `gc`, `lock`, `codegen`, `diff`, `migrate`, `inspect`, `token`, and `deploy`, `secrets` and `domains` for [Syncbase Cloud hosting](#syncbase-cloud-hosting) |
 | Swift / Kotlin | UniFFI bindings to the same engine (`packages/swift`, `packages/kotlin`), for Apple silicon Macs, iOS, and 64-bit ARM Android |
 
 The packages are compiled ES modules with type declarations. They run in browsers, in Workers, under Bun and under Node (22.3 or later for loading the engine from disk); `@syncbase/node` and `@syncbase/cli` use Bun's own APIs and need Bun.
@@ -1246,6 +1246,27 @@ When the dashboard says **Live**, each open tab follows project changes from oth
 Each project has a reserved, read-only `__control` workspace. It never appears in the workspace picker or application routes. `/api/projects/:projectId/control/sync/:action` accepts the owner's same-origin developer session, an owner PAT with `projects:read`, or a key for that project with `projects:read`. The supported actions are `bootstrap`, `delta`, `query`, `aggregate`, `explain`, `migration-status` and `ws`. HTTP mutations return 403 and a WebSocket mutation closes the connection with code 4403.
 
 Grant `projects:read` only to trusted developers and services. The replica includes settings, workspaces, schemas and versions, partitions, policies, user emails and memberships, public auth settings, masked key metadata, bucket and snapshot metadata, webhooks, the latest 20 deliveries per webhook and 200 log entries. Credentials, webhook headers and payloads, file contents and snapshot data stay out of the replica. Sign-in and project changes still use the HTTP API. Each replica row holds the item's own ID or name, such as a workspace's `acme`, in its `key` field, and its row ID is `stableId(model, key)`.
+
+### Syncbase Cloud hosting
+
+A Syncbase Cloud project can host the app that uses its data: static files such as a landing page, server code, or both, at `<name>.<hosting domain>` or on your own domain. Server code is a Worker module and can have Durable Objects with SQLite storage, alarms and WebSockets. List them in `syncbase.json`:
+
+```json
+{
+  "url": "https://your.syncbase.cloud",
+  "name": "acme",
+  "site": "site",
+  "server": { "main": "src/server.ts", "objects": { "ROOM": "Room" }, "compatibilityDate": "2026-12-07" }
+}
+```
+
+```sh
+syncbase secrets import .env   # the server reads them from env
+syncbase deploy                # needs SYNCBASE_SECRET_KEY
+syncbase domains add www.example.com
+```
+
+A deployment goes live only after its code has started once, and the last 20 are kept to go back to. The guide at `/hosting.md` of a Syncbase Cloud has the rules for files, domains and limits, the API, and how it differs from a Worker of your own.
 
 ### Syncbase Cloud Data Explorer
 

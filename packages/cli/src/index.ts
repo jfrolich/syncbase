@@ -11,6 +11,7 @@
  *   — run a cluster replica (or a standalone server); `syncbase serve --help` lists every flag
  * - `syncbase diagnose --s3-bucket <name> --s3-endpoint <url> ...` — check that an object store honors conditional writes and range reads
  * - `syncbase gc --s3-bucket <name> --s3-endpoint <url> ... [--apply]` — report (or delete) what garbage collection finds in an object store
+ * - `syncbase deploy`, `secrets` and `domains`: host an app on Syncbase Cloud
  */
 
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -38,6 +39,7 @@ import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { DIAGNOSE_USAGE, SERVE_USAGE, ServeStartupError, ServeUsageError, runDiagnose, startSyncbaseServe } from "./serve.ts";
 import { GC_USAGE, runGcCommand } from "./gc.ts";
 import { VERIFY_USAGE, runVerifyCommand } from "./verify.ts";
+import { runCloudCommand } from "./cloud.ts";
 import { loadSchemaIRFromInput, parseFlags } from "./shared.ts";
 
 export * from "./serve.ts";
@@ -66,6 +68,9 @@ export async function runCli(argv: string[]): Promise<number> {
         "                                                        Report what garbage collection finds; `gc --help` lists every flag",
         "  verify (--s3-bucket <name> --s3-endpoint <url> ... | --object-dir <dir>) [--schema <path>]",
         "                                                        Scrub object-store integrity, CRCs, packs, and search index parity",
+        "  deploy [--config syncbase.json]                       Host a site, server code or both on Syncbase Cloud",
+        "  secrets [set <NAME> | import <file.env> | remove <NAME>]",
+        "  domains [add <host> | verify <host> | remove <host>]  `deploy --help` says more about all three",
       ].join("\n"),
     );
     return 0;
@@ -441,6 +446,8 @@ export async function runCli(argv: string[]): Promise<number> {
     }
     return runGcCommand(rest);
   }
+
+  if (cmd === "deploy" || cmd === "secrets" || cmd === "domains") return runCloudCommand(cmd, rest);
 
   if (cmd === "verify") {
     if (rest.includes("--help") || rest.includes("-h")) {
