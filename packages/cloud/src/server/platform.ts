@@ -1,11 +1,12 @@
 import { pickFanoutShard, type DurableObjectStateLike, type R2BucketLike, type HibernatableWebSocket } from "@syncbase/cf";
-import type { SchemaMigration } from "@syncbase/client";
+import type { PendingMutation, SchemaMigration } from "@syncbase/client";
 import type { AuthConfig, Project, ProjectKey, Provision, Workspace, Scope } from "../shared/types.ts";
 import type { AccountDO } from "./account.ts";
 import type { ProjectDO } from "./project.ts";
 import type { SequencerDO } from "./sequencer.ts";
 import type { FanoutDO } from "./fanout.ts";
 import type { ReaderDO } from "./reader.ts";
+import type { WebhookFilter } from "./webhooks.ts";
 
 export interface Context { waitUntil(p: Promise<unknown>): void }
 export interface State extends Context {
@@ -66,12 +67,14 @@ export interface Runtime extends Provision {
   keys: (ProjectKey & { digest: string })[];
   signingSecret: string;
   previous?: { secret: string; until: number };
-  hasWebhooks?: boolean;
+  webhooks: WebhookFilter[];
 }
 export interface Location { projectId: string; workspaceId: string; generation: string }
-export interface EngineConfig extends Location, Provision { version: number; fanoutShards: number; warmReader: boolean; hasWebhooks?: boolean }
+export interface EngineConfig extends Location, Provision { version: number; fanoutShards: number; warmReader: boolean; webhooks: WebhookFilter[] }
 export interface DirectoryEntry extends Workspace { generation: string }
 export interface Identity { userId: string; roles: string[]; trusted?: boolean; expiresAt: number; sessionId?: string }
+/** `ifSeq`: commit only if the row has not changed after that seq. 0: only if there is no row. */
+export type ConditionalMutation = PendingMutation & { ifSeq?: number };
 export interface Principal { accountId?: string; scopes: Scope[]; keyId?: string; sessionId?: string; expiresAt?: number }
 export const scopes: Scope[] = ["projects:read", "projects:write", "data:read", "data:write", "tokens:mint"];
 export const root = (l: Location) => `${l.projectId}.${l.workspaceId}.${l.generation}`;
@@ -82,7 +85,7 @@ export const sequencer = (env: Env, l: Location, pid: string) => env.SEQUENCER.g
 export const engineConfig = (r: Runtime, ws: DirectoryEntry): EngineConfig => ({
   projectId: r.project.id, workspaceId: ws.id, generation: ws.generation, version: r.project.configVersion,
   fanoutShards: Math.max(1, Math.min(16, r.project.fanoutShards ?? 4)), warmReader: !!ws.warmReader,
-  schema: r.schema, schemaVersion: r.schemaVersion, partitions: r.partitions, policies: r.policies, hasWebhooks: r.hasWebhooks,
+  schema: r.schema, schemaVersion: r.schemaVersion, partitions: r.partitions, policies: r.policies, webhooks: r.webhooks,
 });
 
 // Only additive versions are published. Existing rows and offline writes

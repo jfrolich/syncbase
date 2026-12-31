@@ -10,7 +10,7 @@ export function controlConfig(projectId: string): EngineConfig {
   const partitions = { strategy: "single" as const, fields: {}, buckets: 1 };
   return {
     projectId, workspaceId: CONTROL_WORKSPACE_ID, generation: "v1", version: 1, fanoutShards: 1,
-    warmReader: false, partitions, schema: CONTROL_SCHEMA, schemaVersion: CONTROL_SCHEMA_VERSION, policies: {},
+    warmReader: false, partitions, schema: CONTROL_SCHEMA, schemaVersion: CONTROL_SCHEMA_VERSION, policies: {}, webhooks: [],
   };
 }
 

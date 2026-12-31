@@ -49,7 +49,10 @@ export class ProjectDO extends DurableObject {
   private webhooks = new WebhookStore(this.db);
   private snapshots = new SnapshotStore(this.db);
   private buckets = new BucketStore(this.db);
-  runtime() { return this.db.get<Runtime>("runtime"); }
+  runtime(): Runtime | undefined {
+    const saved = this.db.get<Runtime>("runtime");
+    return saved && { ...saved, webhooks: this.webhooks.filters() };
+  }
   owner() { return this.db.get<string>("owner"); }
   workspace(ws: string) { return this.db.get<DirectoryEntry>(`ws:${ws}`); }
   allWorkspaces() { return this.workspaces(); }
@@ -146,7 +149,7 @@ export class ProjectDO extends DurableObject {
     const client = await makeKey(projectId, { kind: "publishable", name: "Client", scopes: [] });
     const runtime: Runtime = {
       project: { name, id: projectId, createdAt: Date.now(), paused: false, configVersion: 1, schemaVersion: 0, fanoutShards: 4 },
-      keys: [server.key, client.key], signingSecret: secret(), schema: { models: {} }, schemaVersion: 0,
+      keys: [server.key, client.key], signingSecret: secret(), schema: { models: {} }, schemaVersion: 0, webhooks: [],
       policies: {}, partitions: { strategy: "single" }, auth: { builtIn: false, signup: false, jwks: null, tokenTtlSeconds: 3600 },
     };
     check(!this.runtime(), 409);
@@ -204,13 +207,13 @@ export class ProjectDO extends DurableObject {
     await Promise.all(pending);
   }
   private async saveWebhooks(r: Runtime) {
-    const enabled = this.webhooks.list().some(w => w.enabled);
-    const changed = enabled !== !!r.hasWebhooks;
-    r.hasWebhooks = enabled;
     this.save(r);
-    // Existing sockets keep their configuration until the next upgrade.
-    if (changed) await Promise.all(this.workspaces().flatMap(ws =>
-      this.shards(ws).map(shard => shard.configure(engineConfig(r, ws)))));
+    const current = found(this.runtime());
+    // From here on every partition queues the changes the webhook asks for, whatever a gateway remembers.
+    await Promise.all(this.workspaces().flatMap(ws => {
+      const config = engineConfig(current, ws);
+      return this.active(ws).map(pid => sequencer(this.env, config, pid).configure(config, pid));
+    }));
   }
   private async erase(ws: DirectoryEntry, r: Runtime) {
     const config = engineConfig(r, ws);

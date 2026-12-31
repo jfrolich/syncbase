@@ -1,13 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
 import { createPolicyBeforeWriteHook, EdgeSegmentReader, FanoutShardRegistry, WorkspaceSequencer, type BeforeWriteHook, type CommitBatchEntry, type CompactionSliceCheckpoint, type WriteHookContext } from "@syncbase/cf";
-import type { DeltaOptions } from "@syncbase/client";
+import type { CommittedEvent, DeltaOptions } from "@syncbase/client";
 import { CONTROL_WORKSPACE_ID, controlRow } from "../shared/control-schema.ts";
 import type { PartitionStats, ServerBatch } from "../shared/types.ts";
 import { evaluatePolicy } from "../shared/policies.ts";
 import { found, permit } from "./http.ts";
-import { Records, migrations, root, shardName, shardNames, type EngineConfig, type Identity } from "./platform.ts";
+import { Records, migrations, root, shardName, shardNames, type ConditionalMutation, type EngineConfig, type Identity } from "./platform.ts";
 import { resolver } from "./partitions.ts";
 import { segmentCodec, storage, wasm } from "./storage.ts";
+import { WebhookQueue } from "./webhook-queue.ts";
+import { webhookChanges, type WebhookActor } from "./webhooks.ts";
 
 function compile(config: EngineConfig) {
   const hooks = new Map<string, BeforeWriteHook>();
@@ -31,12 +33,17 @@ function compile(config: EngineConfig) {
   return hooks;
 }
 
+const CONFLICT = "conflict:";
+
 export class SequencerDO extends DurableObject {
   private db = new Records(this.ctx);
   private config = this.db.get<EngineConfig>("config");
   private engine?: Promise<WorkspaceSequencer>;
   private active = !!this.db.get("active");
   private maintenance?: Promise<void>;
+  private webhooks = new WebhookQueue(this.ctx, this.db);
+  /** What the commits under way asked and who made them, by client event ID. */
+  private writes = new Map<string, { actor: WebhookActor; ifSeq?: number }>();
 
   private async start(c: EngineConfig, pid: string) {
     const registry = new FanoutShardRegistry({ staleTtlMs: Infinity });
@@ -55,10 +62,14 @@ export class SequencerDO extends DurableObject {
       flushMode: "background", fanoutMode: c.workspaceId === CONTROL_WORKSPACE_ID ? "inline" : "background",
       flushThresholdEvents: 64, fanoutTargets: [registry],
       waitUntil: p => this.ctx.waitUntil(p), maxMutationsPerBatch: 500,
+      onCommittedInSqlTx: (_, events) => this.queueWebhooks(events),
       beforeWrite: async context => {
         const { op, currentRow } = context;
         const hook = hooks.get(op.model);
         if (!hook || op.op === "batch") return { ok: false, reason: "Invalid mutation" };
+        const ifSeq = this.writes.get(context.clientEventId ?? "")?.ifSeq;
+        const at = currentRow?.updatedSeq ?? 0;
+        if (ifSeq !== undefined && (ifSeq === 0 ? currentRow : at > ifSeq)) return { ok: false, reason: `${CONFLICT} the row is at seq ${at}` };
         const result = await hook(context);
         if (!result.ok) return result;
         if (!currentRow && op.op !== "put") return { ok: false, reason: "Row not found" };
@@ -86,7 +97,8 @@ export class SequencerDO extends DurableObject {
     return seq;
   }
   async configure(c: EngineConfig, pid: string) {
-    if (this.config && this.config.version >= c.version) return;
+    // A partition from before webhooks were queued has a config without them.
+    if (this.config?.webhooks && this.config.version >= c.version) return;
     const old = this.config;
     this.config = c;
     this.db.set("config", c);
@@ -98,7 +110,7 @@ export class SequencerDO extends DurableObject {
         this.engine = undefined;
         if (old.schemaVersion !== c.schemaVersion) {
           this.db.remove("checkpoint");
-          await this.ctx.storage.setAlarm(Date.now() + 1);
+          await this.schedule("compactAt", Date.now() + 1);
         }
       });
     }
@@ -120,7 +132,19 @@ export class SequencerDO extends DurableObject {
     for (const entry of entries) {
       if ((JSON.parse(entry.userId) as Identity).trusted) entry.syncGroups = [...new Set([...entry.syncGroups, ...this.groups()])];
     }
-    const batch = await seq.commitMultiUserBatch(entries);
+    const mine = new Map<string, { actor: WebhookActor; ifSeq?: number }>();
+    for (const entry of entries) {
+      const { trusted, userId } = JSON.parse(entry.userId) as Identity;
+      for (const { clientEventId, ifSeq } of entry.mutations as ConditionalMutation[]) {
+        mine.set(clientEventId, { actor: { type: trusted ? "server" : "client", userId }, ifSeq });
+      }
+    }
+    for (const [key, write] of mine) this.writes.set(key, write);
+    const batch = await seq.commitMultiUserBatch(entries).finally(() => {
+      // The same write may have been sent again meanwhile.
+      for (const [key, write] of mine) if (this.writes.get(key) === write) this.writes.delete(key);
+    });
+    if (this.config!.webhooks.length && this.webhooks.idle()) this.ctx.waitUntil(this.sendWebhooks());
     this.ctx.storage.transactionSync(() => {
       const groups = new Set<string>();
       for (const { op, syncGroups } of batch.events) {
@@ -132,11 +156,11 @@ export class SequencerDO extends DurableObject {
       for (const g of groups) this.db.set(`group:${g}`, g);
     });
     if (batch.events.length) {
-      const alarm = await this.ctx.storage.getAlarm();
-      if (!alarm || alarm > Date.now() + 10000) await this.ctx.storage.setAlarm(Date.now() + 10000);
+      const at = this.db.get<number>("compactAt");
+      if (!at || at > Date.now() + 10000) await this.schedule("compactAt", Date.now() + 10000);
     }
     if (batch.rejected.length && c.workspaceId !== CONTROL_WORKSPACE_ID) {
-      const denied = new Set(batch.rejected.map(r => r.clientEventId));
+      const denied = new Set(batch.rejected.filter(r => !r.reason.startsWith(CONFLICT)).map(r => r.clientEventId));
       for (const entry of entries) {
         if (!entry.mutations.some(m => denied.has(m.clientEventId))) continue;
         this.ctx.waitUntil(this.env.PROJECT.getByName(c.projectId).record({
@@ -167,11 +191,57 @@ export class SequencerDO extends DurableObject {
     const { headSeq, flushedSeq, segments, generation } = seq.manifest;
     const rows = this.ctx.storage.sql.exec<{ n: number }>("SELECT count(*) n FROM records WHERE k GLOB 'live:*'").toArray()[0]!.n;
     return { partitionId: pid || "default", rows, headSeq, flushedSeq, generation, hotEvents: seq.walSize, segments: segments.length,
-      storageBytes: segments.reduce((n, s) => n + s.byteSize, 0), compactAt: await this.ctx.storage.getAlarm() };
+      storageBytes: segments.reduce((n, s) => n + s.byteSize, 0), compactAt: this.db.get<number>("compactAt") ?? null };
   }
   async alarm() {
     const c = this.config;
-    if (c) await this.compact(await this.get(c, found(this.db.get<string>("pid"))), false);
+    if (!c) return;
+    const now = Date.now();
+    const compactAt = this.db.get<number>("compactAt"), deliverAt = this.db.get<number>("deliverAt");
+    const work: Promise<unknown>[] = [];
+    // An alarm from before the two had a time each is for compaction.
+    if (compactAt === undefined ? deliverAt === undefined : compactAt <= now) {
+      // Removed first, so that a commit during it asks for the next one.
+      this.db.remove("compactAt");
+      work.push(this.get(c, found(this.db.get<string>("pid"))).then(seq => this.compact(seq, false)).catch(async e => {
+        await this.schedule("compactAt", Date.now() + 10000);
+        throw e;
+      }));
+    }
+    if (deliverAt !== undefined && deliverAt <= now) work.push(this.sendWebhooks());
+    const failed = (await Promise.allSettled(work)).find(r => r.status === "rejected");
+    await this.arm();
+    if (failed) throw failed.reason;
+  }
+  /** One alarm serves compaction and webhooks: it is set for whichever is due first. */
+  private schedule(what: "compactAt" | "deliverAt", at: number) {
+    this.db.set(what, at);
+    return this.arm();
+  }
+  private async arm() {
+    const at = Math.min(this.db.get<number>("compactAt") ?? Infinity, this.db.get<number>("deliverAt") ?? Infinity);
+    if (Number.isFinite(at)) await this.ctx.storage.setAlarm(at);
+  }
+  /** Runs in the transaction of the commit, so a committed change is always sent, also after a crash. */
+  private queueWebhooks(events: CommittedEvent[]) {
+    const c = this.config!;
+    if (!c.webhooks.length) return;
+    const changes = webhookChanges(c.webhooks, c.projectId, c.workspaceId, events,
+      ({ clientEventId }) => this.writes.get(clientEventId ?? "")?.actor ?? { type: "server", userId: "server" });
+    if (!changes.length) return;
+    this.webhooks.push(changes);
+    // The commit starts sending at once. The alarm is for a crash before that.
+    if (this.db.get("deliverAt") === undefined) void this.schedule("deliverAt", Date.now() + 10000);
+  }
+  private async sendWebhooks() {
+    const control = this.env.PROJECT.getByName(this.config!.projectId);
+    try {
+      await this.webhooks.run(await control.listWebhooks(), delivery => control.recordWebhookDelivery(delivery));
+    } finally {
+      const next = this.webhooks.next();
+      if (next === undefined) this.db.remove("deliverAt");
+      else await this.schedule("deliverAt", Math.max(next, Date.now() + 1000));
+    }
   }
   private compact(seq: WorkspaceSequencer, force: boolean) {
     return this.maintenance ??= this.slice(seq, force).finally(() => { this.maintenance = undefined; });
@@ -186,8 +256,8 @@ export class SequencerDO extends DurableObject {
       rowOptions: { maxSegmentBytes: 4 << 20 }, indexOptions: { maxFileBytes: 4 << 20 } });
     if (result.checkpoint) this.db.set("checkpoint", result.checkpoint);
     else this.db.remove("checkpoint");
-    if (result.moreDue || result.status === "in_progress") await this.ctx.storage.setAlarm(Date.now() + 100);
-    else if (result.status === "compacted") await this.ctx.storage.setAlarm(Date.now() + 16 * 60000);
+    if (result.moreDue || result.status === "in_progress") await this.schedule("compactAt", Date.now() + 100);
+    else if (result.status === "compacted") await this.schedule("compactAt", Date.now() + 16 * 60000);
     if (c.workspaceId === CONTROL_WORKSPACE_ID) return;
     this.ctx.waitUntil(this.env.PROJECT.getByName(c.projectId).record({ category: "compaction", status: 200, level: "info",
       message: `Partition maintenance: ${result.kind} ${result.status}`, workspaceId: c.workspaceId }));
@@ -209,6 +279,7 @@ export class SequencerDO extends DurableObject {
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     this.db = new Records(this.ctx);
+    this.webhooks = new WebhookQueue(this.ctx, this.db);
     this.db.set("deleted", true);
     this.config = undefined;
     this.engine = undefined;

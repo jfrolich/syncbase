@@ -17,7 +17,6 @@ import { engineConfig, migrations, root, sequencer, shardName, type Context, typ
 import { reader } from "./router.ts";
 import { collectWorkspaceRows, deleteSnapshotPayload, importSnapshotRows, readSnapshotPayload, writeSnapshotPayload } from "./snapshots.ts";
 import { indexCaches, metrics, segmentCodec, storage, timed, type Metrics } from "./storage.ts";
-import { dispatchBatchWebhooks } from "./webhooks.ts";
 export { AccountDO } from "./account.ts";
 export { ProjectDO } from "./project.ts";
 export { SequencerDO } from "./sequencer.ts";
@@ -460,23 +459,7 @@ async function project(request: Request, env: Env, ctx: Context, url: URL) {
           reqForData = new Request(request.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
         }
       }
-      const res = await data(reqForData, env, engineConfig(r, entry), identity, groups, action, io);
-      if (action === "mutate" && res.ok && r.hasWebhooks) {
-        const clone = res.clone();
-        const targetWs = ws!;
-        ctx.waitUntil((async () => {
-          try {
-            const batch = clone.headers.get("content-type")?.includes(SYNCBASE_BINARY_MIME)
-              ? decodeWire<ServerBatch>(new Uint8Array(await clone.arrayBuffer()))
-              : await clone.json() as ServerBatch;
-            const list = await control.listWebhooks();
-            await dispatchBatchWebhooks(list, projectId, targetWs, batch, d => control.recordWebhookDelivery(d));
-          } catch (err) {
-            console.error("webhook dispatch failed", err);
-          }
-        })());
-      }
-      return res;
+      return await data(reqForData, env, engineConfig(r, entry), identity, groups, action, io);
     }
     if (route === "overview" && method === "GET") {
       need("projects:read");

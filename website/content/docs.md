@@ -1281,7 +1281,7 @@ const beforeWrite = createPolicyBeforeWriteHook({
 });
 ```
 
-Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow }` and returns `true` to allow, or `false` / a string reason to reject. Rules: `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand`.
+Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow, clientEventId }` and returns `true` to allow, or `false` / a string reason to reject. Rules: `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand`.
 
 ### Serving scopes and search
 

@@ -55,9 +55,13 @@ export interface Webhook {
   id: string; name: string; url: string; enabled: boolean;
   models: string[]; events: WebhookEvent[]; workspaces: string[];
   headers: Record<string, string>; secret: string; createdAt: number;
+  /** Whose changes it gets: those of signed-in users, those made with a project key, or both. */
+  source: "any" | "client" | "server";
+  /** One request carries up to 100 changes instead of one. */
+  batch: boolean;
 }
 export interface WebhookDelivery {
-  id: string; webhookId: string; event: WebhookEvent | "test"; model: string;
+  id: string; webhookId: string; event: WebhookEvent | "test" | "batch"; model: string; changes?: number;
   workspaceId: string; status: number; ok: boolean; durationMs: number;
   attempt: number; timestamp: number; requestPreview: string; responsePreview: string;
 }
@@ -107,7 +111,7 @@ export interface ApiInputs {
   signObject: { expiresInSeconds?: number };
   createWebhook: {
     name: string; url: string; enabled?: boolean; models?: string[]; events?: WebhookEvent[];
-    workspaces?: string[]; headers?: Record<string, string>;
+    workspaces?: string[]; headers?: Record<string, string>; source?: Webhook["source"]; batch?: boolean;
   };
   updateWebhook: Partial<Omit<Webhook, "id" | "secret" | "createdAt">>;
   createSnapshot: { label?: string };
