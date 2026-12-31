@@ -70,6 +70,11 @@ export class RustEngine {
     return this._wasm;
   }
 
+  /** Gives its memory back. Nothing may use it after that. */
+  free(): void {
+    this._wasm.free?.();
+  }
+
   headSeq(): number {
     return Number(this._wasm.headSeq());
   }

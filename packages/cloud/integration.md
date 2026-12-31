@@ -23,7 +23,7 @@ POST `/sync/mutate`:
 {"mutations":[{"localSeq":1,"clientEventId":"unique-event-id","op":{"op":"put","model":"Message","id":"0190a5b2-7c1e-7d3a-9f10-3b6a5c2d8e4f","fields":{"sessionId":"s1","body":"First reply"},"syncGroups":["team:one"]}}]}
 ```
 
-Check `rejected` even on HTTP 200. One write can hold 256 KB: put larger values in Blob Storage. Add `"ifSeq":<seq>` beside `op` to commit only if the row has not changed after that `seq` (of the event or webhook you last saw), or `"ifSeq":0` only if there is no row. Otherwise the write is rejected with a reason that starts with `conflict:`.
+Check `rejected` even on HTTP 200. One write can hold 1 MB and one request 500 writes or 8 MB (more is refused with 413): put larger values in Blob Storage. Add `"ifSeq":<seq>` beside `op` to commit only if the row has not changed after that `seq` (of the event or webhook you last saw), or `"ifSeq":0` only if there is no row. Otherwise the write is rejected with a reason that starts with `conflict:`.
 
 POST `/sync/query` with `{"model":"Message","filter":{"type":"text","field":"body","query":"reply"},"limit":50}`. Pass `nextCursor` as `after` on the next page. POST the same query to `/sync/explain` with `analyze:true`, or include `aggregate.measures` for `/sync/aggregate`. The SDK manages `/sync/bootstrap`, `/sync/partial`, `/sync/partial-batch`, `/sync/delta` and `/sync/ws`. Check `/sync/migration-status` during reindexing. Retry a temporary 503 after the Sync Engine finishes rebuilding indexes.
 

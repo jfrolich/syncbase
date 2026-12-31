@@ -61,7 +61,7 @@ export class SequencerDO extends DurableObject {
       r2: storage(this.env.SEGMENTS, c), wasm: wasm(), segmentCodec: segmentCodec(),
       flushMode: "background", fanoutMode: c.workspaceId === CONTROL_WORKSPACE_ID ? "inline" : "background",
       flushThresholdEvents: 64, fanoutTargets: [registry],
-      waitUntil: p => this.ctx.waitUntil(p), maxMutationsPerBatch: 500,
+      waitUntil: p => this.ctx.waitUntil(p), maxMutationsPerBatch: 500, maxMutationBytes: 1 << 20,
       onCommittedInSqlTx: (_, events) => this.queueWebhooks(events),
       beforeWrite: async context => {
         const { op, currentRow } = context;

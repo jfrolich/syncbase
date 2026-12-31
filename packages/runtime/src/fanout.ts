@@ -20,7 +20,7 @@ import { loadDefaultWasmModule } from "./wasm-codec.ts";
 import type { FanoutBus } from "./host-adapters.ts";
 import type { CommitBatchEntry, FanoutTarget } from "./sequencer.ts";
 import type { RequestResult } from "./commit-pipeline.ts";
-import { clientEvents, DeltaFold } from "./pack.ts";
+import { clientEvents, DeltaFold, estimateEventBytes } from "./pack.ts";
 import { resolveEffectiveGroups, validSyncGroups } from "./sync-groups.ts";
 import { scopeAclAllows, stampScopeOp, type ScopeAcl } from "./commit-pipeline.ts";
 
@@ -75,8 +75,15 @@ export interface WorkspaceFanoutOptions {
   maxBatchMutations?: number;
   /** Maximum committed events retained in the Fan-out hot-tail ring buffer (default: 2000). */
   hotTailMaxEvents?: number;
+  /** About how many bytes of them, over all partitions (default: 2 MB). Older ones come from the sequencer. */
+  hotTailMaxBytes?: number;
   /** Optional schema enabling Fan-out hot-row mirroring for offloaded bootstrap/partial reads. */
   schema?: SchemaDescriptor;
+  /**
+   * About how many bytes of events the hot-row mirror folds (default: 2 MB). It has every row since
+   * the first event, so past this it is dropped for good and the sequencer answers those reads.
+   */
+  hotRowsMaxBytes?: number;
   /** The WASM module of the hot-row mirror's engine (default: loaded once, `loadDefaultWasmModule`). */
   wasm?: RustWasmModule;
   /** Server schema version advertised during WebSocket handshake (default: 1). */
@@ -118,6 +125,7 @@ interface HotTailStream {
   repairThrough?: number;
   headSeq: number;
   events: CommittedEvent[];
+  bytes: number;
 }
 
 /**
@@ -141,6 +149,7 @@ export class WorkspaceFanout implements FanoutTarget {
   private readonly _adaptiveLingerMs: number;
   private readonly _maxBatchMutations: number;
   private readonly _hotTailMaxEvents: number;
+  private readonly _hotTailMaxBytes: number;
   private readonly _schemaVersion: number;
   private readonly _minClientSchemaVersion: number;
   /**
@@ -149,6 +158,8 @@ export class WorkspaceFanout implements FanoutTarget {
    * that an ID two partitions share has both rows.
    */
   private readonly _hotRowEngines = new Map<string, RustEngine>();
+  /** What the mirror may still fold. Below zero: it was dropped. */
+  private _hotRowBytesLeft: number;
   private readonly _hotRowSchema?: SchemaDescriptor;
   private _hotRowWasm?: RustWasmModule | Promise<RustWasmModule>;
 
@@ -198,6 +209,8 @@ export class WorkspaceFanout implements FanoutTarget {
     this._adaptiveLingerMs = Math.max(0, options?.adaptiveLingerMs ?? 0);
     this._maxBatchMutations = Math.max(1, options?.maxBatchMutations ?? 500);
     this._hotTailMaxEvents = Math.max(0, options?.hotTailMaxEvents ?? 2000);
+    this._hotTailMaxBytes = Math.max(0, options?.hotTailMaxBytes ?? 2 << 20);
+    this._hotRowBytesLeft = Math.max(0, options?.hotRowsMaxBytes ?? 2 << 20);
     this._schemaVersion = Math.max(1, options?.schemaVersion ?? 1);
     this._minClientSchemaVersion = Math.max(
       1,
@@ -459,6 +472,15 @@ export class WorkspaceFanout implements FanoutTarget {
   dispose(): void {
     // Cut a linger short so its queued writes still commit and HTTP waiters settle.
     if (this._pump.status === "lingering") this._pump.wake();
+    this.dropHotRows();
+  }
+
+  /** Its memory is the engine's, which no garbage collection gives back. */
+  private dropHotRows(): void {
+    this._hotRowBytesLeft = -1;
+    this._hotRowMirrorWarm = false;
+    for (const engine of this._hotRowEngines.values()) engine.free();
+    this._hotRowEngines.clear();
   }
 
   /**
@@ -834,6 +856,7 @@ export class WorkspaceFanout implements FanoutTarget {
         coveredFromSeq,
         headSeq: coveredFromSeq,
         events: [],
+        bytes: 0,
       });
     }
   }
@@ -875,30 +898,37 @@ export class WorkspaceFanout implements FanoutTarget {
             headSeq: start,
             repairThrough: start || undefined,
             events: [],
+            bytes: 0,
           };
           this._hotStreams.set(pid, stream);
         }
         for (const ev of events) {
           if (ev.seq > stream.headSeq + 1) {
-            stream.events.length = 0;
+            stream.events.length = stream.bytes = 0;
             stream.coveredFromSeq = ev.seq - 1;
             stream.repairThrough = ev.seq - 1;
           }
           if (ev.seq > stream.headSeq) {
             stream.events.push(ev);
+            stream.bytes += estimateEventBytes(ev);
             stream.headSeq = ev.seq;
           }
         }
         const batchHead =
           (pid && batch.partitionSeqs?.[pid]) || (pid === (batch.partitionId ?? "") ? batch.headSeq : 0);
         if (batchHead > stream.headSeq) {
-          stream.events.length = 0;
+          stream.events.length = stream.bytes = 0;
           stream.coveredFromSeq = batchHead;
           stream.repairThrough = batchHead;
           stream.headSeq = batchHead;
         }
-        if (stream.events.length > this._hotTailMaxEvents) {
-          const dropCount = stream.events.length - this._hotTailMaxEvents;
+        let dropCount = Math.max(0, stream.events.length - this._hotTailMaxEvents);
+        const maxBytes = this._hotTailMaxBytes / this._hotStreams.size;
+        for (let i = 0; i < stream.events.length && (i < dropCount || stream.bytes > maxBytes); i++) {
+          stream.bytes -= estimateEventBytes(stream.events[i]!);
+          dropCount = Math.max(dropCount, i + 1);
+        }
+        if (dropCount) {
           const dropped = stream.events.splice(0, dropCount);
           const lastDropped = dropped[dropped.length - 1];
           if (lastDropped && lastDropped.seq > stream.coveredFromSeq) {
@@ -908,15 +938,21 @@ export class WorkspaceFanout implements FanoutTarget {
       }
     }
 
-    if (this._hotRowSchema && batch.events.length > 0) {
+    if (this._hotRowSchema && this._hotRowBytesLeft >= 0) {
+      for (const ev of batch.events) this._hotRowBytesLeft -= estimateEventBytes(ev);
+      if (this._hotRowBytesLeft < 0) this.dropHotRows();
+    }
+    if (this._hotRowSchema && this._hotRowBytesLeft >= 0 && batch.events.length > 0) {
       const wasm = await (this._hotRowWasm ??= loadDefaultWasmModule());
       for (const [pid, events] of grouped) {
         if (!events.length) continue;
+        // Dropped while the module loaded, or by a batch that came meanwhile.
+        if (this._hotRowBytesLeft < 0) return;
         let engine = this._hotRowEngines.get(pid);
         if (!engine) this._hotRowEngines.set(pid, engine = this.openHotRowEngine(wasm, this._hotRowSchema));
         await engine.applyServerBatch(pid ? { events, rejected: [], headSeq: events.at(-1)!.seq, partitionId: pid } : batch);
       }
-      this._hotRowMirrorWarm = !Array.from(this._hotStreams.values()).some(s => s.repairThrough !== undefined);
+      this._hotRowMirrorWarm = this._hotRowBytesLeft >= 0 && !Array.from(this._hotStreams.values()).some(s => s.repairThrough !== undefined);
     }
   }
 

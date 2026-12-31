@@ -19,7 +19,7 @@ export async function respond(run: () => Promise<Response>): Promise<Response> {
   catch (error) {
     if (error instanceof ApiFailure) return Response.json({ error: error.message, diff: error.diff }, { status: error.status });
     if (error instanceof z.ZodError || error instanceof SyntaxError || error instanceof URIError) return Response.json({ error: "Invalid request" }, { status: 400 });
-    console.error({ category: "sync", message: "Sync Engine request failed" });
+    console.error({ category: "sync", message: "Sync Engine request failed", cause: String(error) });
     return Response.json({ error: "Sync Engine unavailable" }, { status: 503 });
   }
 }

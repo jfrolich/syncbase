@@ -78,12 +78,16 @@ async function platform(request: Request, env: Env, url: URL) {
   return Response.json(result);
 }
 
+/** What it holds goes on to Durable Objects, and a call to one takes 32 MB: up to four times as much for some text. */
+const MAX_WRITE_BYTES = 8 << 20;
+
 async function data(request: Request, env: Env, c: EngineConfig, identity: Identity, groups: string[], action: string, io: Metrics) {
   const url = new URL(request.url);
   const hint = url.searchParams.get("shard") ?? groups[0] ?? identity.userId;
   const name = shardName(c, hint);
   const shard = env.FANOUT.getByName(name);
   const single = c.partitions.strategy === "single";
+  check(action !== "mutate" || Number(request.headers.get("content-length")) <= MAX_WRITE_BYTES, 413, "One request holds at most 8 MB of writes: send them in several");
   if (action.startsWith("rows/") && request.method === "GET") {
     const [, model, key] = action.split("/");
     check(model && Object.hasOwn(c.schema.models, model) && key);
