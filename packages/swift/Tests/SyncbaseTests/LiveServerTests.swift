@@ -22,6 +22,7 @@ private final class SlowSocket: SyncSocket, @unchecked Sendable {
     }
 
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) { task.cancel(with: closeCode, reason: reason) }
+    func answers(within limit: Duration) async -> Bool { await task.answers(within: limit) }
 }
 
 /// Clients against the real servers of `scripts/native-test-server.ts`, which `scripts/test-swift.sh` starts.

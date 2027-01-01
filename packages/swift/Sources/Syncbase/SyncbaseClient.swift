@@ -9,9 +9,46 @@ protocol SyncSocket: AnyObject, Sendable {
     func send(_ message: URLSessionWebSocketTask.Message) async throws
     func receive() async throws -> URLSessionWebSocketTask.Message
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+    /// Whether the other side answers a ping in time.
+    func answers(within limit: Duration) async -> Bool
 }
 
-extension URLSessionWebSocketTask: SyncSocket {}
+extension URLSessionWebSocketTask: SyncSocket {
+    /// A ping can report more than once when the task is cancelled, or never.
+    func answers(within limit: Duration) async -> Bool {
+        let (pongs, pong) = AsyncStream<Bool>.makeStream()
+        sendPing { pong.yield($0 == nil); pong.finish() }
+        let timer = Task { try await Task.sleep(for: limit); pong.finish() }
+        defer { timer.cancel() }
+        for await came in pongs { return came }
+        return false
+    }
+}
+
+/// The session that a workspace and its scopes make their connections with.
+@MainActor
+private final class Network {
+    private(set) var session: URLSession
+    private let first: URLSession
+
+    init(_ session: URLSession) { (self.session, first) = (session, session) }
+
+    /// A connection of `used` died without a word. Those it keeps for requests are likely as dead, and a
+    /// request on one waits until it times out; `flush` does not make it let go of them. The app's own
+    /// session stays usable, and lends its settings and delegate to the next.
+    func leave(_ used: URLSession) {
+        guard session === used else { return }
+        session = URLSession(configuration: first.configuration, delegate: first.delegate, delegateQueue: first.delegateQueue)
+        guard used !== first else { return }
+        // Not yet: a request that is about to begin on it would crash.
+        Task {
+            try? await Task.sleep(for: .seconds(10))
+            used.finishTasksAndInvalidate()
+        }
+    }
+
+    deinit { if session !== first { session.finishTasksAndInvalidate() } }
+}
 
 /// Runs `expire` once `left` has passed, not counting the time spent paused.
 @MainActor
@@ -221,6 +258,7 @@ private final class TokenSource {
     }
 
     func token() async throws -> String? {
+        if provider != nil, let held = current, SyncbaseClient.hasEnded(held) { current = nil }
         guard let provider, current == nil else { return current }
         if let asking { return try await asking.value }
         let ask = Task { try await provider() }
@@ -627,7 +665,9 @@ public final class SyncbaseClient {
     @ObservationIgnored private var isOpen = false
     /// Set in a scope that only `syncScope` uses: it has no connection and no rows in memory.
     @ObservationIgnored private var isCatchingUp = false
-    @ObservationIgnored private let session: URLSession
+    /// One for a workspace and its scopes.
+    @ObservationIgnored private let network: Network
+    private var session: URLSession { network.session }
     @ObservationIgnored private var socket: (any SyncSocket)?
     /// The token the open connection was made with.
     @ObservationIgnored private var socketToken: String?
@@ -649,6 +689,12 @@ public final class SyncbaseClient {
     @ObservationIgnored private var reconnectAttempt = 0
     /// The wait before the next attempt, which `reconnectNow` ends.
     @ObservationIgnored private var resting: Task<Void, Never>?
+    /// Until then a lost connection is made again without a wait first: `reconnectNow` said that this device woke.
+    @ObservationIgnored private var hurriesUntil: ContinuousClock.Instant?
+    /// When the last connection was begun.
+    @ObservationIgnored private var begun: ContinuousClock.Instant?
+    /// The one `reconnectNow` that waits for an answer, and the connection it asks.
+    @ObservationIgnored private var asking: (socket: any SyncSocket, alive: Task<Bool?, Never>)?
     /// Why the server closed the last connection, until a later one is `proven`.
     @ObservationIgnored private var ended: String?
     @ObservationIgnored private var proving: Task<Void, any Error>?
@@ -695,10 +741,10 @@ public final class SyncbaseClient {
     /// fixed for the client's life, and registered before a saved replica's
     /// pending commands are replayed.
     public convenience init(config: SyncbaseClientConfig, commands: [SyncbaseCommand] = [], session: URLSession = .shared) throws {
-        try self.init(config: config, commands: commands, session: session, scopeKey: nil, tokens: TokenSource(config))
+        try self.init(config: config, commands: commands, network: Network(session), scopeKey: nil, tokens: TokenSource(config))
     }
 
-    private init(config: SyncbaseClientConfig, commands: [SyncbaseCommand], session: URLSession, scopeKey: String?, tokens: TokenSource, isCatchingUp: Bool = false) throws {
+    private init(config: SyncbaseClientConfig, commands: [SyncbaseCommand], network: Network, scopeKey: String?, tokens: TokenSource, isCatchingUp: Bool = false) throws {
         try Self.validateGroups(config.syncGroups ?? [])
         if config.userId.isEmpty { throw SyncbaseError.invalidArgument("a client needs the ID of its user") }
         self.scopeKey = scopeKey
@@ -706,7 +752,7 @@ public final class SyncbaseClient {
         self.commands = commands
         self.config = config
         clientId = UUID().uuidString.lowercased()
-        self.session = session
+        self.network = network
         let registry = CommandRegistry(commands)
         #if canImport(os)
         for c in (try? parseJSON(config.commandsJSON ?? "[]") as? [[String: Any]]) ?? []
@@ -814,22 +860,86 @@ public final class SyncbaseClient {
     }
 
     /// Call it when this device wakes or its network changes. Lost connections, those of the open scopes
-    /// too, are made again now and not after their backoff. One that seems open has 5 seconds to answer,
-    /// because a network that went away does not always say so.
-    public func reconnectNow() { reconnectNow(within: .seconds(5)) }
+    /// too, are made again now and not after their backoff.
+    ///
+    /// One that seems open is asked for an answer, because a network that went away does not always say so.
+    /// Without one in 0.3 seconds a second connection is tried beside it, and the first that answers stays.
+    /// Say `lost` when the old ones are likely gone, such as after a long suspension or on another network:
+    /// then they are made again without asking. Those begun in the last second are not.
+    ///
+    /// The result says whether the workspace's own connection still answered, or `nil` when there was none
+    /// to ask. It can take 5 seconds.
+    @discardableResult
+    public func reconnectNow(lost: Bool = false) -> Task<Bool?, Never> {
+        reconnectNow(lost: lost, patience: .milliseconds(300), limit: .seconds(5))
+    }
 
-    func reconnectNow(within limit: Duration) {
-        for scope in scopes.values { scope.client.reconnectNow(within: limit) }
-        if connectionState == .reconnecting {
-            reconnectAttempt = 0
-            resting?.cancel()
-        } else if connectionState == .connected, let task = socket {
-            let answer = Deadline(after: limit) { [weak self] in self?.socketClosed(task, error: URLError(.timedOut)) }
-            Task {
-                await syncSubscriptions()
-                answer.stop()
+    @discardableResult
+    func reconnectNow(lost: Bool = false, patience: Duration, limit: Duration) -> Task<Bool?, Never> {
+        let isNew = begun.map { .now < $0 + .seconds(1) } ?? false
+        if lost, !isNew, scopeKey == nil { network.leave(session) }
+        for scope in scopes.values { scope.client.reconnectNow(lost: lost, patience: patience, limit: limit) }
+        // The system may say only after this that a connection which seems open is gone.
+        hurriesUntil = .now + limit + .seconds(1)
+        guard connectionState == .connected, let task = socket else {
+            if connectionState == .reconnecting {
+                reconnectAttempt = 0
+                resting?.cancel()
+            }
+            // One that is being made over the network of before would wait until its deadline.
+            if lost, !isNew, let task = socket {
+                handshake?.cancel()
+                task.cancel(with: .goingAway, reason: nil)
+            }
+            return Task { nil }
+        }
+        if lost, !isNew {
+            let alive = Task { [asks = scopeKey == nil] in
+                let alive = asks ? await task.answers(within: limit) : nil
+                task.cancel(with: .goingAway, reason: nil)
+                return alive
+            }
+            socketClosed(task, error: URLError(.networkConnectionLost), keeps: true)
+            return alive
+        }
+        if let asking, asking.socket === task { return asking.alive }
+        let alive = Task { await answers(task, patience: patience, limit: limit) as Bool? }
+        asking = (task, alive)
+        return alive
+    }
+
+    /// Whether the open connection still answers. When it does not, another takes its place.
+    private func answers(_ task: any SyncSocket, patience: Duration, limit: Duration) async -> Bool {
+        let used = session
+        var spare: Task<Void, Never>?
+        let late = Deadline(after: patience) { [weak self] in
+            guard let self, socket === task else { return }
+            network.leave(used)
+            spare = Task { [weak self] in
+                guard let next = try? await self?.dial() else { return }
+                let opened = await next.task.answers(within: limit)
+                guard let self, opened, !Task.isCancelled, socket === task else { return next.task.cancel(with: .goingAway, reason: nil) }
+                socketClosed(task, error: URLError(.timedOut), next: next)
             }
         }
+        let end = Deadline(after: limit) { [weak self] in self?.socketClosed(task, error: URLError(.timedOut)) }
+        await subscribe()
+        late.stop()
+        end.stop()
+        spare?.cancel()
+        if asking?.socket === task { asking = nil }
+        return socket === task
+    }
+
+    /// A JWT says when it ends. The server would refuse it then, and that costs a connection.
+    /// Any other token lasts until the server refuses it.
+    nonisolated static func hasEnded(_ token: String, at now: Date = .now) -> Bool {
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return false }
+        var claims = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        claims += String(repeating: "=", count: (4 - claims.count % 4) % 4)
+        guard let data = Data(base64Encoded: claims), let exp = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["exp"] as? NSNumber else { return false }
+        return exp.doubleValue <= now.timeIntervalSince1970
     }
 
     private func rest(_ milliseconds: Double) async {
@@ -1093,7 +1203,7 @@ public final class SyncbaseClient {
         let scope = try SyncbaseClient(config: SyncbaseClientConfig(
             baseURL: config.baseURL, schemaJSON: try jsonString(schema), userId: config.userId, syncGroups: config.syncGroups,
             storageDirectory: scopeDirectory(key), schemaVersion: config.schemaVersion, syncGroupTemplates: config.syncGroupTemplates, commandsJSON: config.commandsJSON, keepsRowsInMemory: config.keepsRowsInMemory
-        ), commands: commands, session: session, scopeKey: key, tokens: tokens, isCatchingUp: catchingUp)
+        ), commands: commands, network: network, scopeKey: key, tokens: tokens, isCatchingUp: catchingUp)
         scopes[key] = (scope, (scopes[key]?.uses ?? 0) + 1)
         if !catchingUp, generation > 0, !isDisposed { scope.stayConnected() }
         return scope
@@ -1565,12 +1675,23 @@ public final class SyncbaseClient {
 
     // MARK: - WebSocket
 
+    /// A connection that was begun, and the token it was begun with.
+    private typealias Dialed = (task: any SyncSocket, token: String?)
+
     private func openSocket() async throws {
         closeSocket()
+        try await openSocket(dialed: dial())
+    }
+
+    private func openSocket(dialed: Dialed) async throws {
+        socketToken = dialed.token
+        try await openSocket(dialed.task)
+    }
+
+    private func dial() async throws -> Dialed {
         let attempt = generation
         let token = try await tokens.token()
         guard generation == attempt else { throw CancellationError() }
-        socketToken = token
         var components = URLComponents(url: url("ws"), resolvingAgainstBaseURL: false)!
         components.scheme = components.scheme == "https" ? "wss" : "ws"
         var items = groupsParam + [
@@ -1584,11 +1705,12 @@ public final class SyncbaseClient {
         let task: URLSessionWebSocketTask = session.webSocketTask(with: components.url!)
         task.maximumMessageSize = 64 << 20
         task.resume()
-        try await openSocket(task)
+        return (task, token)
     }
 
     func openSocket(_ task: any SyncSocket, deadline: Duration = .seconds(10)) async throws {
         socket = task
+        begun = .now
         sentThrough = 0
         let work = Task { try await self.repairAndDrain(task) }
         handshake = work
@@ -1744,13 +1866,14 @@ public final class SyncbaseClient {
         ended = nil
     }
 
-    private func closeSocket() {
+    /// With `keeps` the connection itself stays open, for who asks whether it still answers.
+    private func closeSocket(keeps: Bool = false) {
         proving?.cancel()
         handshake?.cancel()
         handshake = nil
         receiveTask?.cancel()
         receiveTask = nil
-        socket?.cancel(with: .normalClosure, reason: nil)
+        if !keeps { socket?.cancel(with: .normalClosure, reason: nil) }
         socket = nil
         granted = nil
         // Peers that leave while we are away send no `gone` frame to us: drop
@@ -1773,29 +1896,35 @@ public final class SyncbaseClient {
         return "the server closed the connection (\(task.closeCode.rawValue) \(String(decoding: reason, as: UTF8.self)))"
     }
 
-    /// The connection is lost: make another until the client goes offline.
-    private func socketClosed(_ task: any SyncSocket, error: any Error) {
+    /// The connection is lost: go on with `next`, or make another until the client goes offline.
+    private func socketClosed(_ task: any SyncSocket, error: any Error, next: Dialed? = nil, keeps: Bool = false) {
         guard socket === task, !isDisposed else { return }
         refused(task)
         guard !isRevoked else { return }
         let attempt = generation
         // Its token ended, as every token does: nothing is wrong, so there is nothing to wait for.
         let expired = reconnectAttempt == 0 && (task as? URLSessionWebSocketTask)?.closeCode.rawValue == 4401
-        closeSocket()
+        closeSocket(keeps: keeps)
         awarenessPeers = awarenessPeers.mapValues { $0.filter { $0.value.connectionId == nil } }
         setState(.reconnecting)
         ended = Self.closeReason(task) ?? ended
         lastError = Self.closeReason(task) ?? String(describing: error)
         Task {
-            var rests = !expired
+            var next = next, rests = !expired && next == nil
             while !isDisposed {
                 reconnectAttempt = min(reconnectAttempt + 1, 6)
                 // Random, so that clients which lost one server do not come back together.
-                if rests { await rest(Double(250 << reconnectAttempt) * .random(in: 0.5 ... 1)) }
+                if rests, !hurries() { await rest(Double(250 << reconnectAttempt) * .random(in: 0.5 ... 1)) }
                 rests = true
-                guard generation == attempt, !isDisposed, socket == nil else { return }
+                guard generation == attempt, !isDisposed, socket == nil else {
+                    next?.task.cancel(with: .goingAway, reason: nil)
+                    return
+                }
                 do {
-                    try await openSocket()
+                    if let made = next {
+                        next = nil
+                        try await openSocket(dialed: made)
+                    } else { try await openSocket() }
                     guard generation == attempt else { return }
                     lastError = ended
                     return
@@ -1806,6 +1935,12 @@ public final class SyncbaseClient {
                 }
             }
         }
+    }
+
+    /// Once after each `reconnectNow`: when that attempt fails too, the backoff begins.
+    private func hurries() -> Bool {
+        defer { hurriesUntil = nil }
+        return hurriesUntil.map { .now < $0 } ?? false
     }
 
     private func send(_ object: [String: Any]) async {
@@ -1895,6 +2030,11 @@ public final class SyncbaseClient {
     /// Send the subscription set; resolves once the server filters by it.
     private func syncSubscriptions() async {
         guard scopeKey == nil else { return }
+        await subscribe()
+    }
+
+    /// The server answers it, also in a scope, which shows that the connection lives.
+    private func subscribe() async {
         // The hello of a connection being made may have gone out with the set of before.
         _ = await handshake?.result
         guard socket != nil, connectionState == .connected else { return }

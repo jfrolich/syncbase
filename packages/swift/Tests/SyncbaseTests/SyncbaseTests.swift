@@ -30,6 +30,11 @@ final class SyncbaseTests: XCTestCase {
     }
     """
 
+    private static let scopedSchemaJSON = """
+    { "models": { "Message": { "name": "Message", "scope": { "kind": "chat", "field": "chatId" },
+      "fields": [{ "name": "chatId", "fieldType": "string", "indexed": true }, { "name": "text", "fieldType": "string" }], "indexes": [] } } }
+    """
+
     private func jsonObject(_ text: String) throws -> [String: Any] {
         let obj = try JSONSerialization.jsonObject(with: Data(text.utf8))
         return try XCTUnwrap(obj as? [String: Any])
@@ -136,13 +141,13 @@ final class SyncbaseTests: XCTestCase {
         let ack = #"{"type":"hello_ack","headSeq":0}"#
         // A connection that answers stays.
         try await client.openSocket(ScriptedSocket([ack]))
-        client.reconnectNow(within: .milliseconds(200))
+        client.reconnectNow(patience: .milliseconds(200), limit: .milliseconds(200))
         try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(client.connectionState, .connected)
 
         // One that takes what is sent and says nothing does not.
         try await client.openSocket(ScriptedSocket([ack], answers: false))
-        client.reconnectNow(within: .milliseconds(100))
+        client.reconnectNow(patience: .milliseconds(100), limit: .milliseconds(100))
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(client.connectionState, .reconnecting)
 
@@ -156,6 +161,74 @@ final class SyncbaseTests: XCTestCase {
         await tries.next()
         XCTAssertLessThan(start.duration(to: .now), .milliseconds(300))
         client.disconnect()
+    }
+
+    @MainActor
+    func testReconnectNowAlsoChecksTheConnectionOfAScope() async throws {
+        let (asked, ask) = AsyncStream<Void>.makeStream()
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            schemaJSON: Self.scopedSchemaJSON, userId: "me", tokenProvider: { ask.yield(); throw URLError(.notConnectedToInternet) }))
+        let scope = try client.openScope("chat:\(rid("c1"))")
+        try await scope.hydrate(body: Data(#"{"rows":[],"headSeq":0}"#.utf8), setHead: true)
+        let ack = #"{"type":"hello_ack","headSeq":0}"#
+        try await scope.openSocket(ScriptedSocket([ack]))
+        client.reconnectNow(patience: .milliseconds(100), limit: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(scope.connectionState, .connected)
+
+        try await scope.openSocket(ScriptedSocket([ack], answers: false))
+        let start = ContinuousClock.now
+        client.reconnectNow(patience: .milliseconds(100), limit: .milliseconds(100))
+        // It is made again at once: the shortest backoff would be 250 ms.
+        var tries = asked.makeAsyncIterator()
+        await tries.next()
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(300))
+        XCTAssertEqual(scope.connectionState, .reconnecting)
+        client.disconnect()
+    }
+
+    @MainActor
+    func testReconnectNowMakesLostConnectionsAgainWithoutAsking() async throws {
+        let (asked, ask) = AsyncStream<Void>.makeStream()
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            schemaJSON: Self.schemaJSON, userId: "me", tokenProvider: { ask.yield(); throw URLError(.notConnectedToInternet) }))
+        try await client.hydrate(body: Data(#"{"rows":[],"headSeq":0}"#.utf8), setHead: true)
+        let ack = #"{"type":"hello_ack","headSeq":0}"#
+        var tries = asked.makeAsyncIterator()
+
+        // A second connection is tried while the silent one still has time.
+        try await client.openSocket(ScriptedSocket([ack], answers: false))
+        client.reconnectNow(patience: .milliseconds(50), limit: .seconds(20))
+        await tries.next()
+        XCTAssertEqual(client.connectionState, .connected)
+
+        // One that was just begun is not lost, whoever says so.
+        try await client.openSocket(ScriptedSocket([ack]))
+        let fresh = await client.reconnectNow(lost: true).value
+        XCTAssertEqual(fresh, true)
+        XCTAssertEqual(client.connectionState, .connected)
+
+        // An older one is, also when it would have answered.
+        try await Task.sleep(for: .milliseconds(1050))
+        let start = ContinuousClock.now
+        let alive = client.reconnectNow(lost: true)
+        XCTAssertEqual(client.connectionState, .reconnecting)
+        await tries.next()
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(200))
+        let answered = await alive.value
+        XCTAssertEqual(answered, true)
+        client.disconnect()
+    }
+
+    @MainActor
+    func testATokenThatEndedIsNotUsed() {
+        func jwt(_ claims: String) -> String { "e30.\(Data(claims.utf8).base64EncodedString().replacingOccurrences(of: "=", with: "")).sig" }
+        let now = Date(timeIntervalSince1970: 1000)
+        XCTAssertTrue(SyncbaseClient.hasEnded(jwt(#"{"exp":1000}"#), at: now))
+        XCTAssertFalse(SyncbaseClient.hasEnded(jwt(#"{"exp":1001}"#), at: now))
+        XCTAssertFalse(SyncbaseClient.hasEnded(jwt(#"{"sub":"me"}"#), at: now))
+        XCTAssertFalse(SyncbaseClient.hasEnded("a.b.c", at: now))
+        XCTAssertFalse(SyncbaseClient.hasEnded("opaque", at: now))
     }
 
     @MainActor
@@ -1072,6 +1145,7 @@ private actor ScriptedSocket: SyncSocket {
         return .string(messages.removeFirst())
     }
     nonisolated func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+    nonisolated func answers(within _: Duration) async -> Bool { answers }
 }
 
 /// `/sync/query` for the partial-paging test: team eng has 40 todo issues `i1`…`i40`;

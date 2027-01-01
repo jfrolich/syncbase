@@ -37,6 +37,8 @@ final class URLSessionWebSocketTask: @unchecked Sendable {
     private let lock = NSLock()
     private var closed: (code: Int, reason: Data?) = (0, nil)
     private var status: Int?
+    /// Who waits for a pong. `nil`: it ended, so none comes.
+    private var pinging: [@Sendable ((any Error)?) -> Void]? = []
 
     init(_ url: URL) { self.url = url }
     deinit { close(file) }
@@ -58,6 +60,7 @@ final class URLSessionWebSocketTask: @unchecked Sendable {
             } catch {
                 shutdown(file, Int32(SHUT_RDWR))
                 arrived.finish(throwing: error)
+                ponged(error)
             }
         }
     }
@@ -78,6 +81,20 @@ final class URLSessionWebSocketTask: @unchecked Sendable {
                 })
             }
         }
+    }
+
+    func sendPing(pongReceiveHandler: @escaping @Sendable ((any Error)?) -> Void) {
+        let waits = lock.withLock { pinging?.append(pongReceiveHandler) != nil }
+        guard waits else { return pongReceiveHandler(URLError(.networkConnectionLost)) }
+        writing.async { [self] in try? write(9, Data()) }
+    }
+
+    private func ponged(_ error: (any Error)?) {
+        let all = lock.withLock { () -> [@Sendable ((any Error)?) -> Void] in
+            defer { pinging = error == nil ? [] : nil }
+            return pinging ?? []
+        }
+        for done in all { done(error) }
     }
 
     func cancel(with closeCode: CloseCode, reason: Data?) {
@@ -128,7 +145,7 @@ final class URLSessionWebSocketTask: @unchecked Sendable {
                 lock.withLock { closed = body.count < 2 ? (1005, nil) : (Int(body[0]) << 8 | Int(body[1]), Data(body.dropFirst(2))) }
                 return nil
             case 9: writing.async { [self] in try? write(10, body) }
-            case 10: break
+            case 10: ponged(nil)
             case let part:
                 if part != 0 { kind = part }
                 message += body
