@@ -93,6 +93,8 @@ import {
   DeltaFold,
   catchUpFromPacks,
   encodeDeltaPack,
+  approxBytes,
+  DELTA_PAGE_BYTES,
   estimateEventBytes,
   packObjectKey,
   visibleSegmentBytes,
@@ -302,11 +304,15 @@ export interface WorkspaceSequencerOptions extends ReceiptRetention {
   blockCache?: SegmentBlockCache;
   /** Rows kept in the `RowSource` LRU (default 2 000). */
   rowCacheSize?: number;
+  /** About how many bytes of rows that LRU keeps (default 4 MB). */
+  rowCacheBytes?: number;
   /**
    * Once more than this many rows are loaded, flushed rows are evicted from
    * memory after an L0 flush (default 20 000; needs an engine with `evictRows`).
    */
   maxLoadedRows?: number;
+  /** The same for about how many bytes they hold (default 8 MB). */
+  maxLoadedBytes?: number;
   /**
    * Hot WAL of a multi-node owner (`ObjectEpochWalStore`, `FollowerWalStore`),
    * replacing the default `DoSqliteWalStore`. `sql` is not used. A commit is
@@ -434,6 +440,7 @@ export class WorkspaceSequencer {
   private readonly _blockCache?: SegmentBlockCache;
   private readonly _rowCacheSize: number;
   private readonly _maxLoadedRows: number;
+  private readonly _maxLoadedBytes: number;
   private readonly _walStore?: DoSqliteWalStore;
   /** Multi-node hot WAL (`walStore` option). When set, `_sql` and `_walStore` are unset. */
   private readonly _extWal?: WalStore;
@@ -480,8 +487,9 @@ export class WorkspaceSequencer {
   private _busTail: Promise<unknown> = Promise.resolve();
   /** Point lookups into segments plus cold `__sb_dedup` checks. */
   private _rowSource?: RowSource;
-  /** Keys whose segment state is merged into the engine. */
-  private readonly _loadedKeys = new Set<string>();
+  /** Keys whose segment state is merged into the engine, with about how many bytes that is. */
+  private readonly _loadedKeys = new Map<string, number>();
+  private _loadedBytes = 0;
   private _commitsInFlight = 0;
   private readonly _commitCtx: CommitPipelineContext;
 
@@ -613,6 +621,7 @@ export class WorkspaceSequencer {
     this._blockCache = options.blockCache;
     this._rowCacheSize = options.rowCacheSize ?? 2_000;
     this._maxLoadedRows = options.maxLoadedRows ?? 20_000;
+    this._maxLoadedBytes = options.maxLoadedBytes ?? 8 << 20;
     this._walStore = this._sql
       ? new DoSqliteWalStore(this._sql, { partitionId: options.partitionId })
       : undefined;
@@ -814,8 +823,8 @@ export class WorkspaceSequencer {
     for (const key of missing) {
       const k = `${key.model}\x1f${key.id}`;
       if (this._loadedKeys.has(k)) continue;
-      this._loadedKeys.add(k);
       const row = found.get(k);
+      this.noteLoaded(k, row);
       if (row) rows.push({ key, row });
     }
     // `hydrateRows` joins with what the engine holds, so a row that got a WAL
@@ -829,6 +838,12 @@ export class WorkspaceSequencer {
     }
   }
 
+  private noteLoaded(k: string, row: RowState | undefined): void {
+    const bytes = k.length + approxBytes(row);
+    this._loadedBytes += bytes - (this._loadedKeys.get(k) ?? 0);
+    this._loadedKeys.set(k, bytes);
+  }
+
   /**
    * Read-through: drop flushed rows from memory once more than `maxLoadedRows`
    * are loaded. Only rows that are not dirty are dropped (their state is in
@@ -836,22 +851,24 @@ export class WorkspaceSequencer {
    */
   private evictColdRows(): void {
     if (!this._rowSource || this._commitsInFlight > 0) return;
-    if (this._loadedKeys.size <= this._maxLoadedRows || !this._engine.evictRows) return;
+    if (this._loadedKeys.size <= this._maxLoadedRows && this._loadedBytes <= this._maxLoadedBytes) return;
+    if (!this._engine.evictRows) return;
     const evict: RowKey[] = [];
-    let excess = this._loadedKeys.size - this._maxLoadedRows;
-    for (const k of this._loadedKeys) {
-      if (excess <= 0) break;
-      if (this._dirtyKeys.has(k)) continue;
+    let excess = this._loadedKeys.size - this._maxLoadedRows, bytes = this._loadedBytes - this._maxLoadedBytes;
+    for (const [k, size] of this._loadedKeys) {
+      if (excess <= 0 && bytes <= 0) break;
+      // One in the consolidation in flight is in no segment yet, and dirty again if that fails.
+      if (this._dirtyKeys.has(k) || this._flushingKeys?.has(k)) continue;
       const [model, id] = k.split("\x1f") as [string, string];
       evict.push({ model, id });
       excess--;
+      bytes -= size;
     }
     if (evict.length === 0) return;
     for (const key of evict) {
       const k = `${key.model}\x1f${key.id}`;
+      this._loadedBytes -= this._loadedKeys.get(k)!;
       this._loadedKeys.delete(k);
-      // Not dirty, but maybe in the consolidation in flight.
-      if (this._flushingKeys?.has(k)) this.noteTailChange(k, 0);
     }
     this._engine.evictRows(evict);
     this._engineWrites++;
@@ -920,6 +937,7 @@ export class WorkspaceSequencer {
         this._engine.raw.free?.();
         this.useEngine(new RustEngine(wasm, this.schema));
         this._loadedKeys.clear();
+        this._loadedBytes = 0;
         this._dedup.clear();
         this._manifest.headSeq = this._manifest.flushedSeq = this._durableSeq = 0;
       }
@@ -940,6 +958,7 @@ export class WorkspaceSequencer {
       segmentKey: (id) => this.segmentR2Key(id),
       blockCache: this._blockCache,
       maxCachedRows: this._rowCacheSize,
+      maxCachedBytes: this.options.rowCacheBytes,
       schemaVersion: this.schemaVersion,
       // A compaction outside this process may have replaced the segment list.
       onSegmentMissing: () => {
@@ -1725,6 +1744,8 @@ export class WorkspaceSequencer {
     } finally {
       unlock();
     }
+    // Under a steady load a consolidation never ends without a commit in flight.
+    this.evictColdRows();
     const { events: committed, rejected, ackedClientEventIds } = plan;
 
     const partitionFields = this.partitionId
@@ -1986,6 +2007,8 @@ export class WorkspaceSequencer {
       this._commitsInFlight--;
       unlock();
     }
+    // Under a steady load a consolidation never ends without a commit in flight.
+    this.evictColdRows();
 
     if (this.shouldFlush()) {
       if (this._flushMode === "inline") await this.flushL0ToR2();
@@ -2541,6 +2564,10 @@ export class WorkspaceSequencer {
       }
     }
     if (this._rowSource) {
+      for (const { key, row } of rows) {
+        const k = `${key.model}\x1f${key.id}`;
+        if (this._loadedKeys.has(k)) this.noteLoaded(k, row);
+      }
       // The segment answers for these ids from here on.
       for (const [cid, seq] of dedupSnapshot) {
         if (this._dedup.get(cid) === seq) this._dedup.delete(cid);
@@ -2652,7 +2679,7 @@ export class WorkspaceSequencer {
     // original tail with its head so no page jumps over the newly flushed range.
     const wal = this._wal;
     const visibleHead = Math.min(target, options?.through ? this.durableSeq : this.visibleHeadSeq);
-    let fold = new DeltaFold(syncGroups, afterSeq, options);
+    let fold = new DeltaFold(syncGroups, afterSeq, { ...options, maxBytes: DELTA_PAGE_BYTES });
     if (afterSeq < this._manifest.flushedSeq && this._manifest.headSeq > afterSeq) {
       // Behind the hot WAL: catch up from delta packs when that reads fewer
       // bytes than a bootstrap would, and packs reach back to the cursor.

@@ -60,6 +60,8 @@ export interface WriteHookContext {
   userSyncGroups: ReadonlySet<string>;
   op: MutationOp;
   currentRow: RowState | null;
+  /** The client's id of the write `op` belongs to. */
+  clientEventId?: string;
 }
 
 export type BeforeWriteHook = (
@@ -646,7 +648,7 @@ export async function planCommit(
             for (const hook of [ctx.beforeWrite, policy]) {
               if (!hook) continue;
               const verdict = await hook({ workspaceId: ctx.workspaceId, userId: entry.userId,
-                userSyncGroups: allowedGroups, op, currentRow });
+                userSyncGroups: allowedGroups, op, currentRow, clientEventId: id });
               if (!verdict.ok) throw new Error(verdict.reason);
               if (verdict.op) {
                 const next = verdict.op;

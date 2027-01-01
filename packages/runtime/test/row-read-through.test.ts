@@ -353,6 +353,23 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
       expect(row!.fields.title?.kind).toBe("scalar");
     }
   });
+
+  test("a few large rows are evicted from memory by their size", async () => {
+    const seq = new WorkspaceSequencer({
+      workspaceId: "ws-large", schema, sql: bunSqlite(), r2: new MemoryObjectStore(), segmentCodec: await wasmCodec(1024),
+      maxLoadedBytes: 100_000, rowCacheBytes: 50_000, flushThresholdEvents: 1_000_000,
+    });
+    const title = (i: number) => `${i}`.padEnd(20_000, "x");
+    for (let i = 0; i < 20; i++) {
+      await seq.commitBatch({ userId: "alice", syncGroups: ["team:eng"], mutations: [{ localSeq: 1, clientEventId: `large-${i}`,
+        op: { op: "put", model: "Issue", id: rid(`large-${i}`), fields: { title: title(i) }, syncGroups: ["team:eng"] } }] });
+      // Not in a segment yet, so nothing may go.
+      if (i === 9) { expect(seq.loadedRowCount).toBe(10); await seq.flushL0ToR2(); expect(seq.loadedRowCount).toBeLessThan(6); }
+    }
+    await seq.flushL0ToR2();
+    expect(seq.loadedRowCount).toBeLessThan(6);
+    for (let i = 0; i < 20; i++) expect((await seq.getAuthoritativeRow("Issue", rid(`large-${i}`)))!.fields.title).toMatchObject({ value: title(i) });
+  });
 });
 
 // =============================================================================

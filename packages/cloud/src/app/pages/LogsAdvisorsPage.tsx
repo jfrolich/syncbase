@@ -80,7 +80,7 @@ function Explorer(props: ConsolePageProps) {
         <Choice
           label="Category"
           value={category}
-          items={options(["all", "sync", "query", "auth", "policy", "compaction", "storage", "webhook", "admin"] as const)}
+          items={options(["all", "sync", "query", "auth", "policy", "compaction", "storage", "webhook", "app", "admin"] as const)}
           change={setCategory}
         />
         <Choice

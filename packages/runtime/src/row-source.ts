@@ -15,6 +15,7 @@ import {
   type RowKey,
   type RowState,
 } from "@syncbase/client";
+import { approxBytes } from "./pack.ts";
 import { mergeRowStates } from "./row-merge.ts";
 import type { FooterLoc, R2BucketLike, SegmentCodec, SegmentMeta } from "./bindings.ts";
 import type { ObjectStoreLike, SegmentBlockCache } from "./object-store.ts";
@@ -204,6 +205,8 @@ export interface RowSourceOptions {
   blockCache?: SegmentBlockCache;
   /** Rows kept in the row LRU (default 10 000). */
   maxCachedRows?: number;
+  /** About how many bytes of rows the row LRU keeps (default 4 MB). */
+  maxCachedBytes?: number;
   /** Schema version segment rows are read at. Older segments are read whole and migrated. */
   schemaVersion?: number;
   /** Upgrade the rows of a segment written at `fromVersion` (< `schemaVersion`). */
@@ -252,6 +255,7 @@ export class RowSource {
   private readonly _segmentKey: (segmentId: string) => string;
   private readonly _blockCache?: SegmentBlockCache;
   private readonly _maxCachedRows: number;
+  private readonly _maxCachedBytes: number;
   private readonly _schemaVersion?: number;
   private readonly _migrateRows?: RowSourceOptions["migrateRows"];
   private readonly _onSegmentMissing?: () => Promise<void> | void;
@@ -261,7 +265,8 @@ export class RowSource {
   /** Client event ids of committed batches that are not in a segment yet. */
   private readonly _hotDedup = new Map<string, number>();
   /** Merged segment state per key (`null`: in no segment). Insertion order is recency. */
-  private readonly _rowCache = new Map<string, FlushedRow | null>();
+  private readonly _rowCache = new Map<string, { flushed: FlushedRow | null; bytes: number }>();
+  private _cachedBytes = 0;
   /**
    * Segment state of rows changed since the last consolidation, captured from
    * the row LRU when a commit first touches them: the flushed version (and
@@ -281,6 +286,7 @@ export class RowSource {
     this._segmentKey = options.segmentKey;
     this._blockCache = options.blockCache;
     this._maxCachedRows = Math.max(0, options.maxCachedRows ?? 10_000);
+    this._maxCachedBytes = Math.max(0, options.maxCachedBytes ?? 4 << 20);
     this._schemaVersion = options.schemaVersion;
     this._migrateRows = options.migrateRows;
     this._onSegmentMissing = options.onSegmentMissing;
@@ -359,7 +365,7 @@ export class RowSource {
         // Refresh recency.
         this._rowCache.delete(k);
         this._rowCache.set(k, cached);
-        if (cached) out.set(k, cached);
+        if (cached.flushed) out.set(k, cached.flushed);
       } else {
         missing.set(k, key);
       }
@@ -486,13 +492,20 @@ export class RowSource {
     // An unseen client event id is the common case and costs no read (Bloom
     // filter), so it is not worth a cache slot.
     if (row === null && k.startsWith(`${DEDUP_MODEL}\x1f`)) return;
-    this._rowCache.delete(k);
-    this._rowCache.set(k, row);
-    while (this._rowCache.size > this._maxCachedRows) {
+    this.uncacheRow(k);
+    const bytes = k.length + approxBytes(row);
+    this._rowCache.set(k, { flushed: row, bytes });
+    this._cachedBytes += bytes;
+    while (this._rowCache.size > this._maxCachedRows || this._cachedBytes > this._maxCachedBytes) {
       const oldest = this._rowCache.keys().next();
       if (oldest.done) break;
-      this._rowCache.delete(oldest.value);
+      this.uncacheRow(oldest.value);
     }
+  }
+
+  private uncacheRow(k: string): void {
+    this._cachedBytes -= this._rowCache.get(k)?.bytes ?? 0;
+    this._rowCache.delete(k);
   }
 
   // ---------------------------------------------------------------------------
@@ -520,7 +533,7 @@ export class RowSource {
     }
     for (const { key, row } of rows ?? []) {
       const k = compound(key.model, key.id);
-      this._rowCache.delete(k);
+      this.uncacheRow(k);
       this._overlay.set(k, row);
     }
   }
@@ -528,8 +541,8 @@ export class RowSource {
   /** Move a row's cached segment state to `_bases` (first change since its last consolidation). */
   private takeCachedAsBase(k: string): void {
     if (this._rowCache.has(k)) {
-      if (!this._bases.has(k)) this._bases.set(k, this._rowCache.get(k)!);
-      this._rowCache.delete(k);
+      if (!this._bases.has(k)) this._bases.set(k, this._rowCache.get(k)!.flushed);
+      this.uncacheRow(k);
     }
   }
 
@@ -573,7 +586,7 @@ export class RowSource {
       this._bases.delete(k);
       if (stillDirty(k)) {
         this._bases.set(k, { row, docId });
-        this._rowCache.delete(k);
+        this.uncacheRow(k);
       }
       else this.cacheRow(k, { row, docId });
     }
@@ -586,7 +599,7 @@ export class RowSource {
 
   /** Record client event ids restored from a durable dedup table. */
   recordDedup(clientEventId: string, seq: number): void {
-    this._rowCache.delete(compound(DEDUP_MODEL, clientEventId));
+    this.uncacheRow(compound(DEDUP_MODEL, clientEventId));
     this._hotDedup.set(clientEventId, seq);
   }
 
@@ -613,10 +626,11 @@ export class RowSource {
   /** Forget cached segment state, e.g. after another process rewrote the segment list. */
   invalidate(keys?: readonly RowKey[]): void {
     if (keys) {
-      for (const key of keys) this._rowCache.delete(compound(key.model, key.id));
+      for (const key of keys) this.uncacheRow(compound(key.model, key.id));
       return;
     }
     this._rowCache.clear();
+    this._cachedBytes = 0;
     this._fullSegments.clear();
   }
 

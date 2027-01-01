@@ -297,7 +297,7 @@ All TypeScript packages ship compiled ES modules with `.d.ts` types (compatible 
 | [`@syncbase/reactive`](packages/reactive) | Fine-grained signals (`Signal`, `Computed`, `Reaction`, `batch`) with zero dependencies |
 | [`@syncbase/wasm`](packages/wasm) | Precompiled engine for browsers, Workers, Bun, and Node (installed with `@syncbase/client`) |
 | [`@syncbase/vite`](packages/vite) | Vite plugin for Stage 3 decorators and ES-module workers (powered by `tsrs`) |
-| [`@syncbase/cli`](packages/cli) | `syncbase serve`, `token`, `lock`, `diff`, `codegen`, `migrate`, `diagnose`, `gc`, `inspect` |
+| [`@syncbase/cli`](packages/cli) | `syncbase serve`, `token`, `lock`, `diff`, `codegen`, `migrate`, `diagnose`, `gc`, `inspect`, `deploy` |
 | [`@syncbase/runtime`](packages/runtime) | Host-neutral server core: sequencer, fan-out, leveled compaction, WAL stores, JWT auth, write policies |
 | [`@syncbase/cf`](packages/cf) | Cloudflare Workers & Durable Objects host adapter |
 | [`@syncbase/node`](packages/node) | Self-hosted Bun standalone and multi-node cluster server + S3/R2 object store |

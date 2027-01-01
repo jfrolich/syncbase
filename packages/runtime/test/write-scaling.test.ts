@@ -509,6 +509,26 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #3 par
     expect(seqReadHotRowsCalls).toBe(0);
   });
 
+  test("a fan-out shard holds no more than its bytes of events and rows, whatever their number", async () => {
+    let fanout!: WorkspaceFanout;
+    const seq = new WorkspaceSequencer({ workspaceId: "ws-bytes", schema, r2: new MemoryR2Bucket(), flushThresholdEvents: 100,
+      fanoutTargets: [{ broadcastDelta: (b) => fanout.broadcastDelta(b) }] });
+    fanout = new WorkspaceFanout({}, seq, { schema, hotTailMaxBytes: 50_000, hotRowsMaxBytes: 50_000 });
+    const relay = (n: number, size = 10_000) => seq.commitBatch({ userId: "alice", syncGroups: ["team:eng"], mutations: [{ localSeq: n, clientEventId: `e${n}`,
+      op: { op: "put", model: "Issue", id: rid(`i${n}`), fields: { title: "x".repeat(size), teamId: "eng" }, syncGroups: ["team:eng"] } }] });
+    await relay(1);
+    expect(fanout.readHotRows(["team:eng"])).toMatchObject({ warm: true, rows: [{ key: { id: rid("i1") } }] });
+    for (let seq = 2; seq <= 10; seq++) await relay(seq);
+    // What it no longer has is the sequencer's to answer, never an incomplete answer.
+    expect(fanout.readHotRows(["team:eng"])).toEqual({ warm: false, rows: [] });
+    expect(fanout.readDelta(5, ["team:eng"]).hit).toBe(false);
+    expect(fanout.readDelta(6, ["team:eng"]).batch?.events.map((e) => e.seq)).toEqual([7, 8, 9, 10]);
+    // One event larger than all of it.
+    await relay(11, 60_000);
+    expect(fanout.readDelta(10, ["team:eng"]).hit).toBe(false);
+    expect(fanout.readDelta(11, ["team:eng"])).toMatchObject({ hit: true, batch: { events: [], headSeq: 11 } });
+  });
+
   test("#3: Partitioned workspace sequencers scale horizontally with per-partition seqs, vector-clock catchup, R2 reads, Rust WASM dedup, and immutable partition keys", async () => {
     const r2 = new MemoryR2Bucket();
     const partitions = new Map<string, WorkspaceSequencer>();

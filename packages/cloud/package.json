@@ -7,7 +7,7 @@
     "dev:web": "vite",
     "dev": "bun run build && bunx wrangler@4 dev",
     "deploy": "bun run build && bunx wrangler@4 deploy",
-    "e2e": "bun scripts/e2e.ts && bun test ./test/workspace-sync.e2e.ts ./test/control-sync.e2e.ts"
+    "e2e": "bun scripts/e2e.ts && bun test ./test/workspace-sync.e2e.ts ./test/control-sync.e2e.ts ./test/webhooks.e2e.ts ./test/hosting.e2e.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

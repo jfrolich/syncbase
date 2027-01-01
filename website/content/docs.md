@@ -26,7 +26,7 @@ syncbase is a local-first sync engine. Your app reads and writes a local replica
 | `@syncbase/node` | Bun host: `createClusterSyncbaseServer` (multi-node), `createStandaloneSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore` |
 | `@syncbase/react-native` | React Native bridge (MMKV/AsyncStorage persistence, AppState/NetInfo) |
 | `@syncbase/vite` | Vite plugin: Stage 3 decorators in Rollup/esbuild builds, ES-module workers |
-| `@syncbase/cli` | `syncbase serve`, `diagnose`, `gc`, `lock`, `codegen`, `diff`, `migrate`, `inspect`, `token` |
+| `@syncbase/cli` | `syncbase serve`, `diagnose`, `gc`, `lock`, `codegen`, `diff`, `migrate`, `inspect`, `token`, and `deploy`, `secrets` and `domains` for [Syncbase Cloud hosting](#syncbase-cloud-hosting) |
 | Swift / Kotlin | UniFFI bindings to the same engine (`packages/swift`, `packages/kotlin`), for Apple silicon Macs, iOS, and 64-bit ARM Android |
 
 The packages are compiled ES modules with type declarations. They run in browsers, in Workers, under Bun and under Node (22.3 or later for loading the engine from disk); `@syncbase/node` and `@syncbase/cli` use Bun's own APIs and need Bun.
@@ -1247,6 +1247,27 @@ Each project has a reserved, read-only `__control` workspace. It never appears i
 
 Grant `projects:read` only to trusted developers and services. The replica includes settings, workspaces, schemas and versions, partitions, policies, user emails and memberships, public auth settings, masked key metadata, bucket and snapshot metadata, webhooks, the latest 20 deliveries per webhook and 200 log entries. Credentials, webhook headers and payloads, file contents and snapshot data stay out of the replica. Sign-in and project changes still use the HTTP API. Each replica row holds the item's own ID or name, such as a workspace's `acme`, in its `key` field, and its row ID is `stableId(model, key)`.
 
+### Syncbase Cloud hosting
+
+A Syncbase Cloud project can host the app that uses its data: static files such as a landing page, server code, or both, at `<name>.<hosting domain>` or on your own domain. Server code is a Worker module and can have Durable Objects with SQLite storage, alarms and WebSockets. List them in `syncbase.json`:
+
+```json
+{
+  "url": "https://your.syncbase.cloud",
+  "name": "acme",
+  "site": "site",
+  "server": { "main": "src/server.ts", "objects": { "ROOM": "Room" }, "compatibilityDate": "2026-12-07" }
+}
+```
+
+```sh
+syncbase secrets import .env   # the server reads them from env
+syncbase deploy                # needs SYNCBASE_SECRET_KEY
+syncbase domains add www.example.com
+```
+
+A deployment goes live only after its code has started once, and the last 20 are kept to go back to. The guide at `/hosting.md` of a Syncbase Cloud has the rules for files, domains and limits, the API, and how it differs from a Worker of your own.
+
 ### Syncbase Cloud Data Explorer
 
 The dashboard connects to `/api/projects/:projectId/workspaces/:workspaceId/sync/:action` with the project owner's same-origin developer session, a PAT or a scoped project key. `bootstrap`, `partial`, `partial-batch`, `delta`, `query`, `aggregate`, `explain` and `migration-status` require `data:read`. `ws` and `mutate` require both `data:read` and `data:write`. Admin mode sees all workspace groups and bypasses model write policies.
@@ -1281,7 +1302,7 @@ const beforeWrite = createPolicyBeforeWriteHook({
 });
 ```
 
-Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow }` and returns `true` to allow, or `false` / a string reason to reject. Rules: `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand`.
+Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow, clientEventId }` and returns `true` to allow, or `false` / a string reason to reject. Rules: `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand`.
 
 ### Serving scopes and search
 
@@ -1864,8 +1885,8 @@ Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `St
 - **Consolidation** — when the hot WAL reaches ~256 KB (or an event cap) the owner writes one L0 segment and one delta pack, CAS-swaps the manifest, then trims the WAL.
 - **Leveled compaction** — automatic. Segments are capped at ~16 MB (`maxSegmentBytes`). Once `l0` holds 8 segments they are merged with only the L1 segments whose key range overlaps; deeper levels compact the same way. A step is a block-streaming k-way merge: each input is range-read in 256 KB read-ahead windows (`readAheadBytes`) and never loaded whole, so memory is bounded by `k` windows plus one output segment. The merge resolves per-field LWW, folds CRDT updates into checkpoints, rebuilds postings and prunes tombstones past the retention window at the bottom level only.
 - **Per-segment migrations** — after a schema change, outdated segments are rewritten one at a time, block by block, in the level they are already in, with one manifest swap. Until then rows are migrated on read.
-- **Lazy row read-through** — a sequencer does not load its workspace on wake. It reads the rows a write touches on demand (key Bloom filter, range read, LRU) and folds them with the hot WAL, so memory does not grow with workspace size. Idempotency keys are stored as `__sb_dedup` system rows in the same segments, expired by compaction and never sent to clients.
-- **Delta packs** — every consolidation also writes `packs/<lastSeq>-<firstSeq>.sbpack`: the consolidated events in `seq` order with a footer index. Packs are kept forever and found by listing with `startAfter`, not through the manifest. Catching up reads six at a time, and one of up to 256 KB in a single request. A page that takes longer than 4 seconds ends early with `hasMore`, so a client moves on also when storage is slow. A client behind the hot WAL catches up from packs while `packBytes + walBytes <= visibleSegmentBytes × catchUpFactor` (default `1.0`); past that cutoff the server answers `rebootstrapRequired` and the client bootstraps from segments instead.
+- **Lazy row read-through** — a sequencer does not load its workspace on wake. It reads the rows a write touches on demand (key Bloom filter, range read, LRU) and folds them with the hot WAL, so memory does not grow with workspace size. What it keeps is limited in rows and in bytes: 20,000 loaded rows or about 8 MB (`maxLoadedRows`, `maxLoadedBytes`), and an LRU of 2,000 or about 4 MB (`rowCacheSize`, `rowCacheBytes`). Each fan-out shard keeps the last 2,000 events or about 2 MB to answer catch-ups (`hotTailMaxEvents`, `hotTailMaxBytes`); what is older comes from the sequencer. Its optional copy of all rows is dropped once about 2 MB of events went through it (`hotRowsMaxBytes`), and the sequencer answers those reads too. Idempotency keys are stored as `__sb_dedup` system rows in the same segments, expired by compaction and never sent to clients.
+- **Delta packs** — every consolidation also writes `packs/<lastSeq>-<firstSeq>.sbpack`: the consolidated events in `seq` order with a footer index. Packs are kept forever and found by listing with `startAfter`, not through the manifest. Catching up reads six at a time, and one of up to 256 KB in a single request. A page ends early with `hasMore` once it holds about 8 MB or takes longer than 4 seconds, so a client moves on also with large rows or slow storage. A client behind the hot WAL catches up from packs while `packBytes + walBytes <= visibleSegmentBytes × catchUpFactor` (default `1.0`); past that cutoff the server answers `rebootstrapRequired` and the client bootstraps from segments instead.
 - **One layout on every host** — Durable Objects and self-hosted clusters write the same `manifest.json`, `manifests/`, `segments/` and `packs/`. Only the hot WAL differs: DO SQLite, follower fsync, or `wal/e<epoch>/` objects.
 - **Traits** — `ObjectStore` and `WalStore` keep the engine independent of the host.
 
@@ -1876,7 +1897,7 @@ Verified with proptest state machines against brute-force oracles, crash-consist
 | Limit | Value |
 | --- | --- |
 | Storage per workspace sequencer (Cloudflare) | 10 GB (SQLite Durable Object). It holds only `headSeq` and the hot WAL; rows live in segments in the bucket. |
-| Max row value | 8 MB |
+| Max row value | 8 MB. One write holds up to 256 KB by default (`maxMutationBytes`), and 1 MB on Syncbase Cloud. |
 | Sequencer throughput | ~1,000 requests/s per DO; fan-out batches many writes into one request. Shard large workspaces with `PartitionedWorkspaceSequencer`. |
 | Segment size | Capped at ~16 MB (`maxSegmentBytes`); a single row larger than the cap gets its own segment. |
 | Tombstone retention | 30 days (`tombstoneRetentionMs`), then dropped at the bottom level. Delta packs keep every event. |

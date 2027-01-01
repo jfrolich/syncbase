@@ -3,10 +3,9 @@ import { WorkspaceFanout, responseJson, type CommitBatchEntry, type Hibernatable
 import { decodeWire, encodeWire, isSyncbaseBinary, type DeltaOptions } from "@syncbase/client";
 import type { Connection, ServerBatch } from "../shared/types.ts";
 import { check, found, id, permit } from "./http.ts";
-import { Records, shardNames, type EngineConfig, type Identity } from "./platform.ts";
+import { Records, shardNames, type ConditionalMutation, type EngineConfig, type Identity } from "./platform.ts";
 import { commit } from "./router.ts";
 import { wasm } from "./storage.ts";
-import { dispatchBatchWebhooks } from "./webhooks.ts";
 
 type Socket = HibernatableWebSocket;
 export interface Client extends Connection { identity: Identity; inspector?: boolean; binary?: boolean; readOnly?: boolean }
@@ -67,10 +66,11 @@ export class FanoutDO extends DurableObject {
     this.configure(c);
     check(Array.isArray(entry.mutations) && entry.mutations.length <= 500);
     const groups = new Set(entry.syncGroups);
-    const mutations = entry.mutations.map(({ clientEventId, localSeq, op }) => {
+    const mutations = entry.mutations.map(({ clientEventId, localSeq, op, ifSeq }: ConditionalMutation) => {
       check(typeof clientEventId === "string" && clientEventId.length > 0 && clientEventId.length <= 256);
+      check(ifSeq === undefined || (Number.isSafeInteger(ifSeq) && ifSeq >= 0));
       if (identity.trusted && Array.isArray(op.syncGroups)) for (const g of op.syncGroups) groups.add(g);
-      return { clientEventId, localSeq, op };
+      return { clientEventId, localSeq, op, ...(ifSeq !== undefined && { ifSeq }) };
     });
     // Authenticated role sets must stay separate even for two tokens for the same user.
     const batch = await this.get().submitMutations({ userId: JSON.stringify(identity), syncGroups: [...groups], mutations, clientSchemaVersion: entry.clientSchemaVersion }, socket);
@@ -204,11 +204,6 @@ export class FanoutDO extends DurableObject {
       if (message.type !== "mutate") return await this.get().onWebSocketMessage(ws, raw);
       const config = found(this.config);
       const batch = await this.submit(config, client.identity, { userId: client.userId, syncGroups: client.syncGroups, mutations: message.mutations ?? [] }, ws);
-      if (config.hasWebhooks && batch.events.length) {
-        const control = this.env.PROJECT.getByName(config.projectId);
-        this.ctx.waitUntil(control.listWebhooks().then(list => dispatchBatchWebhooks(list, config.projectId, config.workspaceId, batch,
-          delivery => control.recordWebhookDelivery(delivery))));
-      }
       this.relay(ws, client, batch);
       if (batch.rejected.length || batch.ackedClientEventIds?.length) {
         const frame = { type: "delta", batch: { events: [], headSeq: 0, rejected: batch.rejected, ackedClientEventIds: batch.ackedClientEventIds } };

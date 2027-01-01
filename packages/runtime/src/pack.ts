@@ -273,6 +273,12 @@ export function decodeDeltaPack(bytes: Uint8Array): { footer: PackFooter; events
 // -----------------------------------------------------------------------------
 
 /**
+ * About how much a page of a catch-up holds. A Durable Object answers a call with at most 32 MB, and
+ * whoever writes the answer has it in memory more than once.
+ */
+export const DELTA_PAGE_BYTES = 8 << 20;
+
+/**
  * Folds committed events, in seq order, into what one client may see: the
  * events visible to its sync groups, plus the keys of rows that left them
  * (by the event's `routes`) and were not made visible again by a later event.
@@ -284,6 +290,7 @@ export function decodeDeltaPack(bytes: Uint8Array): { footer: PackFooter; events
 export class DeltaFold {
   private readonly subscriptions: Set<number>;
   private readonly limit: number;
+  private _bytesLeft: number;
   readonly events: CommittedEvent[] = [];
   private readonly _allowed: Set<string>;
   private readonly _evicted = new Map<string, Eviction>();
@@ -293,7 +300,8 @@ export class DeltaFold {
   private readonly _unfiltered: boolean;
   private readonly _serverOnly: boolean;
 
-  constructor(syncGroups: Iterable<string> | undefined, afterSeq = 0, options?: { limit?: number; subscriptions?: number[]; serverOnly?: boolean }) {
+  constructor(syncGroups: Iterable<string> | undefined, afterSeq = 0, options?: { limit?: number; maxBytes?: number; subscriptions?: number[]; serverOnly?: boolean }) {
+    this._bytesLeft = options?.maxBytes ?? Infinity;
     this._serverOnly = options?.serverOnly ?? false;
     this.subscriptions = new Set(options?.subscriptions);
     this.limit = options?.limit ?? 0;
@@ -311,9 +319,9 @@ export class DeltaFold {
     return Array.from(this._evicted.values(), key => partitionId ? { ...key, partitionId } : key);
   }
 
-  /** The page has its `limit`, or was ended before that. */
+  /** The page has its `limit` or `maxBytes`, or was ended before that. */
   get full(): boolean {
-    return this._ended || (this.limit > 0 && this.events.length >= this.limit);
+    return this._ended || this._bytesLeft <= 0 || (this.limit > 0 && this.events.length >= this.limit);
   }
 
   /** Take no more: the client asks for the rest from `lastSeq`. */
@@ -362,7 +370,9 @@ export class DeltaFold {
       const filtered = op.op !== "batch" && ops.length === 1 ? ops[0]! :
         // Not even the ID of a server-only row leaves the server.
         { op: "batch" as const, model: (hidden ? ops[0]! : op).model, id: (hidden ? ops[0]! : op).id, ops, ...groups };
-      this.events.push({ ...rest, ...groups, op: filtered });
+      const event = { ...rest, ...groups, op: filtered };
+      this.events.push(event);
+      if (this._bytesLeft < Infinity) this._bytesLeft -= estimateEventBytes(event);
     }
     return true;
   }
@@ -656,7 +666,7 @@ export async function catchUpFromPacks(
     ) {
       return { status: "rebootstrap", reason: "cutoff", packBytes: selectedBytes };
     }
-    const fold = new DeltaFold(params.syncGroups, params.afterSeq, params);
+    const fold = new DeltaFold(params.syncGroups, params.afterSeq, { ...params, maxBytes: DELTA_PAGE_BYTES });
     const until = Date.now() + CATCH_UP_MS;
     try {
       // A busy scope has a small pack for every few events. One after another, a hundred take longer than

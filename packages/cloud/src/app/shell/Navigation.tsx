@@ -41,6 +41,7 @@ import {
   LogOut,
   Plus,
   RefreshCw,
+  Rocket,
   Search,
   Settings,
   ShieldCheck,
@@ -66,6 +67,7 @@ const pages: Record<ConsoleRoute, [string, LucideIcon]> = {
   auth: ["Auth & Users", Users],
   policies: ["Access Policies", ShieldCheck],
   realtime: ["Realtime", Activity],
+  hosting: ["Hosting", Rocket],
   webhooks: ["Webhooks", Webhook],
   logs: ["Logs & Advisors", ListFilter],
   api: ["API & Agent Guide", BookOpen],
@@ -74,7 +76,7 @@ const pages: Record<ConsoleRoute, [string, LucideIcon]> = {
 const sections: Record<string, ConsoleRoute[]> = {
   Data: ["overview", "workspaces", "data", "query", "schema", "storage"],
   Access: ["auth", "policies"],
-  Operations: ["realtime", "webhooks", "logs", "api", "settings"],
+  Operations: ["hosting", "realtime", "webhooks", "logs", "api", "settings"],
 };
 
 interface NavigationProps {

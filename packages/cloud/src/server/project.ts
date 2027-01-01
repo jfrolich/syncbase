@@ -8,6 +8,8 @@ import type { CreatedProject, LogEntry, ProjectKey, Provision, SchemaVersion, Sn
 import { authConfig, digest } from "./auth.ts";
 import { controlConfig, controlShard, disconnectControlReader, syncControlPlane } from "./control-sync.ts";
 import { BUCKET_NAME_RE, BucketStore, deleteBucketObjects } from "./files.ts";
+import { start } from "./hosted.ts";
+import { HostingStore } from "./hosting.ts";
 import { ApiFailure, check, found, id, ok, permit, respond, scope, secret } from "./http.ts";
 import { advisors, overview } from "./observability.ts";
 import { fanoutShardsChanged, parsePartitions } from "./partitions.ts";
@@ -49,7 +51,11 @@ export class ProjectDO extends DurableObject {
   private webhooks = new WebhookStore(this.db);
   private snapshots = new SnapshotStore(this.db);
   private buckets = new BucketStore(this.db);
-  runtime() { return this.db.get<Runtime>("runtime"); }
+  private hosting = new HostingStore(this.db, this.env, () => found(this.runtime()).project.id, live => start(this.env, this.ctx.exports, live));
+  runtime(): Runtime | undefined {
+    const saved = this.db.get<Runtime>("runtime");
+    return saved && { ...saved, webhooks: this.webhooks.filters() };
+  }
   owner() { return this.db.get<string>("owner"); }
   workspace(ws: string) { return this.db.get<DirectoryEntry>(`ws:${ws}`); }
   allWorkspaces() { return this.workspaces(); }
@@ -57,6 +63,17 @@ export class ProjectDO extends DurableObject {
   getBucket(name: string) { return this.buckets.get(name); }
   listBuckets() { return this.buckets.list(); }
   validSession(sid: string, uid: string, ws: string) { return this.users.valid(sid, uid, ws); }
+  /** What serves its app needs to know. Nothing when there is no such project (any more). */
+  hosted() {
+    const r = !this.deleting && this.runtime();
+    return r ? this.hosting.live(r.project.paused) : null;
+  }
+  uploaded(sha: string, bytes: number) { this.hosting.uploaded(sha, bytes); }
+  adopt(binding: string, key: string) { check(!this.deleting && this.owner(), 404, "Not found"); this.hosting.adopt(binding, key); }
+  lostDomain(host: string) { this.hosting.lost(host); }
+  appLogs(lines: Pick<LogEntry, "level" | "message">[]) {
+    for (const line of lines) this.record({ ...line, category: "app", status: line.level === "error" ? 500 : 200 });
+  }
   listWebhooks() { return this.webhooks.list(); }
   recordWebhookDelivery(delivery: WebhookDelivery) {
     if (this.deleting || !this.owner()) return;
@@ -146,7 +163,7 @@ export class ProjectDO extends DurableObject {
     const client = await makeKey(projectId, { kind: "publishable", name: "Client", scopes: [] });
     const runtime: Runtime = {
       project: { name, id: projectId, createdAt: Date.now(), paused: false, configVersion: 1, schemaVersion: 0, fanoutShards: 4 },
-      keys: [server.key, client.key], signingSecret: secret(), schema: { models: {} }, schemaVersion: 0,
+      keys: [server.key, client.key], signingSecret: secret(), schema: { models: {} }, schemaVersion: 0, webhooks: [],
       policies: {}, partitions: { strategy: "single" }, auth: { builtIn: false, signup: false, jwks: null, tokenTtlSeconds: 3600 },
     };
     check(!this.runtime(), 409);
@@ -204,13 +221,13 @@ export class ProjectDO extends DurableObject {
     await Promise.all(pending);
   }
   private async saveWebhooks(r: Runtime) {
-    const enabled = this.webhooks.list().some(w => w.enabled);
-    const changed = enabled !== !!r.hasWebhooks;
-    r.hasWebhooks = enabled;
     this.save(r);
-    // Existing sockets keep their configuration until the next upgrade.
-    if (changed) await Promise.all(this.workspaces().flatMap(ws =>
-      this.shards(ws).map(shard => shard.configure(engineConfig(r, ws)))));
+    const current = found(this.runtime());
+    // From here on every partition queues the changes the webhook asks for, whatever a gateway remembers.
+    await Promise.all(this.workspaces().flatMap(ws => {
+      const config = engineConfig(current, ws);
+      return this.active(ws).map(pid => sequencer(this.env, config, pid).configure(config, pid));
+    }));
   }
   private async erase(ws: DirectoryEntry, r: Runtime) {
     const config = engineConfig(r, ws);
@@ -303,6 +320,7 @@ export class ProjectDO extends DurableObject {
           return ok();
         }
       }
+      if (route === "hosting") return this.hosting.handle(method, path.split("/").slice(1).join("/"), body);
       if (route === "webhooks") {
         check(/^webhooks(?:\/[a-f0-9]{32}(?:\/(?:test|deliveries))?)?$/.test(path), 404, "Not found");
         if (!key && method === "GET") return Response.json({ webhooks: this.webhooks.list() });
@@ -386,6 +404,7 @@ export class ProjectDO extends DurableObject {
           await controlShard(this.env, r.project.id).erase();
           this.projected = undefined;
           await Promise.all(this.workspaces().map(ws => this.erase(ws, r)));
+          await this.hosting.erase();
           await this.env.ACCOUNT.getByName(found(this.owner())).link(r.project.id, false);
           await this.ctx.storage.deleteAll();
           this.db = new Records(this.ctx);
@@ -425,7 +444,7 @@ export class ProjectDO extends DurableObject {
         }
         case "GET logs": return Response.json({ logs: filterLogs(this.logs(), z.object({
           workspaceId: workspaceId.optional(), userId: label.optional(), search: z.string().optional(),
-          category: z.enum(["sync", "query", "policy", "auth", "admin", "compaction", "storage", "webhook"]).optional(), level: z.enum(["info", "warn", "error"]).optional(),
+          category: z.enum(["sync", "query", "policy", "auth", "admin", "compaction", "storage", "webhook", "app"]).optional(), level: z.enum(["info", "warn", "error"]).optional(),
           status: z.coerce.number().optional(), limit: z.coerce.number().int().optional(), before: z.coerce.number().optional(),
         }).parse(params)) });
         case "GET advisors": case "GET overview": {

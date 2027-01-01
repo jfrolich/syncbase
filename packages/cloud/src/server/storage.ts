@@ -6,7 +6,7 @@ import type { Bucket, Location } from "./platform.ts";
 export const wasm = () => initSyncbaseWasmSync(module as unknown as WebAssembly.Module);
 export const indexCaches = new EdgeIndexCaches({ levels: new MemoryLevelsManifestCache(), rootMaxAgeMs: 30000, segmentFooterBytes: 1024 * 1024 });
 let codec: ReturnType<typeof createWasmSegmentCodec> | undefined;
-export const segmentCodec = () => codec ??= createWasmSegmentCodec(wasm(), { maxCachedFooters: 64 });
+export const segmentCodec = () => codec ??= createWasmSegmentCodec(wasm(), { maxCachedFooterBytes: 8 << 20 });
 export interface Metrics {
   edge_cache: number; segment_read: number; sequencer: number; fanout: number;
   cacheLookups: number; cacheHits: number; segmentReads: number;

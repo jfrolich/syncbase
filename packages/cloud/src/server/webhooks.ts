@@ -1,5 +1,6 @@
 import { z } from "zod";
-import type { MutationOp, ServerBatch, Webhook, WebhookDelivery, WebhookEvent } from "../shared/types.ts";
+import type { CommittedEvent } from "@syncbase/client";
+import type { MutationOp, Webhook, WebhookDelivery, WebhookEvent } from "../shared/types.ts";
 import { ApiFailure, check, found, id } from "./http.ts";
 import type { Records } from "./platform.ts";
 
@@ -12,16 +13,25 @@ export interface WebhookPayload {
   workspaceId: string;
   model: string;
   timestamp: number;
+  /** Who made the change: a signed-in user, or a server with a project key. */
+  actor?: WebhookActor;
+  /** Earlier changes expired before the receiver took them: it has to read the rows again. */
+  gap?: true;
   record: Record<string, unknown>;
 }
+export interface WebhookActor { type: "client" | "server"; userId: string }
+
+/** The body of a webhook with `batch`: up to 100 changes of one partition, in commit order. */
+export interface WebhookBatchPayload extends Omit<WebhookPayload, "type" | "actor" | "record"> { type: "batch"; changes: WebhookPayload[] }
+
+/** What decides, at the commit, which changes a webhook gets. */
+export type WebhookFilter = Pick<Webhook, "id" | "models" | "events" | "workspaces" | "source">;
 
 const MAX_WEBHOOKS = 50;
 const MAX_DELIVERIES = 50;
 const MAX_HEADERS = 16;
-const MAX_BATCH_DELIVERIES = 25;
 const PREVIEW_LIMIT = 1024;
-const DELIVERY_TIMEOUT_MS = 5000;
-const RETRY_DELAY_MS = 250;
+const DELIVERY_TIMEOUT_MS = 15_000;
 
 const WEBHOOK_PREFIX = "webhook:";
 const DELIVERY_PREFIX = "whdel:";
@@ -65,10 +75,6 @@ function dedupe<T>(values: readonly T[]): T[] {
 
 function truncate(value: string, limit: number): string {
   return value.length <= limit ? value : value.slice(0, limit);
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function isBlockedHost(rawHost: string): boolean {
@@ -142,6 +148,7 @@ function validateHeaders(headers: Record<string, string>): string | null {
 }
 
 const webhookEventSchema = z.enum(["put", "patch", "delete"]);
+const webhookSourceSchema = z.enum(["any", "client", "server"]);
 
 const urlSchema = z
   .string()
@@ -179,6 +186,8 @@ const createWebhookSchema = z.strictObject({
     .transform(dedupe),
   workspaces: z.array(z.string().trim().min(1).max(64)).max(128).default([]).transform(dedupe),
   headers: headersSchema.default({}),
+  source: webhookSourceSchema.default("any"),
+  batch: z.boolean().default(false),
 });
 
 const updateWebhookSchema = z.strictObject({
@@ -189,6 +198,8 @@ const updateWebhookSchema = z.strictObject({
   events: z.array(webhookEventSchema).min(1, "Select at least one event").transform(dedupe).optional(),
   workspaces: z.array(z.string().trim().min(1).max(64)).max(128).transform(dedupe).optional(),
   headers: headersSchema.optional(),
+  source: webhookSourceSchema.optional(),
+  batch: z.boolean().optional(),
 });
 
 function parseOrThrow<T>(schema: z.ZodType<T>, input: unknown): T {
@@ -206,11 +217,17 @@ export class WebhookStore {
   list(): Webhook[] {
     return this.db
       .list<Webhook>(WEBHOOK_PREFIX)
+      .map(withDefaults)
       .sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
   }
 
   get(whId: string): Webhook | undefined {
-    return this.db.get<Webhook>(`${WEBHOOK_PREFIX}${whId}`);
+    const webhook = this.db.get<Webhook>(`${WEBHOOK_PREFIX}${whId}`);
+    return webhook && withDefaults(webhook);
+  }
+
+  filters(): WebhookFilter[] {
+    return this.list().filter((wh) => wh.enabled).map(({ id, models, events, workspaces, source }) => ({ id, models, events, workspaces, source }));
   }
 
   count(): number {
@@ -229,6 +246,8 @@ export class WebhookStore {
       events: data.events,
       workspaces: data.workspaces,
       headers: data.headers,
+      source: data.source,
+      batch: data.batch,
       secret: generateWebhookSecret(),
       createdAt: Date.now(),
     };
@@ -248,6 +267,8 @@ export class WebhookStore {
       events: patch.events ?? existing.events,
       workspaces: patch.workspaces ?? existing.workspaces,
       headers: patch.headers ?? existing.headers,
+      source: patch.source ?? existing.source,
+      batch: patch.batch ?? existing.batch,
     };
     this.db.set(`${WEBHOOK_PREFIX}${whId}`, updated);
     return updated;
@@ -274,12 +295,14 @@ export class WebhookStore {
   }
 
   matching(workspaceId: string, model: string, event: WebhookEvent): Webhook[] {
-    return this.list().filter((wh) => matchesWebhook(wh, workspaceId, model, event));
+    return this.list().filter((wh) => wh.enabled && matchesWebhook(wh, workspaceId, model, event));
   }
 }
 
-function matchesWebhook(wh: Webhook, workspaceId: string, model: string, event: WebhookEvent): boolean {
-  if (!wh.enabled) return false;
+/** One saved before these settings existed. */
+const withDefaults = (wh: Webhook): Webhook => ({ ...wh, source: wh.source ?? "any", batch: wh.batch ?? false });
+
+function matchesWebhook(wh: WebhookFilter, workspaceId: string, model: string, event: WebhookEvent): boolean {
   if (wh.workspaces.length > 0 && !wh.workspaces.includes(workspaceId)) return false;
   if (wh.models.length > 0 && !wh.models.includes(model)) return false;
   return wh.events.includes(event);
@@ -297,16 +320,14 @@ export async function signPayload(secret: string, timestamp: number, body: strin
   return `t=${timestamp},v1=${toHex(new Uint8Array(sig))}`;
 }
 
+/** Send `payload` once. The signature carries the time of this attempt, not that of the change. */
 export async function deliverWebhook(
   wh: Webhook,
-  payload: WebhookPayload,
+  payload: WebhookPayload | WebhookBatchPayload,
   fetchImpl: typeof fetch = fetch,
+  { attempt = 1, sentAt = payload.timestamp } = {},
 ): Promise<WebhookDelivery> {
   const body = JSON.stringify(payload);
-  const requestPreview = truncate(body, PREVIEW_LIMIT);
-  const timestamp = payload.timestamp;
-  const signature = await signPayload(wh.secret, timestamp, body);
-
   const headers = new Headers();
   for (const [key, value] of Object.entries(wh.headers)) {
     const lower = key.toLowerCase();
@@ -316,67 +337,23 @@ export async function deliverWebhook(
   headers.set("content-type", "application/json");
   headers.set("x-syncbase-event", payload.type);
   headers.set("x-syncbase-delivery", payload.id);
-  headers.set("x-syncbase-signature", signature);
+  headers.set("x-syncbase-signature", await signPayload(wh.secret, sentAt, body));
 
-  let lastResult: WebhookDelivery | undefined;
-
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const startedAt = Date.now();
-    try {
-      const response = await fetchImpl(wh.url, {
-        method: "POST",
-        headers,
-        body,
-        redirect: "manual",
-        signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
-      });
-      const responseText = await response.text().catch(() => "");
-      const delivery: WebhookDelivery = {
-        id: payload.id,
-        webhookId: wh.id,
-        event: payload.type,
-        model: payload.model,
-        workspaceId: payload.workspaceId,
-        status: response.status,
-        ok: response.ok,
-        durationMs: Math.max(0, Date.now() - startedAt),
-        attempt,
-        timestamp,
-        requestPreview,
-        responsePreview: truncate(responseText, PREVIEW_LIMIT),
-      };
-      if (response.status >= 500 && attempt < 2) {
-        lastResult = delivery;
-        await sleep(RETRY_DELAY_MS);
-        continue;
-      }
-      return delivery;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const delivery: WebhookDelivery = {
-        id: payload.id,
-        webhookId: wh.id,
-        event: payload.type,
-        model: payload.model,
-        workspaceId: payload.workspaceId,
-        status: 0,
-        ok: false,
-        durationMs: Math.max(0, Date.now() - startedAt),
-        attempt,
-        timestamp,
-        requestPreview,
-        responsePreview: truncate(message || "Network error", PREVIEW_LIMIT),
-      };
-      if (attempt < 2) {
-        lastResult = delivery;
-        await sleep(RETRY_DELAY_MS);
-        continue;
-      }
-      return delivery;
-    }
+  const startedAt = Date.now();
+  const delivery = (status: number, ok: boolean, response: string): WebhookDelivery => ({
+    id: payload.id, webhookId: wh.id, event: payload.type, model: payload.model, workspaceId: payload.workspaceId,
+    status, ok, durationMs: Math.max(0, Date.now() - startedAt), attempt, timestamp: sentAt,
+    ...("changes" in payload && { changes: payload.changes.length }),
+    requestPreview: truncate(body, PREVIEW_LIMIT), responsePreview: truncate(response, PREVIEW_LIMIT),
+  });
+  try {
+    const response = await fetchImpl(wh.url, {
+      method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
+    });
+    return delivery(response.status, response.ok, await response.text().catch(() => ""));
+  } catch (error) {
+    return delivery(0, false, (error instanceof Error ? error.message : String(error)) || "Network error");
   }
-
-  return lastResult!;
 }
 
 type RecordMutationOp = Extract<MutationOp, { op: WebhookEvent }>;
@@ -387,70 +364,28 @@ function extractMutationOps(op: MutationOp): RecordMutationOp[] {
   return [];
 }
 
-export async function dispatchBatchWebhooks(
-  webhooks: Webhook[],
-  projectId: string,
-  workspaceId: string,
-  batch: ServerBatch,
-  onDelivery: (delivery: WebhookDelivery) => Promise<void> | void,
-  fetchImpl: typeof fetch = fetch,
-): Promise<void> {
-  if (!webhooks.length || !batch.events.length) return;
+/** A change for the webhook `hook`, as its receiver gets it. */
+export interface QueuedChange { hook: string; payload: WebhookPayload }
 
-  const tasks: { webhook: Webhook; payload: WebhookPayload }[] = [];
-  const now = Date.now();
-
-  for (const committed of batch.events) {
-    for (const op of extractMutationOps(committed.op)) {
-      const matched = webhooks.filter((wh) => matchesWebhook(wh, workspaceId, op.model, op.op));
-      if (!matched.length) continue;
-
-      const record: Record<string, unknown> =
-        op.op === "delete"
-          ? {
-              id: op.id,
-              seq: committed.seq,
-              syncGroups: committed.syncGroups ?? op.syncGroups ?? [],
-            }
-          : {
-              id: op.id,
-              seq: committed.seq,
-              fields: op.fields,
-              syncGroups: committed.syncGroups ?? op.syncGroups ?? [],
-            };
-
-      for (const webhook of matched) {
-        if (tasks.length >= MAX_BATCH_DELIVERIES) break;
-        tasks.push({
-          webhook,
-          payload: {
-            id: id(),
-            type: op.op,
-            projectId,
-            workspaceId,
-            model: op.model,
-            timestamp: now,
-            record,
-          },
-        });
+/** What the webhooks of a workspace want to hear of a commit, in its order. */
+export function webhookChanges(
+  filters: WebhookFilter[], projectId: string, workspaceId: string, events: CommittedEvent[], actorOf: (event: CommittedEvent) => WebhookActor,
+): QueuedChange[] {
+  const changes: QueuedChange[] = [];
+  const timestamp = Date.now();
+  for (const event of events) {
+    for (const op of extractMutationOps(event.op)) {
+      const actor = actorOf(event);
+      for (const filter of filters) {
+        if (!matchesWebhook(filter, workspaceId, op.model, op.op) || (filter.source !== "any" && filter.source !== actor.type)) continue;
+        changes.push({ hook: filter.id, payload: {
+          id: id(), type: op.op, projectId, workspaceId, model: op.model, timestamp, actor,
+          record: { id: op.id, seq: event.seq, ...(op.op !== "delete" && { fields: op.fields }), syncGroups: event.syncGroups ?? op.syncGroups ?? [] },
+        } });
       }
-      if (tasks.length >= MAX_BATCH_DELIVERIES) break;
     }
-    if (tasks.length >= MAX_BATCH_DELIVERIES) break;
   }
-
-  if (!tasks.length) return;
-
-  await Promise.allSettled(
-    tasks.map(async ({ webhook, payload }) => {
-      const delivery = await deliverWebhook(webhook, payload, fetchImpl);
-      try {
-        await onDelivery(delivery);
-      } catch {
-        // Keep other deliveries running if recording fails.
-      }
-    }),
-  );
+  return changes;
 }
 
 export function buildTestPayload(projectId: string, workspaceId: string, model: string): WebhookPayload {
