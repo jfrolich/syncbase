@@ -9,7 +9,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LIB_DIR="$ROOT/target/ffi/dev"
 "$ROOT/scripts/build-ffi.sh" --dev "$([[ "$(uname -s)" == Darwin ]] && echo macos || echo linux)" "$LIB_DIR"
 SERVER="$LIB_DIR/syncbase-server"
-(cd "$ROOT/blood" && "${BLOOD:-$HOME/.blood/bin/blood}" build server --dev -o "$SERVER")
+(cd "$ROOT/blood" && "${BLOOD:-$HOME/.blood/bin/blood}" build server-main --dev -o "$SERVER")
 
 if [[ ! -f "$LIB_DIR/libsyncbase_ffi.so" && ! -f "$LIB_DIR/libsyncbase_ffi.dylib" ]]; then
   echo "Expected libsyncbase_ffi shared library in $LIB_DIR" >&2

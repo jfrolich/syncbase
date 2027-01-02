@@ -19,7 +19,7 @@ const binary = (name: string, source: string) => {
   if (!file) throw new Error(`${name} is not set: it names the binary to test, made in blood/ with \`blood build ${source} --release -o <file>\``);
   return path.resolve(file);
 };
-const SERVER = binary("SYNCBASE_SERVER", "server"), PROBE = binary("SYNCBASE_SERVER_PROBE", "compare/server-probe");
+const SERVER = binary("SYNCBASE_SERVER", "server-main"), PROBE = binary("SYNCBASE_SERVER_PROBE", "compare/server-probe");
 
 /** JSON as the server writes it, with bytes as `{"__u8":[...]}`. */
 const jsonText = (v: Json): string => JSON.stringify(v, (_, x) => (x instanceof Uint8Array ? { __u8: [...x] } : x));

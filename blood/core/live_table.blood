@@ -71,7 +71,7 @@ pub fn Tabs.insert(mut l: Tabs, tab: u32, move t: Tab) {
 }
 pub fn Tabs.keys_cloned(l: Tabs) -> Vec<u32> { l.list.map({ t => t.0 }) }
 pub struct LiveTable {
-    priv tabs: Tabs = Tabs {}
+    tabs: Tabs = Tabs {}
     epoch: u64 = 0, stats: LiveStats = LiveStats {}
     priv max_held: u64 = DEFAULT_MAX_HELD_ROWS, priv chunk: u64 = 64
     priv origin: SortedMap<str,(u32,u64)> = SortedMap.new<str,(u32,u64)>()

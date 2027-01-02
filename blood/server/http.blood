@@ -237,9 +237,14 @@ layer Routes(rt: Runtime, front: u64): http.Exchange needs { std.sys.Clock, std.
     }
     fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         let .Some(s) = pending.with { mut map => map.remove(flight.raw()) } else { return .Some(move detached) }
-        // The thread of the WebSockets has it from here.
-        rt.calls.fronts[front].gone()
-        rt.post.add(Socket.new(move detached,move s))
-        .None
+        match move detached.into_fd() {
+            .Ok((fd,rx)) => {
+                // The thread of the WebSockets has it from here.
+                rt.calls.fronts[front].gone()
+                rt.post.add(Socket.new(move fd,move rx,move s))
+                .None
+            }
+            .Err(d) => .Some(move d)
+        }
     }
 }

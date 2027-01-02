@@ -180,7 +180,7 @@ pub struct IndexExecution {
     priv scan: ScanSpec
     priv filter: Option<SyncFilter>
     priv limits: QueryLimits
-    priv io: ExecIo
+    io: ExecIo
     priv counts: ExecCounts = ExecCounts {}
     /// Of the index, by full-text field, and how many documents it may have at most.
     priv stats: std.BTreeMap<str, FieldStats> = std.BTreeMap.new<str, FieldStats>()

@@ -38,17 +38,17 @@ priv struct Partition {
 }
 
 @derive(Copy, Eq)
-priv enum PartPhase { Start, Match, Versions }
+pub enum PartPhase { Start, Match, Versions }
 
 pub struct PartitionedExecution {
-    priv kind: QueryKind
-    priv schema: SchemaDescriptor
+    kind: QueryKind
+    schema: SchemaDescriptor
     priv spec: QuerySpec
     priv filter: Option<SyncFilter>
-    priv limits: QueryLimits
+    limits: QueryLimits
     priv transformer: Transformer
-    priv parts: Vec<Partition> = []
-    priv phase: PartPhase = .Start
+    parts: Vec<Partition> = []
+    phase: PartPhase = .Start
     priv returned: Option<u64> = .None
     priv matched: Option<u64> = .None
     /// Of executions that a later one took over from.

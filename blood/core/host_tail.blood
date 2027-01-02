@@ -111,7 +111,7 @@ priv fn HostTail.own_layer(mut t: HostTail, mut h: HostLayers) {
 /// The flushed document `doc` with fields of these lengths is superseded.
 priv fn HostTail.mask(mut t: HostTail, id: str, doc: u64, lens: Vec<(str, u32)>) {
     let _ = t.masked.insert(doc)
-    let n: u32 = if t.uses.get_view(doc) is .Some(x) { x.to_owned() } else { 0 }
+    let n: u32 = if t.uses.get_view(doc) is .Some(x) { x } else { 0 }
     let _ = t.uses.insert(doc, n + 1)
     for f in lens { t.stats.add(f.0, FieldStats { docs: 1, tokens: f.1.to_u64() }) }
     t.flushed.insert_new(id.clone(), Superseded { doc, lens: lens.clone() })
@@ -119,7 +119,7 @@ priv fn HostTail.mask(mut t: HostTail, id: str, doc: u64, lens: Vec<(str, u32)>)
 
 priv fn HostTail.unmask(mut t: HostTail, id: str) {
     let .Some(old) = t.flushed.remove(id) else { return }
-    let n: u32 = if t.uses.get_view(old.doc) is .Some(x) { x.to_owned() } else { 1 }
+    let n: u32 = if t.uses.get_view(old.doc) is .Some(x) { x } else { 1 }
     if n > 1 { let _ = t.uses.insert(old.doc, n - 1) } else {
         let _ = t.uses.remove(old.doc)
         let _ = t.masked.remove(old.doc)

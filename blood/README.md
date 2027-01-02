@@ -1,6 +1,6 @@
 # The engine
 
-Syncbase's engine, in [Blood](https://blood-lang.org) 0.0.19: the module in `@syncbase/wasm`, the library
+Syncbase's engine, in [Blood](https://blood-lang.org) 0.0.30: the module in `@syncbase/wasm`, the library
 behind Swift and Kotlin, and the native server. It was ported from Rust, which comments here still
 mention where that explains the code.
 
@@ -10,12 +10,13 @@ mention where that explains the code.
 | `yjs` | Yjs documents |
 | `wasm`, `wasm-text` | The WebAssembly module of `packages/wasm` |
 | `ffi`, `native-store` | The library behind the Swift and Kotlin packages ([README](ffi/README.md)) |
-| `server` | The HTTP server |
+| `server`, `server-main` | The HTTP server, and the program that runs it |
 | `server-tests` | Its tests, over HTTP and WebSockets |
 | `trial`, `compare` | Programs that give two versions of the engine the same work |
 
 `wasm-text` is apart from `wasm` because a package that imports functions from JavaScript cannot
-be linked natively, which `blood test` needs. `ffi` uses its words for refused queries.
+be linked natively, which `blood test` needs. `ffi` uses its words for refused queries. `server-main` is apart
+from `server` because no other package can use one with a `main`, and `compare/server-probe` uses `server`.
 
 ## Install
 
@@ -25,8 +26,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 cd blood && blood pkg fetch       # needed once in a fresh checkout
 ```
 
-Blood also needs Clang 16 or newer and, for WebAssembly, `wasm-ld` (`apt install clang lld`). On a
-Mac, use Xcode 16.4 or newer: 16.0 cannot link what Blood builds. `.agents/setup` does all this.
+Blood also needs Clang 16 or newer, on or for 64-bit ARM Clang 18 or newer (Android NDK r27), and, for
+WebAssembly, `wasm-ld` (`apt install clang lld`). On a Mac, use Xcode 16.4 or newer. `.agents/setup` does all this.
 
 ## Build and test
 
@@ -64,7 +65,7 @@ After a change to the engine, run `scripts/build-wasm.sh` and commit `packages/w
 - **JavaScript**: `@syncbase/wasm`. The module needs WebAssembly SIMD, which browsers have had since
   Chrome 91, Firefox 89 and Safari 16.4.
 - **Swift and Kotlin**: link the library of `scripts/build-ffi.sh`.
-- **Server**: `cd blood && blood build server --release --lto full -o syncbase-server`. It takes
+- **Server**: `cd blood && blood build server-main --release --lto full -o syncbase-server`. It takes
   the commands `flush`, `settle` and `describe` on standard input, and over HTTP (`/_admin/flush` and so on) only with `--dev-auth`.
   Without `--lto full` it is about a tenth slower. It needs a processor with AVX2;
   `BLOOD_CPU=generic` builds one for any 64-bit x86.

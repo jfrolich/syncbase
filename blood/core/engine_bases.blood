@@ -40,6 +40,6 @@ priv struct Frozen {
     rewritten: std.BTreeSet<RowKey> = std.BTreeSet.new<RowKey>()
 }
 priv fn mem_stack(frozen: view Option<Box<Frozen>>, active: view MemLayer) -> MemStack {
-    if frozen is .Some(f) { return MemStack { frozen: .Some(f.slot[0u64].mem), active } }
+    if frozen is .Some(f) { let b: view Box<Frozen> = f; return MemStack { frozen: .Some(b.view().mem), active } }
     MemStack { frozen: .None, active }
 }

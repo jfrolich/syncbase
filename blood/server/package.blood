@@ -1,6 +1,5 @@
 Package {
     name: "syncbase.server"
-    entry: "syncbase.server.main"
     caps: [.Fs, .Net, .Clock, .Scheduler, .Process, .Random, .Env, .Stdio]
     test_caps: [.Fs, .Env]
     deps: [

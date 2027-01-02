@@ -1,0 +1,12 @@
+// The program. `syncbase.server` is apart from it because a package with a `main` cannot be used by
+// another, and `compare/server-probe` uses it.
+Package {
+    name: "syncbase.server_main"
+    entry: "syncbase.server_main.main"
+    caps: [.Fs, .Net, .Clock, .Scheduler, .Process, .Random, .Env, .Stdio]
+    deps: [
+        Dep { name: "syncbase.native_store", caps: [.Fs], allow_ffi: true }
+        Dep { name: "syncbase.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

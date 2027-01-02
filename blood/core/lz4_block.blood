@@ -30,7 +30,7 @@ pub fn Packer.pack(mut p: Packer, raw: [u8]) -> Option<u64> {
     if p.buf.len() < need { p.buf.resize(need, 0) }
     p.buf.put_u32_le(0, raw.len().to_u32())
     let dst = p.buf.slice_mut(4, need)
-    let n: Option<u64> = try lz4.compress_block_slice(raw, mut dst, mut p.scratch)
+    let n: Option<u64> = try lz4.compress_block_slice(raw, mut p.scratch, mut dst)
     p.used = 4 + n?
     .Some(p.used)
 }

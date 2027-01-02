@@ -7,11 +7,12 @@ priv fn before_mem_write(mut e: SyncbaseEngine, key: RowKey) {
 @inline(never)
 priv fn note_mem_write(mut e: SyncbaseEngine, key: RowKey) {
     if e.frozen.take() is .Some(f) {
-        if !e.memtable.contains_key(key) && f.view().mem.contains_key(key) { let _ = f.slot[0u64].rewritten.insert(key.clone()) }
+        if !e.memtable.contains_key(key) && f.view().mem.contains_key(key) { let frozen = f.view_of_mut(); let _ = frozen[0].rewritten.insert(key.clone()) }
         e.frozen = .Some(move f)
     }
     if e.checkpoint.take() is .Some(j) {
-        checkpoint_capture(mut j.slot[0u64],key,e.memtable)
+        let job = j.view_of_mut()
+        checkpoint_capture(mut job[0],key,e.memtable)
         e.checkpoint = .Some(move j)
     }
 }

@@ -65,8 +65,7 @@ linear struct Socket {
     asked: u64 = 0
     closing: bool = false
 }
-fn Socket.new(move detached: http.DetachedConn, move session: Session) -> Socket {
-    let (fd,rx) = detached.into_fd()
+fn Socket.new(move fd: std.os.Fd, move rx: std.bytes.Bytes, move session: Session) -> Socket {
     Socket { fd, user: session.user, client_id: session.client_id, last: session.last, rx }
 }
 fn Socket.close(move s: Socket) needs { std.sys.Net } {

@@ -186,7 +186,8 @@ void sbffi_get(uint64_t value, const uint8_t *model, size_t mn, const uint8_t *i
 // The same for the box of a locked document.
 void sbffi_state_vector(uint64_t value, uint64_t *out, size_t outn);
 void sbffi_encode_diff(uint64_t value, const uint8_t *vector, size_t n, uint64_t *out, size_t outn);
-const char *blood_last_trap_msg(void);
+// Blood's runtime defines this in a library, in place of ours, but leaves it out of its tests.
+__attribute__((weak)) const char *blood_last_trap_msg(void) { return ""; }
 
 #define UNSET 255
 #define BYTES(b) (b).len ? (b).data : NULL, (b).len

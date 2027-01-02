@@ -93,12 +93,12 @@ fn Space.close(move s: Space) needs { std.sys.Fs } {
 fn let_go(move s: std.sync.Shared<Space>) needs { std.sys.Fs } { s.release_with({ move x => x.close() }) }
 
 /// Read the engine with a set of caches, along with any number of other readers.
-fn Space.look<R>(s: Space, f: |syncbase.core.SyncbaseEngine, syncbase.core.ReadView, mut syncbase.core.ReadCaches| -> R from {}) -> R {
+fn Space.look<R: std.Storable>(s: Space, f: |syncbase.core.SyncbaseEngine, syncbase.core.ReadView, mut syncbase.core.ReadCaches| -> R from {}) -> R {
     s.caches.lend { mut c,lent => s.look_with(mut c,{ e,mut own => f(e,e.confirmed_view().with_lent(lent),mut own) }) }
 }
 
 /// The same with caches at hand.
-fn Space.look_with<R>(s: Space, mut c: Cached, f: |syncbase.core.SyncbaseEngine, mut syncbase.core.ReadCaches| -> R from {}) -> R {
+fn Space.look_with<R: std.Storable>(s: Space, mut c: Cached, f: |syncbase.core.SyncbaseEngine, mut syncbase.core.ReadCaches| -> R from {}) -> R {
     s.engine.read { e => c.settle(e.manifest); f(e,mut c.reads) }
 }
 /// The durable head.

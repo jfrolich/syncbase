@@ -19,9 +19,9 @@
  * `fuzz` (input that Blood's fuzzer makes by what code it reaches, and random queries), `engine`
  * (storage, writes, queries, live queries, as WebAssembly), `yjs` (documents), `server` (the HTTP
  * server) and `ffi` (the native library).
- * Builds go to `target/blood-compare`.
+ * Builds go to `target/blood-compare`, and so does the compiler of the earlier version if it had another.
  */
-import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -76,30 +76,43 @@ function baseCommit(): string {
   return commit;
 }
 
+/** The compiler of the earlier version: each can need its own. */
+let priorBlood = blood;
 let prior: Promise<string> | undefined;
-/** The source of the earlier version, in a folder of its own. */
+/** The source of the earlier version, in a folder of its own, with its compiler in `priorBlood`. */
 function priorSource(): Promise<string> {
   return (prior ??= (async () => {
     const commit = baseCommit(), dir = path.join(OUT, "prior", commit.slice(0, 12));
     console.log(`The earlier version: ${git("log", "-1", "--format=%h %s", commit)}\n`);
-    if (existsSync(dir)) return dir;
-    // Only the latest is kept, and a folder is there only when it is whole.
-    rmSync(path.dirname(dir), { recursive: true, force: true });
-    const part = `${dir}.part`;
-    mkdirSync(part, { recursive: true });
-    await build(["bash", "-c", `set -o pipefail; git archive ${commit} blood scripts packages/wasm packages/swift packages/kotlin | tar -x -C "$1"`, "bash", part]);
-    await build([blood, "pkg", "fetch"], path.join(part, "blood"));
-    renameSync(part, dir);
+    if (!existsSync(dir)) {
+      // Only the latest is kept, and a folder is there only when it is whole.
+      rmSync(path.dirname(dir), { recursive: true, force: true });
+      const part = `${dir}.part`;
+      mkdirSync(part, { recursive: true });
+      await build(["bash", "-c", `set -o pipefail; git archive ${commit} blood scripts packages/wasm packages/swift packages/kotlin | tar -x -C "$1"`, "bash", part]);
+      renameSync(part, dir);
+    }
+    if (bloodVersion(dir) !== bloodVersion(ROOT)) {
+      const home = path.join(OUT, "home");
+      await build([path.join(dir, "scripts/install-blood.sh")], dir, { HOME: home });
+      priorBlood = path.join(home, ".blood/bin/blood");
+    }
+    await build([priorBlood, "pkg", "fetch"], path.join(dir, "blood"));
     return dir;
   })());
 }
+function bloodVersion(source: string): string | undefined {
+  return /^BLOOD_VERSION="(.*)"$/m.exec(readFileSync(path.join(source, "scripts/install-blood.sh"), "utf8"))?.[1];
+}
 /** Builds a package of both versions, and answers the files: the earlier one first. */
-async function both(name: string, ...args: string[]): Promise<[string, string]> {
+async function both(name: string, pkg: string, ...args: string[]): Promise<[string, string]> {
   const source = await priorSource();
+  // Until Blood 0.0.30 the program was in `server` itself.
+  const priorPkg = pkg === "server-main" && !existsSync(path.join(source, "blood", pkg)) ? "server" : pkg;
   const files: [string, string] = [path.join(source, "out", name), path.join(OUT, name)];
   mkdirSync(path.dirname(files[0]), { recursive: true });
-  if (!existsSync(files[0])) await build([blood, "build", ...args, "-o", files[0]], path.join(source, "blood"));
-  await build([blood, "build", ...args, "-o", files[1]], BLOOD_DIR);
+  if (!existsSync(files[0])) await build([priorBlood, "build", priorPkg, ...args, "-o", files[0]], path.join(source, "blood"));
+  await build([blood, "build", pkg, ...args, "-o", files[1]], BLOOD_DIR);
   return files;
 }
 
@@ -131,7 +144,7 @@ const parts: Record<string, () => Promise<void>> = {
   },
 
   async server() {
-    const [oldServer, server] = await both("server", "server", "--release", "--lto", "full");
+    const [oldServer, server] = await both("server", "server-main", "--release", "--lto", "full");
     // Each probe has to lie next to its server.
     const [oldProbe, probe] = await both("server-probe", "compare/server-probe", "--release");
     const temp = { TMPDIR: OUT };
@@ -147,7 +160,7 @@ const parts: Record<string, () => Promise<void>> = {
   async ffi() {
     const system = process.platform === "darwin" ? "macos" : "linux";
     const source = await priorSource(), [old, now] = [path.join(source, "out/ffi"), path.join(OUT, "ffi")];
-    if (!existsSync(old)) await build([path.join(source, "scripts/build-ffi.sh"), system, old], source, { BLOOD: blood });
+    if (!existsSync(old)) await build([path.join(source, "scripts/build-ffi.sh"), system, old], source, { BLOOD: priorBlood });
     await build([path.join(ROOT, "scripts/build-ffi.sh"), system, now], ROOT, { BLOOD: blood });
     const file = `libsyncbase_ffi.${system === "macos" ? "dylib" : "so"}`;
     const env = { SYNCBASE_FFI_LIB: path.join(now, file), SYNCBASE_FFI_PRIOR: path.join(old, file), SYNCBASE_FFI_SEEDS: values.seeds };

@@ -180,7 +180,7 @@ pub fn main() -> u8 {
             provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live } {
                 let rt = syncbase.server.Runtime.new(args[1],syncbase.server.Options { auth: .Dev })
                 let port: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 19451 }
-                let ok = provide { syncbase.server.Dup } { syncbase.server.serve(rt,"127.0.0.1",port.to_u16()) }
+                let ok = provide { syncbase.server.Dup, std.os.Libc } { syncbase.server.serve(rt,"127.0.0.1",port.to_u16()) }
                 rt.close()
                 return if ok { 0 } else { 1 }
             }

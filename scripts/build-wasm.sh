@@ -15,7 +15,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BLOOD_VERSION="0.0.19"
+BLOOD_VERSION="0.0.30"
 BINARYEN_VERSION="123"
 # SIMD is for Blood's library. Two passes for size leave room for one that inlines: a JavaScript engine interprets each function
 # before it compiles it, and then a call costs as much as hundreds of instructions. `-aimfs` and
