@@ -172,7 +172,7 @@ class Server implements AsyncDisposable {
   [Symbol.asyncDispose]() { return this.kill(); }
 }
 
-/** One workspace of a server, asked as `u` in the groups that each call names. */
+/** One workspace of a server, asked in the groups that each call names, as `u` unless it names another user. */
 class Workspace implements AsyncDisposable {
   constructor(private readonly server: Server, private readonly id: string) {}
   /** The workspace `w` of a server of its own, whose files are in `ws-w` of `dir`. */
@@ -182,17 +182,17 @@ class Workspace implements AsyncDisposable {
     await ws.headSeq();
     return ws;
   }
-  private async ask(method: string, url: string, groups: string[], body?: Json): Promise<Json> {
-    const { addr, secret } = this.server, token = () => signToken({ sub: "u", workspaceId: this.id, syncGroups: groups }, secret!);
-    const caller: Record<string, string> = secret ? { authorization: `Bearer ${token()}` } : { "x-user": "u", "x-groups": groups.join(",") };
+  private async ask(method: string, url: string, groups: string[], body?: Json, user = "u"): Promise<Json> {
+    const { addr, secret } = this.server, token = () => signToken({ sub: user, workspaceId: this.id, syncGroups: groups }, secret!);
+    const caller: Record<string, string> = secret ? { authorization: `Bearer ${token()}` } : { "x-user": user, "x-groups": groups.join(",") };
     using conn = await Connection.open(addr);
     const headers = { "x-workspace": this.id, ...caller, connection: "close", "content-type": "application/json" };
     const res = await conn.request(method, url, headers, body === undefined ? "" : jsonText(body));
     if (res.status !== 200) throw new Error(`${url}: ${res.status} ${res.body}`);
     return parse(res.body);
   }
-  async commit(groups: string[], mutations: Mutation[]): Promise<{ events: Json[]; rejected: Json[]; ackedClientEventIds?: string[]; headSeq: number }> {
-    return this.ask("POST", "/sync/mutate", groups, { mutations });
+  async commit(groups: string[], mutations: Mutation[], user?: string): Promise<{ events: Json[]; rejected: Json[]; ackedClientEventIds?: string[]; headSeq: number }> {
+    return this.ask("POST", "/sync/mutate", groups, { mutations }, user);
   }
   query(spec: Json, groups: string[]) { return this.ask("POST", "/sync/query", groups, { spec }); }
   aggregate(spec: Json, groups: string[]) { return this.ask("POST", "/sync/aggregate", groups, { spec }); }

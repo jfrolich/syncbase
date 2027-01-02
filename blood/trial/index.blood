@@ -610,6 +610,7 @@ priv fn merge_in_steps(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs
                     let at = stored.find_index({ f => f.object == q.object }) ?? 0
                     ranges.push((at, q.offset, q.len))
                 }
+                .Part { .. } => fail syncbase.core.Error.Corrupt // none were asked for
                 .Output(file) => {
                     out.push(file)
                     outputs += 1
@@ -777,7 +778,7 @@ priv fn Bench.run(b: Bench) -> u64 needs { syncbase.core.BlockHost } fails { syn
                 ranges.clear()
                 match move step {
                     .Need(requests) => { ranges = requests }
-                    .Output(_) => {}
+                    .Part { .. } | .Output(_) => {}
                     .Done(stats) => return stats.postings_dropped
                 }
             }

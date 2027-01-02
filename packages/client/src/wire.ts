@@ -9,6 +9,12 @@
 
 export const SYNCBASE_BINARY_MIME = "application/x-syncbase-bin";
 
+/**
+ * What a client accepts that reads lists without a length (`TAG_LIST`), which a server needs to
+ * stream one. Older clients refuse that tag, so a server sends it only to those that ask for this.
+ */
+export const SYNCBASE_BINARY_STREAM_ACCEPT = `${SYNCBASE_BINARY_MIME};stream=1`;
+
 const MAGIC_0 = 0x53; // 'S'
 const MAGIC_1 = 0x42; // 'B'
 const MAGIC_2 = 0x57; // 'W'
@@ -24,6 +30,9 @@ const TAG_STRING = 0x06;
 const TAG_BYTES = 0x07;
 const TAG_ARRAY = 0x08;
 const TAG_OBJECT = 0x09;
+/** A list whose length was not known when it began: values up to a `TAG_END`. */
+const TAG_LIST = 0x0a;
+const TAG_END = 0x0b;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -178,6 +187,13 @@ class ByteReader {
     return this._buf[this._pos++]!;
   }
 
+  /** Whether the list is over here. Takes its end if so. */
+  ends(): boolean {
+    if (this._buf[this._pos] !== TAG_END) return false;
+    this._pos++;
+    return true;
+  }
+
   varint(): number {
     let result = 0;
     let shift = 0;
@@ -252,6 +268,11 @@ function readValue(r: ByteReader, depth: number): unknown {
       for (let i = 0; i < len; i++) arr.push(readValue(r, depth + 1));
       return arr;
     }
+    case TAG_LIST: {
+      const arr: unknown[] = [];
+      while (!r.ends()) arr.push(readValue(r, depth + 1));
+      return arr;
+    }
     case TAG_OBJECT: {
       const len = r.varint();
       // Each object entry requires at least 1 byte for key length + 1 tag byte for value.
@@ -297,6 +318,32 @@ export function encodeWire(value: unknown): Uint8Array<ArrayBuffer> {
   writeValue(w, value);
   return w.finish();
 }
+
+/**
+ * `encodeWire({ ...head, [name]: items })` in parts, for items that are not in memory at once:
+ * `start`, then `items` of every batch, then `end`. `decodeWire` reads the whole.
+ */
+export const wireStream = {
+  start(head: Record<string, unknown>, name: string): Uint8Array<ArrayBuffer> {
+    const entries = Object.entries(head).filter(([, v]) => v !== undefined);
+    const w = new ByteWriter();
+    for (const b of [MAGIC_0, MAGIC_1, MAGIC_2, MAGIC_3, TAG_OBJECT]) w.u8(b);
+    w.varint(entries.length + 1);
+    for (const [k, v] of entries) {
+      w.str(k);
+      writeValue(w, v);
+    }
+    w.str(name);
+    w.u8(TAG_LIST);
+    return w.finish();
+  },
+  items(items: readonly unknown[]): Uint8Array<ArrayBuffer> {
+    const w = new ByteWriter();
+    for (const item of items) writeValue(w, item);
+    return w.finish();
+  },
+  end: (): Uint8Array<ArrayBuffer> => new Uint8Array([TAG_END]),
+};
 
 export function decodeWire<T = unknown>(bytes: Uint8Array): T {
   if (!isSyncbaseBinary(bytes)) {

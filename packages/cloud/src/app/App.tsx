@@ -19,6 +19,7 @@ const StoragePage = lazy(() => import("./pages/StoragePage.tsx").then((m) => ({ 
 const UsersAuthPage = lazy(() => import("./pages/UsersAuthPage.tsx").then((m) => ({ default: m.UsersAuthPage })));
 const PoliciesPage = lazy(() => import("./pages/PoliciesPage.tsx").then((m) => ({ default: m.PoliciesPage })));
 const RealtimePage = lazy(() => import("./pages/RealtimePage.tsx").then((m) => ({ default: m.RealtimePage })));
+const HostingPage = lazy(() => import("./pages/HostingPage.tsx").then((m) => ({ default: m.HostingPage })));
 const WebhooksPage = lazy(() => import("./pages/WebhooksPage.tsx").then((m) => ({ default: m.WebhooksPage })));
 const LogsAdvisorsPage = lazy(() => import("./pages/LogsAdvisorsPage.tsx").then((m) => ({ default: m.LogsAdvisorsPage })));
 const ApiDocsPage = lazy(() => import("./pages/ApiDocsPage.tsx").then((m) => ({ default: m.ApiDocsPage })));
@@ -34,6 +35,7 @@ const routes = {
   auth: UsersAuthPage,
   policies: PoliciesPage,
   realtime: RealtimePage,
+  hosting: HostingPage,
   webhooks: WebhooksPage,
   logs: LogsAdvisorsPage,
   api: ApiDocsPage,

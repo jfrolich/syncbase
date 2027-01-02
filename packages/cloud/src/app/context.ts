@@ -11,6 +11,7 @@ export type ConsoleRoute =
   | "auth"
   | "policies"
   | "realtime"
+  | "hosting"
   | "webhooks"
   | "logs"
   | "api"

@@ -9,6 +9,8 @@ import {
   type RowKey,
   type RowState,
   SYNCBASE_BINARY_MIME,
+  SYNCBASE_BINARY_STREAM_ACCEPT,
+  wireStream,
   type SchemaDescriptor,
   type SchemaMigration,
   type ServerBatch,
@@ -380,6 +382,16 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           }
           // The ID before the rows, as in `readInstantBootstrap`.
           const ids = scope ? await dataIdsOf(() => scope!.getHeadSeq()) : {};
+          const streamsBinary = (request.headers.get("accept") ?? "").includes(SYNCBASE_BINARY_STREAM_ACCEPT);
+          if (!wantsBinary || streamsBinary) {
+            const hot = scope ? await scope.readScopeHotRows() : [];
+            const stream = await reader.streamScopeBootstrap(auth.workspaceId, hot, scopeGroups!);
+            if (stream) {
+              const { rows, ...head } = stream;
+              return streamedRows({ ...head, ...ids, partitionSeqs: { [`$scope:${scopeKey}`]: head.headSeq }, syncGroups: auth.syncGroups }, rows,
+                r => config.schema.models[r.key.model]?.syncMode !== "server-only", streamsBinary);
+            }
+          }
           const result = await all();
           return wireOrJsonResponse({ ...result, ...ids, partitionSeqs: { [`$scope:${scopeKey}`]: result.headSeq }, syncGroups: auth.syncGroups }, wantsBinary);
         }
@@ -915,6 +927,31 @@ export function withGroups<T extends object>(answer: T, syncGroups: readonly str
     return new WireBytes(bytes) as unknown as T;
   }
   return { ...answer, syncGroups: [...syncGroups] };
+}
+
+/** `{...head, rows: [...]}` a batch at a time. An error on the way breaks the response off, and the client asks again. */
+function streamedRows<T>(head: Record<string, unknown>, batches: AsyncGenerator<T[]>, keep: (row: T) => boolean, binary: boolean): Response {
+  const text = new TextEncoder();
+  let begun = false, comma = "";
+  const json = {
+    start: () => text.encode(`${responseJson(head).slice(0, -1)},"rows":[`),
+    items(rows: T[]) { const out = comma + rows.map((r) => responseJson(r)).join(","); comma = ","; return text.encode(out); },
+    end: () => text.encode("]}"),
+  };
+  const as = binary ? { ...wireStream, start: () => wireStream.start(head, "rows") } : json;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(to) {
+      if (!begun) { begun = true; to.enqueue(as.start()); return; }
+      for (;;) {
+        const { done, value } = await batches.next();
+        if (done) { to.enqueue(as.end()); to.close(); return; }
+        const rows = value.filter(keep);
+        if (rows.length) { to.enqueue(as.items(rows)); return; }
+      }
+    },
+    async cancel() { await batches.return(undefined); },
+  }, { highWaterMark: 0 });
+  return new Response(body, { headers: { "content-type": binary ? SYNCBASE_BINARY_MIME : "application/json" } });
 }
 
 function wireOrJsonResponse(payload: unknown, binary: boolean, status = 200): Response {

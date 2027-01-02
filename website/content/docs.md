@@ -1,7 +1,7 @@
 ---
 title: syncbase API reference
 description: Complete reference for the syncbase sync engine — models, store, queries, mutations, commands, CRDT fields, overlays, presence, React bindings, authorization, the Cloudflare server and the self-hosted multi-node cluster.
-version: 0.0.18
+version: 0.0.19
 ---
 
 # syncbase API reference
@@ -10,7 +10,7 @@ version: 0.0.18
 
 syncbase is a local-first sync engine. Your app reads and writes a local replica of the data it is allowed to see; one sequencer per workspace orders every write; fan-out servers push the result to every connected client — browser tabs, phones and agents — in milliseconds.
 
-**Status:** `0.0.18`, pre-release. APIs below match the source in `packages/*` at this version. Breaking changes are possible before `1.0`.
+**Status:** `0.0.19`, pre-release. APIs below match the source in `packages/*` at this version. Breaking changes are possible before `1.0`.
 
 ## Packages
 
@@ -26,7 +26,7 @@ syncbase is a local-first sync engine. Your app reads and writes a local replica
 | `@syncbase/node` | Bun host: `createClusterSyncbaseServer` (multi-node), `createStandaloneSyncbaseServer`, `S3ObjectStore`, `FileSystemObjectStore` |
 | `@syncbase/react-native` | React Native bridge (MMKV/AsyncStorage persistence, AppState/NetInfo) |
 | `@syncbase/vite` | Vite plugin: Stage 3 decorators in Rollup/esbuild builds, ES-module workers |
-| `@syncbase/cli` | `syncbase serve`, `diagnose`, `gc`, `lock`, `codegen`, `diff`, `migrate`, `inspect`, `token` |
+| `@syncbase/cli` | `syncbase serve`, `diagnose`, `gc`, `lock`, `codegen`, `diff`, `migrate`, `inspect`, `token`, and `deploy`, `secrets` and `domains` for [Syncbase Cloud hosting](#syncbase-cloud-hosting) |
 | Swift / Kotlin | UniFFI bindings to the same engine (`packages/swift`, `packages/kotlin`), for Apple silicon Macs, iOS, and 64-bit ARM Android |
 
 The packages are compiled ES modules with type declarations. They run in browsers, in Workers, under Bun and under Node (22.3 or later for loading the engine from disk); `@syncbase/node` and `@syncbase/cli` use Bun's own APIs and need Bun.
@@ -1247,6 +1247,27 @@ Each project has a reserved, read-only `__control` workspace. It never appears i
 
 Grant `projects:read` only to trusted developers and services. The replica includes settings, workspaces, schemas and versions, partitions, policies, user emails and memberships, public auth settings, masked key metadata, bucket and snapshot metadata, webhooks, the latest 20 deliveries per webhook and 200 log entries. Credentials, webhook headers and payloads, file contents and snapshot data stay out of the replica. Sign-in and project changes still use the HTTP API. Each replica row holds the item's own ID or name, such as a workspace's `acme`, in its `key` field, and its row ID is `stableId(model, key)`.
 
+### Syncbase Cloud hosting
+
+A Syncbase Cloud project can host the app that uses its data: static files such as a landing page, server code, or both, at `<name>.<hosting domain>` or on your own domain. Server code is a Worker module and can have Durable Objects with SQLite storage, alarms and WebSockets. List them in `syncbase.json`:
+
+```json
+{
+  "url": "https://your.syncbase.cloud",
+  "name": "acme",
+  "site": "site",
+  "server": { "main": "src/server.ts", "objects": { "ROOM": "Room" }, "compatibilityDate": "2026-12-07" }
+}
+```
+
+```sh
+syncbase secrets import .env   # the server reads them from env
+syncbase deploy                # needs SYNCBASE_SECRET_KEY
+syncbase domains add www.example.com
+```
+
+A deployment goes live only after its code has started once, and the last 20 are kept to go back to. The guide at `/hosting.md` of a Syncbase Cloud has the rules for files, domains and limits, the API, and how it differs from a Worker of your own.
+
 ### Syncbase Cloud Data Explorer
 
 The dashboard connects to `/api/projects/:projectId/workspaces/:workspaceId/sync/:action` with the project owner's same-origin developer session, a PAT or a scoped project key. `bootstrap`, `partial`, `partial-batch`, `delta`, `query`, `aggregate`, `explain` and `migration-status` require `data:read`. `ws` and `mutate` require both `data:read` and `data:write`. Admin mode sees all workspace groups and bypasses model write policies.
@@ -1259,7 +1280,7 @@ Importing a file and restoring a snapshot check every row ID first. One ID that 
 
 ### Write policies
 
-The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. **The same rule covers what `beforeWrite` returns**: a hook cannot add a group the caller lacks. It also covers the `syncGroups` of a `batch`. They go to the row the batch names or, when the batch does not write that row, to each row it writes without groups of its own. `beforeWrite` sees them on those writes. Such a write fails with `cannot assign sync group`. Use a [server command](#server-commands) or `commitTrusted` to assign other groups.
+The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. **The same rule covers what `beforeWrite` returns**: a hook cannot add a group the caller lacks. It also covers the `syncGroups` of a `batch`. They go to the row the batch names or, when the batch does not write that row, to each row it writes without groups of its own. `beforeWrite` sees them on those writes. Such a write fails with `cannot assign sync group`. **Nor can a client clear the groups of a row that has some**: everyone could then read and change it. Such a write fails with `cannot clear the sync groups`. A put with `syncGroups: []` keeps the row's groups, and a new row may still be public. Use a [server command](#server-commands) or `commitTrusted` to assign other groups or to make a row public. The native server has neither, so there a private row stays private.
 
 These policies limit writes only. To keep rows from being read, use a [server-only model](#server-only-models).
 
@@ -1281,13 +1302,13 @@ const beforeWrite = createPolicyBeforeWriteHook({
 });
 ```
 
-Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow }` and returns `true` to allow, or `false` / a string reason to reject. Rules: `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand`.
+Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow, clientEventId }` and returns `true` to allow, or `false` / a string reason to reject. Rules: `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand`.
 
 ### Serving scopes and search
 
 `authorizeScope(auth, scopeKey, env)` must check that the parent still exists and the caller can open it. Return `{ allowed: true, acl: { aclSeq, syncGroups }, readOnly?, cold? }` or `{ allowed: false }`. Increment `aclSeq` for every access change and send `updateScopeAcl` to the owner. Empty groups **deny everyone** unless `public: true`. The owner checks the current ACL instead of the groups stored on historical rows. Set `cold: true` only when the hot log has flushed: bootstrap, partial and query reads then use object storage alone.
 
-`createSyncbaseWorker` takes `getScope` and `upgradeToScope` for a `SyncScope` per workspace and key. Forward WebSocket events and alarms to the scope. The scoped route prefix is `/sync/scopes/${encodeURIComponent(scopeKey)}` with `/ws`, `/bootstrap`, `/delta`, `/mutate`, `/partial`, `/partial-batch`, `/query`, `/aggregate`, `/explain` and `/jobs` (see [Remote workers](#remote-workers)). `WebSocketSyncTransport` accepts it as `syncPathPrefix`. A limited delta with `hasMore` covers only the returned events. `scope_revoked` or close codes 4403 and 4410 stop retries. `deleteScope` fences the owner, records an external tombstone (HTTP 410), emits the terminal search delete, then sweeps after a 15-minute grace period by default.
+`createSyncbaseWorker` takes `getScope` and `upgradeToScope` for a `SyncScope` per workspace and key. Forward WebSocket events and alarms to the scope. The scoped route prefix is `/sync/scopes/${encodeURIComponent(scopeKey)}` with `/ws`, `/bootstrap`, `/delta`, `/mutate`, `/partial`, `/partial-batch`, `/query`, `/aggregate`, `/explain` and `/jobs` (see [Remote workers](#remote-workers)). `/bootstrap` is streamed: the Worker merges the segments block by block and never holds the whole scope. While segments wait for a schema migration, or for a client from before 0.0.19 that asks for `SBW1`, it is still put together in memory first. `WebSocketSyncTransport` accepts it as `syncPathPrefix`. A limited delta with `hasMore` covers only the returned events. `scope_revoked` or close codes 4403 and 4410 stop retries. `deleteScope` fences the owner, records an external tombstone (HTTP 410), emits the terminal search delete, then sweeps after a 15-minute grace period by default.
 
 Host protocol 3 keeps older tabs from rebinding to a SharedWorker that uses the new preview format. Reload those tabs. Scope, workspace and partition cursors remain separate. A host discards an OPFS replica saved in another layout, takes fresh snapshots and reapplies the pending local edits.
 
@@ -1744,7 +1765,7 @@ On the TypeScript Worker, Node and native servers, bootstrap, delta, partial rea
 
 **Sync group names must be non-empty and cannot contain commas.** `syncGroups=A,B` requests two groups. Use `[]` (`syncGroups=` in a URL) for public rows only. Both `[""]` and `["A,B"]` are invalid. Scoped reads check the current scope ACL against the narrowed groups, including each batch item and each query, aggregate or explain request. If any item lacks access, the server rejects the whole batch with HTTP 403.
 
-Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. The native server sends a commit group of more than 500 events as several batches, so that applying it does not hold up the client's queries. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`. When a connection's subscriptions hide everything its own write changed, the server sends the write's ID in `ackedClientEventIds` instead of an event. To receive the row too, subscribe to `(model, "id", rowId)` before sending the write.
+Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. The server sends a commit group of more than 500 events as several batches, so that applying it does not hold up the client's queries. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`. A list in `SBW1` starts with its length, or is open-ended so that a server can stream it: the tag `0x0a`, the values, then `0x0b`. A server sends open-ended lists only to a client that accepts `application/x-syncbase-bin;stream=1`. When a connection's subscriptions hide everything its own write changed, the server sends the write's ID in `ackedClientEventIds` instead of an event. To receive the row too, subscribe to `(model, "id", rowId)` before sending the write.
 
 Apply each live `delta` or HTTP page as one change: apply its events, remove the rows of `evictedKeys` (each entry has the `seq` of the event that took the row away), and save its `headSeq` and any `partitionSeqs` together. A row that leaves and returns within that page stays present. A newly visible row arrives in full. While `hasMore` is true, request another page even if `events` is empty. Reject a page that claims more without advancing a cursor. A partition missing from an existing vector starts at zero, regardless of the scalar head. Drop its rows and cursor when access ends.
 
@@ -1816,7 +1837,7 @@ The host saves each pending edit with its partition and its place in the queue, 
 
 `syncGroupPartitionResolver` routes a row to its first group unless a model override applies. A reader who belongs only to a later group can miss the row. Use a single-partition workspace or `SyncScope` for multi-group or public rows. In Syncbase Cloud, changing `fanoutShards` with `field` or `syncGroup` partitioning returns HTTP 409 because it would remap existing owner records.
 
-The native server (`blood/server`) advertises `unsupported_command_host` in `hello_ack` and rejects command mutations with that reason. It has no v4 manifests and no outbox. It refuses to open a data directory whose WAL another version wrote.
+The native server (`blood/server`) advertises `unsupported_command_host` in `hello_ack` and rejects command mutations with that reason. It has no v4 manifests and no outbox. `--rate-limit-per-sec <n>` (or `SYNCBASE_RATE_LIMIT_PER_SEC`) refuses the mutations of a user beyond `n` per second in a workspace with `rate limit exceeded`, as `rateLimitPerSec` does on the other servers. The default 0 sets no limit. It refuses to open a data directory whose WAL another version wrote.
 
 ## Schema, codegen and migrations
 
@@ -1862,10 +1883,10 @@ Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `St
 - **One format everywhere** — the same segments live in R2 and in the browser's OPFS. A cold client bootstraps by range-reading cacheable, immutable files from the edge.
 - **Manifest v2** — `manifest.json` is a small live root (`epoch`, `compactorEpoch`, `flushedSeq`, the recent `l0` segments, a `levels` pointer, `tombstoneWatermark`, `schemaVersion`, and on a cluster the `dataId`) swapped with `If-Match` CAS. All compacted L1+ segments are listed in an immutable `manifests/<id>.json`, rewritten only by compaction. Normal commits never touch the manifest.
 - **Consolidation** — when the hot WAL reaches ~256 KB (or an event cap) the owner writes one L0 segment and one delta pack, CAS-swaps the manifest, then trims the WAL.
-- **Leveled compaction** — automatic. Segments are capped at ~16 MB (`maxSegmentBytes`). Once `l0` holds 8 segments they are merged with only the L1 segments whose key range overlaps; deeper levels compact the same way. A step is a block-streaming k-way merge: each input is range-read in 256 KB read-ahead windows (`readAheadBytes`) and never loaded whole, so memory is bounded by `k` windows plus one output segment. The merge resolves per-field LWW, folds CRDT updates into checkpoints, rebuilds postings and prunes tombstones past the retention window at the bottom level only.
+- **Leveled compaction** — automatic. Segments are capped at ~16 MB (`maxSegmentBytes`). Once `l0` holds 8 segments they are merged with only the L1 segments whose key range overlaps; deeper levels compact the same way. A step is a block-streaming k-way merge: each input is range-read in 256 KB read-ahead windows (`readAheadBytes`) and never loaded whole, and an output is uploaded in 5 MB parts while it is written, so memory is bounded by `k` windows plus two parts, whatever the segment size. With `crdtCompactors`, rows with CRDT updates pass through your functions one at a time. Only a step that migrates rows holds a whole output segment. That takes a store with `upload` (R2, S3 and the file store have it; on another, the output is in memory whole). A process that dies during an upload leaves its parts behind: R2 removes them after seven days, and on S3 you need a lifecycle rule that aborts incomplete multipart uploads. The merge resolves per-field LWW, folds CRDT updates into checkpoints, rebuilds postings and prunes tombstones past the retention window at the bottom level only.
 - **Per-segment migrations** — after a schema change, outdated segments are rewritten one at a time, block by block, in the level they are already in, with one manifest swap. Until then rows are migrated on read.
-- **Lazy row read-through** — a sequencer does not load its workspace on wake. It reads the rows a write touches on demand (key Bloom filter, range read, LRU) and folds them with the hot WAL, so memory does not grow with workspace size. Idempotency keys are stored as `__sb_dedup` system rows in the same segments, expired by compaction and never sent to clients.
-- **Delta packs** — every consolidation also writes `packs/<lastSeq>-<firstSeq>.sbpack`: the consolidated events in `seq` order with a footer index. Packs are kept forever and found by listing with `startAfter`, not through the manifest. Catching up reads six at a time, and one of up to 256 KB in a single request. A page that takes longer than 4 seconds ends early with `hasMore`, so a client moves on also when storage is slow. A client behind the hot WAL catches up from packs while `packBytes + walBytes <= visibleSegmentBytes × catchUpFactor` (default `1.0`); past that cutoff the server answers `rebootstrapRequired` and the client bootstraps from segments instead.
+- **Lazy row read-through** — a sequencer does not load its workspace on wake. It reads the rows a write touches on demand (key Bloom filter, range read, LRU) and folds them with the hot WAL, so memory does not grow with workspace size. What it keeps is limited in rows and in bytes: 20,000 loaded rows or about 8 MB (`maxLoadedRows`, `maxLoadedBytes`), and an LRU of 2,000 or about 4 MB (`rowCacheSize`, `rowCacheBytes`). Each fan-out shard keeps the last 2,000 events or about 2 MB to answer catch-ups (`hotTailMaxEvents`, `hotTailMaxBytes`); what is older comes from the sequencer. Its optional copy of the sequencer's unflushed rows holds about 2 MB (`hotRowsMaxBytes`): past that it is read again, and while those rows are more than that, the sequencer answers those reads. Idempotency keys are stored as `__sb_dedup` system rows in the same segments, expired by compaction and never sent to clients.
+- **Delta packs** — every consolidation also writes `packs/<lastSeq>-<firstSeq>.sbpack`: the consolidated events in `seq` order with a footer index. Packs are kept forever and found by listing with `startAfter`, not through the manifest. Catching up reads six at a time, and one of up to 256 KB in a single request. A page ends early with `hasMore` once it holds about 8 MB or takes longer than 4 seconds, so a client moves on also with large rows or slow storage. A client behind the hot WAL catches up from packs while `packBytes + walBytes <= visibleSegmentBytes × catchUpFactor` (default `1.0`); past that cutoff the server answers `rebootstrapRequired` and the client bootstraps from segments instead.
 - **One layout on every host** — Durable Objects and self-hosted clusters write the same `manifest.json`, `manifests/`, `segments/` and `packs/`. Only the hot WAL differs: DO SQLite, follower fsync, or `wal/e<epoch>/` objects.
 - **Traits** — `ObjectStore` and `WalStore` keep the engine independent of the host.
 
@@ -1876,11 +1897,11 @@ Verified with proptest state machines against brute-force oracles, crash-consist
 | Limit | Value |
 | --- | --- |
 | Storage per workspace sequencer (Cloudflare) | 10 GB (SQLite Durable Object). It holds only `headSeq` and the hot WAL; rows live in segments in the bucket. |
-| Max row value | 8 MB |
+| Max row value | 8 MB. One write holds up to 256 KB by default (`maxMutationBytes`), and 1 MB on Syncbase Cloud. |
 | Sequencer throughput | ~1,000 requests/s per DO; fan-out batches many writes into one request. Shard large workspaces with `PartitionedWorkspaceSequencer`. |
 | Segment size | Capped at ~16 MB (`maxSegmentBytes`); a single row larger than the cap gets its own segment. |
 | Tombstone retention | 30 days (`tombstoneRetentionMs`), then dropped at the bottom level. Delta packs keep every event. |
-| Memory per Worker isolate | 128 MB (lower `maxSegmentBytes` if compaction runs inside one, or run a `WorkspaceCompactor` in an isolate of its own) |
+| Memory per Worker isolate | 128 MB (lower `maxSegmentBytes` if compaction with migrations runs inside one, or run a `WorkspaceCompactor` in an isolate of its own) |
 
 ## Not yet
 

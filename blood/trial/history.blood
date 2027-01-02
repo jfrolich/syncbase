@@ -199,6 +199,7 @@ priv fn run_row_merge(move spec: syncbase.core.RowMergeSpec, interrupt: bool, mu
                     put_json(mut log, requests)
                     for q in requests { supplied.push(syncbase.core.ObjectStore.get_range(q.object, q.offset, q.len)?) }
                 }
+                .Part { .. } | .Fold { .. } => fail syncbase.core.Error.Corrupt // none were asked for
                 .Output { bytes, meta } => {
                     syncbase.core.ObjectStore.put(meta.segment.id, bytes)?
                     put_json(mut w, meta)
@@ -233,6 +234,7 @@ priv fn run_index_merge(move spec: syncbase.core.IndexMergeSpec, interrupt: bool
             read.clear()
             match move step {
                 .Need(requests) => for q in requests { read.push(syncbase.core.ObjectStore.get_range(q.object, q.offset, q.len)?) }
+                .Part { .. } => fail syncbase.core.Error.Corrupt // none were asked for
                 .Output(file) => {
                     syncbase.core.ObjectStore.put(syncbase.core.index_object_key(file.meta.id), file.bytes)?
                     spec.resume_after = .Some(file.meta.max_key.clone())

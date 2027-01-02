@@ -58,8 +58,12 @@ export interface WriteHookContext {
   workspaceId: string;
   userId: string;
   userSyncGroups: ReadonlySet<string>;
+  /** The caller holds every sync group (`CommitBatchEntry.allSyncGroups`). */
+  allSyncGroups?: boolean;
   op: MutationOp;
   currentRow: RowState | null;
+  /** The client's id of the write `op` belongs to. */
+  clientEventId?: string;
 }
 
 export type BeforeWriteHook = (
@@ -74,6 +78,8 @@ export interface CommitBatchEntry {
   mutations: PendingMutation[];
   /** Optional client schema version for expand/contract migration & min-version enforcement. */
   clientSchemaVersion?: number;
+  /** The caller holds every sync group, so it may also make a private row public. Never take it from a client. */
+  allSyncGroups?: boolean;
 }
 
 export interface SyncbaseMetricEvent {
@@ -205,6 +211,16 @@ function withRowGroups(op: MutationOp): MutationOp {
     else ops[at] = { ...inner, syncGroups };
   }
   return { ...batch, ops };
+}
+
+export const CLEARED_GROUPS = "forbidden: cannot clear the sync groups of a row: that makes it public (use a server command)";
+
+/**
+ * Whether `op` takes the groups of `row` away, which shows it to everyone. A put without groups
+ * keeps the row's, and a checkpoint's are not read. A deleted row counts: a put brings its fields back.
+ */
+export function clearsSyncGroups(op: MutationOp, row: Pick<RowState, "syncGroups">): boolean {
+  return op.op !== "put" && op.op !== "crdtCheckpoint" && op.syncGroups?.length === 0 && row.syncGroups.length > 0;
 }
 
 /** The partition is on the event (`partitionId`), never in the log's ops. */
@@ -646,7 +662,8 @@ export async function planCommit(
             for (const hook of [ctx.beforeWrite, policy]) {
               if (!hook) continue;
               const verdict = await hook({ workspaceId: ctx.workspaceId, userId: entry.userId,
-                userSyncGroups: allowedGroups, op, currentRow });
+                userSyncGroups: allowedGroups, op, currentRow, clientEventId: id,
+                ...(entry.allSyncGroups && { allSyncGroups: true }) });
               if (!verdict.ok) throw new Error(verdict.reason);
               if (verdict.op) {
                 const next = verdict.op;
@@ -791,6 +808,7 @@ export async function planCommit(
           const foreign = op.syncGroups?.find(g => !allowedGroups.has(g));
           if (row?.syncGroups.length && !row.syncGroups.some(g => allowedGroups.has(g))) invalid = "forbidden: unauthorized inner row";
           else if (foreign !== undefined) invalid = `forbidden: cannot assign sync group '${foreign}': the caller is not in it (use a server command)`;
+          else if (!entry.allSyncGroups && row && clearsSyncGroups(op, row)) invalid = CLEARED_GROUPS;
         }
         if (op.op === "delete" || op.op === "put") deleted.set(key, op.op === "delete");
         else if ((deleted.get(key) ?? (row && isRowDeleted(row)))) invalid = "conflict: cannot patch or update a deleted row";

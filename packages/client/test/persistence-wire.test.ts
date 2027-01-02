@@ -21,6 +21,7 @@ import {
   encodeWire,
   field,
   isSyncbaseBinary,
+  wireStream,
   model,
   opToRustJson,
 } from "../src/index.ts";
@@ -74,6 +75,13 @@ describe("@syncbase/client binary SBW1 wire codec & durable offline persistence"
     expect(decoded.nested).toEqual(payload.nested);
     expect(decoded.bytes).toBeInstanceOf(Uint8Array);
     expect(Array.from(decoded.bytes)).toEqual(Array.from(raw));
+  });
+
+  test("SBW1 written in parts reads as the whole, and not when it breaks off", () => {
+    const rows = [{ id: "a", bytes: new Uint8Array([1, 2]) }, [], "b", null], head = { headSeq: 7, none: undefined };
+    const frame = Buffer.concat([wireStream.start(head, "rows"), wireStream.items(rows.slice(0, 3)), wireStream.items([]), wireStream.items(rows.slice(3)), wireStream.end()]);
+    expect(decodeWire<object>(frame)).toEqual({ headSeq: 7, rows });
+    for (let n = 4; n < frame.length; n++) expect(() => decodeWire(frame.subarray(0, n))).toThrow();
   });
 
   test("offline writes + CRDT edits + semantic commands survive simulated reload and flush on reconnect", async () => {

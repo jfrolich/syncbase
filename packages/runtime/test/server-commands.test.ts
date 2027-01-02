@@ -195,8 +195,11 @@ test("checks see the groups of a batch on the rows the engine gives them to", as
     seen: [["put", a, ["team:b"]], ["put", b, []], ["patch", a, ["team:a"]]], groups: [["team:a"], [], undefined], event: ["team:a"] });
   // Its own row is not written: every row it gives no groups.
   expect((await written(batch(a, [patch(b, {}), put(c, {}, ["team:b"])], ["team:a"]))).groups).toEqual([["team:a"], ["team:a"], ["team:b"]]);
-  // Empty groups make a row public, also with a put, which keeps a row's groups on its own.
-  expect((await written(batch(b, [put(b, { title: "y" }, [])], []))).groups).toEqual([["team:a"], [], ["team:b"]]);
+  // Empty groups make a row public, also with a put, which keeps a row's groups on its own: not for a client to do.
+  const publish = batch(b, [put(b, { title: "y" }, [])], []);
+  expect((await seq.commitBatch(entry("publish", [publish], both))).rejected[0]?.reason).toContain("cannot clear the sync groups");
+  expect((await seq.commitTrusted(entry("trusted", [publish]))).rejected).toEqual([]);
+  expect((await seq.getAuthoritativeRow("Issue", b))?.syncGroups).toEqual([]);
   expect((await seq.commitBatch(entry("lacks", [batch(b, [patch(b, {})], ["team:b"])], ["team:a"]))).rejected[0]?.reason).toContain("cannot assign sync group 'team:b'");
   expect((await seq.commitBatch(entry("prefix", [batch(b, [patch(b, {})], ["other"])], ["other"]))).rejected[0]?.reason).toBe("forbidden: invalid group prefix");
 });

@@ -1,0 +1,18 @@
+namespace syncbase.server
+
+test "a bucket holds the tokens of a second and is dropped once full" {
+    let r = Rates { per_sec: 4 }
+    let start: u64 = 5000000000
+    for _ in 0..4 { assert r.take("a",start) }
+    assert !r.take("a",start) && r.take("b",start) && r.buckets.len() == 2
+    // One token comes back in 250 ms.
+    assert !r.take("a",start+249000000) && r.take("a",start+250000000) && !r.take("a",start+250000000)
+    // "b" is full again and forgotten, "a" is not yet.
+    assert r.take("c",start+SECOND) && r.buckets.len() == 2 && !r.buckets.contains("b")
+    // No more than four, however long it waited.
+    for i in 0..5 { assert r.take("a",start+9*SECOND) == (i < 4) }
+    assert r.buckets.len() == 1
+    let free = Rates { per_sec: 0 }
+    for _ in 0..100 { assert free.take("a",start) }
+    assert free.buckets.len() == 0
+}

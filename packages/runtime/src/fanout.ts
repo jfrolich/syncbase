@@ -20,7 +20,7 @@ import { loadDefaultWasmModule } from "./wasm-codec.ts";
 import type { FanoutBus } from "./host-adapters.ts";
 import type { CommitBatchEntry, FanoutTarget } from "./sequencer.ts";
 import type { RequestResult } from "./commit-pipeline.ts";
-import { clientEvents, DeltaFold } from "./pack.ts";
+import { approxBytes, clientEvents, DeltaFold, estimateEventBytes } from "./pack.ts";
 import { resolveEffectiveGroups, validSyncGroups } from "./sync-groups.ts";
 import { scopeAclAllows, stampScopeOp, type ScopeAcl } from "./commit-pipeline.ts";
 
@@ -55,6 +55,15 @@ export interface SequencerRpcClient {
    * collapses concurrent writes from ALL active users into a single Sequencer RPC.
    */
   commitMultiUserBatch?(entries: CommitBatchEntry[]): Promise<ServerBatch>;
+  /** Every partition's hot rows (`WorkspaceSequencer.readHotSnapshot`). Without it there is no hot-row mirror. */
+  readHotSnapshot?(): Promise<HotSnapshot[]>;
+}
+
+/** A partition's (`""` without any) unflushed rows, whole and with tombstones, as of `headSeq`. */
+export interface HotSnapshot {
+  partitionId: string;
+  headSeq: number;
+  rows: Array<{ key: RowKey; row: RowState }>;
 }
 
 export interface WorkspaceFanoutOptions {
@@ -75,8 +84,15 @@ export interface WorkspaceFanoutOptions {
   maxBatchMutations?: number;
   /** Maximum committed events retained in the Fan-out hot-tail ring buffer (default: 2000). */
   hotTailMaxEvents?: number;
-  /** Optional schema enabling Fan-out hot-row mirroring for offloaded bootstrap/partial reads. */
+  /** About how many bytes of them, over all partitions (default: 2 MB). Older ones come from the sequencer. */
+  hotTailMaxBytes?: number;
+  /** Optional schema enabling Fan-out hot-row mirroring for offloaded bootstrap reads (needs `readHotSnapshot`). */
   schema?: SchemaDescriptor;
+  /**
+   * About how many bytes the hot-row mirror takes, rows and then events (default: 2 MB). Past this
+   * it is dropped and read again. While the rows alone are more, the sequencer answers those reads.
+   */
+  hotRowsMaxBytes?: number;
   /** The WASM module of the hot-row mirror's engine (default: loaded once, `loadDefaultWasmModule`). */
   wasm?: RustWasmModule;
   /** Server schema version advertised during WebSocket handshake (default: 1). */
@@ -118,6 +134,7 @@ interface HotTailStream {
   repairThrough?: number;
   headSeq: number;
   events: CommittedEvent[];
+  bytes: number;
 }
 
 /**
@@ -141,14 +158,19 @@ export class WorkspaceFanout implements FanoutTarget {
   private readonly _adaptiveLingerMs: number;
   private readonly _maxBatchMutations: number;
   private readonly _hotTailMaxEvents: number;
+  private readonly _hotTailMaxBytes: number;
+  private readonly _hotRowsMaxBytes: number;
   private readonly _schemaVersion: number;
   private readonly _minClientSchemaVersion: number;
   /**
-   * The hot-row mirror: rows-only engines (no postings; they serve no queries) that fold
-   * every relayed batch, each opened with its first one. One per partition ("" without any), so
-   * that an ID two partitions share has both rows.
+   * The hot-row mirror, by partition ("" without any), so that an ID two partitions share has both
+   * rows: rows-only engines (no postings; they serve no queries). The first read after a start or a
+   * gap fills it from the sequencer, and relayed batches keep it up. It is dropped after
+   * `hotTailMaxEvents` events or `hotRowsMaxBytes`: the sequencer has flushed most of its rows by then.
    */
-  private readonly _hotRowEngines = new Map<string, RustEngine>();
+  private _mirror?: HotRowMirror;
+  private _mirrorFill?: Promise<void>;
+  private _disposed = false;
   private readonly _hotRowSchema?: SchemaDescriptor;
   private _hotRowWasm?: RustWasmModule | Promise<RustWasmModule>;
 
@@ -176,7 +198,6 @@ export class WorkspaceFanout implements FanoutTarget {
 
   // Hot-tail mirror keyed by partitionId (or "" for single-sequencer workspaces).
   private readonly _hotStreams = new Map<string, HotTailStream>();
-  private _hotRowMirrorWarm = false;
   // Overflow store for socket attachments that exceed Cloudflare's 2,048-byte
   // WebSocket `serializeAttachment` cap (persisted in DO SQLite when available).
   private readonly _attachmentOverflow = new Map<string, SocketAttachment>();
@@ -198,6 +219,8 @@ export class WorkspaceFanout implements FanoutTarget {
     this._adaptiveLingerMs = Math.max(0, options?.adaptiveLingerMs ?? 0);
     this._maxBatchMutations = Math.max(1, options?.maxBatchMutations ?? 500);
     this._hotTailMaxEvents = Math.max(0, options?.hotTailMaxEvents ?? 2000);
+    this._hotTailMaxBytes = Math.max(0, options?.hotTailMaxBytes ?? 2 << 20);
+    this._hotRowsMaxBytes = Math.max(0, options?.hotRowsMaxBytes ?? 2 << 20);
     this._schemaVersion = Math.max(1, options?.schemaVersion ?? 1);
     this._minClientSchemaVersion = Math.max(
       1,
@@ -459,6 +482,8 @@ export class WorkspaceFanout implements FanoutTarget {
   dispose(): void {
     // Cut a linger short so its queued writes still commit and HTTP waiters settle.
     if (this._pump.status === "lingering") this._pump.wake();
+    this._disposed = true;
+    this.dropMirror();
   }
 
   /**
@@ -510,7 +535,11 @@ export class WorkspaceFanout implements FanoutTarget {
       this.broadcastDurableSeq(batch.durableSeq);
       return;
     }
-    await this.recordHotTail(batch);
+    this.recordHotTail(batch);
+    for (const part of frameParts(batch)) this.sendDelta(part);
+  }
+
+  private sendDelta(batch: ServerBatch): void {
     const touchedPids = new Set(Object.keys(batch.partitionSeqs ?? {}));
     if (batch.partitionId) touchedPids.add(batch.partitionId);
     const isPartitioned = Boolean(batch.partitionId || batch.partitionSeqs);
@@ -518,84 +547,106 @@ export class WorkspaceFanout implements FanoutTarget {
     const boundaries = [...touchedPids].map(pid => [pid,
       Math.max(batch.prevPartitionSeqs?.[pid] ?? 0, this._hotStreams.get(pid)?.repairThrough ?? 0)] as const);
 
-    const scopeEvents = this.scope ? clientEvents(batch.events) : [];
+    const viewOf = this.batchViews(batch);
+    // Most sockets get the same frame. Only some are kept: each may have a cursor of its own.
+    const frames = new Map<string, string | Uint8Array>();
     for (const ws of this.allSockets()) {
       const att = this.readAttachment(ws);
-      const matching: CommittedEvent[] = [];
-      const evictedKeys: Eviction[] = [];
-      const folds = new Map<string, DeltaFold>();
-      if (att.scopeAuthorized && this.scope) {
-        const acl = this.scope.acl();
-        const syncGroups = acl.public ? [] : acl.syncGroups;
-        if (scopeAclAllows(acl, att.syncGroups)) {
-          matching.push(...scopeEvents.map(ev => ({ ...ev, syncGroups, op: stampScopeOp(ev.op, syncGroups) })));
-        }
-      } else for (const ev of batch.events) {
-        const pid = ev.partitionId ?? batch.partitionId ?? "";
-        let fold = folds.get(pid);
-        if (!fold) folds.set(pid, fold = new DeltaFold(att.allSyncGroups ? undefined : att.syncGroups, 0, att));
-        fold.push(ev);
-      }
-      for (const [pid, fold] of folds) {
-        matching.push(...fold.events);
-        evictedKeys.push(...fold.evictions(pid));
-      }
+      const view = viewOf(att);
+      const { events, evictedKeys } = view;
       // A shard may miss a visible commit and then receive only filtered events.
       // Deliver the gap on the first one: the bus won't repeat its prevSeq.
       const missing = isPartitioned
         ? boundaries.some(([pid, prev]) => prev > (att.lastSentPartitionSeqs?.[pid] ?? 0))
         : boundary > (att.lastSentSeq ?? 0);
-      if (matching.length || evictedKeys.length || missing) {
-        let prevPartitionSeqs: PartitionCursorMap | undefined;
-        if (isPartitioned) {
-          const prevMap = att.lastSentPartitionSeqs ?? {};
-          const nextMap = { ...prevMap };
-          prevPartitionSeqs = {};
-          for (const [pid, prev] of boundaries) {
-            prevPartitionSeqs[pid] = Math.max(prevMap[pid] ?? 0, prev);
-            const nextSeq = batch.partitionSeqs?.[pid] ?? batch.headSeq;
-            nextMap[pid] = Math.max(nextMap[pid] ?? 0, nextSeq);
-          }
-          att.lastSentPartitionSeqs = nextMap;
+      if (!events.length && !evictedKeys.length && !missing) continue;
+      let prevPartitionSeqs: PartitionCursorMap | undefined;
+      if (isPartitioned) {
+        const prevMap = att.lastSentPartitionSeqs ?? {};
+        const nextMap = { ...prevMap };
+        prevPartitionSeqs = {};
+        for (const [pid, prev] of boundaries) {
+          prevPartitionSeqs[pid] = Math.max(prevMap[pid] ?? 0, prev);
+          const nextSeq = batch.partitionSeqs?.[pid] ?? batch.headSeq;
+          nextMap[pid] = Math.max(nextMap[pid] ?? 0, nextSeq);
         }
+        att.lastSentPartitionSeqs = nextMap;
+      }
 
-        // `batch.prevSeq`: the sender knows the stream skipped events before this batch.
-        const prevSeq = Math.max(att.lastSentSeq ?? 0, boundary);
-        att.lastSentSeq = Math.max(prevSeq, batch.headSeq);
-        this.writeAttachment(ws, att);
+      // `batch.prevSeq`: the sender knows the stream skipped events before this batch.
+      const prevSeq = Math.max(att.lastSentSeq ?? 0, boundary);
+      att.lastSentSeq = Math.max(prevSeq, batch.headSeq);
+      this.writeAttachment(ws, att);
 
+      const key = JSON.stringify([view.id, !!att.binary, prevPartitionSeqs ?? prevSeq]);
+      let frame = frames.get(key);
+      if (!frame) {
         const outBatch: ServerBatch = {
-          events: matching,
+          events,
           ...(evictedKeys.length ? { evictedKeys } : {}),
           rejected: [],
           headSeq: batch.headSeq,
-          ...(!isPartitioned ? { prevSeq } : {}),
-          ...(prevPartitionSeqs ? { prevPartitionSeqs } : {}),
+          ...(prevPartitionSeqs ? { prevPartitionSeqs } : { prevSeq }),
           ...(batch.partitionId ? { partitionId: batch.partitionId } : {}),
           ...(batch.partitionSeqs ? { partitionSeqs: batch.partitionSeqs } : {}),
           ...(batch.durableSeq !== undefined ? { durableSeq: batch.durableSeq } : {}),
         };
-        try {
-          if (att.binary) {
-            ws.send(encodeWire({ type: "delta", batch: outBatch }));
-          } else {
-            ws.send(
-              JSON.stringify({
-                type: "delta",
-                batch: {
-                  ...outBatch,
-                  events: matching.map(serializeCommittedEvent),
-                },
-              }),
-            );
-          }
-        } catch {
-          // A socket closing at the same moment must not stop the others hearing; it resyncs
-          // when it reconnects.
-          continue;
-        }
+        frame = att.binary
+          ? encodeWire({ type: "delta", batch: outBatch })
+          : JSON.stringify({ type: "delta", batch: { ...outBatch, events: events.map(serializeCommittedEvent) } });
+        if (frames.size < MAX_SHARED_FRAMES) frames.set(key, frame);
+      }
+      try {
+        ws.send(frame);
+      } catch {
+        // A socket closing at the same moment must not stop the others hearing; it resyncs
+        // when it reconnects.
       }
     }
+  }
+
+  /**
+   * What each socket sees of a batch. That depends only on the socket's groups and slices that the
+   * batch names, so sockets that agree on those share one view, whatever else they follow.
+   */
+  private batchViews(batch: ServerBatch): (att: SocketAttachment) => BatchView {
+    const views = new Map<string, BatchView>();
+    const view = (key: string, make: () => Omit<BatchView, "id">) => {
+      let held = views.get(key);
+      if (!held) views.set(key, held = { id: views.size, ...make() });
+      return held;
+    };
+    const groups = new Set<string>();
+    const hashes = new Set<number>();
+    for (const { routes } of batch.events) for (const { before, after } of routes ?? []) {
+      for (const side of [before, after]) {
+        for (const g of side?.groups ?? []) groups.add(g);
+        for (const h of side?.hashes ?? []) hashes.add(h);
+      }
+    }
+    const scope = this.scope;
+    return (att) => {
+      if (att.scopeAuthorized && scope) {
+        const acl = scope.acl();
+        if (!scopeAclAllows(acl, att.syncGroups)) return view("none", () => ({ events: [], evictedKeys: [] }));
+        const syncGroups = acl.public ? [] : acl.syncGroups;
+        return view("scope", () => ({ evictedKeys: [],
+          events: clientEvents(batch.events).map(ev => ({ ...ev, syncGroups, op: stampScopeOp(ev.op, syncGroups) })) }));
+      }
+      const seen = att.allSyncGroups ? null : att.syncGroups.filter(g => groups.has(g)).sort();
+      const slices = att.subscriptions.length ? att.subscriptions.filter(h => hashes.has(h)).sort((a, b) => a - b) : null;
+      return view(JSON.stringify([seen, slices]), () => {
+        const folds = new Map<string, DeltaFold>();
+        for (const ev of batch.events) {
+          const pid = ev.partitionId ?? batch.partitionId ?? "";
+          let fold = folds.get(pid);
+          if (!fold) folds.set(pid, fold = new DeltaFold(att.allSyncGroups ? undefined : att.syncGroups, 0, att));
+          fold.push(ev);
+        }
+        return { events: [...folds.values()].flatMap(fold => fold.events),
+          evictedKeys: [...folds].flatMap(([pid, fold]) => fold.evictions(pid)) };
+      });
+    };
   }
 
   /**
@@ -791,15 +842,14 @@ export class WorkspaceFanout implements FanoutTarget {
 
   /**
    * Serve hot rows mirrored on this Fan-out DO (when configured with `schema`) so
-   * `/sync/bootstrap` and `/sync/partial` can avoid hitting the Sequencer DO.
+   * `/sync/bootstrap` can avoid hitting the Sequencer DO.
    */
-  readHotRows(syncGroups: string[], model?: string): FanoutHotRowsLookupResult {
-    if (!this._hotRowMirrorWarm) {
-      return { warm: false, rows: [] };
-    }
+  async readHotRows(syncGroups: string[], model?: string): Promise<FanoutHotRowsLookupResult> {
+    if (!this._mirror) await (this._mirrorFill ??= this.fillMirror().finally(() => { this._mirrorFill = undefined; }));
+    if (!this._mirror || this._mirror.tooLarge) return { warm: false, rows: [] };
     const allowed = new Set(syncGroups);
     const rows: Array<{ key: RowKey; row: RowState }> = [];
-    for (const item of [...this._hotRowEngines.values()].flatMap(engine => engine.exportConfirmedRows(true))) {
+    for (const item of [...this._mirror.parts.values()].flatMap(({ engine }) => engine.exportConfirmedRows(true))) {
       if (model && item.key.model !== model) continue;
       const isAllowed =
         item.row.syncGroups.length === 0 || item.row.syncGroups.some((g) => allowed.has(g));
@@ -823,26 +873,68 @@ export class WorkspaceFanout implements FanoutTarget {
     return { warm: true, rows };
   }
 
-  /**
-   * Seed the hot-tail mirror (e.g. after Fan-out DO wake) so offloaded delta reads
-   * can serve immediately from `coveredFromSeq`.
-   */
-  seedHotTail(coveredFromSeq: number, partitionId = ""): void {
-    const existing = this._hotStreams.get(partitionId);
-    if (!existing) {
-      this._hotStreams.set(partitionId, {
-        coveredFromSeq,
-        headSeq: coveredFromSeq,
-        events: [],
-      });
+  /** Start the mirror from the sequencer's rows and the events that came while they were read. */
+  private async fillMirror(): Promise<void> {
+    if (!this._hotRowSchema || !this._hotTailMaxEvents || !this._sequencer.readHotSnapshot) return;
+    const mirror: HotRowMirror = { parts: new Map(), events: 0, bytes: 0 };
+    try {
+      const [wasm, snapshots] = await Promise.all([this._hotRowWasm ??= loadDefaultWasmModule(), this._sequencer.readHotSnapshot()]);
+      mirror.bytes = approxBytes(snapshots);
+      if (mirror.bytes > this._hotRowsMaxBytes) {
+        // Not read again for each reader, but once as much has changed as it may hold.
+        mirror.tooLarge = true;
+        mirror.bytes = 0;
+      } else for (const { partitionId, headSeq, rows } of snapshots) {
+        const engine = new RustEngine(wasm, this._hotRowSchema);
+        mirror.parts.set(partitionId, { engine, headSeq });
+        engine.setRowsOnly(true);
+        // A mirror of rows the sequencer owns: nothing reopens it.
+        engine.setUnlogged(true);
+        await engine.hydrateRows(rows, headSeq);
+      }
+    } catch {
+      // The reader asks the sequencer itself, and hears what is wrong from it.
+      return freeMirror(mirror);
     }
+    if (this._disposed) return freeMirror(mirror);
+    this._mirror = mirror;
+    if (mirror.tooLarge) return;
+    for (const [pid, { events, headSeq }] of this._hotStreams) this.advanceMirror(pid, events, headSeq);
   }
 
-  private async recordHotTail(batch: ServerBatch): Promise<void> {
+  /** Take a partition's events up to `headSeq`. Without one of them the mirror would show old rows as new. */
+  private advanceMirror(pid: string, events: CommittedEvent[], headSeq: number): void {
+    const mirror = this._mirror;
+    if (!mirror) return;
+    const overfull = () => mirror.events > this._hotTailMaxEvents || mirror.bytes > this._hotRowsMaxBytes;
+    const count = (evs: CommittedEvent[]) => {
+      mirror.events += evs.length;
+      for (const ev of evs) mirror.bytes += estimateEventBytes(ev);
+    };
+    if (mirror.tooLarge) {
+      count(events);
+      if (overfull()) this.dropMirror();
+      return;
+    }
+    const part = mirror.parts.get(pid);
+    const fresh = events.filter(ev => ev.seq > (part?.headSeq ?? 0));
+    if (!fresh.length && headSeq <= (part?.headSeq ?? 0)) return;
+    count(fresh);
+    if (!part || fresh[0]?.seq !== part.headSeq + 1 || fresh.at(-1)!.seq < headSeq || overfull()) return this.dropMirror();
+    part.engine.applyCommitted({ events: fresh, rejected: [], headSeq, ...(pid ? { partitionId: pid } : {}) });
+    part.headSeq = headSeq;
+  }
+
+  private dropMirror(): void {
+    if (this._mirror) freeMirror(this._mirror);
+    this._mirror = undefined;
+  }
+
+  private recordHotTail(batch: ServerBatch): void {
     // A mirror cannot confirm a speculative prefix. Repair from the owner instead.
     if (batch.durableSeq !== undefined && batch.durableSeq < batch.headSeq) {
       this._hotStreams.clear();
-      this._hotRowMirrorWarm = false;
+      this.dropMirror();
       return;
     }
     const grouped = new Map<string, CommittedEvent[]>();
@@ -875,30 +967,38 @@ export class WorkspaceFanout implements FanoutTarget {
             headSeq: start,
             repairThrough: start || undefined,
             events: [],
+            bytes: 0,
           };
           this._hotStreams.set(pid, stream);
         }
         for (const ev of events) {
           if (ev.seq > stream.headSeq + 1) {
-            stream.events.length = 0;
+            stream.events.length = stream.bytes = 0;
             stream.coveredFromSeq = ev.seq - 1;
             stream.repairThrough = ev.seq - 1;
           }
           if (ev.seq > stream.headSeq) {
             stream.events.push(ev);
+            stream.bytes += estimateEventBytes(ev);
             stream.headSeq = ev.seq;
           }
         }
         const batchHead =
           (pid && batch.partitionSeqs?.[pid]) || (pid === (batch.partitionId ?? "") ? batch.headSeq : 0);
         if (batchHead > stream.headSeq) {
-          stream.events.length = 0;
+          stream.events.length = stream.bytes = 0;
           stream.coveredFromSeq = batchHead;
           stream.repairThrough = batchHead;
           stream.headSeq = batchHead;
         }
-        if (stream.events.length > this._hotTailMaxEvents) {
-          const dropCount = stream.events.length - this._hotTailMaxEvents;
+        this.advanceMirror(pid, events, stream.headSeq);
+        let dropCount = Math.max(0, stream.events.length - this._hotTailMaxEvents);
+        const maxBytes = this._hotTailMaxBytes / this._hotStreams.size;
+        for (let i = 0; i < stream.events.length && (i < dropCount || stream.bytes > maxBytes); i++) {
+          stream.bytes -= estimateEventBytes(stream.events[i]!);
+          dropCount = Math.max(dropCount, i + 1);
+        }
+        if (dropCount) {
           const dropped = stream.events.splice(0, dropCount);
           const lastDropped = dropped[dropped.length - 1];
           if (lastDropped && lastDropped.seq > stream.coveredFromSeq) {
@@ -907,25 +1007,6 @@ export class WorkspaceFanout implements FanoutTarget {
         }
       }
     }
-
-    if (this._hotRowSchema && batch.events.length > 0) {
-      const wasm = await (this._hotRowWasm ??= loadDefaultWasmModule());
-      for (const [pid, events] of grouped) {
-        if (!events.length) continue;
-        let engine = this._hotRowEngines.get(pid);
-        if (!engine) this._hotRowEngines.set(pid, engine = this.openHotRowEngine(wasm, this._hotRowSchema));
-        await engine.applyServerBatch(pid ? { events, rejected: [], headSeq: events.at(-1)!.seq, partitionId: pid } : batch);
-      }
-      this._hotRowMirrorWarm = !Array.from(this._hotStreams.values()).some(s => s.repairThrough !== undefined);
-    }
-  }
-
-  private openHotRowEngine(wasm: RustWasmModule, schema: SchemaDescriptor): RustEngine {
-    const engine = new RustEngine(wasm, schema);
-    engine.setRowsOnly(true);
-    // A mirror of rows the sequencer owns: nothing reopens it.
-    engine.setUnlogged(true);
-    return engine;
   }
 
   /** Relay immediately to every other socket that shares a sync group with the sender. */
@@ -1033,11 +1114,12 @@ export class WorkspaceFanout implements FanoutTarget {
           if (this._sequencer.commitMultiUserBatch) {
             this.sequencerRpcCount++;
             const res = await this._sequencer.commitMultiUserBatch(entries);
-            for (const [i, entry] of entries.entries()) this.routeSubmission(pending[i]!, entry.requestId, res);
+            const own = resultsByRequest(res);
+            for (const [i, entry] of entries.entries()) this.routeSubmission(pending[i]!, own(entry.requestId));
           } else {
             for (const [i, entry] of entries.entries()) {
               this.sequencerRpcCount++;
-              this.routeSubmission(pending[i]!, entry.requestId, await this._sequencer.commitBatch(entry));
+              this.routeSubmission(pending[i]!, resultsByRequest(await this._sequencer.commitBatch(entry))(entry.requestId));
             }
           }
         } catch (err) {
@@ -1055,15 +1137,10 @@ export class WorkspaceFanout implements FanoutTarget {
     }
   }
 
-  private routeSubmission(item: BufferedWrite, requestId: string, res: ServerBatch & { requestResults?: RequestResult[] }) {
-    const results = res.requestResults?.filter(r => r.requestId === requestId);
+  private routeSubmission(item: BufferedWrite, res: ServerBatch) {
     const owners = new Map<string, HibernatableWebSocket>();
     if (item.socket) for (const m of item.mutations) owners.set(m.clientEventId, item.socket);
-    const waiters = item.httpWaiter ? [item.httpWaiter] : [];
-    if (!results) return this.routeBatchResults(res, owners, waiters);
-    const events = res.events.filter(e => results.some(r => r.partitionId === e.partitionId && r.seqs.includes(e.seq)));
-    this.routeBatchResults({ ...res, events, rejected: results.flatMap(r => r.rejected),
-      ackedClientEventIds: results.flatMap(r => r.ackedClientEventIds) }, owners, waiters);
+    this.routeBatchResults(res, owners, item.httpWaiter ? [item.httpWaiter] : []);
   }
 
   /** Whether `broadcastDelta` sends a connection nothing of an event (asked once per event, in commit order). */
@@ -1280,6 +1357,69 @@ export class WorkspaceFanout implements FanoutTarget {
       }
     );
   }
+}
+
+/** Events a live frame carries at most, as in the native servers. */
+const MAX_FRAME_EVENTS = 500;
+const MAX_SHARED_FRAMES = 64;
+
+interface HotRowMirror {
+  parts: Map<string, { engine: RustEngine; headSeq: number }>;
+  /** What it took since it was filled. */
+  events: number;
+  bytes: number;
+  /** The sequencer's rows did not fit: there are no `parts`. */
+  tooLarge?: boolean;
+}
+
+interface BatchView { id: number; events: CommittedEvent[]; evictedKeys: Eviction[] }
+
+/** A commit group in frames of a bounded size, each up to the last of its own events. */
+function frameParts(batch: ServerBatch): ServerBatch[] {
+  const parts: ServerBatch[] = [];
+  let from = 0;
+  for (; batch.events.length - from > MAX_FRAME_EVENTS; from += MAX_FRAME_EVENTS) {
+    const events = batch.events.slice(from, from + MAX_FRAME_EVENTS);
+    const partitionSeqs: PartitionCursorMap = {};
+    for (const ev of events) {
+      const pid = ev.partitionId ?? batch.partitionId;
+      if (pid) partitionSeqs[pid] = Math.max(partitionSeqs[pid] ?? 0, ev.seq);
+    }
+    parts.push({ ...batch, events, headSeq: events.reduce((max, ev) => Math.max(max, ev.seq), 0),
+      ...(batch.partitionId || batch.partitionSeqs ? { partitionSeqs } : {}) });
+  }
+  parts.push(from ? { ...batch, events: batch.events.slice(from) } : batch);
+  return parts;
+}
+
+/** The part of a group commit's result that is each request's own: all of it without `requestResults`. */
+function resultsByRequest(res: ServerBatch & { requestResults?: RequestResult[] }): (requestId: string) => ServerBatch {
+  if (!res.requestResults) return () => res;
+  const own = new Map<string, ServerBatch & { ackedClientEventIds: string[] }>();
+  const of = (requestId: string) => {
+    let batch = own.get(requestId);
+    if (!batch) own.set(requestId, batch = { ...res, events: [], rejected: [], ackedClientEventIds: [] });
+    return batch;
+  };
+  const owners = new Map<string | undefined, Map<number, string>>();
+  for (const { requestId, partitionId, seqs, rejected, ackedClientEventIds } of res.requestResults) {
+    const batch = of(requestId);
+    batch.rejected.push(...rejected);
+    batch.ackedClientEventIds.push(...ackedClientEventIds);
+    let bySeq = owners.get(partitionId);
+    if (!bySeq) owners.set(partitionId, bySeq = new Map());
+    for (const seq of seqs) bySeq.set(seq, requestId);
+  }
+  for (const ev of res.events) {
+    const requestId = owners.get(ev.partitionId)?.get(ev.seq);
+    if (requestId !== undefined) of(requestId).events.push(ev);
+  }
+  return of;
+}
+
+/** Its memory is the engines', which no garbage collection gives back. */
+function freeMirror({ parts }: HotRowMirror): void {
+  for (const { engine } of parts.values()) engine.free();
 }
 
 function serializeOpForJson(op: CommittedEvent["op"]): unknown {

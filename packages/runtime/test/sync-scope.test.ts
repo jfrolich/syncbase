@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { PnCounterCrdtCodec, type SchemaDescriptor } from "@syncbase/client";
+import { PnCounterCrdtCodec, SYNCBASE_BINARY_MIME, SYNCBASE_BINARY_STREAM_ACCEPT, type SchemaDescriptor, decodeWire } from "@syncbase/client";
 import { MemoryObjectStore, SyncScope, createSyncbaseWorker, deleteScope, objectStoreAsR2Bucket, scopeStoragePrefix, scopeTombstoneKey, workspaceStoragePrefix } from "../src/index.ts";
 import { DoSqliteScopeStateStore, type ScopeMeta } from "../src/scope-state.ts";
 import { bunSqlite, del, entry, patch, put } from "./phase3-helpers.ts";
@@ -97,6 +97,41 @@ test.each([true, false])("a scope opens without the rows of a model that loads i
     body: JSON.stringify({ spec: { model: "Issue", limit: 5 } }) }), undefined)).json() as any;
   expect(page.hits).toHaveLength(5);
   expect(page).toMatchObject({ hasNext: true, headSeq: all.headSeq });
+  scope.dispose();
+});
+
+test.each([true, false])("a scope's bootstrap is streamed, with the rows of one read at once (cold: %s)", async cold => {
+  const { scope, objectStore } = setup();
+  const ids = Array.from({ length: 300 }, (_, i) => rid(`stream-${i}`));
+  const write = async (name: string, ops: ReturnType<typeof put>[]) => { expect((await scope.commitBatch(entry(name, ops))).rejected).toBeEmpty(); };
+  const text = (i: number) => `${i} “…” `.repeat(200);
+  for (let from = 0; from < 300; from += 100) { await write(`p${from}`, ids.slice(from, from + 100).map((id, i) => put(id, { teamId: "eng", title: text(from + i) }, acl.syncGroups))); await scope.flushL0ToR2(); }
+  await scope.compactLeveled();
+  // Newer versions and deletions, in files over it and in the log.
+  await write("newer", ids.slice(50, 90).map((id) => patch(id, { title: "newer" }))); await scope.flushL0ToR2();
+  await write("gone", ids.slice(80, 120).map((id) => del(id))); await scope.flushL0ToR2();
+  if (!cold) { await write("hot", ids.slice(0, 10).map((id) => patch(id, { title: "hot" }))); await write("hot-gone", [del(ids[299]!)]); }
+  const reads: Array<{ key: string; whole: boolean }> = [], r2 = objectStoreAsR2Bucket(objectStore);
+  const worker = createSyncbaseWorker({ ...common, authenticate: async () => ({ workspaceId: "org", userId: "u", syncGroups: acl.syncGroups }),
+    authorizeScope: () => ({ allowed: true, cold, acl }), getR2: () => ({ ...r2, put: r2.put.bind(r2), delete: r2.delete.bind(r2), get: (key, options) => { if (key.endsWith(".sbseg")) reads.push({ key, whole: !options?.range }); return r2.get(key, options); } }),
+    getObjectStore: () => objectStore, getScope: () => scope, getSequencer: () => { throw Error("workspace"); }, upgradeToFanout: async () => new Response() });
+  const boot = async (accept: string) => {
+    const res = await worker.fetch(new Request("https://app/sync/scopes/session%3Aeng/bootstrap", { headers: { accept } }), undefined);
+    const { rows, ...rest } = (accept.startsWith(SYNCBASE_BINARY_MIME) ? decodeWire(new Uint8Array(await res.arrayBuffer())) : await res.json()) as any;
+    return { rest, rows: Object.fromEntries(rows.map((r: any) => [`${r.key.model} ${r.key.id}`, r.row])), count: rows.length };
+  };
+  const streamed = await boot("application/json"), binary = await boot(`${SYNCBASE_BINARY_STREAM_ACCEPT}, application/json`);
+  expect(reads.length).toBeGreaterThan(0);
+  expect(reads.filter((r) => r.whole)).toBeEmpty();
+  // A client of before reads no stream in SBW1, so it gets all of it at once.
+  const atOnce = await boot(SYNCBASE_BINARY_MIME);
+  expect(reads.some((r) => r.whole)).toBe(true);
+  expect(streamed.count).toBe(cold ? 260 : 259);
+  expect(streamed).toEqual(JSON.parse(JSON.stringify(atOnce)));
+  expect(binary).toEqual(atOnce);
+  // One that stops early leaves nothing open.
+  const res = await worker.fetch(new Request("https://app/sync/scopes/session%3Aeng/bootstrap"), undefined), reader = res.body!.getReader();
+  await reader.read(); await reader.cancel();
   scope.dispose();
 });
 

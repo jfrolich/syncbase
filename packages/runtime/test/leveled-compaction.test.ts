@@ -976,6 +976,27 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
     for (const seg of after.segments.levels) expect(new Set(after.perSegment.get(seg.id)!.map((r) => isSystemModel(r.key.model))).size).toBe(1);
   });
 
+  test("the engine's merge folds CRDT updates with the host's functions, as the merge in JS does", async () => {
+    const merged = async (inEngine: boolean) => {
+      const fx = await buildLeveledFixture(12, ["Issue"]);
+      const codec = inEngine ? fx.wasmCodec : { ...fx.wasmCodec, searchIndex: undefined };
+      let built = 0;
+      const buildSegment: typeof codec.buildSegment = (...args) => { built++; return fx.wasmCodec.buildSegment(...args); };
+      const crdtCompactors = { "Issue.notes": (updates: Uint8Array[]) => {
+        if (updates.some((u) => u[0]! % 5 === 0)) throw new Error("damaged");
+        return Uint8Array.from(Buffer.concat(updates));
+      } };
+      const step = (await compactLeveledOnce({ store: fx.store, prefix: PREFIX, schema: streamSchema, codec: { ...codec, buildSegment }, crdtCompactors, force: true }))!;
+      expect(step.status).toBe("compacted");
+      expect(built > 0).toBe(!inEngine);
+      return sortedEntries((await workspaceState(fx)).state);
+    };
+    const rows = await merged(true), notes = rows.flatMap((r) => r.row.fields.notes?.kind === "crdt" ? [r.row.fields.notes.value] : []);
+    expect(notes.filter((n) => n.checkpoint.length > 3).length).toBeGreaterThan(3);
+    expect(notes.filter((n) => n.updates.length).length).toBeGreaterThan(3);
+    expect(rows).toEqual(await merged(false));
+  });
+
   test("adjacent data blocks of an input segment come from a few read-ahead range reads, capped by readAheadBytes", async () => {
     const run = async (readAheadBytes: number | undefined) => {
       const fx = await buildLeveledFixture(11, ["Issue"]);

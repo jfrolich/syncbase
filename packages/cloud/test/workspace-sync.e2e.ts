@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type QueryResult, type ServerBatch, subscriptionHash } from "@syncbase/client";
 import { Response as GatewayResponse } from "miniflare";
@@ -188,6 +189,39 @@ test("a socket's write outside its subscriptions is acknowledged, and a large se
   const { events } = await call(`${admin}/delta?lastSeq=0`, { subscriptions });
   expect(events.map((e: { op: { id: string } }) => e.op.id)).toEqual([rid("followed")]);
 });
+
+test("a write holds up to 1 MB", async () => {
+  const large = (id: string, size: number) => ({ ...put(id), fields: { title: "x".repeat(size) } });
+  const batch: ServerBatch = await call(`${admin}/mutate`, mutations(large("large", 1_000_000), large("too-large", 1_100_000)));
+  expect(batch.events.map(e => e.op.id)).toEqual([rid("large")]);
+  expect(batch.rejected.map(r => r.reason)).toEqual([expect.stringContaining("mutation payload too large")]);
+  const { hits } = await call(`${admin}/query`, { model: "Note", filter: { type: "eq", field: "_id", value: rid("large") } });
+  expect(JSON.stringify(hits).length).toBeGreaterThan(1_000_000);
+  const many = await request(`${admin}/mutate`, mutations(...Array.from({ length: 9 }, (_, i) => large(`many-${i}`, 1_000_000))));
+  expect([many.status, await many.json()]).toEqual([413, { error: "One request holds at most 8 MB of writes: send them in several" }]);
+  await call(`${admin}/mutate`, mutations({ op: "delete", model: "Note", id: rid("large") }));
+});
+
+test("a device that missed more than a Durable Object may answer at once catches up in pages", async () => {
+  await call(`${project}/workspaces`, { id: "behind" });
+  const base = `${project}/workspaces/behind/sync`, all: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const ops = Array.from({ length: 4 }, (_, j) => ({ ...put(`behind-${i}-${j}`), fields: { title: randomBytes(750_000).toString("base64") } }));
+    await call(`${base}/mutate`, mutations(...ops));
+    all.push(...ops.map(op => op.id));
+  }
+  const got: string[] = [];
+  // From the start, a new bootstrap would be cheaper.
+  let lastSeq = 4, pages = 0;
+  for (let more = true; more; pages++) {
+    const page = await call(`${base}/delta?lastSeq=${lastSeq}&through=${JSON.stringify({ headSeq: 40 })}`);
+    expect(page).toMatchObject({ rebootstrapRequired: false });
+    got.push(...page.events.map((e: any) => e.op.id));
+    ({ headSeq: lastSeq, hasMore: more } = page);
+  }
+  expect(got).toEqual(all.slice(4));
+  expect(pages).toBeGreaterThan(3);
+}, 20_000);
 
 test("disabled users and non-members cannot even read public rows, join sync, or mutate", async () => {
   const { user } = await call(`${project}/auth/users`, { email: "guest@example.org", password: crypto.randomUUID(), memberships: [membership] });

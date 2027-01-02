@@ -120,6 +120,88 @@ test("a row ID that is not a lowercase UUID is refused on every kind of write", 
   await ws.close();
 });
 
+test("a private row is not made public by an edit", async () => {
+  await using dir = tempDir("cleared-groups");
+  await using ws = await Workspace.open(dir.path, SCHEMA);
+  const op = (id: string, op: string, more: Json = {}) => ({ op, model: "Issue", id, ...more });
+  // A `body` of "a" by the client 5.
+  const crdt = (id: string, more: Json = {}) => op(id, "crdtUpdate", { field: "body", update: Uint8Array.of(1, 1, 5, 0, 4, 1, 1, 116, 1, 97, 0), ...more });
+  const none = { syncGroups: [] }, empty = { fields: {}, syncGroups: [] };
+  const all = async (group: string) => (await ids(ws, { sort: BY_ID }, [group]))[0];
+  await ws.commit(["a"], [
+    put("1", "live", "a", "open", 1, "secret"),
+    put("2", "gone", "a", "open", 1, "secret"),
+    mutation("3", op("gone", "delete")),
+    mutation("4", op("public", "put", { fields: { title: "x" } })),
+  ]);
+
+  const clears = [
+    op("live", "patch", empty),
+    crdt("live", none),
+    op("live", "delete", none),
+    op("live", "batch", { ...none, ops: [op("live", "patch", { fields: {} })] }),
+    op("live", "batch", { ...none, ops: [op("live", "put", { fields: {} })] }),
+    op("public", "batch", { ops: [op("live", "patch", empty)] }),
+    op("gone", "patch", empty),
+    op("gone", "delete", none),
+  ];
+  // Who is not in the groups of a deleted row does not get its old fields by putting it back.
+  const foreign = [op("gone", "put", { fields: {}, syncGroups: ["b"] }), op("gone", "put", { fields: {} }), op("gone", "delete")];
+  // In memory, and then from a segment.
+  for (const round of ["m", "s"]) {
+    for (const [group, ops, reason] of [
+      ["b", foreign, "forbidden: user lacks sync group access to target row"],
+      ["a", clears, "forbidden: cannot clear the sync groups of a row: that makes it public"],
+    ] as const) {
+      const out = await ws.commit([group], ops.map((op, i) => mutation(`${round}-${group}${i}`, op)));
+      expect(out.rejected.map((r) => r.reason)).toEqual(ops.map(() => reason));
+    }
+    expect(await all("b")).toEqual(["public"]);
+    await ws.flush();
+  }
+
+  // None of these takes the groups of a private row away.
+  const allowed = [
+    op("live", "put", { fields: { status: "done" }, syncGroups: [] }),
+    op("live", "patch", { fields: { status: "done" } }),
+    op("public", "patch", empty),
+    crdt("public", none),
+    op("public", "delete", none),
+    op("new", "put", empty),
+    op("newer", "batch", { ...none, ops: [op("newer", "put", { fields: {} })] }),
+    // A member brings a row back in the groups that it had.
+    op("gone", "put", empty),
+    op("live", "delete"),
+    op("live", "put", empty),
+  ];
+  const out = await ws.commit(["a"], allowed.map((op, i) => mutation(`ok${i}`, op)));
+  expect(out.rejected).toEqual([]);
+  expect(out.events).toHaveLength(allowed.length);
+  expect(await all("a")).toEqual(["gone", "live", "new", "newer"]);
+  expect(await all("b")).toEqual(["new", "newer"]);
+  expect(jsonText((await ws.delta(0, ["b"])).events)).not.toContain("secret");
+  await ws.close();
+});
+
+test("a user over the rate limit is refused, and its retries are acknowledged", async () => {
+  await using dir = tempDir("rate");
+  await using ws = await Workspace.open(dir.path, SCHEMA, { args: ["--rate-limit-per-sec", "2"] });
+  const as = (user: string, ...cids: string[]) => ws.commit(["a"], cids.map((cid) => put(cid, cid, "a", "open", 1, "x")), user);
+  // The mutations of a request are checked as of one moment.
+  const first = await as("u", "1", "2", "1", "3");
+  expect(first.events).toHaveLength(2);
+  expect(first.ackedClientEventIds).toEqual(["1"]);
+  expect(first.rejected).toEqual([{ clientEventId: "3", reason: "rate limit exceeded" }]);
+  // A retry takes no token, and another user has tokens of its own.
+  const retry = await as("u", "1", "2", "1", "2");
+  expect(retry.ackedClientEventIds).toHaveLength(4);
+  expect(retry.rejected).toEqual([]);
+  const other = await as("v", "4", "5");
+  expect(other.events).toHaveLength(2);
+  expect(other.rejected).toEqual([]);
+  await ws.close();
+});
+
 test("queries sort, page, count, search and aggregate", async () => {
   await using dir = tempDir("query");
   await using ws = await Workspace.open(dir.path, SCHEMA);

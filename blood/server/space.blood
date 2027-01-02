@@ -18,8 +18,9 @@ struct Space {
     blocks: Blocks
     /// What else reads keep, and the blocks of scans: one set per reader, since a read changes them.
     caches: Caches
-    /// Only the writer uses these two.
+    /// Only the writer uses these three.
     known: std.sync.Mutex<Known>
+    rates: std.sync.Mutex<Rates>
     warm: std.sync.Mutex<Cached>
     engine: Gate<syncbase.core.SyncbaseEngine>
     log: std.sync.Mutex<ServerWal>
@@ -73,16 +74,17 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     log.with { mut w => for h in events { w.keep_id(h.event) } }
     for h in events { known.add(h.event) }
     Space { id: id.clone(), data_id, path, objects, blocks: Blocks.new(opts.cache_bytes/2), caches: Caches.new(opts.readers,opts.cache_bytes/8*3),
-        known: std.sync.Mutex.new(move known), warm: std.sync.Mutex.new(Cached.new(opts.cache_bytes/16)),
+        known: std.sync.Mutex.new(move known), rates: std.sync.Mutex.new(Rates { per_sec: opts.rate_limit_per_sec }), warm: std.sync.Mutex.new(Cached.new(opts.cache_bytes/16)),
         engine: Gate.new(move engine), log, recent: Gate.new(move recent), settled: std.sync.Atomic.new(head) }
 }
 fn Space.close(move s: Space) needs { std.sys.Fs } {
-    match s { Space { stepping, later, blocks, caches, known, warm, engine, log, syncer, recent, .. } => {
+    match s { Space { stepping, later, blocks, caches, known, rates, warm, engine, log, syncer, recent, .. } => {
         let _ = stepping.into_inner()
         let _ = later.into_inner()
         blocks.close()
         caches.close()
         let _ = known.into_inner()
+        let _ = rates.into_inner()
         let _ = warm.into_inner()
         let _ = engine.into_inner()
         let _ = recent.into_inner()

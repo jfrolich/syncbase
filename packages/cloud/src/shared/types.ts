@@ -55,11 +55,23 @@ export interface Webhook {
   id: string; name: string; url: string; enabled: boolean;
   models: string[]; events: WebhookEvent[]; workspaces: string[];
   headers: Record<string, string>; secret: string; createdAt: number;
+  /** Whose changes it gets: those of signed-in users, those made with a project key, or both. */
+  source: "any" | "client" | "server";
+  /** One request carries up to 100 changes instead of one. */
+  batch: boolean;
 }
 export interface WebhookDelivery {
-  id: string; webhookId: string; event: WebhookEvent | "test"; model: string;
+  id: string; webhookId: string; event: WebhookEvent | "test" | "batch"; model: string; changes?: number;
   workspaceId: string; status: number; ok: boolean; durationMs: number;
   attempt: number; timestamp: number; requestPreview: string; responsePreview: string;
+}
+/** One version of a hosted app: its files, its server or both. */
+export interface Deployment { id: string; createdAt: number; files: number; server: boolean; objects: string[]; sizeBytes: number }
+export interface HostedDomain { host: string; verified: boolean; createdAt: number }
+export interface DnsRecord { type: "TXT" | "CNAME"; name: string; value: string }
+export interface Hosting {
+  name: string | null; url: string; deployment: string | null; deployments: Deployment[];
+  secrets: string[]; domains: (HostedDomain & { records: DnsRecord[] })[];
 }
 export interface Snapshot {
   id: string; workspaceId: string; label: string; createdAt: number;
@@ -67,7 +79,7 @@ export interface Snapshot {
 }
 export interface LogEntry {
   id: string; timestamp: number; level: "info" | "warn" | "error";
-  category: "auth" | "sync" | "query" | "policy" | "compaction" | "admin" | "storage" | "webhook";
+  category: "auth" | "sync" | "query" | "policy" | "compaction" | "admin" | "storage" | "webhook" | "app";
   workspaceId?: string; userId?: string; status: number; message: string; durationMs?: number;
   cacheHits?: number; cacheLookups?: number; segmentReads?: number;
 }
@@ -107,10 +119,11 @@ export interface ApiInputs {
   signObject: { expiresInSeconds?: number };
   createWebhook: {
     name: string; url: string; enabled?: boolean; models?: string[]; events?: WebhookEvent[];
-    workspaces?: string[]; headers?: Record<string, string>;
+    workspaces?: string[]; headers?: Record<string, string>; source?: Webhook["source"]; batch?: boolean;
   };
   updateWebhook: Partial<Omit<Webhook, "id" | "secret" | "createdAt">>;
   createSnapshot: { label?: string };
+  hosting: { name: string | null }; hostingSecrets: Record<string, string | null>; addDomain: { host: string };
   restoreSnapshot: { targetWorkspaceId?: string; targetWorkspaceName?: string };
 }
 /** Successful JSON payloads, keyed by the final route segment. Times are Unix milliseconds. */
@@ -131,6 +144,8 @@ export interface ApiResults {
   object: { object: StorageObject }; signedUrl: SignedUrlResult;
   webhooks: { webhooks: Webhook[] }; webhook: { webhook: Webhook };
   deliveries: { deliveries: WebhookDelivery[] }; testWebhook: { delivery: WebhookDelivery };
+  hosting: Hosting; deployment: { deployment: Deployment; url: string } | { missing: string[] }; hostingSecrets: { secrets: string[] };
+  domain: { domain: Hosting["domains"][number] };
   snapshots: { snapshots: Snapshot[] }; snapshot: { snapshot: Snapshot };
   restoreSnapshot: { workspaceId: string; restoredRows: number };
 }

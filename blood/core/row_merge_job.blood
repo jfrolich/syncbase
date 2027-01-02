@@ -2,7 +2,8 @@
 /// next, or a finished segment, so a host with asynchronous storage can drive it.
 ///
 /// In memory are, for each input chain, the footer of its current file, one window of stored
-/// blocks and one decoded block, and the segment being written. After an `Output` the writer
+/// blocks and one decoded block, and the segment being written, or with `part_bytes` what of it
+/// was not given out yet. After an `Output` the writer
 /// is empty and every key up to that segment's last one is done: a new job with `resume_after`
 /// set to that key goes on from there, without reading the files and blocks before it.
 namespace syncbase.core
@@ -41,6 +42,8 @@ pub struct RowMergeSpec {
     id_prefix: str
     max_segment_bytes: u64
     read_ahead_bytes: u64 = ROW_MERGE_READ_AHEAD_BYTES
+    /// Give an output out in parts of about this size, so that it is never in memory whole.
+    part_bytes: u64 = std.u64.MAX
     max_sync_groups: u64 = ROW_MERGE_MAX_SYNC_GROUPS
     /// Drop tombstones up to this sequence number, but for keys in `deeper`: the ranges of
     /// segments below the output's level, which may hold what they delete.
@@ -52,6 +55,8 @@ pub struct RowMergeSpec {
     /// Fold the updates of CRDT fields, by the codecs this schema names.
     fold_crdts: Option<SchemaDescriptor> = .None
     crdts: CrdtRegistry = CrdtRegistry.new()
+    /// The host folds CRDT fields itself: it is given each row with updates in one.
+    host_folds: bool = false
     /// To resume an interrupted merge: the last key of its last output, and the number of
     /// its outputs.
     resume_after: Option<RowKey> = .None
@@ -100,7 +105,11 @@ pub struct RowMergeStats {
 pub enum RowMergeStep {
     /// Pass the bytes of every range to the next step, in this order.
     Need { requests: Vec<BlockRequest> },
-    /// A finished segment: store it, then take the next step.
+    /// Fold the updates of this row, give it to `fold` if that changed it, then take the next step.
+    Fold { key: RowKey, row: RowState },
+    /// The next bytes of the segment `id`, which is being written. More follow, and then its `Output`.
+    Part { id: str, bytes: Vec<u8> },
+    /// A finished segment: store it, after its parts if it had any, then take the next step.
     Output { bytes: Vec<u8>, meta: RowMergeMeta },
     Done { stats: RowMergeStats },
 }
@@ -142,6 +151,8 @@ pub struct RowMergeJob {
     priv public: bool = false
     /// The row that did not fit the last output.
     priv held: Option<MergedRow> = .None
+    /// The row that the host folds.
+    priv folding: Option<MergedRow> = .None
     priv last: Option<RowKey> = .None
     /// Outputs so far, those before a resumed job included.
     outputs: u64
@@ -171,6 +182,12 @@ priv fn RowChain.skip_files(mut c: RowChain, resume_after: Option<RowKey>) {
     }
 }
 
+/// Take the row of a `Fold` step as the host folded it.
+pub fn RowMergeJob.fold(mut j: RowMergeJob, row: RowState) fails { StoreError } {
+    let .Some(r) = std.mem.take(mut j.folding) else { fail .Invalid }
+    j.folding = .Some(MergedRow { key: r.key, row: Packed.encode(row), doc: r.doc })
+}
+
 /// Go on with the bytes of the ranges that the last step asked for, in the same order. The
 /// job keeps them until their blocks are decoded. Any failure is final.
 pub fn RowMergeJob.step(mut j: RowMergeJob, move supplied: Vec<Vec<u8>>) -> RowMergeStep needs { BlockHost, CrdtHost } fails { Error, StoreError } {
@@ -193,19 +210,31 @@ priv fn RowMergeJob.advance(mut j: RowMergeJob, move supplied: Vec<Vec<u8>>) -> 
     if std.mem.take(mut j.held) is .Some(r) { j.push(r)? }
     if j.finished { return .Done(j.stats) }
     loop {
-        for i in 0..j.chains.len() { j.prepare(i)? }
-        if !j.pending.is_empty() { return j.need() }
-        let first: Option<u64> = .None // the chain with the least key
-        for i in 0..j.chains.len() {
-            let .Some(key) = j.chains[i].head else { continue }
-            let less = if first is .Some(f) && j.chains[f].head is .Some(least) { key < least } else { true }
-            if less { first = .Some(i) }
+        let next = std.mem.take(mut j.folding)
+        if next.is_none() {
+            for i in 0..j.chains.len() { j.prepare(i)? }
+            if !j.pending.is_empty() { return j.need() }
+            let first: Option<u64> = .None // the chain with the least key
+            for i in 0..j.chains.len() {
+                let .Some(key) = j.chains[i].head else { continue }
+                let less = if first is .Some(f) && j.chains[f].head is .Some(least) { key < least } else { true }
+                if less { first = .Some(i) }
+            }
+            let .Some(f) = first else {
+                j.finished = true
+                return if j.writer.is_some() { j.cut()? } else { .Done(j.stats) }
+            }
+            next = j.merge_from(f)?
+            if j.spec.host_folds && next is .Some(r) && r.row.crdts {
+                let row = r.row.decode()?
+                if row.fields.any({ x => !x.crdt.updates.is_empty() }) {
+                    let key = r.key.clone()
+                    j.folding = next
+                    return .Fold { key, row }
+                }
+            }
         }
-        let .Some(f) = first else {
-            j.finished = true
-            return if j.writer.is_some() { j.cut()? } else { .Done(j.stats) }
-        }
-        let .Some(r) = j.merge_from(f)? else { continue }
+        let .Some(r) = next else { continue }
         let full = if j.writer is .Some(w) {
             is_system_model(w.first_model() ?? "") != is_system_model(r.key.model) || w.size_bound(r.key, r.row)? > j.spec.max_segment_bytes
         } else { false }
@@ -214,6 +243,7 @@ priv fn RowMergeJob.advance(mut j: RowMergeJob, move supplied: Vec<Vec<u8>>) -> 
             return j.cut()?
         }
         j.push(r)?
+        if j.take_part() is .Some(bytes) { return .Part { id: j.output_id(), bytes } }
     }
 }
 
@@ -277,6 +307,13 @@ priv fn RowMergeJob.push(mut j: RowMergeJob, r: MergedRow) needs { BlockHost } f
         }
     }
     j.stats.rows_out += 1
+}
+
+priv fn RowMergeJob.take_part(mut j: RowMergeJob) -> Option<Vec<u8>> {
+    let .Some(w) = std.mem.take(mut j.writer) else { return .None }
+    let out = w.take_part(j.spec.part_bytes)
+    j.writer = .Some(w)
+    out
 }
 
 priv fn RowMergeJob.output_id(j: RowMergeJob) -> str {

@@ -299,25 +299,27 @@ export function readAheadWindows<B extends { offset: number; len: number }>(
  *
  * `blockCache` holds trailer, footer and data block bytes for calls that
  * pass no cache of their own. The codec also keeps the footers it parsed,
- * at most `maxCachedFooters` (default 2,048) per bucket object, oldest out
- * first. Both follow the `role` of each read.
+ * at most `maxCachedFooters` (default 2,048) that were at most
+ * `maxCachedFooterBytes` in their segments (default 32 MB) per bucket object,
+ * oldest out first. Both follow the `role` of each read.
  */
 export function createWasmSegmentCodec(
   wasm: SyncbaseWasmCodecModule,
-  options?: { blockSize?: number; blockCache?: SegmentBlockCache; maxCachedFooters?: number },
+  options?: { blockSize?: number; blockCache?: SegmentBlockCache; maxCachedFooters?: number; maxCachedFooterBytes?: number },
 ): RangeReadableSegmentCodec {
   // Declarative migrations run in this module (`MigrationRegistry`, RFC 0004 section 10.10).
   setMigrationWasm(wasm as unknown as MigrationWasm);
   // Scope parsed footers to the bucket instance so two buckets sharing a codec
   // never collide on identical segment keys (e.g. multi-tenant or tests).
-  const footerCaches = new WeakMap<R2BucketLike, Map<string, RustSegmentFooter>>();
+  const footerCaches = new WeakMap<R2BucketLike, { footers: Map<string, { footer: RustSegmentFooter; bytes: number }>; bytes: number }>();
   const MAX_FOOTERS_PER_BUCKET = Math.max(0, options?.maxCachedFooters ?? 2_048);
+  const MAX_FOOTER_BYTES_PER_BUCKET = Math.max(0, options?.maxCachedFooterBytes ?? 32 << 20);
   const defaultBlockCache = options?.blockCache;
 
-  function getBucketFooterCache(r2: R2BucketLike): Map<string, RustSegmentFooter> {
+  function getBucketFooterCache(r2: R2BucketLike) {
     let cache = footerCaches.get(r2);
     if (!cache) {
-      cache = new Map();
+      cache = { footers: new Map(), bytes: 0 };
       footerCaches.set(r2, cache);
     }
     return cache;
@@ -356,8 +358,8 @@ export function createWasmSegmentCodec(
     role: CacheRole,
   ): Promise<RustSegmentFooter | null> {
     const footerCache = getBucketFooterCache(r2);
-    const cached = footerCache.get(r2Key);
-    if (cached) return cached;
+    const cached = footerCache.footers.get(r2Key);
+    if (cached) return cached.footer;
 
     const cache = cacheForRole(blockCache ?? defaultBlockCache, role);
     const trailerBytes = await readCached(
@@ -387,11 +389,14 @@ export function createWasmSegmentCodec(
       footer.bloomLanes = new Uint32Array(footer.key_bloom.lanes);
     }
     if (!cachePolicy(role).admit || MAX_FOOTERS_PER_BUCKET === 0) return footer;
-    if (footerCache.size >= MAX_FOOTERS_PER_BUCKET) {
-      const oldest = footerCache.keys().next();
-      if (!oldest.done) footerCache.delete(oldest.value);
+    // Another call may have loaded it meanwhile.
+    footerCache.bytes += trailer.footerLen - (footerCache.footers.get(r2Key)?.bytes ?? 0);
+    footerCache.footers.set(r2Key, { footer, bytes: trailer.footerLen });
+    for (const [key, { bytes }] of footerCache.footers) {
+      if (footerCache.footers.size <= MAX_FOOTERS_PER_BUCKET && footerCache.bytes <= MAX_FOOTER_BYTES_PER_BUCKET) break;
+      footerCache.footers.delete(key);
+      footerCache.bytes -= bytes;
     }
-    footerCache.set(r2Key, footer);
     return footer;
   }
 

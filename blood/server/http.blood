@@ -13,6 +13,8 @@ pub struct Options {
     max_group_mutations: u64 = 20000
     wal_fsync: bool = true
     delta_retain: u64 = 50000
+    /// Mutations a user may commit per second in a workspace, and at once after a pause (0: no limit).
+    rate_limit_per_sec: u64 = 0
     /// Sets of caches per workspace: that many reads run at once.
     readers: u64 = 4
     /// For the hashes of client event ids and row ids, which clients choose: random in a server.

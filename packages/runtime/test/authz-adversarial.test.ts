@@ -11,7 +11,7 @@
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import type { QueryCursor, SchemaDescriptor } from "@syncbase/client";
+import type { MutationOp, QueryCursor, SchemaDescriptor } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
   type HibernatableWebSocket,
@@ -19,6 +19,7 @@ import {
   type SqlStorageLike,
   WorkspaceFanout,
   WorkspaceSequencer,
+  createPolicyBeforeWriteHook,
   createSyncbaseWorker,
   createWasmSegmentCodec,
 } from "../src/index.ts";
@@ -74,6 +75,41 @@ function makeSocket() {
 }
 
 describe("Adversarial syncGroups isolation & revocation", () => {
+  test("a member cannot make a private row public by clearing its groups, in any form of write", async () => {
+    const cleared = "forbidden: cannot clear the sync groups of a row: that makes it public (use a server command)";
+    const model = SCHEMA.models.SecretDoc!;
+    const schema = { models: { SecretDoc: { ...model, fields: [...model.fields, { name: "notes", fieldType: "crdt" as const, indexed: false, lazy: false }] } } };
+    const seq = new WorkspaceSequencer({ workspaceId: "ws-clear", schema, sql: makeSqlite(), r2: new MemoryR2Bucket() });
+    const write = (op: MutationOp, allSyncGroups?: boolean) => seq.commitBatch({ userId: "member", syncGroups: ["org:alpha"], allSyncGroups,
+      mutations: [{ localSeq: 1, clientEventId: crypto.randomUUID(), op }] }).then(r => r.rejected[0]?.reason);
+    const row = { model: "SecretDoc", id: rid("secret") };
+    const put = (fields: Record<string, unknown>, syncGroups: string[]) => ({ op: "put" as const, ...row, fields, syncGroups }) as MutationOp;
+    const clear: MutationOp = { op: "patch", ...row, fields: {}, syncGroups: [] };
+    expect(await write(put({ title: "salaries" }, ["org:alpha"]))).toBeUndefined();
+    const attempts: MutationOp[] = [clear, { op: "crdtUpdate", ...row, field: "notes", update: new Uint8Array([0]), syncGroups: [] },
+      { op: "delete", ...row, syncGroups: [] }, { op: "batch", ...row, ops: [clear] }, { op: "batch", ...row, ops: [{ op: "patch", ...row, fields: {} }], syncGroups: [] },
+      { op: "batch", model: "SecretDoc", id: rid("other"), ops: [clear] }];
+    for (const op of attempts) expect(await write(op)).toBe(cleared);
+    // A put without groups keeps the row's, also over a deleted row, whose old fields it brings back.
+    expect(await write(put({}, []))).toBeUndefined();
+    expect(await write({ op: "delete", ...row })).toBeUndefined();
+    expect(await write(clear)).toBe("conflict: cannot patch or update a deleted row");
+    expect(await write(put({}, []))).toBeUndefined();
+    expect((await seq.getAuthoritativeRow(row.model, row.id))?.syncGroups).toEqual(["org:alpha"]);
+    expect(JSON.stringify(await seq.readDelta(0, ["org:beta"]))).not.toContain("salaries");
+    // A new public row is fine, and so is a write to one.
+    const note = { model: "SecretDoc", id: rid("note") };
+    expect(await write({ op: "put", ...note, fields: { title: "hi" }, syncGroups: [] })).toBeUndefined();
+    expect(await write({ op: "patch", ...note, fields: { title: "ho" }, syncGroups: [] })).toBeUndefined();
+    // The exported policy hook has the same rule.
+    const verdict = await createPolicyBeforeWriteHook({})({ workspaceId: "w", userId: "member", userSyncGroups: new Set(["org:alpha"]), op: clear,
+      currentRow: await seq.getAuthoritativeRow(row.model, row.id) });
+    expect(verdict).toEqual({ ok: false, reason: cleared });
+    // Who holds every group may publish the row.
+    expect(await write(clear, true)).toBeUndefined();
+    expect(JSON.stringify(await seq.readDelta(0, ["org:beta"]))).toContain("salaries");
+  });
+
   test("shared Edge caches and replayed QueryCursor never leak another tenant's rows or counts", async () => {
     const wasm = await loadSyncbaseWasm();
     const codec = createWasmSegmentCodec(wasm as any, { blockSize: 512 });

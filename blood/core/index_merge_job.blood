@@ -41,6 +41,8 @@ pub struct IndexMergeSpec {
     keep_deletes: Option<Vec<DocRange>> = .None
     interleave: bool = false
     read_ahead_bytes: u64 = MERGE_READ_AHEAD_BYTES
+    /// Give an output out in parts of about this size, so that it is never in memory whole.
+    part_bytes: u64 = std.u64.MAX
     /// Of the inputs and the outputs.
     transformer: Transformer = Transformer {}
     /// Outputs are named `<id_prefix>-<n>`.
@@ -60,7 +62,9 @@ pub struct BlockRequest { object: str, offset: u64, len: u64 }
 pub enum MergeStep {
     /// Pass the bytes of every range to the next step, in this order. Empty after a pause.
     Need { requests: Vec<BlockRequest> },
-    /// A finished file: store it, then take the next step.
+    /// The next bytes of the file `id`, which is being written. More follow, and then its `Output`.
+    Part { id: str, bytes: Vec<u8> },
+    /// A finished file: store it, after its parts if it had any, then take the next step.
     Output { file: IndexOutput },
     Done { stats: MergeStats },
 }
@@ -217,6 +221,7 @@ priv fn IndexMergeJob.advance(mut j: IndexMergeJob, supplied: Vec<[u8]>) -> Merg
             }
         }
         if !j.writer.is_empty() && j.writer.size() >= j.spec.target_file_bytes { return j.cut()? }
+        if j.writer.take_part(j.spec.part_bytes) is .Some(bytes) { return .Part { id: j.writer.id.clone(), bytes } }
         // The size can shrink: closed blocks are counted as they are stored.
         written += std.num.max(j.writer.size(), before) - before
         if written >= j.spec.step_limit { return .Need([]) }

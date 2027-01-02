@@ -181,7 +181,8 @@ pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Std
         wal_fsync: !flag(args,"no-fsync") && fsync != "false" && fsync != "off" && fsync != "0",
         cache_bytes: number(args,"cache-mb",256) << 20, flush_rows: number(args,"flush-rows",8192),
         compact_l0: number(args,"compact-l0",4), job_step_us: number(args,"job-step-us",500),
-        max_group_mutations: number(args,"max-group-mutations",20000), delta_retain: number(args,"delta-retain",50000) }
+        max_group_mutations: number(args,"max-group-mutations",20000), delta_retain: number(args,"delta-retain",50000),
+        rate_limit_per_sec: std.num.min(number(args,"rate-limit-per-sec",0),4294967295) }
     let .Ok(id_key) = try std.crypto.SipKey.random() else { return usage("the system has no random numbers") }
     opts.id_key = id_key
     let .Ok(random) = try std.sys.Random.bytes(16) else { return usage("the system has no random numbers") }

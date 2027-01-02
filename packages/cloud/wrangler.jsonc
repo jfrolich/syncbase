@@ -2,6 +2,7 @@
   "name": "syncbase-cloud",
   "main": "src/server/worker.ts",
   "compatibility_date": "2026-12-07",
+  "compatibility_flags": ["global_fetch_strictly_public"],
   "build": { "command": "if [ -d packages/cloud ]; then mkdir -p packages/cloud/dist; else mkdir -p dist; fi" },
   "assets": { "directory": "./dist", "binding": "ASSETS", "run_worker_first": true, "html_handling": "none" },
   "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }],
@@ -11,13 +12,19 @@
       { "name": "PROJECT", "class_name": "ProjectDO" },
       { "name": "SEQUENCER", "class_name": "SequencerDO" },
       { "name": "FANOUT", "class_name": "FanoutDO" },
-      { "name": "READER", "class_name": "ReaderDO" }
+      { "name": "READER", "class_name": "ReaderDO" },
+      { "name": "APP", "class_name": "AppDO" },
+      { "name": "HOSTNAME", "class_name": "HostnameDO" }
     ],
     "code_update_strategy": { "mode": "deferred", "max_delay": 10 }
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AccountDO", "ProjectDO", "SequencerDO", "FanoutDO", "ReaderDO"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["AccountDO", "ProjectDO", "SequencerDO", "FanoutDO", "ReaderDO"] },
+    { "tag": "v2", "new_sqlite_classes": ["AppDO", "HostnameDO"] }
+  ],
+  "worker_loaders": [{ "binding": "LOADER" }],
   "r2_buckets": [{ "binding": "SEGMENTS", "bucket_name": "syncbase-cloud-segments" }],
   "ratelimits": [{ "name": "AUTH_LIMIT", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } }],
-  "vars": { "ALLOW_REGISTRATION": "false" },
+  "vars": { "ALLOW_REGISTRATION": "false", "HOSTING_DOMAIN": "" },
   "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } }
 }

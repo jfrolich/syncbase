@@ -43,6 +43,7 @@ Below, paths are relative to `/api/projects/:id`. The dashboard uses the cookie.
 | `/auth/config`, `/auth/signing-secret/rotate` | GET, PUT partial `AuthConfig`; POST `{graceSeconds?}` | `AuthConfig`, `{signingSecret,graceUntil}` (default grace 300 seconds) |
 | `/auth/users`, `/auth/users/:uid` | GET, POST `{email,password,memberships}`; PATCH `{email?,password?,memberships?,disabled?,revokeSessions?}`, DELETE | `{users}`, `{user}` or `{ok:true}`. Edits invalidate sessions |
 | `/auth/users/:uid/token` | POST `{workspaceId?}` | `TokenResponse` without a refresh token |
+| `/hosting`, `/hosting/*` | See [Hosting an app](hosting.md#api) | `Hosting`, `{deployment,url}`, `{missing}`, `{secrets}`, `{domain}` or `{ok:true}` |
 | `/realtime/connections`, `/realtime/stream` | GET, WebSocket respectively; optional `?workspaceId=...` | `{connections}` or read-only `RealtimeEvent` frames. Stream defaults to `default` |
 | `/workspaces`, `/workspaces/:ws` | GET, POST `{id,name?}`; GET, PATCH `{name?,paused?}`, DELETE | `{workspaces}`, `{workspace: WorkspaceDetail}` or `{ok:true}` |
 | `/control/sync/:action` | `projects:read` for `bootstrap`, `delta`, `query`, `aggregate`, `explain`, `migration-status`, `ws` | Read-only project replica. HTTP `mutate` returns 403; socket writes close with 4403. |
@@ -61,6 +62,19 @@ GET `/export?model=Message&format=csv` or omit both parameters for all models as
 - POST `/v1/tokens` or `/v1/projects/:id/tokens` with `TokenRequest` and `tokens:mint`. Use a publishable key and the resulting bearer JWT for sync. A server key can use trusted sync directly with `X-Workspace-Id` (default `default`). Trusted requests bypass model predicates. Keep write and token scopes off public clients.
 - External issuers use `AuthConfig.jwks` with `url`, `issuer`, `audience` and optional dotted `claims` paths for `userId`, `workspaceId`, `syncGroups`, `roles`. Keys cache for five minutes. Built-in auth starts disabled. POST `/v1/auth/signup` or `/v1/auth/login` with credentials and `X-Syncbase-Key` set to the publishable key. Login accepts `workspaceId`. POST `/v1/auth/refresh` or `/v1/auth/logout` with `{refreshToken}`. Refresh consumes the old session.
 - `/sync` and `/p/:publishableKey/sync` expose GET `bootstrap`, `partial`, `delta`, `migration-status`, WebSocket `ws`, and POST `partial-batch`, `query`, `aggregate`, `explain`, `mutate`. The verified token selects the workspace. A row with no groups is visible throughout that workspace. Otherwise reads require a shared group. Writes require current-row access and membership in every assigned group. Unspecified predicates require authentication. `enforceSyncGroups` defaults to true and also prevents clearing restricted groups.
+
+## Hosting apps
+
+[The guide for customers](hosting.md) is served at `/hosting.md`. Hosting is off, and its API answers 501, until you give the Worker a domain for it:
+
+1. Take a domain that is not the console's, nor a parent of it. Hosted code sets cookies and runs scripts there.
+2. Add it to Cloudflare as a zone, with originless records for `*` and `cname` (`AAAA 100::`), and routes `*.<domain>/*` and `*/*` to this Worker in that zone.
+3. Set the variable `HOSTING_DOMAIN` to the domain. Hosted code needs Workers Paid for the `LOADER` binding.
+4. For customers' own domains, turn on Cloudflare for SaaS in that zone with `cname.<domain>` as fallback origin, and set the secrets `HOSTING_ZONE_ID` and `HOSTING_ZONE_TOKEN` (a token with SSL and Certificates: Edit for that zone). Without them a verified domain works once you route it to the Worker yourself.
+
+A request for a hosted address never reaches the console or the API. Files come from the bucket through the edge cache. Server code runs in an isolate of its own (a Dynamic Worker), with only its secrets and a binding whose props name its project. Each of its objects runs as a facet inside an `AppDO`, with a database of its own in there. Facets can't set alarms, so `app-host.ts` keeps the alarm as a row beside the object's data, and `AppDO` wakes the object for it. It also looks at that row within a minute whenever the object is in use, so an alarm survives a crash between the two. The project holds a directory of its objects to delete them with it.
+
+Cloudflare bills each hosted server as one Dynamic Worker per day it is used and per version, beside its requests and processor time.
 
 ## Runtime boundaries
 

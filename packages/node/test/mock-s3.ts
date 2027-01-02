@@ -1,6 +1,6 @@
 /** In-process S3 endpoint shared by the object-store and cluster tests. */
 
-import { MemoryObjectStore } from "@syncbase/runtime";
+import { MemoryObjectStore, type ObjectUpload } from "@syncbase/runtime";
 
 export interface MockS3Quirks {
   /** A PUT with `If-None-Match: *` overwrites an existing object. */
@@ -32,6 +32,7 @@ export function startMockS3(bucket: string, initialQuirks: MockS3Quirks = {}) {
   const mem = new MemoryObjectStore();
   const requests: Array<{ method: string; path: string; headers: Record<string, string> }> = [];
   const failNext: number[] = [];
+  const uploads = new Map<string, ObjectUpload>();
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
@@ -67,6 +68,30 @@ export function startMockS3(bucket: string, initialQuirks: MockS3Quirks = {}) {
             `<KeyCount>${res.objects.length}</KeyCount><IsTruncated>${res.truncated}</IsTruncated>${contents}</ListBucketResult>`,
           { headers: { "content-type": "application/xml" } },
         );
+      }
+
+      if (req.method === "POST" && url.searchParams.has("uploads")) {
+        const id = `upload-${uploads.size + 1}`;
+        uploads.set(id, await mem.upload(key));
+        return new Response(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
+      }
+      const upload = uploads.get(url.searchParams.get("uploadId") ?? "");
+      if (url.searchParams.has("uploadId") && !upload) return new Response("<Error><Code>NoSuchUpload</Code></Error>", { status: 404 });
+      if (upload && req.method === "PUT") {
+        const number = Number(url.searchParams.get("partNumber"));
+        await upload.part(number, new Uint8Array(await req.arrayBuffer()));
+        return new Response(null, { headers: { etag: quoted(`part-${number}`) } });
+      }
+      if (upload) {
+        uploads.delete(url.searchParams.get("uploadId")!);
+        if (req.method === "DELETE") {
+          await upload.abort();
+          return new Response(null, { status: 204 });
+        }
+        const named = [...(await req.text()).matchAll(/<PartNumber>(\d+)<\/PartNumber><ETag>"part-\1"<\/ETag>/g)];
+        if (!named.length) return new Response("<Error><Code>InvalidPart</Code></Error>");
+        await upload.finish();
+        return new Response("<CompleteMultipartUploadResult/>");
       }
 
       if (req.method === "PUT") {

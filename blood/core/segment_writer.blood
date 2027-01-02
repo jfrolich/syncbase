@@ -14,7 +14,9 @@ pub struct SegmentOptions {
 pub struct SegmentWriter {
     priv options: SegmentOptions
     priv id: str
+    /// The file, without the `taken` bytes that `take_part` gave out.
     priv out: std.bytes.Bytes
+    priv taken: u64 = 0
     priv packer: Packer = Packer.new()
     priv blocks: BlockTable = BlockTable {}
     priv groups: Vec<str> = []
@@ -34,7 +36,7 @@ pub struct SegmentWriter {
     priv group_bytes: u64 = 0
 }
 
-/// A finished segment. `footer` is what `SegmentFooter.read` would decode.
+/// A finished segment. `bytes` are what `take_part` left of it. `footer` is what `SegmentFooter.read` would decode.
 pub struct SegmentFile { bytes: Vec<u8>, meta: SegmentMeta, footer: SegmentFooter }
 
 pub fn SegmentWriter.new(id: str, options: SegmentOptions = SegmentOptions {}) -> SegmentWriter {
@@ -46,6 +48,14 @@ pub fn SegmentWriter.new(id: str, options: SegmentOptions = SegmentOptions {}) -
         block_size: std.num.max(options.block_size, 512),
         schema_version: std.num.max(options.schema_version, 1), ..options
     }, id: id.clone(), out, cur }
+}
+
+/// The bytes of the file so far, once there are `least`, for a host that stores a file in
+/// parts. They leave the writer.
+pub fn SegmentWriter.take_part(mut w: SegmentWriter, least: u64) -> Option<Vec<u8>> {
+    if w.out.len() < least { return .None }
+    w.taken += w.out.len()
+    .Some(std.mem.take(mut w.out).into_vec())
 }
 
 pub fn SegmentWriter.row_count(w: SegmentWriter) -> u64 { w.hashes.len() }
@@ -90,7 +100,7 @@ pub fn SegmentWriter.size_bound(w: SegmentWriter, key: RowKey, row: Packed) -> u
         let g = r.blob()?
         if !find_group(w.groups, g).1 { groups += 4 + g.len() }
     }
-    w.out.len() + data + 41 + w.blocks.raw.len() + open + next + groups + Bloom.encoded_len(w.hashes.len() + 1) + TRAILER_BYTES
+    w.taken + w.out.len() + data + 41 + w.blocks.raw.len() + open + next + groups + Bloom.encoded_len(w.hashes.len() + 1) + TRAILER_BYTES
 }
 
 priv fn write_block_key(mut w: std.bytes.Bytes, prev: Option<view RowKey>, key: RowKey) {
@@ -158,7 +168,7 @@ priv fn SegmentWriter.close_block(mut w: SegmentWriter) needs { BlockHost } fail
     let size = w.packer.pack(w.cur) ?? std.u64.MAX
     let compressed = size < w.cur.len()
     let t = w.options.transformer
-    let loc = if compressed { t.store(.SegmentData, w.id, w.packer.packed(), mut w.out)? } else { t.store(.SegmentData, w.id, w.cur, mut w.out)? }
+    let loc = if compressed { t.store(.SegmentData, w.id, w.packer.packed(), mut w.out, w.taken)? } else { t.store(.SegmentData, w.id, w.cur, mut w.out, w.taken)? }
     w.blocks.push(w.cur_first, w.last, loc, w.cur_rows, compressed)
     w.cur_rows = 0
 }
@@ -174,12 +184,12 @@ pub fn SegmentWriter.finish(move w: SegmentWriter) -> SegmentFile needs { BlockH
     }
     w.cur.clear()
     footer.encode(mut w.cur)
-    let loc = w.options.transformer.store(.SegmentFooter, w.id, w.cur, mut w.out)?
+    let loc = w.options.transformer.store(.SegmentFooter, w.id, w.cur, mut w.out, w.taken)?
     write_trailer(mut w.out, loc, SEGMENT_VERSION, footer.schema_version, SEGMENT_MAGIC)
     let meta = SegmentMeta {
         id: w.id.clone(), level: w.options.level, min_seq: footer.min_seq, max_seq: footer.max_seq,
         min_key: w.first.clone(), max_key: if empty { .None } else { .Some(w.last.clone()) },
-        byte_size: w.out.len(), row_count: footer.row_count, sync_groups: footer.sync_groups.clone(),
+        byte_size: w.taken + w.out.len(), row_count: footer.row_count, sync_groups: footer.sync_groups.clone(),
         schema_version: footer.schema_version, footer: loc
     }
     SegmentFile { bytes: std.mem.take(mut w.out).into_vec(), meta, footer }

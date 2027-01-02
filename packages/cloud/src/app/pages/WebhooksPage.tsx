@@ -71,7 +71,7 @@ const expected = [...new Uint8Array(mac)]
   .join("");
 const isValid = expected === parts.v1;`;
 
-function eventTone(event: WebhookEvent | "test"): "success" | "info" | "danger" | "accent" {
+function eventTone(event: WebhookDelivery["event"]): "success" | "info" | "danger" | "accent" {
   if (event === "put") return "success";
   if (event === "patch") return "info";
   if (event === "delete") return "danger";
@@ -444,6 +444,8 @@ function WebhookFormDrawer({
   const [events, setEvents] = useState<WebhookEvent[]>(editing?.events ?? ["put", "patch", "delete"]);
   const [models, setModels] = useState<string[]>(editing?.models ?? []);
   const [workspaces, setWorkspaces] = useState<string[]>(editing?.workspaces ?? []);
+  const [clientsOnly, setClientsOnly] = useState(editing?.source === "client");
+  const [batch, setBatch] = useState(editing?.batch ?? false);
   const [headerRows, setHeaderRows] = useState<HeaderRow[]>(() =>
     editing
       ? Object.entries(editing.headers).map(([key, value], index) => ({ id: index + 1, key, value }))
@@ -550,6 +552,9 @@ function WebhookFormDrawer({
       models,
       workspaces,
       headers: result.headers,
+      // One that is only for servers' changes was made over the API, and stays so.
+      source: clientsOnly ? "client" as const : editing?.source === "server" ? "server" as const : "any" as const,
+      batch,
     };
 
     void action.run(async () => {
@@ -609,6 +614,20 @@ function WebhookFormDrawer({
               description="Send HTTP deliveries as soon as matching mutations commit."
               checked={enabled}
               onCheckedChange={setEnabled}
+            />
+
+            <Switch
+              label="Only changes by users"
+              description="Leave out changes your own servers make with a project key."
+              checked={clientsOnly}
+              onCheckedChange={setClientsOnly}
+            />
+
+            <Switch
+              label="Send changes in batches"
+              description="One request carries up to 100 changes instead of one."
+              checked={batch}
+              onCheckedChange={setBatch}
             />
 
             <Field invalid={!!errors.events}>
@@ -893,7 +912,8 @@ function DeliveryHistoryDrawer({
                       <Badge mono tone={eventTone(delivery.event)}>
                         {delivery.event}
                       </Badge>
-                      <Badge mono>{delivery.model}</Badge>
+                      {delivery.model && <Badge mono>{delivery.model}</Badge>}
+                      {"changes" in delivery && <Badge mono>{delivery.changes} changes</Badge>}
                       <Badge mono tone="accent">
                         {delivery.workspaceId}
                       </Badge>

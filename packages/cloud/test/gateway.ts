@@ -1,6 +1,6 @@
 import { Miniflare, convertV4MiniflareOptions, type V4FetchHandler } from "miniflare";
 
-export async function gateway(outboundService?: V4FetchHandler, bindings?: Record<string, string>) {
+export async function gateway(outboundService?: V4FetchHandler, bindings?: Record<string, string>, port = 0) {
   const dir = `${import.meta.dir}/..`;
   const config = await Bun.file(`${dir}/wrangler.jsonc`).json();
   const build = await Bun.build({
@@ -9,9 +9,12 @@ export async function gateway(outboundService?: V4FetchHandler, bindings?: Recor
   });
   if (!build.success) throw new AggregateError(build.logs);
   return new Miniflare(convertV4MiniflareOptions({
+    port,
     compatibilityDate: config.compatibility_date,
+    compatibilityFlags: config.compatibility_flags,
     outboundService,
-    bindings: { ALLOW_REGISTRATION: "true", ...bindings },
+    bindings: { ALLOW_REGISTRATION: "true", HOSTING_DOMAIN: "apps.localhost", ...bindings },
+    workerLoaders: Object.fromEntries(config.worker_loaders.map((l: { binding: string }) => [l.binding, {}])),
     durableObjects: Object.fromEntries(config.durable_objects.bindings.map((b: { name: string; class_name: string }) => [b.name, { className: b.class_name, useSQLite: true }])),
     r2Buckets: ["SEGMENTS"], ratelimits: { AUTH_LIMIT: { namespace_id: "1001", simple: { limit: 30, period: 60 } } },
     modules: [
