@@ -31,6 +31,7 @@ const WEIGHT_MS: Record<string, number> = {
   "packages/node/test/cluster.test.ts": 2470,
   "packages/node/test/subscriptions.test.ts": 1290,
   "packages/node/test/standalone.test.ts": 1100,
+  "packages/runtime/test/search-index-server.test.ts": 1400,
   "packages/runtime/test/leveled-compaction.test.ts": 1230,
   "packages/node/test/cluster-s3.test.ts": 1170,
   "packages/node/test/cluster-epoch.test.ts": 1130,
