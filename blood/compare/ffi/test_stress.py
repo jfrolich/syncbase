@@ -127,18 +127,18 @@ class Stress(unittest.TestCase):
                 e.apply_local_to_overlay('draft', f'd{t}:{i}', dump(put(f'draft-{id}', id, 'draft')))
                 self.assertIn(f'title {id}', e.get('Issue', rid(id)))
                 self.assertEqual(e.count_query_json(mine), i+1)
-                match i % 10:
-                    case 3:
-                        e.flush_l0()
-                    case 6 if t == 0:
-                        e.compact_all(0)
-                    case 7:
-                        self.assertIn(rid(id), e.query_json(mine))
-                    case 8:
-                        lib.open(schema()).head_seq()
-                    case 9:
-                        with self.assertRaises(InvalidJson):
-                            e.query_json('{')
+                turn = i % 10
+                if turn == 3:
+                    e.flush_l0()
+                elif turn == 6 and t == 0:
+                    e.compact_all(0)
+                elif turn == 7:
+                    self.assertIn(rid(id), e.query_json(mine))
+                elif turn == 8:
+                    lib.open(schema()).head_seq()
+                elif turn == 9:
+                    with self.assertRaises(InvalidJson):
+                        e.query_json('{')
         at_once(THREADS, work)
         every = titles(e)
         self.assertEqual(len(every), 2*THREADS*n)
@@ -200,16 +200,16 @@ class Stress(unittest.TestCase):
         def work(t):
             for i in range(n):
                 updates.append(d.insert_text('t', i*7, f'<{t}:{i}>'))
-                match i % 6:
-                    case 1:
-                        d.encode_state_vector()
-                    case 2:
-                        self.assertTrue(lib.document(d.encode_state_as_update()).get_text('t'))
-                    case 3:
-                        with self.assertRaises(FfiError):
-                            d.apply_update(b'\xff'*3)
-                    case 4:
-                        updates.append(d.xml_insert_nodes_json('x', [], 0, '[{"kind":"element","tag":"p"}]'))
+                turn = i % 6
+                if turn == 1:
+                    d.encode_state_vector()
+                elif turn == 2:
+                    self.assertTrue(lib.document(d.encode_state_as_update()).get_text('t'))
+                elif turn == 3:
+                    with self.assertRaises(FfiError):
+                        d.apply_update(b'\xff'*3)
+                elif turn == 4:
+                    updates.append(d.xml_insert_nodes_json('x', [], 0, '[{"kind":"element","tag":"p"}]'))
         at_once(THREADS, work)
         whole = d.get_text('t')
         self.assertEqual(len(whole), THREADS*sum(len(f'<0:{i}>') for i in range(n)))

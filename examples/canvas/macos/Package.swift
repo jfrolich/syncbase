@@ -9,7 +9,7 @@ let engine = "\(repo)/target/ffi/macos/libsyncbase_ffi.a"
 
 let package = Package(
     name: "SyncbaseCanvas",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("14.4")],
     dependencies: [
         .package(path: "../../../packages/swift"),
     ],

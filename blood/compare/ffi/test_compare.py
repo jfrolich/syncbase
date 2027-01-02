@@ -320,7 +320,9 @@ class CallTest(Compare):
             d.delete_text('t', 1, 2)
             log.append(seen())
             return log
-        for i, (a, b) in enumerate(zip(*map(script, libs), strict=True)):
+        logs = [script(lib) for lib in libs]
+        self.assertEqual(*map(len, logs))
+        for i, (a, b) in enumerate(zip(*logs)):
             self.same(f'document, line {i}', a, b)
         for data in [[], [0], [0, 0], [1], [255]*3, [255]*12, [1, 1, 1, 0, 4], [0, 5], [2, 0], [0, 1, 128, 128, 128, 128, 16, 1, 0, 1], CUT]:
             self.both(f'apply {data}', lambda lib: shown(lib.document().apply_update, data))

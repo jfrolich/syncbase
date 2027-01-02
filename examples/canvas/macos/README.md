@@ -4,7 +4,7 @@ A native SwiftUI Mac app for the [canvas example](../), built on the Syncbase Sw
 
 ## Build and run
 
-You need macOS 14 or later, Xcode 16.4 or later on Apple silicon, and the Blood compiler: run `scripts/install-blood.sh`, then `~/.blood/bin/blood pkg fetch` in `blood/`.
+You need macOS 14.4 or later, Xcode 16.4 or later on Apple silicon, and the Blood compiler: run `scripts/install-blood.sh`, then `~/.blood/bin/blood pkg fetch` in `blood/`.
 
 ```bash
 cd examples/canvas/macos

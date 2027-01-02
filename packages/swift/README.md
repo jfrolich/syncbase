@@ -1,6 +1,6 @@
 # Syncbase Swift SDK (`packages/swift`)
 
-A native iOS 17+ / macOS 14+ Syncbase client. The engine (`blood/ffi`, through UniFFI bindings) holds the local replica; the client syncs it with a Syncbase server over HTTP and a WebSocket the way `@syncbase/client` syncs a browser, so a Swift app and the web app share the same rooms, writes and cursors. Reads are observable (`@Observable`), so SwiftUI views redraw when synced data changes.
+A native iOS 17.4+ / macOS 14.4+ Syncbase client. The engine (`blood/ffi`, through UniFFI bindings) holds the local replica; the client syncs it with a Syncbase server over HTTP and a WebSocket the way `@syncbase/client` syncs a browser, so a Swift app and the web app share the same rooms, writes and cursors. Reads are observable (`@Observable`), so SwiftUI views redraw when synced data changes.
 
 ## SwiftUI in one screen
 

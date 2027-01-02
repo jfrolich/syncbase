@@ -4,8 +4,9 @@ import PackageDescription
 let package = Package(
     name: "Syncbase",
     platforms: [
-        .iOS(.v17),
-        .macOS(.v14),
+        // The first with `os_sync_wait_on_address`, which the engine waits with: an older one cannot load it.
+        .iOS("17.4"),
+        .macOS("14.4"),
     ],
     products: [
         .library(name: "Syncbase", targets: ["Syncbase"]),
