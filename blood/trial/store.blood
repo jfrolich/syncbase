@@ -1,5 +1,5 @@
 /// Stores, manifests and compactions behind one call, for `compare/store.ts`: input and
-/// output are little-endian records, mirrored by `compare/rust/src/store.rs`.
+/// output are little-endian records.
 namespace syncbase.trial
 
 extern service ObjectCalls {

@@ -82,7 +82,7 @@ fn pick(mut free: Vec<Cached>, me: u64) -> Cached {
     if mine.home == 0 || mine.strangers >= MOVE_AFTER { mine.home = me; mine.strangers = 0 }
     mine
 }
-priv fn Caches.seated<R: ?Discard>(c: Caches, f: |mut Cached, syncbase.core.ReadCaches| -> R from { f }) -> R {
+priv fn Caches.seated<R: ?Discard + std.Storable>(c: Caches, f: |mut Cached, syncbase.core.ReadCaches| -> R from { f }) -> R {
     let me = std.perf.thread_id()
     let (mine,lent) = c.idle.with { mut i => (pick(mut i[0].sets,me),i[0].lent.share()) }
     let r = lent.with { all => f(mut mine,all) }
@@ -96,10 +96,10 @@ priv fn Caches.seated<R: ?Discard>(c: Caches, f: |mut Cached, syncbase.core.Read
     r
 }
 /// The same as `lend` if a set is free.
-fn Caches.try_lend<R: ?Discard>(c: Caches, f: |mut Cached, syncbase.core.ReadCaches| -> R from { f }) -> Option<R> {
+fn Caches.try_lend<R: ?Discard + std.Storable>(c: Caches, f: |mut Cached, syncbase.core.ReadCaches| -> R from { f }) -> Option<R> {
     if c.seats.try_acquire(1) { .Some(c.seated(f)) } else { .None }
 }
-fn Caches.lend<R: ?Discard>(c: Caches, f: |mut Cached, syncbase.core.ReadCaches| -> R from { f }) -> R {
+fn Caches.lend<R: ?Discard + std.Storable>(c: Caches, f: |mut Cached, syncbase.core.ReadCaches| -> R from { f }) -> R {
     c.seats.acquire(1)
     c.seated(f)
 }

@@ -349,7 +349,6 @@ blood/                  The engine, in Blood; see blood/README.md
   wasm/                 WebAssembly target for browsers, Workers, Bun, and Node
   ffi/                  Native library for Swift and Kotlin
   server/               Native server
-crates/                 The same engine in Rust: the reference the tests compare with, not published
 packages/               TypeScript npm packages (@syncbase/*) + Swift & Kotlin bindings
 examples/               Linear, Agent Orchestrator, Canvas, Docs, Spreadsheet, and Cloudflare host
 templates/              Starter templates for Cloudflare Workers and Docker

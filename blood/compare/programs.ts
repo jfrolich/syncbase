@@ -80,7 +80,7 @@ function misshapen(x: unknown, r: Rng): string {
   pick = r.int(at);
   at = 0;
   // Inside a nested value serde also takes the number of a variant for its name, and an array for
-  // an object, which Blood refuses.
+  // an object, which the engine refuses.
   return text(x).replace(/"(op|t|type|kind)":0\b/g, '"$1":"0"').replace(/"route":\[[^\]]*\]/g, '"route":{}');
 }
 

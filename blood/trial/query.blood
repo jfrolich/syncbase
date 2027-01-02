@@ -1,5 +1,5 @@
 /// Layers of rows in memory, views over a store and queries of them, for
-/// `compare/query.ts`. Mirrored by `compare/rust/src/query.rs`.
+/// `compare/query.ts`.
 namespace syncbase.trial
 
 @export("sb_query")

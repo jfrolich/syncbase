@@ -100,7 +100,7 @@ priv struct Chain {
 pub struct IndexMergeJob {
     priv spec: IndexMergeSpec
     /// Every file named in `spec`, once.
-    priv files: Vec<JobFile> = []
+    files: Vec<JobFile> = []
     /// Drop footers of finished files.
     priv evict: bool = false
     priv pending: Vec<Pending> = []

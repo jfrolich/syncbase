@@ -939,8 +939,8 @@ export interface SegmentBlockCache {
 }
 
 /**
- * Who reads through a cache (the kinds of SlateDB's `TableStoreKind`; Rust
- * `CacheRole`):
+ * Who reads through a cache (the kinds of SlateDB's `TableStoreKind`; the
+ * engine's `CacheRole`):
  *
  * - `"main"`: foreground reads of the workspace owner (`RowSource`, the engine).
  * - `"reader"`: foreground reads of a stateless reader (`EdgeSegmentReader`, edge queries).

@@ -1,7 +1,7 @@
 namespace syncbase.core
 
 priv fn frozen_masks(frozen: view Option<Box<Frozen>>) -> Option<view TailMasks> {
-    if frozen is .Some(f) { return .Some(f.slot[0u64].masks) }
+    if frozen is .Some(f) { let b: view Box<Frozen> = f; return .Some(b.view().masks) }
     .None
 }
 

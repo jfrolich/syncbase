@@ -33,7 +33,7 @@ export interface SegmentRow {
 }
 
 /**
- * Structural interface matching the compiled `syncbase-wasm` stateless
+ * Structural interface matching the `@syncbase/wasm` module's stateless
  * segment building, range-read decoding, and streaming compaction exports.
  */
 export interface SyncbaseWasmCodecModule {
@@ -108,7 +108,7 @@ interface RustSegmentFooter {
   key_bloom?: { seed: number; lanes: number[] } | null;
   /** Exact `key_bloom.seed`, parsed from the footer JSON text. */
   bloomSeed?: bigint;
-  /** Pre-packed `key_bloom.lanes` for zero-copy probing in `syncbase-wasm`. */
+  /** Pre-packed `key_bloom.lanes` for zero-copy probing in `@syncbase/wasm`. */
   bloomLanes?: Uint32Array;
 }
 
@@ -125,7 +125,7 @@ export class SegmentObjectMissingError extends Error {
 /**
  * `false` when the segment definitely holds no row (live or tombstone) for
  * `key`: outside the data-block key span or rejected by the v5 key Bloom
- * filter. Mirrors `SegmentFooter::may_contain_key`.
+ * filter.
  */
 function footerMayContainKey(
   wasm: SyncbaseWasmCodecModule,
@@ -215,7 +215,7 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
 
   /** The bundle's search index exports (RFC 0003), when it has them. */
   searchIndex?: SyncbaseIndexWasm;
-  /** Data block size the codec builds segments with (`undefined`: the Rust default). */
+  /** Data block size the codec builds segments with (`undefined`: the engine's default). */
   blockSize?: number;
 
   compactBlobsWithMigrations?(
@@ -296,8 +296,8 @@ export function readAheadWindows<B extends { offset: number; len: number }>(
 }
 
 /**
- * Create a production `RangeReadableSegmentCodec` backed by the compiled
- * `syncbase-wasm` `SBSEG001` binary segment engine.
+ * Create a production `RangeReadableSegmentCodec` backed by the
+ * `SBSEG001` binary segment engine of `@syncbase/wasm`.
  *
  * `blockCache` holds trailer, footer and data block bytes for calls that
  * pass no cache of their own. The codec also keeps the footers it parsed,
@@ -567,7 +567,7 @@ let defaultWasmPromise: Promise<SyncbaseServerWasmModule> | null = null;
 let defaultCodecPromise: Promise<SegmentCodec> | null = null;
 
 /**
- * Load the compiled `syncbase-wasm` module once per runtime (no
+ * Load the `@syncbase/wasm` module once per runtime (no
  * configuration needed in Bun and Node). The server needs it: it fails
  * where WASM cannot be initialized without an explicit `WebAssembly.Module`
  * (Cloudflare Workers: call `initSyncbaseWasmSync` and pass `wasm`).
@@ -587,7 +587,7 @@ export function loadDefaultWasmModule(): Promise<SyncbaseServerWasmModule> {
   return defaultWasmPromise;
 }
 
-/** The `SBSEG001` segment codec of the default `syncbase-wasm` module. */
+/** The `SBSEG001` segment codec of the default `@syncbase/wasm` module. */
 export function resolveDefaultSegmentCodec(): Promise<SegmentCodec> {
   if (!defaultCodecPromise) {
     defaultCodecPromise = loadDefaultWasmModule().then((wasm) => createWasmSegmentCodec(wasm));
@@ -603,7 +603,7 @@ export function resolveDefaultSegmentCodec(): Promise<SegmentCodec> {
 // =============================================================================
 
 /**
- * Error raised by the Rust declarative query engine for a stateless edge
+ * Error raised by the engine's declarative queries for a stateless edge
  * query (`invalid query`, `query limit exceeded`, `unknown model`, a bad
  * cursor, or a malformed spec). `clientError` is false for storage faults
  * (corrupt segment, checksum mismatch, ...), which are server errors.
@@ -636,13 +636,13 @@ export function toDeclarativeQueryError(err: unknown): DeclarativeQueryError {
   return new DeclarativeQueryError(message, !serverFault);
 }
 
-/** `SchemaDescriptor` JSON for the engine (the TS descriptor is already serde-shaped). */
+/** `SchemaDescriptor` JSON for the engine (the TS descriptor already has its shape). */
 export function schemaToRustJson(schema: SchemaDescriptor): string {
   return JSON.stringify(schema);
 }
 
 /**
- * Rust `SyncFilter` JSON for an authenticated caller. Rows with empty
+ * The engine's `SyncFilter` JSON for an authenticated caller. Rows with empty
  * `syncGroups` stay public; every other row needs one of `syncGroups`, so an
  * empty list only sees public rows. `undefined` means trusted (no filter).
  */

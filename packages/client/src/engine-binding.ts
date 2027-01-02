@@ -1,5 +1,5 @@
 /**
- * The engine's binding as the engine host sees it (`syncbase-wasm`'s `WasmEngine`), and the
+ * The engine's binding as the engine host sees it (`@syncbase/wasm`'s `WasmEngine`), and the
  * engine's JSON forms of values, rows and ops (`opToRustJson`, `rustJsonToRowState`, ...). The
  * host (`opfs-worker.ts`, `shared-syncbase-host.ts`, `host-sync.ts`) calls the engine directly;
  * the server's wrapper is `RustEngine` in `@syncbase/runtime`.
@@ -10,7 +10,7 @@ import { decodeQueryFrame, decodeRow } from "./row-codec.ts";
 import { type CrdtFieldState, type FieldEntry, type MutationOp, type RowState, type ScalarValue } from "./types.ts";
 
 /**
- * Structural interface matching the compiled `syncbase-wasm` `WasmEngine` class.
+ * Structural interface matching the `WasmEngine` class of `@syncbase/wasm`.
  */
 export interface RustWasmEngineInstance {
   headSeq(): bigint;
@@ -396,7 +396,7 @@ export function rustJsonToOp(raw: Record<string, any>): MutationOp {
 
 /**
  * A command as the engine calls it (`registerCommand`): the row it reads arrives as bytes
- * (row codec) and the payload as Rust value JSON; the ops it returns go back as Rust JSON.
+ * (row codec) and the payload as the engine's value JSON; the ops it returns go back as its JSON too.
  */
 export function commandApply(
   def: CommandDefinition<any>,

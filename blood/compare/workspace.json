@@ -1,0 +1,46 @@
+{
+  "lock": {
+    "lockfileVersion": 1,
+    "source": "models.ts",
+    "schemaVersion": 3,
+    "minClientVersion": 2,
+    "schemaHash": "x",
+    "ir": {"irVersion": 1, "schemaVersion": 3, "minClientVersion": 2, "schemaHash": "x", "commands": [], "migrations": [], "models": [{"name": "Team", "loadStrategy": "instant", "syncGroups": [], "fields": [{"name": "name", "kind": "string", "indexed": false, "optional": false}], "crdtFields": [], "hasMany": []}, {"name": "Issue", "loadStrategy": "partial", "syncGroups": ["team:{teamId}"], "allowedSyncGroupPrefixes": ["team:"], "fields": [{"name": "title", "kind": "string", "indexed": false, "optional": false, "fullText": true}, {"name": "teamId", "kind": "ref", "indexed": true, "optional": false, "refModel": "Team"}, {"name": "priority", "kind": "int", "indexed": true, "optional": false}, {"name": "done", "kind": "bool", "indexed": false, "optional": true}, {"name": "status", "kind": "enum", "indexed": true, "optional": false, "enumValues": ["a"]}, {"name": "meta", "kind": "json", "indexed": false, "optional": true, "lazy": true}, {"name": "blob", "kind": "bytes", "indexed": false, "optional": true}], "indexes": [{"name": "team_status", "fields": ["teamId", "status"]}], "crdtFields": [{"name": "body", "codec": "yjs"}, {"name": "votes", "codec": "pn-counter", "lazy": false}], "hasMany": []}]}
+  },
+  "partial": [
+    {"clientEventId": "t1", "op": {"op": "put", "model": "Team", "id": "ta", "fields": {"name": "A"}, "syncGroups": ["a"]}},
+    {"clientEventId": "t2", "op": {"op": "put", "model": "Team", "id": "tb", "fields": {"name": "B"}, "syncGroups": ["b"]}},
+    {"clientEventId": "c1", "op": {"op": "put", "model": "Issue", "id": "i1", "fields": {"title": "one", "teamId": "a", "status": "open", "priority": 1}, "syncGroups": ["a"]}},
+    {"clientEventId": "c2", "op": {"op": "put", "model": "Issue", "id": "i2", "fields": {"title": "two", "teamId": "a", "status": "done", "priority": 2}, "syncGroups": ["a"]}},
+    {"clientEventId": "c3", "op": {"op": "put", "model": "Issue", "id": "i3", "fields": {"title": "three", "teamId": "b", "status": "open", "priority": 3}, "syncGroups": ["b"]}}
+  ],
+  "searchRows": [
+    ["r1", "a", "open", 5, "cache segment flush"],
+    ["r2", "a", "done", 3, "segment merge"],
+    ["r3", "b", "open", 9, "cache warm"],
+    ["r4", "a", "open", 1, "unrelated words"],
+    ["r5", "b", "done", 7, "segment segment cache"]
+  ],
+  "searchQueries": [
+    {"model": "Issue", "sort": [{"field": "priority", "direction": "desc"}], "limit": 2, "includeTotal": true},
+    {"model": "Issue", "filter": {"type": "and", "clauses": [{"type": "eq", "field": "teamId", "value": "a"}, {"type": "eq", "field": "status", "value": "open"}]}, "sort": [{"field": "_id"}]},
+    {"model": "Issue", "filter": {"type": "range", "field": "priority", "gte": 3, "lt": 8}, "limit": 1, "includeTotal": true},
+    {"model": "Issue", "filter": {"type": "text", "field": "title", "query": "segment"}, "sort": [{"field": "_score", "direction": "desc"}], "limit": 10},
+    {"model": "Issue", "filter": {"type": "text", "field": "title", "query": "cache segment"}, "sort": [{"field": "_score", "direction": "desc"}]},
+    {"model": "Issue", "aggregate": {"groups": [{"name": "status", "field": "status", "form": "value"}], "measures": [{"name": "n", "kind": "countAll"}]}}
+  ],
+  "wire": {
+    "body": {"mutations": [{"localSeq": 1, "clientEventId": "c1", "op": {"op": "put", "model": "Issue", "id": "i1", "fields": {"title": "hello world", "teamId": "a", "status": "open", "priority": 2.5}, "syncGroups": ["a"]}}, {"localSeq": 2, "clientEventId": "c2", "op": {"op": "put", "model": "Issue", "id": "i2", "fields": {"title": "hello", "teamId": "b", "status": "done", "priority": 7}, "syncGroups": ["b"]}}, {"localSeq": 3, "clientEventId": "c3", "op": {"op": "put", "model": "Issue", "id": "i3", "fields": {"title": "x", "teamId": "c", "status": "done", "priority": 1}, "syncGroups": ["c"]}}]},
+    "narrowed": {"spec": {"model": "Issue", "aggregate": {"groups": [{"name": "status", "field": "status", "form": "value"}], "measures": [{"name": "n", "kind": "countAll"}]}}, "syncGroups": ["a", "c"]},
+    "spec": {"spec": {"model": "Issue", "filter": {"type": "text", "field": "title", "query": "hello"}, "sort": [{"field": "_score", "direction": "desc"}], "limit": 1, "includeTotal": true}}
+  },
+  "segments": [
+    {"op": "patch", "model": "Issue", "id": "r010", "fields": {"status": "done", "title": "fresh common"}},
+    {"op": "delete", "model": "Issue", "id": "r011"},
+    {"model": "Issue", "limit": 1, "includeTotal": true},
+    {"model": "Issue", "filter": {"type": "eq", "field": "status", "value": "done"}, "sort": [{"field": "_id"}]},
+    {"model": "Issue", "filter": {"type": "text", "field": "title", "query": "fresh"}, "sort": [{"field": "_id"}]},
+    {"model": "Issue", "filter": {"type": "text", "field": "title", "query": "word3"}, "sort": [{"field": "_id"}]},
+    {"model": "Issue", "filter": {"type": "range", "field": "priority", "gte": 240}, "sort": [{"field": "priority", "direction": "desc"}], "limit": 3}
+  ]
+}

@@ -1,5 +1,5 @@
-"""Run in blood/: python compare/workspace.py BLOOD_SERVER RUST_SERVER [--bench].
-Build compare/server-rust in the same target directory as the Rust server.
+"""Run in blood/: python compare/workspace.py CURRENT_SERVER PRIOR_SERVER [--bench].
+Each server needs its probe (compare/server-probe) beside it, as `server-probe`.
 """
 import asyncio
 import ast
@@ -23,12 +23,12 @@ import time
 
 from rows import covered, path as route_path, rid, same_data, with_names, with_rids
 
-blood, rust = sys.argv[1:3]
-probe = Path(rust).with_name('syncbase-server-probe')
+current, prior = sys.argv[1:3]
+probe = Path(current).with_name('server-probe')
 counts = collections.Counter()
 rng = random.Random(64001)
-sync = Path('../crates/syncbase-server/tests/sync.rs').read_text()
-schema = re.search(r'const SCHEMA: &str = r#"(.*?)"#;', sync, re.S)[1]
+fixtures = json.loads(Path('compare/workspace.json').read_text())
+schema = Path('server-tests/schema.json').read_text()
 
 
 @contextlib.contextmanager
@@ -111,8 +111,6 @@ def contract(exe, d):
         p.stdin.flush()
         assert select.select([p.stdout], [], [], 5)[0]
         results.append(p.stdout.readline())
-        # Rust describes a HashMap in arbitrary order: open the second
-        # workspace only after comparing the exact single-workspace line.
         assert request('bootstrap', workspace='../other')['rows'] == []
         assert request('/_admin/flush')['result'] == 'ok'
         assert request('/_admin/settle')['result'] == 'ok'
@@ -221,8 +219,7 @@ def authentication(exe, directory):
         c.request('OPTIONS','/sync/mutate')
         assert c.getresponse().status == 204
         c.close()
-    lock = re.search(r'let lock = json!\((\{.*?\})\);',sync,re.S)[1]
-    for i, desc in enumerate([lock, json.dumps(json.loads(lock)['ir'])]):
+    for i, desc in enumerate([json.dumps(fixtures['lock']), json.dumps(fixtures['lock']['ir'])]):
         with running(exe, directory.parent/(directory.name+'-lock'+str(i)), descriptor=desc) as (_,port):
             c = http.client.HTTPConnection('127.0.0.1',port,timeout=5)
             for version, status in [('1',426),('2',200)]:
@@ -265,10 +262,7 @@ def reads(exe, directory):
         def row_ids(batch):
             return [r['key']['id'] for r in batch['rows']]
 
-        section = sync.split('async fn bootstrap_partial_loads_and_explain')[1].split('let row_ids')[0]
-        ops = [dict(clientEventId=cid, op=dict(op='put', model=model, id=key, fields=json.loads(fields), syncGroups=[group]))
-               for cid, model, key, fields, group in re.findall(r'put\("(.*?)", "(.*?)", "(.*?)", json!\((.*?)\), &\["(.*?)"\]\)',section)]
-        assert req('mutate',dict(mutations=ops))['headSeq'] == 5
+        assert req('mutate',dict(mutations=fixtures['partial']))['headSeq'] == 5
         assert row_ids(req('bootstrap',{},'a')) == ['ta']
         assert row_ids(req('bootstrap',dict(models=['Issue']),'a')) == ['i1','i2']
         url = 'partial?model=Issue&index='
@@ -290,9 +284,7 @@ def reads(exe, directory):
             assert [h['id'] for h in recv()['result']['hits']] == ['i1']
             send(type='aggregate',id=2,spec=dict(model='Issue'))
             assert recv()['status'] == 400
-    section = Path('../crates/syncbase-server/tests/server.rs').read_text().split('async fn queries_sort_page_count_search_and_aggregate')[1].split('#[tokio::test')[0]
-    rows = ast.literal_eval(re.search(r'let rows = (\[.*?\]);',section,re.S)[1])
-    specs = [json.loads(raw) for raw in re.findall(r'r#"(\{.*?\})"#',section)]
+    rows, specs = fixtures['searchRows'], fixtures['searchQueries']
     with running(exe,directory.parent/(directory.name+'-search')) as (_,port):
         ops = [dict(clientEventId='c-'+k,op=dict(op='put',model='Issue',id=k,syncGroups=[t],fields=dict(teamId=t,status=s,priority=p,title=title))) for k,t,s,p,title in rows]
         assert req('mutate',dict(mutations=ops))['headSeq'] == 5
@@ -320,9 +312,8 @@ def reads(exe, directory):
 
 
 def wire(exe, directory):
-    section = Path('../crates/syncbase-server/tests/server.rs').read_text().split('async fn http_contract_in_json_and_sbw1')[1]
     def fixture(name):
-        return json.dumps(with_rids(json.loads(re.search(r'let '+name+r' = b?r#"(.*?)"#\s*[;.]',section,re.S)[1]))).encode()
+        return json.dumps(with_rids(fixtures['wire'][name])).encode()
 
     def binary(json_bytes):
         return subprocess.check_output([probe,'bin',directory,json_bytes,'1'])
@@ -385,8 +376,7 @@ def wire(exe, directory):
 
 
 def segments(exe, other, directory):
-    section = Path('../crates/syncbase-server/tests/server.rs').read_text().split('async fn flush_and_compaction_read_segments_and_tail_together')[1].split('ws.close();')[0]
-    patch, delete, *specs = [json.loads(raw) for raw in re.findall(r'r#"(\{.*?\})"#',section)]
+    patch, delete, *specs = fixtures['segments']
     def check(port):
         results = [call(port,'query',spec) for spec in specs]
         assert results[0]['total'] == 250
@@ -632,7 +622,7 @@ def torn(writer, reader, directory):
 def chaos(directory):
     confirmed = {}
     old = set()
-    for epoch, exe in enumerate([blood, rust, blood, blood, rust, blood]):
+    for epoch, exe in enumerate([current, prior, current, current, prior, current]):
         with running(exe, directory, '--flush-rows', '16', '--compact-l0', '2') as (p, port):
             before = ids(port)
             assert old <= before and confirmed.keys() <= before, ('lost on reopen', confirmed.keys()-before)
@@ -703,33 +693,33 @@ async def benchmark(port, mode):
 
 with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
     root = Path(tmp)
-    a = contract(blood, root/'blood')
-    b = contract(rust, root/'rust')
+    a = contract(current, root/'current')
+    b = contract(prior, root/'prior')
     for i, (left, right) in enumerate(zip(a, b, strict=True)):
         assert left == right, (i, left, right)
         counts['contract'] += 1
-    for exe, d in [(rust, 'blood'), (blood, 'rust')]:
+    for exe, d in [(prior, 'current'), (current, 'prior')]:
         with running(exe, root/d) as (_, port):
             assert ids(port) == {'a', 'b'}
             counts['cross_read'] += 1
-    for i, (a,b) in enumerate(zip(reads(blood,root/'read-b'), reads(rust,root/'read-r'), strict=True)):
+    for i, (a,b) in enumerate(zip(reads(current,root/'read-b'), reads(prior,root/'read-r'), strict=True)):
         assert a == b, (i,a,b)
         counts['read'] += 1
-    for i, (a,b) in enumerate(zip(wire(blood,root/'wire-b'), wire(rust,root/'wire-r'), strict=True)):
+    for i, (a,b) in enumerate(zip(wire(current,root/'wire-b'), wire(prior,root/'wire-r'), strict=True)):
         assert a == b, (i,a,b)
         counts['wire'] += 1
-    for name, exe in [('blood',blood), ('rust',rust)]:
-        history(exe, rust if exe == blood else blood, root/('history-'+name))
-        segments(exe, rust if exe == blood else blood, root/('segments-'+name))
+    for name, exe in [('current',current), ('prior',prior)]:
+        history(exe, prior if exe == current else current, root/('history-'+name))
+        segments(exe, prior if exe == current else current, root/('segments-'+name))
         retries(exe, root/('retry-'+name))
         authentication(exe, root/('auth-'+name))
-        torn(rust if exe == blood else blood, exe, root/('torn-'+name))
+        torn(prior if exe == current else current, exe, root/('torn-'+name))
         live(exe, root/('live-'+name))
         stall(exe, root/('stall-'+name))
     chaos(root/'chaos')
     if '--bench' in sys.argv:
         samples = collections.defaultdict(list)
-        servers = [('rust',rust), ('blood',blood)]
+        servers = [('prior',prior), ('current',current)]
         for trial in range(3):
             for name, exe in servers:
                 with running(exe, root/f'bench-{name}-{trial}') as (_,port):

@@ -54,6 +54,7 @@ priv fn os_text(kind: std.sys.IoKind) -> str {
     let code: i32 = match kind {
         .NotFound => std.os.ENOENT
         .Denied => std.os.EACCES
+        .NotPermitted => std.os.EPERM
         .Exists => std.os.EEXIST
         .NotDir => std.os.ENOTDIR
         .IsDir => std.os.EISDIR

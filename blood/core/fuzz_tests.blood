@@ -1,0 +1,525 @@
+namespace syncbase.core
+
+// What `blood test --fuzz` searches: it changes what these tests draw from their tape, and goes on
+// from the draws that reached new code. So they draw as little as they can, and make small files:
+// a case has 64 MB for all that it ever allocates. Without `--fuzz` each runs on a few random tapes.
+// `bun run test:blood fuzz` searches longer, and the nightly run in CI for minutes.
+//
+// The VM that runs them stops at a read outside of a buffer, at an overflow and at a failed `assert`.
+
+/// A search takes the same way each time, so CI writes another number here every night. A `--replay`
+/// of what it finds needs that number too.
+priv const FUZZ_START: u64 = 0
+
+/// A number below `n`, of the tape's choice.
+priv fn draw(mut t: std.Tape, n: u64) -> u64 { (t.pick(n) + FUZZ_START) % n }
+
+/// Up to 512 bytes, but mostly few.
+priv fn any_bytes(mut t: std.Tape) -> Vec<u8> {
+    let most = [16u64, 64, 512][t.pick(3)]
+    [draw(mut t, 256).to_u8() for _ in 0..draw(mut t, most + 1)]
+}
+
+/// `data` with up to 8 changes, mostly one: of one byte, the end cut off, or one of `words` put in.
+/// Without words, the largest number as a varint.
+priv fn edited(data: [u8], mut t: std.Tape, words: [str]) -> Vec<u8> {
+    let out = data.to_vec()
+    for _ in 0..[1u64, 1, 1, 2, 3, 8][t.pick(6)] {
+        let (kind, at) = (draw(mut t, 6), draw(mut t, out.len() + 1))
+        if kind == 5 { out.truncate(at); continue }
+        if kind == 4 {
+            let rest = out.slice(at, out.len())
+            out.truncate(at)
+            if words.len() > 0 { out.append_copy(copy_bytes(words[draw(mut t, words.len())])) }
+            else { for i in 0..10 { out.push(if i == 9 { 1 } else { 0xff }) } }
+            out.append_copy(rest)
+            continue
+        }
+        let b = draw(mut t, 256).to_u8()
+        if kind == 2 || at == out.len() { let _ = try out.insert(at, b) }
+        else if kind == 3 { let _ = try out.remove(at) }
+        else { out[at] = if kind == 0 { b } else { out[at] ^ b } }
+    }
+    out
+}
+
+/// A row with a text, and every third with a CRDT too.
+priv fn small_row(i: u64) -> RowState {
+    let fields: Vec<FieldEntry> = []
+    if i % 3 == 2 { fields.push(FieldEntry { name: "body", seq: 1, crdt: CrdtFieldState { covered: 1, checkpoint: [7u8], updates: [Update { seq: 2, bytes: [8u8] }] } }) }
+    fields.push(FieldEntry { name: "title", seq: i + 1, scalar: Value.String("é$i").encoded() })
+    RowState { updated: i + 1, groups: ["a", "b"], fields }
+}
+
+priv fn small_segment() -> SegmentFile needs { BlockHost } fails { Error, StoreError } {
+    let w = SegmentWriter.new("fuzz-seg", SegmentOptions { block_size: 256 })
+    for i in 0u64..6 { w.push(RowKey { model: if i < 4 { "Issue" } else { "Team" }, id: "row-é$i" }, Packed.encode(small_row(i)), .Some(i + 1))? }
+    w.finish()?
+}
+
+priv fn fuzz_segments(mut t: std.Tape) needs { std.test.Asserts } fails { Error, StoreError } {
+    provide { BlockHost.None } {
+        if t.pick(8) == 0 { let _ = rows_read(any_bytes(mut t))?; return }
+        let f = small_segment()?
+        let (loc, bytes) = (f.meta.footer, f.bytes.view_of())
+        // Changes in a block or in the footer, behind right checksums.
+        for _ in 0..4 {
+            let hurt = if t.pick(2) == 0 {
+                let i = t.pick(f.footer.blocks.len())
+                with_block(f, i, edited(raw_block(f, i)?, mut t, []))?
+            } else {
+                let footer = edited(bytes[loc.offset..loc.offset + loc.len.to_u64()], mut t, [])
+                sealed(bytes[..loc.offset], footer, SEGMENT_VERSION, 1, SEGMENT_MAGIC)
+            }
+            let _ = rows_read(hurt)?
+        }
+    }
+}
+
+/// Read each row of a block, and find it by its key.
+priv fn read_any_block(move raw: std.bytes.Bytes) needs { std.test.Asserts } fails { Error } {
+    let b: Option<Block> = try decode_block(move raw)
+    let .Some(b) = b else { return }
+    for pos in 0..b.rows.len() {
+        assert b.lower(b.key(pos)?) == pos
+        let _ = b.row(pos).decode()?
+    }
+}
+
+/// Decode a footer, which has only one encoding, and blocks that ascend.
+priv fn read_any_footer(bytes: [u8]) needs { std.test.Asserts } {
+    let f: Option<SegmentFooter> = try SegmentFooter.decode(bytes)
+    let .Some(f) = f else { return }
+    let again = std.bytes.Bytes.new()
+    f.encode(mut again)
+    assert std.bytes.starts_with(bytes, again)
+    for i in 0..f.blocks.len() {
+        let b = f.blocks.at(i)
+        assert b.first.compare(b.last) != .Greater && (i == 0 || f.blocks.at(i - 1).last.compare(b.first) == .Less)
+    }
+}
+
+// What lies in a segment, without the checksums that guard it there.
+priv fn fuzz_segment_parts(mut t: std.Tape) needs { std.test.Asserts } fails { Error, StoreError } {
+    provide { BlockHost.None } {
+        match t.pick(5) {
+            0 => read_any_footer(any_bytes(mut t))
+            1 => read_any_block(std.bytes.Bytes.from_vec(any_bytes(mut t)))?
+            2 => {
+                let raw: Option<std.bytes.Bytes> = try unpack(any_bytes(mut t))
+                read_any_block((move raw) ?? std.bytes.Bytes.new())?
+            }
+            3 => {
+                let f = small_segment()?
+                let loc = f.meta.footer
+                read_any_footer(edited(f.bytes.view_of()[loc.offset..loc.offset + loc.len.to_u64()], mut t, []))
+            }
+            _ => {
+                let f = small_segment()?
+                read_any_block(std.bytes.Bytes.from_vec(edited(raw_block(f, t.pick(f.footer.blocks.len()))?, mut t, [])))?
+            }
+        }
+    }
+}
+
+priv fn small_index() -> IndexOutput needs { BlockHost } fails { StoreError } {
+    let w = IndexWriter.new("fuzz-idx", 256)
+    w.add(index_key("__del", ""), Posting { doc: 2 })?
+    for doc in 10u64..30 { w.add(index_key("__doc", ""), Posting { doc, payload: .Row("r$doc") })? }
+    for doc in 10u64..30 { w.add(index_key("__ft:title", "alpha"), Posting { doc, payload: .FullText { tf: 2, len_code: 10 } })? }
+    for team in ["eng", "engine", "ops"] { for i in 0u64..6 { w.add(index_key("teamId", team), Posting { doc: 10 + 2 * i })? } }
+    w.finish()?
+}
+
+priv fn fuzz_index_files(mut t: std.Tape) needs { std.test.Asserts } fails { Error, StoreError } {
+    provide { BlockHost.None } {
+        if t.pick(8) == 0 { let _ = postings_read(any_bytes(mut t), mut Dice { at: 0 })?; return }
+        let file = small_index()?.bytes
+        let f = IndexFile.read(file)?
+        let loc = index_footer_loc(file.view_of()[file.len() - TRAILER_BYTES..], file.len())?
+        // Changes in a block or in the footer, behind right checksums.
+        for _ in 0..4 {
+            let hurt = if t.pick(2) == 0 {
+                let i = t.pick(f.footer.blocks.len())
+                with_index_block(file, f, i, edited(f.load(i)?.raw, mut t, []))?
+            } else {
+                let footer = edited(file.view_of()[loc.offset..loc.offset + loc.len.to_u64()], mut t, [])
+                sealed(file.view_of()[..loc.offset], footer, INDEX_VERSION, 0, INDEX_MAGIC)
+            }
+            let _ = postings_read(hurt, mut Dice { at: 0 })?
+        }
+    }
+}
+
+/// Decode a frame. What it gives must be what its header says.
+priv fn read_any_frame(kind: ListKind, h: FrameHeader, body: [u8]) needs { std.test.Asserts } {
+    let out = Frame {}
+    let ok: Option<()> = try out.decode(kind, h, body)
+    if ok.is_none() { return }
+    let docs = out.docs.view_of()
+    assert docs.len() == h.count.to_u64() && docs[0] == h.first_doc && docs[docs.len() - 1] == h.last_doc
+    for i in 1..docs.len() { assert docs[i - 1] < docs[i] }
+    if kind is .FullText {
+        let bound = ScoreBound { max_tf: 0, min_len_code: std.u8.MAX }
+        for i in 0..docs.len() { bound = bound.widen(ScoreBound { max_tf: out.tfs[i], min_len_code: out.len_codes[i] }) }
+        assert bound == h.bound
+    }
+    // Written again, the gaps between documents take the same bytes, if they had no wider ones.
+    let again = std.bytes.Bytes.new()
+    let _ = out.encode(kind, mut again)
+    if docs.len() > 1 && again.view_of()[0] == body[0] {
+        let end = 1 + ((docs.len() - 1) * body[0].to_u64() + 7) / 8
+        assert std.bytes.cmp(again.view_of()[..end], body[..end]) == .Equal
+    }
+}
+
+/// Decode an index footer that starts at `offset`. Its blocks ascend.
+priv fn read_any_index_footer(bytes: [u8], offset: u64) needs { std.test.Asserts } {
+    let f: Option<IndexFooter> = try IndexFooter.decode(bytes, offset)
+    let .Some(f) = f else { return }
+    for i in 0..f.blocks.len() {
+        let b = f.blocks.at(i)
+        assert b.first.compare(b.last) != .Greater && (i == 0 || f.blocks.at(i - 1).last.compare(b.first) == .Less)
+    }
+}
+
+priv fn read_any_index_block(bytes: Vec<u8>) needs { std.test.Asserts } {
+    let b: Option<IndexBlock> = try IndexBlock.parse(std.bytes.Bytes.from_vec(copy_bytes(bytes)))
+    let .Some(b) = b else { return }
+    assert b.len() > 0
+    for k in 0..b.len() {
+        let l = b.list(k)
+        assert l.first < l.end
+        for h in l.first..l.end {
+            let f = b.frames[h]
+            read_any_frame(l.kind, f.header, bytes.view_of()[f.at..f.at + f.header.body_len.to_u64()])
+        }
+    }
+}
+
+/// Decode a set of documents. It has only one encoding, and gives its documents in order.
+priv fn read_any_set(bytes: [u8]) needs { std.test.Asserts } {
+    let r = Input { data: bytes }
+    let s: Option<DocSet64> = try r.docset64()
+    let .Some(s) = s else { return }
+    let again = std.bytes.Bytes.new()
+    s.encode(mut again)
+    assert std.bytes.cmp(again, bytes[..r.pos]) == .Equal
+    assert s.is_empty() == (s.len() == 0)
+    let c = s.seek(0)
+    let above: Option<u64> = .None
+    for _ in 0..1000 {
+        let .Some(doc) = s.next(mut c) else { break }
+        assert s.contains(doc) && (above.is_none() || above < .Some(doc))
+        above = .Some(doc)
+    }
+}
+
+// What lies in an index file, without the checksums that guard it there.
+priv fn fuzz_index_parts(mut t: std.Tape) needs { std.test.Asserts } fails { Error, StoreError } {
+    match t.pick(8) {
+        0 => {
+            // Or behind the start of a block: one list of no name, and how many frames it has.
+            let block: Vec<u8> = []
+            if t.bool() { for b in [1u8, [0u8, LIST_START][t.pick(2)], 0, 0, 0, 0, draw(mut t, 3).to_u8()] { block.push(b) } }
+            block.append_copy(any_bytes(mut t))
+            read_any_index_block(block)
+        }
+        1 => {
+            let bytes = any_bytes(mut t)
+            read_any_set(bytes)
+            // Behind the start of a set: one part of one container, and how many entries it has.
+            let set: Vec<u8> = [1u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, draw(mut t, 3).to_u8(), draw(mut t, 4).to_u8(), 0, 0, 0]
+            set.append_copy(copy_bytes(bytes))
+            read_any_set(set)
+            read_any_index_footer(bytes, 8 + bytes.len())
+            if bytes.len() >= TRAILER_BYTES { let _: Option<FooterLoc> = try index_footer_loc(bytes.view_of()[..TRAILER_BYTES], 1 << 20) }
+        }
+        // A header that need not fit its frame.
+        2 => {
+            let kind = [ListKind.Plain, .FullText, .DocTable][t.pick(3)]
+            let first = t.draw<u64>()
+            let (count, span) = if t.pick(2) == 0 { (1u8, 0u64) } else { (draw(mut t, 256).to_u8(), draw(mut t, 1 << 16)) }
+            let (max_tf, min_len_code) = (draw(mut t, 16).to_u32(), draw(mut t, 256).to_u8())
+            let body = any_bytes(mut t)
+            read_any_frame(kind, FrameHeader { count, first_doc: first, last_doc: first.saturating_add(span), bound: ScoreBound { max_tf, min_len_code }, body_len: body.len().to_u32() }, body)
+        }
+        3 | 4 => {
+            let kind = [ListKind.Plain, .FullText, .DocTable][t.pick(3)]
+            let f = Frame {}
+            for doc in 10u64..16 {
+                f.docs.push(doc * doc)
+                if kind is .FullText { f.tfs.push(doc.to_u32()); f.len_codes.push(9) }
+                if kind is .DocTable { f.push_row("é$doc") }
+            }
+            let (good_head, good_body) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            let h = f.encode(kind, mut good_body)
+            h.encode(kind, .None, mut good_head)
+            let in_head = t.pick(2) == 0
+            let head = if in_head { edited(good_head, mut t, []) } else { copy_bytes(good_head) }
+            let body = if in_head { copy_bytes(good_body) } else { edited(good_body, mut t, []) }
+            let r = Input { data: head }
+            let after: Option<u64> = if t.pick(2) == 0 { .None } else { .Some(t.draw<u64>()) }
+            let read: Option<FrameHeader> = try r.frame_header(kind, after)
+            assert read.is_some() || in_head || after.is_some()
+            if read is .Some(read) { read_any_frame(kind, FrameHeader { body_len: body.len().to_u32(), ..read }, body) }
+        }
+        5 => {
+            provide { BlockHost.None } {
+                let f = IndexFile.read(small_index()?.bytes)?
+                read_any_index_block(edited(f.load(t.pick(f.footer.blocks.len()))?.raw, mut t, []))
+            }
+        }
+        6 => {
+            provide { BlockHost.None } {
+                let file = small_index()?.bytes
+                let loc = index_footer_loc(file.view_of()[file.len() - TRAILER_BYTES..], file.len())?
+                read_any_index_footer(edited(file.view_of()[loc.offset..loc.offset + loc.len.to_u64()], mut t, []), loc.offset)
+            }
+        }
+        // Sets with arrays, runs and several parts.
+        _ => {
+            let s = DocSet64 {}
+            match t.pick(3) {
+                0 => { for i in 0u64..10 { let _ = s.insert(i * (i + 7000)) } }
+                1 => { for i in 0u64..10 { let _ = s.insert(i + i / 4 * 100) } }
+                _ => { for i in 0u64..4 { let _ = s.insert(i << 31) } }
+            }
+            let w = std.bytes.Bytes.new()
+            s.encode(mut w)
+            read_any_set(edited(w, mut t, []))
+        }
+    }
+}
+
+/// What JSON is made of, and numbers at a limit.
+priv const JSON_WORDS: [str; 16] = ["\"", "{", "}", "[", "]", ",", ":", "null", "true", "-", "0", "1e999", "4294967296", "18446744073709551616", "\\u0000", "\\ud800"]
+
+priv const SCHEMA_JSON: str = "{\"irVersion\":1,\"schemaVersion\":2,\"minClientVersion\":1,\"schemaHash\":\"h\",\"models\":[{\"name\":\"M\",\"loadStrategy\":\"instant\",\"syncGroups\":[\"t:{a}\"],\"fields\":[{\"name\":\"a\",\"kind\":\"enum\",\"indexed\":true,\"optional\":false,\"defaultValue\":\"x\",\"enumValues\":[\"x\"]},{\"name\":\"b\",\"kind\":\"ref\",\"indexed\":false,\"optional\":true,\"refModel\":\"M\"}],\"crdtFields\":[{\"name\":\"c\",\"codec\":\"yjs\"}],\"hasMany\":[{\"name\":\"m\",\"target\":\"M\",\"foreignKey\":\"b\",\"load\":\"partial\"}]}],\"commands\":[{\"name\":\"n\",\"model\":\"M\",\"payload\":[],\"op\":{\"kind\":\"set\",\"field\":\"a\",\"fromPayloadField\":\"p\"}}],\"migrations\":[{\"fromVersion\":1,\"toVersion\":2,\"steps\":[{\"kind\":\"addField\",\"model\":\"M\",\"field\":\"a\",\"defaultValue\":1.5},{\"kind\":\"castField\",\"model\":\"M\",\"field\":\"a\",\"toKind\":\"int\"},{\"kind\":\"renameModel\",\"from\":\"N\",\"to\":\"M\"}]}]}"
+
+/// A manifest with something in each of its parts.
+priv fn full_manifest() -> Manifest {
+    let m = Manifest { generation: 3, head_seq: 9, flushed_seq: 4, replica: true, index: IndexManifest {} }
+    m.partition_seqs.insert("p", 2)
+    m.segments.push(SegmentMeta {
+        id: "s", level: 1, min_seq: 1, max_seq: 4, min_key: .Some(RowKey { model: "m", id: "a" }), max_key: .None
+        byte_size: 90, row_count: 4, sync_groups: ["g"], schema_version: 1, footer: FooterLoc { offset: 8, len: 9, crc32: 7 }
+    })
+    m.index.next_doc_id.insert("m", 5)
+    m.replay.push(ReplayRecord { seq: 5, kind: .Checkpoint, object: "r", count: 1 })
+    m.coverage = Coverage { groups: .Some(std.BTreeSet.new<str>()), slices: [("m", "i", "k")], note: "n" }
+    m
+}
+
+/// Decode a frame, which is read as it is written again.
+priv fn read_any_wire(frame: [u8]) needs { std.test.Asserts } fails { Error } {
+    let v: Option<WireValue> = try decode_wire(frame)
+    let .Some(v) = v else { return }
+    let again = encode_wire(v)
+    assert encode_wire(decode_wire(again)?) == again
+}
+
+/// Merge CRDT states. What comes of it does not change when it is merged again.
+priv fn merge_any(codec: str, states: [Vec<u8>]) needs { std.test.Asserts } fails { Error } {
+    let m: Option<Vec<u8>> = try merge_builtin_crdt(codec, states)
+    let .Some(m) = m else { return }
+    assert merge_builtin_crdt(codec, [m.clone(), m.clone()])? == m
+}
+
+/// Read a row at the start, and a CRDT state and a value at `pos`. What only goes past a row or a
+/// value takes those that are read, and as many bytes.
+priv fn read_any_row(bytes: [u8], pos: u64) needs { std.test.Asserts } {
+    let (a, b) = (Input { data: bytes }, Input { data: bytes })
+    let row: Option<RowState> = try a.row()
+    let packed: Option<Packed> = try b.packed()
+    assert row.is_some() == packed.is_some()
+    if row is .Some(row) && packed is .Some(packed) { assert a.pos == b.pos && Packed.encode(row).bytes == packed.bytes }
+    let r = Input { data: bytes, pos }
+    let _: Option<CrdtFieldState> = try r.crdt_state()
+    let (v, s) = (Input { data: bytes, pos }, Input { data: bytes, pos })
+    let value: Option<Value> = try v.value()
+    let passed: Option<()> = try s.skip_scalar()
+    if value.is_some() && passed.is_some() { assert v.pos == s.pos }
+}
+
+/// Read manifests and a schema. A manifest is read as it is written again, and a schema is JSON.
+priv fn read_any_json(bytes: [u8]) needs { std.test.Asserts } fails { Error } {
+    let m: Option<Manifest> = try Manifest.from_json(bytes)
+    if m is .Some(m) {
+        let again = to_json(m)
+        assert std.bytes.cmp(to_json(Manifest.from_json(again)?), again) == .Equal
+    }
+    let m: Option<ManifestV2> = try ManifestV2.from_json(bytes)
+    if m is .Some(m) {
+        let again = to_json(m)
+        assert std.bytes.cmp(to_json(ManifestV2.from_json(again)?), again) == .Equal
+    }
+    let schema: Option<SchemaIR> = try SchemaIR.from_json(bytes)
+    let value: Option<Value> = try Value.from_json(bytes)
+    assert schema.is_none() || value.is_some()
+}
+
+priv fn wire_frame(bytes: [u8]) -> Vec<u8> {
+    let frame = b"SBW\x01".to_vec()
+    frame.append_copy(copy_bytes(bytes))
+    frame
+}
+
+priv fn fuzz_wire_frames(mut t: std.Tape) needs { std.test.Asserts } fails { Error } {
+    match t.pick(4) {
+        0 => read_any_wire(wire_frame(any_bytes(mut t)))?
+        1 => merge_any(["pn_counter", "lww_set", "fractional_order"][t.pick(3)], [wire_frame(any_bytes(mut t)), wire_frame(any_bytes(mut t))])?
+        // From here on they were good.
+        2 => {
+            let counts: WireValue = .Object([("a", .Int(3)), ("é", .Float(0.5))])
+            let places: WireValue = .Object([("a", .Object([("key", .String("k")), ("ts", .Int(1))]))])
+            let good = encode_wire(.Object([("adds", counts.clone()), ("removes", counts), ("positions", places), ("x", .Array([.Null, .Bool(true), .Bytes([1u8])]))]))
+            let bytes = edited(good, mut t, [])
+            read_any_wire(bytes)?
+            merge_any(["lww_set", "fractional_order"][t.pick(2)], [bytes, good])?
+        }
+        _ => {
+            // An array in an array, and so on.
+            let depth = 500 + draw(mut t, 30)
+            let frame = wire_frame([])
+            for _ in 0..depth { frame.push(8); frame.push(1) }
+            frame.push(0)
+            let v: Option<WireValue> = try decode_wire(frame)
+            assert v.is_some() == (depth <= 512)
+        }
+    }
+}
+
+priv fn fuzz_rows(mut t: std.Tape) needs { std.test.Asserts } {
+    let bytes = if t.pick(3) == 0 { any_bytes(mut t) } else { edited(Packed.encode(small_row(t.pick(3))).bytes, mut t, []) }
+    read_any_row(bytes, draw(mut t, bytes.len() + 1))
+}
+
+priv fn fuzz_manifests(mut t: std.Tape) needs { std.test.Asserts } fails { Error } {
+    match t.pick(4) {
+        0 => read_any_json(any_bytes(mut t))?
+        1 => read_any_json(edited(to_json(full_manifest()), mut t, JSON_WORDS))?
+        2 => {
+            let levels = std.BTreeMap.new<str, str>()
+            levels.insert("1", "a")
+            let m = ManifestV2 { epoch: 3, flushed_seq: 4, l0: full_manifest().segments.clone(), levels: .Some(.PerLevel(levels)) }
+            read_any_json(edited(to_json(m), mut t, JSON_WORDS))?
+        }
+        _ => read_any_json(edited(SCHEMA_JSON, mut t, JSON_WORDS))?
+    }
+}
+
+test "fuzz segments" (seed: u64, mut t: std.Tape) { fuzz_segments(mut t)? }
+test "fuzz segment parts" (seed: u64, mut t: std.Tape) { fuzz_segment_parts(mut t)? }
+test "fuzz index files" (seed: u64, mut t: std.Tape) { fuzz_index_files(mut t)? }
+test "fuzz index parts" (seed: u64, mut t: std.Tape) { fuzz_index_parts(mut t)? }
+test "fuzz wire frames" (seed: u64, mut t: std.Tape) { fuzz_wire_frames(mut t)? }
+test "fuzz rows" (seed: u64, mut t: std.Tape) { fuzz_rows(mut t) }
+test "fuzz manifests" (seed: u64, mut t: std.Tape) { fuzz_manifests(mut t)? }
+
+// The same on random input only, but natively: many times as fast, and with `--asan` if you like.
+test "random input" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..100 {
+        fuzz_segments(mut t)?
+        fuzz_segment_parts(mut t)?
+        fuzz_index_files(mut t)?
+        fuzz_index_parts(mut t)?
+        fuzz_wire_frames(mut t)?
+        fuzz_rows(mut t)
+        fuzz_manifests(mut t)?
+    }
+}
+
+priv const TEAMS: [str; 3] = ["eng", "ops", "design"]
+priv const WORDS: [str; 4] = ["alpha", "beta", "gamma", "delta"]
+priv const GROUPS: [str; 3] = ["g:0", "g:1", "g:2"]
+
+priv fn tasks() -> SchemaDescriptor {
+    let s = SchemaDescriptor.new()
+    s.add_model(ModelSchema {
+        name: "Task"
+        fields: [FieldSchema { name: "title", field_type: .String, full_text: true }, FieldSchema { name: "team", field_type: .String, indexed: true }, FieldSchema { name: "votes", field_type: .Number, indexed: true }]
+        indexes: [IndexSchema { name: "team_votes", fields: ["team", "votes"] }]
+    })
+    s
+}
+
+/// -4..=4
+priv fn a_vote(mut t: std.Tape) -> Value { .I64(t.int_span(-4, 4)) }
+
+priv fn any_filter(mut t: std.Tape, depth: u64 = 0) -> FilterExpr {
+    match t.pick(if depth == 4 { 5 } else { 8 }) {
+        0 => .All
+        1 => .Eq { field: "team", value: .String(TEAMS[t.pick(3)].clone()) }
+        2 => .Eq { field: "votes", value: a_vote(mut t) }
+        3 => {
+            let ends = t.pick(3)
+            .Range { field: "votes", gt: .None, gte: if ends != 1 { .Some(a_vote(mut t)) } else { .None }, lt: .None, lte: if ends != 0 { .Some(a_vote(mut t)) } else { .None } }
+        }
+        4 => .Text { field: .Some("title"), query: WORDS[t.pick(4)].clone(), prefix: false }
+        5 => .And { clauses: [any_filter(mut t, depth + 1), any_filter(mut t, depth + 1)] }
+        6 => .Or { clauses: [any_filter(mut t, depth + 1), any_filter(mut t, depth + 1)] }
+        _ => .Not { clause: any_filter(mut t, depth + 1) }
+    }
+}
+
+priv fn task_id(mut t: std.Tape) -> RowKey { RowKey { model: "Task", id: "r${t.pick(8)}" } }
+
+/// The same writes with and without flushes and compactions, which must not change an answer.
+priv fn query_twice(mut t: std.Tape) needs { std.test.Asserts } fails { Error, StoreError, ObjectError, QueryError } {
+    let objects = [std.hot.box_new_shared<MemoryObjects>(MemoryObjects.new()) for _ in 0..2]
+    let wals = [std.hot.box_new_shared<MemoryWal>(MemoryWal.new()) for _ in 0..2]
+    let (filter, desc, limit) = (any_filter(mut t), t.bool(), 1 + t.pick(12))
+    let groups = [g.clone() for g in GROUPS if t.bool()]
+    let allowed: Option<SyncFilter> = if groups.is_empty() { .None } else { .Some(SyncFilter { sync_groups: groups }) }
+    let ops: Vec<Option<MutationOp>> = []
+    let jobs: Vec<u64> = []
+    for _ in 0..t.pick(25) {
+        let kind = t.pick(8)
+        jobs.push(kind)
+        ops.push(match kind {
+            0 | 1 => .None
+            2 => .Some(MutationOp { key: task_id(mut t), action: .Delete })
+            _ => {
+                let fields: Vec<(str, Value)> = [("title", .String(WORDS[t.pick(4)].clone())), ("team", .String(TEAMS[t.pick(3)].clone())), ("votes", a_vote(mut t))]
+                let g = t.pick(3)
+                let in_groups: Vec<str> = [GROUPS[g].clone()]
+                if t.bool() { in_groups.push(GROUPS[(g + 1) % 3].clone()) }
+                .Some(MutationOp { key: task_id(mut t), action: .Put(fields), groups: .Some(in_groups) })
+            }
+        })
+    }
+    let spec = QuerySpec { model: "Task", filter: .Some(filter.clone()), sort: [SortField { field: "votes", direction: if desc { .Desc } else { .Asc } }], limit: .Some(limit), offset: .Some(0), include_total: true }
+    let answers: Vec<(Vec<str>, Option<u64>)> = []
+    for stored in [true, false] {
+        let i: u64 = if stored { 0 } else { 1 }
+        provide { ObjectStore.Memory(objects[i]), WalStore.Memory(wals[i]), BlockHost.None, CrdtHost.None, NoCommands } {
+            let e = SyncbaseEngine.open(tasks())?
+            for k in 0..ops.len() {
+                if ops[k] is .Some(op) { let _ = e.commit_authoritative(.None, op.clone())? }
+                else if stored && jobs[k] == 0 { let _ = e.flush_l0()? }
+                else if stored { let _ = e.compact_all(0)? }
+            }
+            let c = ReadCaches.new()
+            let got = e.view().query(spec, allowed, mut c)?
+            answers.push(([h.id.clone() for h in got.hits], got.total))
+            if !stored { continue }
+            // Each row is either in the answer of a filter or in that of its opposite.
+            let n: Vec<u64> = []
+            for f in [FilterExpr.All, filter.clone(), .Not { clause: filter.clone() }] {
+                n.push(e.view().count_query(QuerySpec { model: "Task", filter: .Some(f.clone()) }, allowed, mut c)?)
+            }
+            assert n[1] + n[2] == n[0] && answers[0].1 == .Some(n[1])
+        }
+    }
+    assert answers[0] == answers[1]
+    for o in objects { let _ = std.hot.try_box_drop<MemoryObjects>(o) }
+    for w in wals { let _ = std.hot.try_box_drop<MemoryWal>(w) }
+}
+
+// It draws from a seed: `--fuzz` runs on the VM, which has no atomics, and so no engine.
+test "random queries" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..100 { query_twice(mut t)? }
+}

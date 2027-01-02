@@ -1,4 +1,4 @@
-"""Run in blood/: python compare/faults.py BLOOD_SERVER RUST_SERVER [CASE...].
+"""Run in blood/: python compare/faults.py CURRENT_SERVER PRIOR_SERVER [CASE...].
 What hostile, unlucky or slow clients must not be able to do. Each case runs on both servers.
 """
 import base64
@@ -21,14 +21,14 @@ import time
 from rows import path as route_path, with_names, with_rids
 
 sys.argv, wanted = sys.argv[:3], sys.argv[3:]
-PROBE = str(Path(sys.argv[2]).with_name('syncbase-server-probe'))
-SCHEMA = re.search(r'const SCHEMA: &str = r#"(.*?)"#;', Path('../crates/syncbase-server/tests/sync.rs').read_text(), re.S)[1]
+PROBE = str(Path(sys.argv[1]).with_name('server-probe'))
+SCHEMA = Path('server-tests/schema.json').read_text()
 
 
 class Server:
     def __init__(self, exe, directory, *args, descriptor=SCHEMA, env=None, auth=('--dev-auth',)):
         self.exe, self.directory = exe, Path(directory)
-        # Whether it may tell of errors on standard error, as Rust does.
+        # Whether it may tell of errors on standard error.
         self.reports = False
         path = self.directory.parent/(self.directory.name+'.schema.json')
         path.write_text(descriptor)
@@ -781,7 +781,7 @@ if __name__ == '__main__':
         for name, f in CASES.items():
             if wanted and name not in wanted:
                 continue
-            for label, exe in [('rust', sys.argv[2]), ('blood', sys.argv[1])]:
+            for label, exe in [('prior', sys.argv[2]), ('current', sys.argv[1])]:
                 t = time.time()
                 try:
                     out = f(exe, Path(tmp)/f'{label}-{name}', PROBE)

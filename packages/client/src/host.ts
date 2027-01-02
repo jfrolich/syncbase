@@ -14,8 +14,8 @@
  *   writes with `localSeq` / `clientEventId`, rows by view, lazily decoded.
  *
  * Every decision about which subscriptions a change affects, which rows a
- * tab lacks and what to re-run is Rust (`syncbase_core::live`); this module
- * only moves frames.
+ * tab lacks and what to re-run is the engine's (`blood/core/live_*.blood`); this
+ * module only moves frames.
  */
 
 import { decodeUpdateFrame } from "./row-codec.ts";
@@ -30,10 +30,10 @@ import type { CommandDefinition } from "./command.ts";
 import type { DeclarativeMigration, MigrationRegistry, SchemaMigration } from "./migration.ts";
 import type { SyncbaseFiles } from "./transport.ts";
 
-/** What a subscription returns (Rust `SubMode`). */
+/** What a subscription returns (the engine's `SubMode`). */
 export type LiveMode = "rows" | "ids" | "count" | "aggregate" | "get";
 
-/** `subscribe` (Rust `SubscribeRequest`). */
+/** `subscribe` (the engine's `SubscribeRequest`). */
 export interface LiveSubscribeRequest {
   subId: number;
   spec: QuerySpec;
@@ -58,7 +58,7 @@ export interface LiveSubscribeRequest {
   shown?: string[];
 }
 
-/** A subscription's result (Rust `SubResult`). */
+/** A subscription's result (the engine's `SubResult`). */
 export interface LiveResult {
   subId: number;
   ids?: string[];
@@ -77,7 +77,7 @@ export interface LiveReject {
   error: string;
 }
 
-/** JSON header of an update frame (Rust `UpdateHeader`). */
+/** JSON header of an update frame (the engine's `UpdateHeader`). */
 export interface LiveUpdateHeader {
   epoch: number;
   appliedLocalSeq: number;

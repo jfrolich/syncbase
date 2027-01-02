@@ -85,7 +85,7 @@ describe("@syncbase/client binary SBW1 wire codec & durable offline persistence"
   });
 
   test("offline writes + CRDT edits + semantic commands survive simulated reload and flush on reconnect", async () => {
-    // The server: a Rust engine folding the log; commands expand on the server, as the runtime's do.
+    // The server: an engine folding the log; commands expand on the server, as the runtime's do.
     const srv = new wasm.WasmEngine(JSON.stringify(buildSchemaDescriptor([Note])));
     let seq = 0;
     const log: Array<{ seq: number; clientEventId: string | null; op: MutationOp }> = [];

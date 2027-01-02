@@ -1,5 +1,5 @@
-/// Blood's half of the C interface that UniFFI 0.28 gives `crates/syncbase-ffi`, so that the Swift
-/// and Kotlin sources it generated work with either library. `boundary.c` has the other half, and
+/// Blood's half of the C interface that UniFFI 0.28 generated for the Rust library before this one,
+/// so that its Swift and Kotlin sources work with this one. `boundary.c` has the other half, and
 /// calls `sbffi_run` (`run.blood`) for all that needs Blood.
 namespace syncbase.ffi
 

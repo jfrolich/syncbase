@@ -70,7 +70,7 @@ pub fn SyncbaseEngine.warm_job_specs(mut e: SyncbaseEngine, move specs: Vec<(Que
     let .Some(job) = e.job.take() else { return }
     match move job {
         .Flush(j) => {
-            if !j.view().planned { j.slot[0u64].warm_specs = move specs }
+            if !j.view().planned { let flush = j.view_of_mut(); flush[0].warm_specs = move specs }
             e.job = .Some(.Flush(move j))
         }
         other => e.job = .Some(move other)
@@ -83,8 +83,9 @@ pub fn SyncbaseEngine.warm_job_keys(mut e: SyncbaseEngine, move keys: Vec<RowKey
             if e.frozen is .Some(f) && (j.view().phase == .Rows || j.view().phase == .File || j.view().phase == .Seal) {
                 keys.retain { key => f.view().mem.contains_key(key) }
                 keys.sort(); keys.dedup()
-                j.slot[0u64].warm = move keys
-                j.slot[0u64].warm_at = 0
+                let flush = j.view_of_mut()
+                flush[0].warm = move keys
+                flush[0].warm_at = 0
             }
             e.job = .Some(.Flush(move j))
         }
@@ -92,7 +93,8 @@ pub fn SyncbaseEngine.warm_job_keys(mut e: SyncbaseEngine, move keys: Vec<RowKey
             if j.view().phase != .Warm && j.view().phase != .Publish {
                 keys.retain { key => !j.view().keys.contains(key) }
                 keys.sort(); keys.dedup()
-                j.slot[0u64].warm = move keys
+                let evict = j.view_of_mut()
+                evict[0].warm = move keys
             }
             e.job = .Some(.Evict(move j))
         }

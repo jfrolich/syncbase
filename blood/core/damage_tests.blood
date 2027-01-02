@@ -1,0 +1,428 @@
+namespace syncbase.core
+
+// Damaged segments, index files and document sets. Each test takes a seed, makes a good file from
+// it and damages that, mostly behind checksums that are right again. A reader may refuse such a
+// file or read it, but it must not trap, and what it reads must be in order and found by every
+// other way to read it. `bun run test:blood check` takes more seeds, and the daily run in CI many.
+
+@derive(Copy)
+priv struct Dice { at: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut d: Dice) -> u64 {
+    d.at += 0x9e3779b97f4a7c15
+    let z = d.at
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+priv fn Dice.byte(mut d: Dice) -> u8 { d.below(256).to_u8() }
+
+/// `data` with one small change, of the kinds that break a decoder: cut short, longer, or with a
+/// byte that counts something else.
+priv fn damaged(data: [u8], mut d: Dice) -> Vec<u8> {
+    let out = data.to_vec()
+    let kind = d.below(9)
+    if kind == 0 || out.is_empty() {
+        for _ in 0..1 + d.below(4) { out.push(d.byte()) }
+        return out
+    }
+    let at = d.below(out.len())
+    match kind {
+        1 => out.truncate(at)
+        2 => { out[at] = d.byte() }
+        3 => { out[at] ^= 1u8 << d.below(8).to_u8() }
+        4 => { out[at] = [0u8, 1, 0x7f, 0x80, 0xff][d.below(5)] }
+        // Counts and the first lengths.
+        5 => { let i = std.num.min(at, d.below(12)); out[i] = d.byte() }
+        // The end: padding of packed numbers, and the last lengths.
+        6 => { let i = out.len() - 1 - std.num.min(at, d.below(3)); out[i] ^= 1u8 << d.below(8).to_u8() }
+        // The largest number there is, as a varint.
+        7 => { for i in at..std.num.min(at + 10, out.len()) { out[i] = if i == at + 9 { 1 } else { 0xff } } }
+        _ => { for i in at..std.num.min(at + 1 + d.below(8), out.len()) { out[i] = d.byte() } }
+    }
+    out
+}
+
+priv fn a_row(mut d: Dice) -> RowState {
+    let row = RowState { updated: d.below(1000), groups_seq: d.below(9) }
+    if d.below(6) == 0 { row.deleted = true; row.deleted_at = d.below(9); row.recreated = d.below(9) }
+    if d.below(6) == 0 { row.partitioned = true; row.partition = "p" }
+    for g in ["g:a", "g:é"] { if d.below(2) == 0 { row.groups.push(g.clone()) } }
+    for name in ["body", "count", "title"] {
+        let seq = d.below(1000)
+        match d.below(5) {
+            0 => {}
+            1 => row.fields.push(FieldEntry { name: name.clone(), seq, scalar: Value.I64(d.next().to_u32().to_i64()).encoded() })
+            2 => row.fields.push(FieldEntry { name: name.clone(), seq, crdt: CrdtFieldState { covered: 1, checkpoint: [d.byte()], updates: [Update { seq: 2, bytes: [d.byte(), 1] }] } })
+            _ => row.fields.push(FieldEntry { name: name.clone(), seq, scalar: Value.String("text é ".repeat(d.below(6))).encoded() })
+        }
+    }
+    row
+}
+
+priv fn a_segment(mut d: Dice) -> SegmentFile needs { BlockHost } fails { Error, StoreError } {
+    let keys: Vec<RowKey> = []
+    let models = ["Issue", "Issue2", "É"]
+    let stem = if d.below(2) == 0 { "" } else { "a stem that many ids share é" }
+    for _ in 0..1 + d.below(40) {
+        let (model, id) = (d.below(3), d.below(1000))
+        keys.push(RowKey { model: models[model].clone(), id: if id % 7 == 0 { "$stem\u{1F600}$id" } else { "$stem$id" } })
+    }
+    keys.sort()
+    keys.dedup()
+    let w = SegmentWriter.new("s", SegmentOptions { block_size: 512 })
+    for k in keys { w.push(k, Packed.encode(a_row(mut d)), if d.below(3) == 0 { .None } else { .Some(d.next() >> d.below(64)) })? }
+    w.finish()?
+}
+
+/// The bytes of block `i`, decompressed.
+priv fn raw_block(f: SegmentFile, i: u64) -> Vec<u8> fails { Error } {
+    let e = f.footer.blocks.at(i)
+    let data = f.bytes.view_of()[e.offset..e.offset + e.size.to_u64()]
+    if e.compressed { unpack(data)?.into_vec() } else { data.to_vec() }
+}
+
+/// `f` with its block `hurt` replaced by `data`, not compressed, and everything that says where
+/// blocks lie and what they sum to made right again.
+priv fn with_block(f: SegmentFile, hurt: u64, data: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(SEGMENT_MAGIC)
+    let blocks = BlockTable {}
+    for i in 0..f.footer.blocks.len() {
+        let e = f.footer.blocks.at(i)
+        let bytes: [u8] = if i == hurt { data } else { f.bytes.view_of()[e.offset..e.offset + e.size.to_u64()] }
+        blocks.push(e.first.key()?, e.last.key()?, FooterLoc { offset: out.len(), len: bytes.len().to_u32(), crc32: crc32(bytes) }, e.rows, e.compressed && i != hurt)
+        out.push_bytes(bytes)
+    }
+    let footer = SegmentFooter { min_seq: f.footer.min_seq, max_seq: f.footer.max_seq, row_count: f.footer.row_count, blocks, sync_groups: f.footer.sync_groups.clone(), schema_version: 1, bloom: .None }
+    let w = std.bytes.Bytes.new()
+    footer.encode(mut w)
+    sealed(out, w, SEGMENT_VERSION, 1, SEGMENT_MAGIC)
+}
+
+/// A file of these blocks and this footer, with the trailer that fits them.
+priv fn sealed(blocks: [u8], footer: [u8], version: u32, extra: u32, magic: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(blocks)
+    out.push_bytes(footer)
+    write_trailer(mut out, FooterLoc { offset: blocks.len(), len: footer.len().to_u32(), crc32: crc32(footer) }, version, extra, magic)
+    out.into_vec()
+}
+
+/// Read all of a segment in each way there is; answers its number of rows, or `None` if it is refused.
+priv fn rows_read(data: [u8]) -> Option<u64> needs { BlockHost, std.test.Asserts } fails { Error } {
+    let s: Option<Segment> = try Segment.read(data)
+    let .Some(s) = s else { return .None }
+    let rows: u64 = 0
+    let whole = true
+    let last: Option<RowKey> = .None
+    for i in 0..s.footer.blocks.len() {
+        let b: Option<Block> = try s.load(i)
+        let .Some(b) = b else { whole = false; continue }
+        for pos in 0..b.rows.len() {
+            let key = b.key(pos)?
+            if last is .Some(k) { assert k < key }
+            assert s.footer.seek(key) == i && b.lower(key) == pos && b.compare(pos, key) == .Equal && b.is_at(pos, KeyRef.of(key))
+            let row = b.row(pos)
+            let full = Packed.encode(row.decode()?)
+            assert std.bytes.cmp(full.bytes, row.bytes) == .Equal && full.visible == row.visible && full.crdts == row.crdts
+            last = .Some(key)
+            rows += 1
+        }
+    }
+    let c: Option<SegmentCursor> = try SegmentCursor.seek(s, RowKey { model: "Issue2", id: "5" })
+    if c is .Some(c) {
+        loop {
+            let more: Option<bool> = try c.fill(s)
+            if more != .Some(true) { break }
+            c.pos += 1
+        }
+    }
+    if whole { .Some(rows) } else { .None }
+}
+
+test "damaged segments behind right checksums" (seed: u64) {
+    provide { BlockHost.None } {
+        let d = Dice { at: seed }
+        let f = a_segment(mut d)?
+        assert rows_read(f.bytes)? == .Some(f.meta.row_count)
+        for _ in 0..40 {
+            let i = d.below(f.footer.blocks.len())
+            let raw = raw_block(f, i)?
+            assert rows_read(with_block(f, i, raw)?)? == .Some(f.meta.row_count)
+            let hurt = damaged(raw, mut d)
+            let _ = rows_read(with_block(f, i, hurt)?)?
+            // Alone, where its keys need not lie in the range that a footer gives.
+            let b: Option<Block> = try decode_block(exact_copy(hurt))
+            if b is .Some(b) { for pos in 0..b.rows.len() { assert b.lower(b.key(pos)?) == pos } }
+            let loc = f.meta.footer
+            let footer = damaged(f.bytes.view_of()[loc.offset..loc.offset + loc.len.to_u64()], mut d)
+            let _ = rows_read(sealed(f.bytes.view_of()[..loc.offset], footer, SEGMENT_VERSION, 1, SEGMENT_MAGIC))?
+        }
+    }
+}
+
+test "damaged LZ4" (seed: u64) {
+    provide { BlockHost.None } {
+        let d = Dice { at: seed }
+        let f = a_segment(mut d)?
+        let p = Packer.new()
+        for i in 0..f.footer.blocks.len() {
+            let raw = raw_block(f, i)?
+            assert p.pack(raw).is_some()
+            assert std.bytes.cmp(unpack(p.packed())?, raw) == .Equal
+            // A size that no block has is refused before room is made for it.
+            let huge = std.bytes.Bytes.from_vec(copy_bytes(p.packed()))
+            huge.put_u32_le(0, (MAX_BLOCK_BYTES + 1 + d.below(1 << 31)).to_u32())
+            assert (try unpack(huge)).is_err()
+            for _ in 0..40 {
+                let hurt = damaged(p.packed(), mut d)
+                let out: Option<std.bytes.Bytes> = try unpack(hurt)
+                if out is .Some(out) { let _: Option<Block> = try decode_block(move out) }
+            }
+        }
+    }
+}
+
+priv fn index_key(index: str, key: str) -> PostingKey { PostingKey { model: "Issue", index: index.clone(), key: key.clone() } }
+
+/// Lists of every kind, some over several blocks.
+priv fn an_index(mut d: Dice) -> IndexOutput needs { BlockHost } fails { StoreError } {
+    let w = IndexWriter.new("i", 256)
+    let keys = [index_key("__del", ""), index_key("__doc", ""), index_key("__ft:title", "alpha"), index_key("__ft:title", "beta é"), index_key("teamId", "eng"), index_key("teamId", "engine"), index_key("votes", "")]
+    for k in keys {
+        if d.below(5) == 0 && k.index != "votes" { continue }
+        let doc = d.next() >> (1 + d.below(63))
+        for _ in 0..[1u64, 3, 200, 400][d.below(4)] {
+            let payload: Payload = match ListKind.of(k.index) {
+                .Plain => .None
+                .FullText => .FullText { tf: 1 + d.below(9).to_u32(), len_code: d.byte() }
+                .DocTable => .Row("row-${d.below(1000)}")
+            }
+            w.add(k, Posting { doc, payload })?
+            doc += 1 + d.below([1u64, 1, 50, 70_000][d.below(4)])
+        }
+    }
+    // Short lists, so that a block holds many whose keys share a prefix.
+    for n in 0..d.below(60) { w.add(index_key("votes", "${100 + n}"), Posting { doc: d.below(1000) })? }
+    w.finish()?
+}
+
+/// `file` with its block `hurt` replaced by `data`, not compressed, and made right again. The entry of
+/// the block says what the block does, if it can be read at all.
+priv fn with_index_block(file: [u8], f: IndexFile, hurt: u64, data: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(INDEX_MAGIC)
+    let blocks = IndexTable {}
+    for i in 0..f.footer.blocks.len() {
+        let e = f.footer.blocks.at(i)
+        let bytes: [u8] = if i == hurt { data } else { file[e.offset..e.offset + e.size.to_u64()] }
+        let (first, last, postings, bound) = (PostingPos { key: e.first.key()?, doc: e.first.doc }, PostingPos { key: e.last.key()?, doc: e.last.doc }, e.postings, e.bound)
+        if i == hurt {
+            let b: Option<IndexBlock> = try IndexBlock.parse(std.bytes.Bytes.from_vec(data.to_vec()))
+            if b is .Some(b) {
+                first = PostingPos { key: b.key(0).key()?, doc: b.frames[0].header.first_doc }
+                last = PostingPos { key: b.key(b.len() - 1).key()?, doc: b.frames[b.frames.len() - 1].header.last_doc }
+                postings = b.posting_count().to_u32()
+                bound = b.bound()
+            }
+        }
+        blocks.push(first, last, FooterLoc { offset: out.len(), len: bytes.len().to_u32(), crc32: crc32(bytes) }, e.compressed && i != hurt, postings, bound)
+        out.push_bytes(bytes)
+    }
+    let w = std.bytes.Bytes.new()
+    IndexFooter { blocks }.encode(mut w)
+    sealed(out, w, INDEX_VERSION, 0, INDEX_MAGIC)
+}
+
+/// Read all of an index file in each way there is; answers its number of postings, or `None` if it is refused.
+priv fn postings_read(data: [u8], mut d: Dice) -> Option<u64> needs { BlockHost, std.test.Asserts } fails { Error, StoreError } {
+    let f: Option<IndexFile> = try IndexFile.read(data)
+    let .Some(f) = f else { return .None }
+    // A query meets the damage only if it reads that block.
+    for k in [index_key("__doc", ""), index_key("__ft:title", "alpha"), index_key("teamId", "eng"), index_key("votes", "")] {
+        let lo = d.next() >> d.below(64)
+        let found: Option<Frame> = try f.read_list(k, lo)
+        if found is .Some(found) { for i in 0..found.docs.len() { assert found.docs[i] >= lo && (i == 0 || found.docs[i - 1] < found.docs[i]) } }
+    }
+    for i in 0..f.footer.blocks.len() {
+        let b: Option<IndexBlock> = try f.load(i)
+        let .Some(b) = b else { continue }
+        for k in 0..b.len() {
+            let l = b.list(k)
+            assert b.find(b.key(k).key()?) == .Some(k)
+            // Scores count on it that a list has at least the postings seen here.
+            let n: u64 = 0
+            for h in l.first..l.end { n += b.frames[h].header.count.to_u64() }
+            if l.list_count is .Some(c) { assert c >= n }
+        }
+    }
+    let lists: Option<Vec<IndexList>> = try f.read_all()
+    let .Some(lists) = lists else { return .None }
+    let n: u64 = 0
+    for i in 0..lists.len() {
+        let l = lists[i]
+        assert i == 0 || lists[i - 1].key < l.key
+        let docs = l.postings.docs.view_of()
+        for k in 1..docs.len() { assert docs[k - 1] < docs[k] }
+        let again = f.read_list(l.key)?
+        assert again.docs == l.postings.docs && again.tfs == l.postings.tfs && again.len_codes == l.postings.len_codes
+        for k in 0..docs.len() { assert again.posting(k)? == l.postings.posting(k)? }
+        assert f.list_count(l.key)? == .Some(docs.len())
+        // From a document in the middle on.
+        let from = d.below(docs.len())
+        assert f.read_list(l.key, docs[from])?.docs.len() == docs.len() - from
+        n += docs.len()
+    }
+    .Some(n)
+}
+
+test "damaged index files behind right checksums" (seed: u64) {
+    provide { BlockHost.None } {
+        let d = Dice { at: seed }
+        let file = an_index(mut d)?.bytes
+        let f = IndexFile.read(file)?
+        let all = postings_read(file, mut d)?
+        assert all.is_some()
+        for _ in 0..25 {
+            let i = d.below(f.footer.blocks.len())
+            let raw = copy_bytes(f.load(i)?.raw)
+            assert postings_read(with_index_block(file, f, i, raw)?, mut d)? == all
+            let _ = postings_read(with_index_block(file, f, i, damaged(raw, mut d))?, mut d)?
+            let loc = index_footer_loc(file.view_of()[file.len() - TRAILER_BYTES..], file.len())?
+            let footer = damaged(file.view_of()[loc.offset..loc.offset + loc.len.to_u64()], mut d)
+            let _ = postings_read(sealed(file.view_of()[..loc.offset], footer, INDEX_VERSION, 0, INDEX_MAGIC), mut d)?
+        }
+    }
+}
+
+test "frames of any bytes" (seed: u64) {
+    let d = Dice { at: seed }
+    let (f, again) = (Frame {}, Frame {})
+    let kinds: [ListKind; 3] = [.Plain, .FullText, .DocTable]
+    for _ in 0..300 {
+        let kind = kinds[d.below(3)]
+        // A good frame, whose header or body is then damaged.
+        f.clear()
+        let doc = d.next() >> (1 + d.below(63))
+        let most = if d.below(4) == 0 { std.u32.MAX - 5 } else { 0 }
+        for _ in 0..1 + d.below(FRAME_CAPACITY) {
+            f.docs.push(doc)
+            doc += 1 + d.below(300)
+            if kind is .FullText { f.tfs.push(most + 1 + d.below(5).to_u32()); f.len_codes.push(d.byte()) }
+            if kind is .DocTable { f.push_row("é${d.below(99)}") }
+        }
+        let body = std.bytes.Bytes.new()
+        let h = f.encode(kind, mut body)
+        again.decode(kind, h, body)?
+        assert again.docs == f.docs && again.tfs == f.tfs && again.len_codes == f.len_codes
+        let head = std.bytes.Bytes.new()
+        h.encode(kind, .None, mut head)
+        let hurt_head = if d.below(2) == 0 { damaged(head, mut d) } else { copy_bytes(head) }
+        let bytes = damaged(body, mut d)
+        let r = Input { data: hurt_head }
+        let read: Option<FrameHeader> = try r.frame_header(kind, if d.below(4) == 0 { .Some(d.next()) } else { .None })
+        let .Some(read) = read else { continue }
+        assert read.last_doc >= read.first_doc && read.last_doc - read.first_doc >= read.count.to_u64() - 1
+        // The length is checked first, so mostly make it fit.
+        let header = if d.below(8) == 0 { read } else { FrameHeader { body_len: bytes.len().to_u32(), ..read } }
+        let ids: Vec<u64> = []
+        let passed: Option<()> = try doc_table_rows(header, bytes, { _ => true }, { doc, _ => ids.push(doc) })
+        let ok: Option<()> = try again.decode(kind, header, bytes)
+        if ok.is_none() { continue }
+        assert again.docs.len() == header.count.to_u64() && again.docs[0] == header.first_doc && again.docs[again.docs.len() - 1] == header.last_doc
+        for i in 1..again.docs.len() { assert again.docs[i - 1] < again.docs[i] }
+        for i in 0..again.docs.len() { let _ = again.posting(i)? }
+        if kind is .FullText {
+            // Queries skip a frame by its bound, so it must be neither too low nor too high.
+            let bound = ScoreBound { max_tf: 0, min_len_code: std.u8.MAX }
+            for i in 0..again.docs.len() { bound = bound.widen(ScoreBound { max_tf: again.tfs[i], min_len_code: again.len_codes[i] }) }
+            assert bound == header.bound
+        }
+        if kind is .DocTable { assert passed.is_some() && ids == again.docs }
+    }
+}
+
+test "damaged document sets" (seed: u64) {
+    let d = Dice { at: seed }
+    let s = DocSet64 {}
+    for _ in 0..1 + d.below(6) {
+        let first = d.next() >> (1 + d.below(63))
+        let step = [1u64, 1, 3, 1000][d.below(4)]
+        for i in 0..[1u64, 60, 5000][d.below(3)] { let _ = s.insert(first + i * step) }
+    }
+    let w = std.bytes.Bytes.new()
+    s.encode(mut w)
+    let r = Input { data: w }
+    let good = r.docset64()?
+    assert good.len() == s.len() && good.difference(s).is_empty()
+    for _ in 0..60 {
+        let hurt = damaged(w, mut d)
+        let r = Input { data: hurt }
+        let read: Option<DocSet64> = try r.docset64()
+        let .Some(read) = read else { continue }
+        // What is read has only this encoding, and says the same in every way.
+        let again = std.bytes.Bytes.new()
+        read.encode(mut again)
+        assert std.bytes.cmp(again, hurt.view_of()[..r.pos]) == .Equal
+        let (n, last): (u64, Option<u64>) = (0, .None)
+        let c = read.seek(0)
+        while read.next(mut c) is .Some(id) {
+            assert last.is_none() || last < .Some(id)
+            last = .Some(id)
+            n += 1
+        }
+        assert n == read.len() && read.union(read).len() == n && read.intersect_len(read) == n && read.difference(read).is_empty()
+    }
+}
+
+/// One container of `n` ids, each `step` after the one before, as an array or as runs.
+priv fn container(n: u64, step: u64, runs: bool) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_u32_le(1)
+    w.push_u32_le(0)
+    w.push_u32_le(1)
+    w.push_u16_le(0)
+    w.push_byte(if runs { 2 } else { 0 })
+    w.push_u32_le((if runs && step == 1 { 1 } else { n }).to_u32())
+    if runs && step == 1 {
+        w.push_u16_le(0)
+        w.push_u16_le((n - 1).to_u16())
+    } else {
+        for i in 0..n {
+            w.push_u16_le((i * step).to_u16())
+            if runs { w.push_u16_le((i * step).to_u16()) }
+        }
+    }
+    w.into_vec()
+}
+
+test "a document set in another form than the smallest is refused" {
+    for n in [3u64, 100, 4096] { for step in [1u64, 2] { for runs in [false, true] {
+        let bytes = container(n, step, runs)
+        let r = Input { data: bytes }
+        let s: Option<DocSet64> = try r.docset64()
+        assert s.is_some() == (runs == (step == 1))
+    } } }
+}
+
+test "a changed bit is found wherever it lies" (seed: u64) {
+    provide { BlockHost.None } {
+        let d = Dice { at: seed }
+        let (segment, index) = (a_segment(mut d)?.bytes, an_index(mut d)?.bytes)
+        for _ in 0..200 {
+            let (at, bit) = (d.below(segment.len()), 1u8 << d.below(8).to_u8())
+            segment[at] ^= bit
+            // No reader looks at the magic in front, or at the schema version in the trailer.
+            let unread = at < 8 || (at >= segment.len() - 12 && at < segment.len() - 8)
+            assert rows_read(segment)?.is_some() == unread
+            segment[at] ^= bit
+            let i = d.below(index.len())
+            index[i] ^= bit
+            assert postings_read(index, mut d)?.is_none()
+            index[i] ^= bit
+        }
+    }
+}

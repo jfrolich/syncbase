@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Installs the Blood compiler that builds `blood/`, at the version and checksum pinned here, as
 # `~/.blood/bin/blood`. Does nothing if that version is there. CI and `.agents/setup` run it.
-# Blood itself also needs Clang 16 or newer and, for WebAssembly, `wasm-ld` (the package `lld`).
+# Blood itself also needs Clang 16 or newer (18 or newer, or Xcode 16.4, for 64-bit ARM) and, for WebAssembly,
+# `wasm-ld` (the package `lld`).
 set -euo pipefail
 
-BLOOD_VERSION="0.0.19"
+BLOOD_VERSION="0.0.30"
 case "$(uname -s):$(uname -m)" in
-  Linux:x86_64) TARGET="linux-x86_64" SHA256="1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8" ;;
-  Linux:aarch64) TARGET="linux-arm64" SHA256="248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90" ;;
-  Darwin:arm64) TARGET="macos-arm64" SHA256="7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128" ;;
+  Linux:x86_64) TARGET="linux-x86_64" SHA256="634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab" ;;
+  Linux:aarch64) TARGET="linux-arm64" SHA256="db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387" ;;
+  Darwin:arm64) TARGET="macos-arm64" SHA256="302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed" ;;
   *)
     echo "Blood has no compiler for $(uname -s):$(uname -m)" >&2
     exit 1

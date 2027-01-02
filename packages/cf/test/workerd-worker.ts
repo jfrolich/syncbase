@@ -3,7 +3,7 @@
  * verification and chaos tests (driven by Miniflare in `workerd.test.ts`).
  *
  * Exercises the exact production Cloudflare stack:
- * - Real `syncbase-wasm` compiled module (`initSyncbaseWasmSync`)
+ * - Real `@syncbase/wasm` compiled module (`initSyncbaseWasmSync`)
  * - Real DO SQLite (`ctx.storage.sql` + `transactionSync`)
  * - Real R2 bucket with `onlyIf` conditional writes + `caches.default` (`createEdgeCachedR2`)
  * - Real hibernatable WebSockets (`ctx.acceptWebSocket`, `serializeAttachment` / `deserializeAttachment`)

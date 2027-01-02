@@ -1097,7 +1097,10 @@ public final class SyncbaseClient {
                 let names = ((try? Self.contents(dir)) ?? []).filter { $0.count == 64 }
                 guard names.count > limit else { return [] }
                 let opened = names.map { name in
-                    (name, (try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(name).path)[.modificationDate]) as? Date ?? .distantPast)
+                    let scope = dir.appendingPathComponent(name)
+                    let date = (try? FileManager.default.attributesOfItem(atPath: scope.path)[.modificationDate]) as? Date
+                    // Deleting a scope gives its folder a new date. The owner goes first, so look for it after the date.
+                    return (name, FileManager.default.fileExists(atPath: scope.appendingPathComponent("owner").path) ? date ?? .distantPast : .distantPast)
                 }
                 return opened.sorted { $0.1 > $1.1 }.dropFirst(limit).map(\.0)
             }.value

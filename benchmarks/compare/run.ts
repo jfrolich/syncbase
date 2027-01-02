@@ -10,7 +10,7 @@
  * syncbase-engine, postgres, postgres-async, mysql, mysql-relaxed, sqlite.
  * `syncbase-native`, `syncbase-native-bin` (`SBW1` bodies) and `syncbase-native-ws`
  * (`SBW1` frames over `/sync/ws`) run `target/syncbase-server`
- * (in `blood/`: `blood build server --release --lto full -o ../target/syncbase-server`). Postgres and MySQL are reached
+ * (in `blood/`: `blood build server-main --release --lto full -o ../target/syncbase-server`). Postgres and MySQL are reached
  * at `PG_URL` and `MYSQL_URL` (defaults: the containers of the README).
  * Writes `results/<label>.json` and `results/<label>.md` after every system.
  * A run with a label that has results of the same size adds its systems to

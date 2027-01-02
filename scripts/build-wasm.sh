@@ -9,16 +9,15 @@
 #
 # The bytes depend on the versions of Clang and LLD too, so --strict-hash is for one machine.
 #
-# --check requires the binding to have the names, arity and types of packages/wasm-rust, and the
+# --check requires the binding to have the API that binding.d.ts declares, and the
 # rebuilt .wasm to have the same imports and exports and a size within 5% of the one in pkg,
 # if there is one.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BLOOD_VERSION="0.0.19"
+BLOOD_VERSION="0.0.30"
 BINARYEN_VERSION="123"
-# The features of build-wasm-rust.sh, and SIMD, which Blood's library uses. Two passes for size leave room
-# under the size of Rust's module for one that inlines: a JavaScript engine interprets each function
+# SIMD is for Blood's library. Two passes for size leave room for one that inlines: a JavaScript engine interprets each function
 # before it compiles it, and then a call costs as much as hundreds of instructions. `-aimfs` and
 # `-fimfs` inline functions of up to that size. `-ocimfs` keeps large functions that have one caller
 # apart: engines compile a function as a whole, and with all of them in one of 440 KB the first
@@ -93,7 +92,7 @@ trap 'rm -rf "$OUT_DIR"' EXIT
 
 echo "Building blood/wasm (wasm32-unknown-unknown --opt z)..."
 cd "$ROOT_DIR/blood"
-# For size: at `--opt s` the module is larger than Rust's. With an empty store, because one with earlier
+# For size: at `--opt s` the module is larger. With an empty store, because one with earlier
 # builds in it changes the code that comes out.
 "$BLOOD_BIN" --db "$OUT_DIR/db" build syncbase.wasm --target wasm32-unknown-unknown --emit cdylib --opt z --symbols -o "$OUT_DIR/engine.wasm"
 "$WASM_OPT_BIN" -g "${ALLOCATOR_FLAGS[@]}" -o "$OUT_DIR/allocator.wasm" "$OUT_DIR/engine.wasm"

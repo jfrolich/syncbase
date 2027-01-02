@@ -2,7 +2,7 @@
  * Binary Compatibility Corpus, Rolling N-1/N+1 Upgrade, & DR Drill (Wave 3B)
  *
  * 1. Golden binary format regression corpus (`fixtures/compat/`): verifies
- *    current Rust/WASM/TS decoders continue reading committed `manifest v3`,
+ *    current WASM/TS decoders continue reading committed `manifest v3`,
  *    `SBSEG001` v8 segments, `SBIDX001` index runs, `SBPK001` delta packs,
  *    and `SBW1` wire frames identically.
  * 2. N-1 / N+1 rolling deploy: a workspace persisted at schemaVersion 1 is

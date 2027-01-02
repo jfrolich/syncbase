@@ -1,14 +1,14 @@
 /**
- * Declarative query / aggregate / explain contract mirroring
- * `crates/syncbase-core/src/query/{ast,planner,exec}.rs` 1:1.
+ * Declarative query / aggregate / explain contract mirroring the engine's
+ * (`blood/core/query_{ast,json,result}.blood`, `explain.blood`) 1:1.
  *
  * Two shapes exist for every type that carries a scalar value:
  *
  * - The public shape (`QuerySpec`, `FilterExpr`, `QueryResult`, ...) uses
  *   natural JS values (`string | number | boolean | null | Uint8Array | object`).
  * - The wire shape (`WireQuerySpec`, `WireFilterExpr`, `WireQueryResult`, ...)
- *   uses Rust's adjacently tagged `Value` JSON (`{ t: "I64", v: 5 }`), exactly
- *   what `serde_json` produces and accepts in `syncbase-wasm`.
+ *   uses the engine's adjacently tagged `Value` JSON (`{ t: "I64", v: 5 }`),
+ *   exactly what `@syncbase/wasm` produces and accepts.
  *
  * `toWireQuerySpec` / `fromWireQueryResult` / `fromWireAggregateResult` /
  * `fromWireExplainReport` convert between the two.
@@ -24,7 +24,7 @@ import { type RustRowStateJson, rustJsonToRowState } from "./engine-binding.ts";
 /** Natural JS scalar accepted in filters and returned in hits / aggregate columns. */
 export type QueryValue = ScalarValue;
 
-/** Rust `syncbase_core::Value` JSON (`#[serde(tag = "t", content = "v")]`). */
+/** The engine's `Value` JSON: the type in `t`, the content in `v`. */
 export type WireValue =
   | { t: "Null" }
   | { t: "Bool"; v: boolean }
@@ -37,8 +37,8 @@ export type WireValue =
 const I64_LIMIT = 9223372036854775808; // 2^63
 
 /**
- * Encode a JS value as a Rust `Value`: safe integers become `I64`, other finite
- * numbers `F64` (Rust's `compare_values` and ordered index keys treat equal
+ * Encode a JS value as an engine `Value`: safe integers become `I64`, other finite
+ * numbers `F64` (the engine's `compare_values` and ordered index keys treat equal
  * `I64` / `F64` numbers as equal), `bigint` becomes `I64`, `Uint8Array`
  * becomes `Bytes`, and objects / arrays become `Json` strings.
  */
@@ -67,7 +67,7 @@ export function jsValueToWireValue(value: unknown): WireValue {
 
 /**
  * Encode a stored row scalar exactly as `scalarToRustValue` writes it into
- * `syncbase-wasm` (integers become `I64`, so aggregate group keys match).
+ * the engine (integers become `I64`, so aggregate group keys match).
  */
 export function rowScalarToWireValue(value: unknown): WireValue {
   if (typeof value === "number") {
@@ -81,7 +81,7 @@ export function rowScalarToWireValue(value: unknown): WireValue {
   return { t: "Json", v: JSON.stringify(value) };
 }
 
-/** Decode a Rust `Value` into a natural JS value (`Json` is parsed). */
+/** Decode an engine `Value` into a natural JS value (`Json` is parsed). */
 export function wireValueToJsValue(value: WireValue): QueryValue {
   switch (value.t) {
     case "Null":
@@ -123,7 +123,7 @@ export interface QueryLimits {
   maxRewriteWork: number;
 }
 
-/** `QueryLimits::default()` from `ast.rs`. */
+/** The defaults of the engine's `QueryLimits`. */
 export const DEFAULT_QUERY_LIMITS: Readonly<QueryLimits> = Object.freeze({
   maxDepth: 32,
   maxClauses: 1024,
@@ -174,7 +174,7 @@ export interface SortField {
 
 /** Keyset cursor bound to `(model, filter, sort)` via an FNV-1a `bindingHash`. */
 /**
- * BM25 statistics a `_score` page was scored with (Rust `ScoreStats`), so
+ * BM25 statistics a `_score` page was scored with (the engine's `ScoreStats`), so
  * later pages score identically: per scored full-text field its live
  * documents and summed length, per field and token its document frequency.
  */
@@ -202,7 +202,7 @@ export type GroupForm =
   | { form: "expand" }
   | { form: "bucket"; bucket: TimeBucket };
 
-/** Group key; `form` is flattened into the key exactly like Rust's `#[serde(flatten)]`. */
+/** Group key; `form` is flattened into the key, exactly as in the engine's JSON. */
 export type GroupKey = { name: string; field: string } & GroupForm;
 
 export type MeasureKind = "countAll" | "count" | "sum" | "avg" | "min" | "max";
@@ -269,7 +269,7 @@ export interface AggregateResult {
   hasNext: boolean;
 }
 
-/** I/O an execution requested (Rust `IoStats`; zero for in-memory engines). */
+/** I/O an execution requested (the engine's `IoStats`; zero for in-memory engines). */
 export interface ExplainIo {
   rounds: number;
   requests: number;
@@ -287,7 +287,7 @@ export interface ExplainIo {
   blockCacheHits: number;
 }
 
-/** What an execution did with documents and rows (Rust `ExecCounts`). */
+/** What an execution did with documents and rows (the engine's `ExecCounts`). */
 export interface ExplainCounts {
   sureDocs: number;
   maybeDocs: number;
@@ -299,7 +299,7 @@ export interface ExplainCounts {
 }
 
 /**
- * Plan and cost of a query: the Rust index executor's `IndexExplain`
+ * Plan and cost of a query: the engine's `IndexExplain`
  * (RFC 0003 section 9).
  */
 export interface ExplainReport {
@@ -316,12 +316,12 @@ export interface ExplainReport {
   done: boolean;
   io: ExplainIo;
   counts: ExplainCounts;
-  /** Rendered `IndexExplain::format_text()`. */
+  /** Rendered by the engine's `IndexExplain.format_text`. */
   text?: string;
 }
 
 // =============================================================================
-// Wire shapes (exact serde JSON)
+// Wire shapes (the engine's exact JSON)
 // =============================================================================
 
 export type WireFilterExpr =
@@ -548,7 +548,7 @@ export function toWireAggregateSpec(agg: AggregateSpec): WireAggregateSpec {
   };
 }
 
-/** Fill every serde default so both engines hash and validate the same spec. */
+/** Fill every default, so that we and the engine hash and validate the same spec. */
 export function toWireQuerySpec(spec: QuerySpec): WireQuerySpec {
   return {
     model: spec.model,
@@ -687,7 +687,7 @@ function serdeOptValue(v: WireValue | null): string {
   return v === null ? "null" : serdeValue(v);
 }
 
-/** Byte-identical `serde_json::to_string(&FilterExpr)`. */
+/** Byte-identical to the engine's JSON of a `FilterExpr`. */
 export function serdeFilterJson(f: WireFilterExpr): string {
   const field = (name: string) => `"field":${JSON.stringify(name)}`;
   switch (f.type) {
@@ -721,7 +721,7 @@ function serdeSortJson(s: WireSortField): string {
 
 const utf8 = new TextEncoder();
 
-/** A composite index's key value (`store.load(Model, index, key)`): its parts joined by `\x1f`, as the Rust schema writes them. */
+/** A composite index's key value (`store.load(Model, index, key)`): its parts joined by `\x1f`, as the engine's schema writes them. */
 export function encodeCompositeIndexKey(parts: readonly (string | number | boolean)[]): string {
   return parts.map((p) => String(p)).join("\x1f");
 }
@@ -748,8 +748,8 @@ export function indexKeyFields(
 }
 
 /**
- * Rust `query_binding_hash`: 64-bit FNV-1a over
- * `model | serde(filter) | serde(sort)` as 16 lowercase hex chars.
+ * The engine's `query_binding_hash`: 64-bit FNV-1a over
+ * `model | json(filter) | json(sort)` as 16 lowercase hex chars.
  */
 export function queryBindingHash(spec: WireQuerySpec): string {
   const filterJson = spec.filter ? serdeFilterJson(spec.filter) : "null";

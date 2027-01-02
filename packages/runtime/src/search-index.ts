@@ -1,18 +1,18 @@
 /**
  * RFC 0003 Phase 4a: the server's search index, host side.
  *
- * Everything that builds, merges, decodes or evaluates index data runs in
- * Rust (`syncbase-core` `index::server`, `IndexMergeJob`, `IndexExecution`,
- * reached through `syncbase-wasm`). This module only types those exports and
+ * Everything that builds, merges, decodes or evaluates index data runs in the
+ * engine (`blood/core/index_server.blood`, `IndexMergeJob`, `IndexExecution`,
+ * reached through `@syncbase/wasm`). This module only types those exports and
  * moves bytes: range reads of the requested `{ key, offset, len }` ranges,
- * uploads of the files Rust returns, and the immutable `manifests/` object
+ * uploads of the files the engine returns, and the immutable `manifests/` object
  * listing the files of the runs compaction wrote (RFC 0003 section 6.3:
  * index files form tiered sorted runs; `manifest.json` lists every run's
  * summary and the files of the runs consolidation wrote). Consolidation (`sequencer.ts`), index
  * compaction and reindex (`index-compaction.ts`) and the test host loop of
  * the executor build on it.
  *
- * Object keys inside Rust are segment ids (row segments) and
+ * Object keys inside the engine are segment ids (row segments) and
  * `index/<id>.sbidx` (index files); `storeKeyOf` maps them under a
  * workspace prefix.
  */
@@ -27,7 +27,7 @@ import { isDedupOnlySegment } from "./row-source.ts";
 // Manifest part
 // -----------------------------------------------------------------------------
 
-/** Rust `PostingKey` (serde field names). */
+/** The engine's `PostingKey` (its JSON's field names). */
 export interface PostingKey {
   model: string;
   index_name: string;
@@ -53,7 +53,7 @@ export interface IndexFileMeta {
 }
 
 /**
- * One sorted run of index files (Rust `IndexRun`): key-disjoint files in key
+ * One sorted run of index files (the engine's `IndexRun`): key-disjoint files in key
  * order, written by one consolidation or one merge. Runs are listed oldest
  * first; their id ranges ascend per model.
  */
@@ -78,7 +78,7 @@ export interface FieldStats {
   tokens: number;
 }
 
-/** The `index` part of `manifest.json` v3 (Rust `ServerIndex`). */
+/** The `index` part of `manifest.json` v3 (the engine's `ServerIndex`). */
 export interface ManifestIndex {
   /** Every run, oldest first: summaries, plus the files of runs consolidation wrote. */
   runs: IndexRun[];
@@ -126,7 +126,7 @@ export function parseManifestIndex(raw: unknown): ManifestIndex {
   };
 }
 
-/** What one consolidation changes in the index (Rust `IndexUpdate`). */
+/** What one consolidation changes in the index (the engine's `IndexUpdate`). */
 export interface IndexUpdate {
   baseNextDocId: Record<string, number>;
   nextDocId: Record<string, number>;
@@ -138,7 +138,7 @@ export interface IndexUpdate {
   schemas: Record<string, string>;
 }
 
-/** One compaction step over runs (Rust `RunJob`). */
+/** One compaction step over runs (the engine's `RunJob`). */
 export interface IndexJob {
   /** `merge`: `fanIn` runs of one tier into one run of the next; `reclaim`: one run rewritten to drop superseded documents; `force`: every run into one. */
   kind: "merge" | "reclaim" | "force";
@@ -160,13 +160,13 @@ export interface IndexCompactionOptions {
   force?: boolean;
 }
 
-/** The base's runs after a step, and the levels object listing the files of the runs not kept inline (Rust `IndexLayout`). */
+/** The base's runs after a step, and the levels object listing the files of the runs not kept inline (the engine's `IndexLayout`). */
 export interface IndexLayout {
   runs: IndexRun[];
   levels: IndexLevelsObject | null;
 }
 
-/** One byte range of one object, as the Rust jobs request it. */
+/** One byte range of one object, as the engine's jobs request it. */
 export interface BlockRequest {
   key: string;
   offset: number;
@@ -225,14 +225,14 @@ export interface WasmExecutorManifestLike {
   free?(): void;
 }
 
-/** Decoded blocks and lists of immutable objects, kept across executions (Rust `ReadCaches`). */
+/** Decoded blocks and lists of immutable objects, kept across executions (the engine's `ReadCaches`). */
 export interface WasmReadCachesLike {
   free?(): void;
 }
 
 /**
  * The unflushed rows of one model under one storage root, indexed for queries and kept between
- * them (Rust `HostTail`): `update` indexes only the rows that changed since the last one.
+ * them (the engine's `HostTail`): `update` indexes only the rows that changed since the last one.
  */
 export interface WasmTailLike {
   /** Hold exactly these rows (`TailRow[]` JSON; `""` for none). */
@@ -271,7 +271,7 @@ export interface WasmIndexExecutionLike {
   free?(): void;
 }
 
-/** The `syncbase-wasm` exports of the server's search index. */
+/** The `@syncbase/wasm` exports of the server's search index. */
 export interface SyncbaseIndexWasm {
   /** JSON `{ [model]: fingerprint }`. */
   indexSchemaFingerprints(schemaJson: string, schemaVersion: number): string;
@@ -413,12 +413,12 @@ export function indexObjectKey(prefix: string, id: string): string {
   return `${prefix}/index/${id}.sbidx`;
 }
 
-/** Store key of an object key Rust uses (`index/<id>.sbidx` or a segment id). */
+/** Store key of an object key the engine uses (`index/<id>.sbidx` or a segment id). */
 export function storeKeyOf(prefix: string, rustKey: string): string {
   return rustKey.startsWith("index/") ? `${prefix}/${rustKey}` : `${prefix}/segments/${rustKey}.sbseg`;
 }
 
-/** Contents of the immutable `manifests/idx-<id>.json` named by `ManifestIndex.levels` (Rust `IndexLevels`). */
+/** Contents of the immutable `manifests/idx-<id>.json` named by `ManifestIndex.levels` (the engine's `IndexLevels`). */
 export interface IndexLevelsObject {
   formatVersion: 2;
   kind: "index";
@@ -668,7 +668,7 @@ export interface MergeStats {
 }
 
 /**
- * Drive a Rust `IndexMergeJob` (`specJson` from `indexJobMergeSpec` or
+ * Drive an `IndexMergeJob` of the engine (`specJson` from `indexJobMergeSpec` or
  * `indexRunsMergeSpec`) over `store`: fetch what it asks for, upload every
  * output file as `index/<id>.sbidx` under `prefix`. Returns the outputs.
  * The caller deletes uploaded outputs when it abandons the job.
@@ -780,7 +780,7 @@ export interface ConsolidationOutput {
   docIds: Array<number | null>;
 }
 
-/** Build the L0 segment and L0 index file of one consolidation in Rust. */
+/** Build the L0 segment and L0 index file of one consolidation in the engine. */
 export function consolidateIndex(
   wasm: SyncbaseIndexWasm,
   params: {
@@ -823,7 +823,7 @@ export function applyIndexUpdate(wasm: SyncbaseIndexWasm, current: ManifestIndex
 // Executor (typed binding; the host loop lives with its caller)
 // -----------------------------------------------------------------------------
 
-/** A row the index does not hold yet (Rust `TailRow`). */
+/** A row the index does not hold yet (the engine's `TailRow`). */
 export interface IndexTailRow {
   /** Full current state, tombstones included. */
   key: RowKey;
@@ -889,7 +889,7 @@ export function splitPartitionKey(key: string): { partition: number; key: string
 }
 
 /**
- * Typed handle on a Rust `PartitionedExecution`: one query, count or
+ * Typed handle on a `PartitionedExecution` of the engine: one query, count or
  * aggregate over one or more partitions (storage roots). Add every
  * partition, then `step(blobs)` with the bytes of the previous `need` (in
  * order) until done; the result is the wire `QueryResult` /

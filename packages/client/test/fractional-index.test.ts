@@ -4,7 +4,7 @@ import { FractionalOrderDoc, fractionalKeyBetween, fractionalKeysBetween } from 
 const exact = { jitter: false };
 
 describe("fractional indexes", () => {
-  test("unjittered keys match rocicorp/fractional-indexing (shared with the Rust and Swift tests)", () => {
+  test("unjittered keys match rocicorp/fractional-indexing (shared with the Swift tests)", () => {
     const vectors: Array<[string | null, string | null, string]> = [
       [null, null, "a0"],
       [null, "a0", "Zz"],

@@ -1,4 +1,4 @@
-"""Run from blood/: python compare/server.py BLOOD_EXE RUST_EXE [--bench]."""
+"""Run from blood/: python compare/server.py CURRENT_EXE PRIOR_EXE [--bench]."""
 
 import asyncio
 import base64
@@ -17,7 +17,7 @@ import zlib
 from pathlib import Path
 
 
-blood, rust = sys.argv[1:3]
+current, prior = sys.argv[1:3]
 rng = random.Random(19451)
 counts = collections.Counter()
 
@@ -32,7 +32,7 @@ def invoke(exe, op, path, text="", count=1):
 
 
 def compare(op, path, text=""):
-    a, b = [invoke(exe, op, path, text) for exe in (rust, blood)]
+    a, b = [invoke(exe, op, path, text) for exe in (prior, current)]
     assert a == b, (op, a, b)
     counts[op] += 1
     return a
@@ -81,12 +81,12 @@ def routes(root):
     for seq in range(1, 200):
         e, g = json.loads(mixed_event(seq)), told()
         history.append(dict(event=e, groups=g))
-        for i, exe in enumerate((blood, rust)[::1 if seq % 2 else -1]):
+        for i, exe in enumerate((current, prior)[::1 if seq % 2 else -1]):
             assert ask(exe, dirs[i], dict(op="stage", seq=seq, groups=g), dict(op="append", events=[e])) == (0, [dict(ok=None)]*2)
         logs = [{p.name: p.read_bytes() for p in (d/"wal").iterdir()} for d in dirs]
         assert logs[0] == logs[1], (seq, g)
         counts["routes"] += len(g["routes"])
-    for i, exe in enumerate((blood, rust)):
+    for i, exe in enumerate((current, prior)):
         code, (answer,) = ask(exe, dirs[i], read)
         assert code == 0 and answer["ok"] == history
     # Another form of the log is not for this version: it is refused, and kept.
@@ -96,7 +96,7 @@ def routes(root):
         old.mkdir(parents=True)
         data = len(payload).to_bytes(4, "little") + zlib.crc32(payload).to_bytes(4, "little") + payload
         (old / "1.wal").write_bytes(data)
-        for exe in (blood, rust):
+        for exe in (current, prior):
             answers = ask(exe, old.parent, read)[1]
             assert not answers or "error" in answers[0], (exe, answers)
             assert (old / "1.wal").read_bytes() == data
@@ -106,7 +106,7 @@ def routes(root):
 def stores(root):
     for n in range(24):
         key = "" if not n else "../%🎲" + str(rng.randrange(100000))
-        writer, reader = (rust, blood) if n % 2 else (blood, rust)
+        writer, reader = (prior, current) if n % 2 else (current, prior)
         assert invoke(writer, "put", root / "objects", key) == key.encode()
         assert invoke(reader, "get", root / "objects", key) == key.encode()
         counts["object"] += 1
@@ -117,22 +117,22 @@ def stores(root):
             text = mixed_event(seq) if seq < 16 else event(seq)
             history.append(json.loads(text))
             files = []
-            for i, exe in enumerate((rust, blood)):
+            for i, exe in enumerate((prior, current)):
                 d = dirs[i]
                 assert invoke(exe, append, d, text) == b""
                 files.append(d / (f"wal/{seq:020}.wal" if read == "read" else "wal.jsonl"))
-                assert json.loads(invoke((blood, rust)[i], read, d)) == history
+                assert json.loads(invoke((current, prior)[i], read, d)) == history
             assert files[0].read_bytes() == files[1].read_bytes()
             counts["reopens"] += 2
         data = files[0].read_bytes()
         offset = 0 if read == "read" else data.rfind(b"\n", 0, -1) + 1
         for cut in range(offset, len(data)):
-            for i, exe in enumerate((blood, rust)):
+            for i, exe in enumerate((current, prior)):
                 files[i].write_bytes(data[:cut])
                 assert json.loads(invoke(exe, read, dirs[i])) == history[:-1]
                 assert files[i].read_bytes() == data[:offset]
                 counts["cuts"] += 1
-        for i, exe in enumerate((blood, rust)):
+        for i, exe in enumerate((current, prior)):
             files[i].write_bytes(data[:offset] + bytes([data[offset] ^ 64]) + data[offset+1:])
             assert json.loads(invoke(exe, read, dirs[i])) == history[:-1]
             counts["corrupt_tail"] += 1
@@ -144,7 +144,7 @@ def stores(root):
     for op, n, size in [("sync", 1, 4 << 20), ("append", 300, None)]:
         text = event(1).replace('"m"', '"' + "m" * (60000 if size is None else 1) + '"')
         dirs = [root / f"{op}-large-{i}" for i in range(2)]
-        for exe, d in zip([rust, blood], dirs):
+        for exe, d in zip([prior, current], dirs):
             assert invoke(exe, op, d, text, n) is not None
         paths = sorted((dirs[0] / "wal").iterdir())
         assert len(paths) == (1 if size else 2)
@@ -152,8 +152,8 @@ def stores(root):
             if size:
                 assert path.stat().st_size == size
             assert path.read_bytes() == (dirs[1] / "wal" / path.name).read_bytes()
-        events = invoke(blood, "read", dirs[0])
-        assert events is not None and events == invoke(rust, "read", dirs[1])
+        events = invoke(current, "read", dirs[0])
+        assert events is not None and events == invoke(prior, "read", dirs[1])
         counts["preallocated" if size else "rotated"] += 1
 
 
@@ -163,10 +163,10 @@ def tokens(root):
 
     for exp, valid in [(41,b'0'), (42,b'1'), (43,b'1')]:
         claims = json.dumps(dict(exp=exp,sub='u',syncGroups=['a'],workspaceId='w'))
-        token = invoke(blood, 'sign', root, claims)
+        token = invoke(current, 'sign', root, claims)
         assert compare('verify',root,token.decode()) == valid
     for groups, valid in [([], b"1"), (["a", "b c"], b"1"), (["a", ""], b"0"), (["a,b"], b"0"), ([","], b"0"), ("a", b"0"), (None, b"0")]:
-        token = invoke(blood, "sign", root, json.dumps(dict(sub="u", workspaceId="w", syncGroups=groups))).decode()
+        token = invoke(current, "sign", root, json.dumps(dict(sub="u", workspaceId="w", syncGroups=groups))).decode()
         assert compare("verify", root, token) == valid, groups
     for alg in ["HS256", "none", "HS512", "RS256", None]:
         for exp in [41, 42, 43, None, "42", False]:
@@ -275,7 +275,7 @@ def presence(port):
 
 @contextlib.contextmanager
 def serving(exe, port, root):
-    p = subprocess.Popen([exe, "serve", root], stderr=subprocess.PIPE)
+    p = subprocess.Popen([exe, "serve", root, str(port)], stderr=subprocess.PIPE)
     try:
         for _ in range(100):
             try:
@@ -289,7 +289,7 @@ def serving(exe, port, root):
     finally:
         p.terminate()
         err = p.communicate(timeout=10)[1]
-        assert not err and (exe != blood or p.returncode == 0), (p.returncode, err)
+        assert not err and p.returncode == 0, (p.returncode, err)
 
 
 def network(root, bench):
@@ -303,7 +303,8 @@ def network(root, bench):
         for mime, data in [("application/json", text.encode()), ("application/x-syncbase-bin", compare("bin", root, text))]:
             posts.append((f"POST /sync/{route}?user=u&groups=a,b HTTP/1.1\r\nHost: x\r\nContent-Type: {mime}\r\n"
                           f"Accept: {mime}\r\nContent-Length: {len(data)}\r\n\r\n").encode() + data)
-    for exe, port in [(rust,19452), (blood,19451)]:
+    # Probes up to 0.0.18 take no port and always use 19451.
+    for exe, port in [(prior,19451), (current,19452)]:
         with serving(exe, port, root):
             with connect(port) as slow:
                 slow.sendall(b"GET /health HTTP/1.1\r\nHost:")
@@ -322,9 +323,9 @@ def network(root, bench):
             results.append(replies)
             peers.append(presence(port))
     if bench:
-        with serving(rust, 19452, root), serving(blood, 19451, root):
-            times = paired([19452, 19451], lambda port: asyncio.run(bench_http(port)))
-            print("health req/s Rust Blood time-ratio", *(round(1e9/t) for t in times), round(times[1]/times[0], 2))
+        with serving(prior, 19451, root), serving(current, 19452, root):
+            times = paired([19451, 19452], lambda port: asyncio.run(bench_http(port)))
+            print("health req/s prior current time-ratio", *(round(1e9/t) for t in times), round(times[1]/times[0], 2))
     assert peers[0] == peers[1], peers
     counts["ws"] += 2
     for a, b in zip(*results):
@@ -349,8 +350,8 @@ def benchmark(root):
     wire.write_bytes(compare("bin", root, data))
     for op, n in [("append",10000), ("sync",100), ("json",10000), ("wire",10000)]:
         path = wire if op == "wire" else root / op
-        times = paired([rust,blood], lambda exe: invoke(exe,op,path,data,n))
-        print(op, "ns/op Rust Blood ratio", *(round(t,2) for t in times), round(times[1]/times[0],2))
+        times = paired([prior,current], lambda exe: invoke(exe,op,path,data,n))
+        print(op, "ns/op prior current ratio", *(round(t,2) for t in times), round(times[1]/times[0],2))
 
 
 with tempfile.TemporaryDirectory() as temp:

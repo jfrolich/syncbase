@@ -1,0 +1,8 @@
+namespace syncbase.server_main
+
+pub fn main() -> u8 {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.sys.Random.Live, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        provide { syncbase.native_store.Disk, syncbase.server.Dup, std.os.Libc } { syncbase.server.run() }
+    }
+}

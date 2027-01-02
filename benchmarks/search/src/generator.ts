@@ -8,7 +8,7 @@
  *
  * Every row is a pure function of `(seed, index)`, so a run can regenerate any
  * row without storing it. Words are lowercase ASCII letters separated by
- * single spaces, so the Rust `word` tokenizer yields exactly the words.
+ * single spaces, so the engine's `word` tokenizer yields exactly the words.
  */
 
 import type { ModelSchema, SchemaDescriptor } from "../../../packages/client/src/index.ts";

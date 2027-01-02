@@ -107,7 +107,8 @@ priv fn call(h: u64, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js }
         return
     }
     defer put_engine(h, id, move s)
-    provide { JsObjects(store), JsCommands, JsClock, NoLog(0), syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None } { run_engine(h, mut s.slot[0u64], op, mut r)? }
+    let engine = s.view_of_mut()
+    provide { JsObjects(store), JsCommands, JsClock, NoLog(0), syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None } { run_engine(h, mut engine[0], op, mut r)? }
 }
 
 /// Only the engine: a command may call others while this one works.

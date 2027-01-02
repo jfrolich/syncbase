@@ -32,8 +32,8 @@ class Issue extends Model {
   @field({ type: "number", default: () => 0 }) accessor priority = 0;
 }
 
-describe("Real Rust syncbase-wasm end-to-end integration", () => {
-  test("Rust WASM subscription_hash matches TypeScript bit-for-bit", async () => {
+describe("Real @syncbase/wasm end-to-end integration", () => {
+  test("WASM subscriptionHash matches TypeScript bit-for-bit", async () => {
     const wasm = await loadSyncbaseWasm();
     for (const [m, idx, val] of [
       ["Issue", "teamId", "eng"],
@@ -104,7 +104,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     tab2.dispose();
   });
 
-  test("Cloudflare R2 + Rust WASM codec serves multi-block partial queries via HTTP Range reads and Rust compaction", async () => {
+  test("Cloudflare R2 + WASM codec serves multi-block partial queries via HTTP Range reads and WASM compaction", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Issue]);
     // Small blockSize forces multiple data & posting blocks inside one segment.
@@ -165,7 +165,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     expect(r2.fullReadCount).toBe(1);
     expect(r2.rangeReadCount).toBeGreaterThanOrEqual(3); // trailer + footer + posting + data block(s)
 
-    // Patch one issue in L0 #2, flush, and run real Rust WASM k-way compaction!
+    // Patch one issue in L0 #2, flush, and run real WASM k-way compaction!
     await seq.commitBatch({
       userId: "alice",
       syncGroups: ["team:t2"],
@@ -211,7 +211,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     });
   });
 
-  test("OpfsWorkerHost handles init, a local write, flushL0, and get over Rust WASM", async () => {
+  test("OpfsWorkerHost handles init, a local write, flushL0, and get over WASM", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Issue]);
     const host = new OpfsWorkerHost(wasm);
@@ -237,7 +237,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     expect(row.fields.title).toEqual({ seq: 1, kind: "scalar", value: "Stored in Worker" });
   });
 
-  test("Rust WASM overlay sits as top LSM layer: posting indexes, sync groups, range scans & named forks", async () => {
+  test("WASM overlay sits as top LSM layer: posting indexes, sync groups, range scans & named forks", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Issue]);
     // The engine on its own (a host runs the same engine; its overlays are covered by the host suites).

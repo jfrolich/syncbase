@@ -28,7 +28,7 @@ and two loader knobs,
 The loader knobs exist because the default load is slow: most of its time is
 the sequencer evicting rows from its in-memory engine after each
 consolidation once more than `maxLoadedRows` are loaded
-(`WorkspaceSequencer.evictColdRows` -> Rust `evict_rows`, which rewrites the
+(`WorkspaceSequencer.evictColdRows` -> the engine's `evict_rows`, which rewrites the
 engine's in-memory segments): 83% of CPU in a 40k-row profile, about 4 s per
 1,000 rows, so a 1M-row load does not finish in 30 minutes. Turning eviction
 off instead runs the engine out of wasm32 memory near 400k rows. Raising

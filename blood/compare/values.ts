@@ -1,15 +1,15 @@
-/** bun blood/compare/values.ts --rust <rust.wasm> --blood <blood.wasm> --seeds 20000 */
+/** bun blood/compare/values.ts --prior <old.wasm> --current <new.wasm> --seeds 20000 */
 import { arg, Engine, frame, IDS, keyed, MODELS, rng, row, same, utf8, value, W } from "./shared";
 import { epochProgram, misshapen, numberTexts } from "./programs";
 
-const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
+const prior = new Engine("prior", arg("prior")), current = new Engine("current", arg("current"));
 const seeds = Number(arg("seeds", "200"));
 const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes", "wire", "logs", "fractional", "utf16", "mutations", "commands", "compact", "declarative", "migrations", "takeovers", "walBatches", "epochPrograms"];
 const counts: Record<string, number> = { rejected: 0 };
 let seed = 0;
 function check(op: number, data: Uint8Array) {
   try {
-    const a = rust.values(op, data), b = blood.values(op, data);
+    const a = prior.values(op, data), b = current.values(op, data);
     same(`seed ${seed}, op ${op}`, a, b);
     const name = typeof a === "number" ? "rejected" : ops[op]!;
     counts[name] = (counts[name] ?? 0) + 1;
@@ -198,7 +198,7 @@ if (process.argv.includes("--bench")) {
     [12,writes.done()],
   ] as const) {
     check(op,data);
-    const ms = [rust,blood].map(engine=>{
+    const ms = [prior,current].map(engine=>{
       const times=[];
       for(let j=0;j<7;j++) {
         const start=performance.now();
@@ -207,6 +207,6 @@ if (process.argv.includes("--bench")) {
       }
       return times.sort((a,b)=>a-b)[3]!;
     });
-    console.log(`${ops[op]} rust ${ms[0]!.toFixed(2)} us blood ${ms[1]!.toFixed(2)} us ratio ${(ms[1]!/ms[0]!).toFixed(2)}`);
+    console.log(`${ops[op]} prior ${ms[0]!.toFixed(2)} us current ${ms[1]!.toFixed(2)} us ratio ${(ms[1]!/ms[0]!).toFixed(2)}`);
   }
 }

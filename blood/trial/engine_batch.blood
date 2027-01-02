@@ -11,7 +11,7 @@ priv fn stage_one_batch(batch: syncbase.core.ServerBatch, manifest: syncbase.cor
     })? }
 }
 
-// Compare the staging function to a Rust engine after each attempted batch.
+// Answers what the staging function made of each attempted batch.
 // Only previously returned results are used as inputs to the next stage.
 priv fn staged_batches(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.CommandHost } fails { syncbase.core.Error } {
     let manifest = syncbase.core.Manifest.new()

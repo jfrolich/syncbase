@@ -1,5 +1,5 @@
 /**
- * The cases of Rust's own query tests (`query/tests.rs`, `query/index_exec/tests.rs`) that are data:
+ * Query tests that are data:
  * a schema, writes and flushes, a query, and what the test asserts of the answer. `query.ts` runs
  * them through both engines. Rows are written whole, as a flush of the engine writes them.
  */

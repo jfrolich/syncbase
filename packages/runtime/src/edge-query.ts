@@ -1,6 +1,6 @@
 /**
  * RFC 0003 section 9: the edge reader. `POST /sync/query`, `/sync/aggregate`,
- * `/sync/explain` and `/sync/partial` run one Rust `PartitionedExecution`
+ * `/sync/explain` and `/sync/partial` run one `PartitionedExecution` of the engine
  * over range reads of the workspace's (or its partitions') row segments and
  * index files, with each partition's unflushed rows as its tail. This
  * module only moves bytes: it loads manifests, asks the owner for the tail,

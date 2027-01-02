@@ -493,7 +493,7 @@ export class PartitionedEdgeSegmentReader {
 
   /**
    * One execution over every partition (RFC 0003 section 9.5): each
-   * partition's index, segments and tail, merged by the Rust executor.
+   * partition's index, segments and tail, merged by the engine's executor.
    */
   private async run(
     opts: PartitionedDeclarativeReadOptions,

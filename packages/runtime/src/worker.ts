@@ -629,7 +629,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           if (queryOnly && !partitions?.length) return spec.aggregate ? { groups: [], totalGroups: 0, hasNext: false, headSeq: 0 }
             : { hits: [], hasNext: false, headSeq: 0, ...(spec.includeTotal && { total: 0 }) };
           if (partitions && partitions.length > 0) {
-            // One execution over every partition, merged in Rust.
+            // One execution over every partition, merged in the engine.
             const partBase = { ...base, partitionIds: partitions };
             return url.pathname === "/sync/query"
               ? await partReader.readDeclarativeQuery(partBase)

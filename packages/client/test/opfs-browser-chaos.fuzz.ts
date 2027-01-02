@@ -1,7 +1,7 @@
 /**
  * Real Chromium OPFS + Web Locks + Worker-Termination Chaos Test (Wave 2B)
  *
- * Runs `OpfsWorkerHost` + real Rust WASM inside a real Chromium Dedicated Worker
+ * Runs `OpfsWorkerHost` + the real WASM engine inside a real Chromium Dedicated Worker
  * using real `navigator.storage.getDirectory()`, real `FileSystemSyncAccessHandle`,
  * and real `navigator.locks` via `agent-browser`:
  * 1. Worker 1 persists confirmed rows + offline pending writes to real OPFS.
@@ -18,7 +18,6 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ENGINE_WASM, rustEngine, onRust } from "../../../scripts/rust-engine.ts";
 import { rid } from "./rid.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
@@ -317,7 +316,7 @@ describe("Real Chromium OPFS + Web Locks + Worker-kill chaos", () => {
   test.if(HAS_AGENT_BROWSER)(
     "survives hard worker.terminate() mid-flush, Web Locks handoff, and full tab reload in real Chromium",
     async () => {
-      // Bundle the real worker with OpfsWorkerHost + syncbase-wasm
+      // Bundle the real worker with OpfsWorkerHost + @syncbase/wasm
       const tmpDir = mkdtempSync(join(tmpdir(), "syncbase-opfs-worker-"));
       const tmpWorkerPath = join(tmpDir, "worker-entry.ts");
       writeFileSync(tmpWorkerPath, WORKER_ENTRY_SOURCE);
@@ -327,7 +326,6 @@ describe("Real Chromium OPFS + Web Locks + Worker-kill chaos", () => {
           entrypoints: [tmpWorkerPath],
           target: "browser",
           format: "esm",
-          plugins: onRust ? [rustEngine] : [],
         });
         if (!built.success) {
           throw new Error(`Worker bundle failed: ${built.logs.map((l) => l.message).join("\n")}`);
@@ -336,7 +334,7 @@ describe("Real Chromium OPFS + Web Locks + Worker-kill chaos", () => {
       } finally {
         rmSync(tmpDir, { recursive: true, force: true });
       }
-      const wasmBytes = readFileSync(ENGINE_WASM);
+      const wasmBytes = readFileSync(resolve(REPO_ROOT, "packages/wasm/pkg/syncbase_wasm_bg.wasm"));
 
       const server = Bun.serve({
         port: 0,

@@ -56,12 +56,12 @@ priv fn Gate.enter<T: std.Portable + std.Shareable>(g: Gate<T>, n: u64) {
     g.seats.acquire(n)
     let _ = g.waiting.fetch_sub(1,.AcqRel)
 }
-fn Gate.read<T: std.Portable + std.Shareable, R: ?Discard>(g: Gate<T>, f: |T| -> R from { f }) -> R {
+fn Gate.read<T: std.Portable + std.Shareable, R: ?Discard + std.Storable>(g: Gate<T>, f: |T| -> R from { f }) -> R {
     g.enter(1)
     g.seated(f)
 }
 /// The same if neither a writer nor many readers are in the way.
-fn Gate.try_read<T: std.Portable + std.Shareable, R: ?Discard>(g: Gate<T>, f: |T| -> R from { f }) -> Option<R> {
+fn Gate.try_read<T: std.Portable + std.Shareable, R: ?Discard + std.Storable>(g: Gate<T>, f: |T| -> R from { f }) -> Option<R> {
     // Others hold the door for a moment as they pass.
     for _ in 0..32 {
         if g.waiting.load(.Acquire) > 0 { return .None }
@@ -73,7 +73,7 @@ fn Gate.try_read<T: std.Portable + std.Shareable, R: ?Discard>(g: Gate<T>, f: |T
     .None
 }
 /// Read, with the door and a seat in hand.
-priv fn Gate.seated<T: std.Portable + std.Shareable, R: ?Discard>(g: Gate<T>, f: |T| -> R from { f }) -> R {
+priv fn Gate.seated<T: std.Portable + std.Shareable, R: ?Discard + std.Storable>(g: Gate<T>, f: |T| -> R from { f }) -> R {
     let s = g.take()
     let mine = s.share()
     g.put(move s)
@@ -83,7 +83,7 @@ priv fn Gate.seated<T: std.Portable + std.Shareable, R: ?Discard>(g: Gate<T>, f:
     g.seats.release(1)
     r
 }
-fn Gate.write<T: std.Portable + std.Shareable, R: ?Discard>(g: Gate<T>, f: |mut T| -> R from { f }) -> R {
+fn Gate.write<T: std.Portable + std.Shareable, R: ?Discard + std.Storable>(g: Gate<T>, f: |mut T| -> R from { f }) -> R {
     g.enter(SEATS)
     let one = alone(g.take())
     let r = f(mut one[0])

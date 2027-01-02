@@ -52,7 +52,7 @@ type SortableField<T> = (keyof T & string) | "_id" | "_score";
 
 /**
  * Chainable, reactive query builder over `SyncedStore`. Each read subscribes a live query
- * on the engine host (Rust `syncbase-core::query`, RFC 0004 section 8.2) and returns the
+ * on the engine host (RFC 0004 section 8.2) and returns the
  * cached result.
  *
  * - A query of a partial model is never answered by downloading the model or a slice of it: the

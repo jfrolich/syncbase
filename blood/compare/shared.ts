@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 
-export { arg, Engine, EMPTY, files, frame, IDS, issueId, In, issueRow, rid, type Json, jsonText, keyed, MODELS, reclaimedEarlier, rng, type Rng, row, same, transforms, utf8, W, value };
+export { arg, Engine, EMPTY, files, frame, IDS, issueId, In, issueRow, rid, type Json, jsonText, keyed, MODELS, rng, type Rng, row, same, transforms, utf8, W, value };
 
 const arg = (name: string, fallback?: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -94,13 +94,12 @@ class Engine {
     return offset + len > data.length ? -2n : answer(data.subarray(offset, offset + len));
   }
   private alloc(n: number): number {
-    const p = Number(this.e.trial_alloc ? this.e.trial_alloc(n) : this.e.blood_alloc!(Math.max(n, 1), 16)) >>> 0;
+    const p = Number(this.e.blood_alloc!(Math.max(n, 1), 16)) >>> 0;
     if (!p) throw new Error(`${this.name}: out of memory (${n} bytes)`);
     return p;
   }
   private free(p: number, n: number) {
-    if (this.e.trial_free) this.e.trial_free(p, n);
-    else this.e.blood_free!(p, Math.max(n, 1));
+    this.e.blood_free!(p, Math.max(n, 1));
   }
   /** Calls `fn(...lead, ptr, len of each input, ...tail)`. */
   private call(fn: string, lead: (number | bigint)[], inputs: Uint8Array[], tail: (number | bigint)[] = []): number {
@@ -137,11 +136,10 @@ class Engine {
   }
   scan(m: Uint8Array, after: Uint8Array, limit: number) { return this.result(this.scanLen(m, after, limit)); }
   build(frame: Uint8Array, block: number): Uint8Array {
-    const r = this.result(this.call("trial_build_segment", [], [frame], [block, this.out, OUT]));
-    if (typeof r === "number") throw new Error("the generator wrote a rows frame Rust rejects");
+    const r = this.result(this.call("sb_build_segment", [], [frame], [block, this.out, OUT]));
+    if (typeof r === "number") throw new Error("the generator wrote a bad rows frame");
     return r;
   }
-  contradicts(segment: Uint8Array) { return this.call("trial_contradicts", [], [segment]) === 1; }
   indexLen(op: number, data: Uint8Array) { return this.call("sb_index", [op], [data], [this.out, OUT]); }
   index(op: number, data: Uint8Array) { return this.result(this.indexLen(op, data)); }
   store(op: number, data: Uint8Array) { return this.result(this.call("sb_store", [op], [data], [this.out, OUT])); }
@@ -171,7 +169,7 @@ class Engine {
 }
 
 type Json = null | boolean | number | bigint | string | Json[] | { [k: string]: Json };
-/** JSON text with bigints as integers, as serde_json writes them. */
+/** JSON text with bigints as integers. */
 const jsonText = (x: Json): string => {
   if (typeof x === "bigint") return String(x);
   if (Array.isArray(x)) return `[${x.map(jsonText).join()}]`;
@@ -182,7 +180,7 @@ const jsonText = (x: Json): string => {
 const utf8 = (s: string) => new TextEncoder().encode(s);
 const EMPTY = new Uint8Array();
 
-/** The row codec of `crates/syncbase-core/src/value.rs`, written by hand here. */
+/** The row codec of `blood/core/row.blood`, written by hand here. */
 class W {
   private b = new Uint8Array(1024);
   private n = 0;
@@ -380,11 +378,6 @@ function issueRow(r: Rng, i: number, seq: number): Uint8Array {
 }
 
 const show = (x: unknown) => (x instanceof Uint8Array ? `${x.length} bytes ${Buffer.from(x).toString("hex").slice(0, 400)}` : String(x));
-/** Whether only Blood says that a call to reclaim (21) left nothing: its layers have fewer parts to free. */
-function reclaimedEarlier(code: number, rust: unknown, blood: unknown) {
-  return code === 21 && rust instanceof Uint8Array && blood instanceof Uint8Array && rust[0] === 0 && blood[0] === 1;
-}
-
 function same(what: string, a: unknown, b: unknown) {
   const eq = a instanceof Uint8Array && b instanceof Uint8Array ? Buffer.compare(a, b) === 0 : a === b;
   if (eq) return;
@@ -392,5 +385,5 @@ function same(what: string, a: unknown, b: unknown) {
   if (a instanceof Uint8Array && b instanceof Uint8Array) while (a[at] === b[at] && at < a.length) at++;
   // What comes shortly before the first difference tells where it is.
   const near = (x: unknown) => (x instanceof Uint8Array && at > 200 ? `${show(x)}\n        at ${at}: ${JSON.stringify(Buffer.from(x.subarray(at - 120, at + 60)).toString("latin1"))}` : show(x));
-  throw new Error(`${what}\n  rust  ${near(a)}\n  blood ${near(b)}`);
+  throw new Error(`${what}\n  prior   ${near(a)}\n  current ${near(b)}`);
 }

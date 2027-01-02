@@ -1,5 +1,5 @@
 /**
- * The row state of a test server (`InMemoryServerBackend`s of the client suites): the Rust
+ * The row state of a test server (`InMemoryServerBackend`s of the client suites): the
  * engine (WASM) folding the server's committed events. Commands expand here, against the
  * server's row, as the runtime's commit pipeline does: the events it returns carry their
  * primitive ops, never `command` ops.

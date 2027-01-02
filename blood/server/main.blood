@@ -57,7 +57,7 @@ priv fn sockets(rt: Runtime) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } 
 pub extern service Dup { fn dup(fd: i32) -> i32 = "dup" }
 
 /// Listeners for that many reactors, all of the same port.
-priv fn bind(ip: std.sys.Ipv4Addr, port: u16, reactors: u64) -> Vec<std.os.Fd> from {} needs { std.sys.Net, Dup } fails { std.sys.IoError } {
+priv fn bind(ip: std.sys.Ipv4Addr, port: u16, reactors: u64) -> Vec<std.os.Fd> from {} needs { std.sys.Net, Dup, std.os.Libc } fails { std.sys.IoError } {
     let one = std.sys.Net.listen(std.sys.SocketAddr.v4(ip,port),std.sys.ListenOptions { backlog: 1024 })?
     let ok = (try std.sys.Net.set_nonblocking(one,true)).is_ok()
     let raw = one.borrow().raw_fd()
@@ -117,7 +117,7 @@ priv fn trim(mut kept: u64) needs { std.sys.Fs } {
 }
 
 /// Serve until a signal: `false` if the port or a thread is not to be had.
-pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals, Dup } {
+pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals, Dup, std.os.Libc } {
     let .Ok(ip) = try std.sys.Ipv4Addr.parse(host) else { return false }
     let .Ok(watcher) = try std.sys.Signals.open([.Int,.Term]) else { return false }
     defer { let _ = try watcher.close() }
@@ -163,40 +163,39 @@ pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks,
     !broken.load(.Acquire)
 }
 
-pub fn main() -> u8 {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live,
-        std.sys.SystemProcess, std.sys.Random.Live, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live } {
-        let args = std.os.args()
-        let .Some(path) = arg(args,"schema") else { return usage("--schema <schema.json | syncbase.lock.json> is required") }
-        let .Ok(data) = try std.sys.Fs.read(path) else { return usage("--schema $path: cannot read schema") }
-        let .Ok(loaded) = try load_schema(data) else { return usage("--schema $path: invalid schema") }
-        if (server_only_model(data) ?? .None) is .Some(name) { return usage("--schema $path: model '$name' is server-only, and this server runs no server commands to write it") }
-        let secret = arg(args,"jwt-secret") ?? ""
-        let dev = flag(args,"dev-auth")
-        if dev && secret != "" { return usage("--dev-auth and a JWT secret exclude each other") }
-        if !dev && secret == "" { return usage("no authentication: pass --jwt-secret (or SYNCBASE_JWT_SECRET), or --dev-auth for local development") }
-        let fsync = arg(args,"wal-fsync") ?? "true"
-        let opts = Options { auth: if dev { .Dev } else { .Jwt(secret) }, schema: loaded.descriptor,
-            schema_version: loaded.schema_version, min_client_version: loaded.min_client_version,
-            wal_fsync: !flag(args,"no-fsync") && fsync != "false" && fsync != "off" && fsync != "0",
-            cache_bytes: number(args,"cache-mb",256) << 20, flush_rows: number(args,"flush-rows",8192),
-            compact_l0: number(args,"compact-l0",4), job_step_us: number(args,"job-step-us",500),
-            max_group_mutations: number(args,"max-group-mutations",20000), delta_retain: number(args,"delta-retain",50000),
-            rate_limit_per_sec: std.num.min(number(args,"rate-limit-per-sec",0),4294967295) }
-        let .Ok(id_key) = try std.crypto.SipKey.random() else { return usage("the system has no random numbers") }
-        opts.id_key = id_key
-        let .Ok(random) = try std.sys.Random.bytes(16) else { return usage("the system has no random numbers") }
-        opts.new_data_id = std.enc.hex_str(random)
-        let host = arg(args,"host") ?? "127.0.0.1"
-        let port = number(args,"port",0)
-        opts.lanes = number(args,"lanes",4)
-        let threads = number(args,"threads",0)
-        opts.workers = if threads == 0 { 8 } else { std.num.min(threads,256) }
-        opts.reactors = std.num.max(1,std.num.min(std.tasks.Tasks.width(),8))
-        opts.readers = std.num.max(2,std.num.min(std.tasks.Tasks.width(),16))
-        let rt = Runtime.new(arg(args,"data-dir") ?? ".syncbase-data",opts)
-        let ok = provide { syncbase.native_store.Disk, Dup } { provide { syncbase.native_store.EagerFs(opts.wal_fsync) } { serve(rt,host,if port > 65535 { 0 } else { port.to_u16() }) } }
-        rt.close()
-        if ok { 0 } else { usage("serve failed") }
-    }
+/// The server as a program: its settings are the arguments, or else the environment.
+pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net,
+    std.sys.Signals, syncbase.native_store.Disk, Dup, std.os.Libc } {
+    let args = std.os.args()
+    let .Some(path) = arg(args,"schema") else { return usage("--schema <schema.json | syncbase.lock.json> is required") }
+    let .Ok(data) = try std.sys.Fs.read(path) else { return usage("--schema $path: cannot read schema") }
+    let .Ok(loaded) = try load_schema(data) else { return usage("--schema $path: invalid schema") }
+    if (server_only_model(data) ?? .None) is .Some(name) { return usage("--schema $path: model '$name' is server-only, and this server runs no server commands to write it") }
+    let secret = arg(args,"jwt-secret") ?? ""
+    let dev = flag(args,"dev-auth")
+    if dev && secret != "" { return usage("--dev-auth and a JWT secret exclude each other") }
+    if !dev && secret == "" { return usage("no authentication: pass --jwt-secret (or SYNCBASE_JWT_SECRET), or --dev-auth for local development") }
+    let fsync = arg(args,"wal-fsync") ?? "true"
+    let opts = Options { auth: if dev { .Dev } else { .Jwt(secret) }, schema: loaded.descriptor,
+        schema_version: loaded.schema_version, min_client_version: loaded.min_client_version,
+        wal_fsync: !flag(args,"no-fsync") && fsync != "false" && fsync != "off" && fsync != "0",
+        cache_bytes: number(args,"cache-mb",256) << 20, flush_rows: number(args,"flush-rows",8192),
+        compact_l0: number(args,"compact-l0",4), job_step_us: number(args,"job-step-us",500),
+        max_group_mutations: number(args,"max-group-mutations",20000), delta_retain: number(args,"delta-retain",50000),
+        rate_limit_per_sec: std.num.min(number(args,"rate-limit-per-sec",0),4294967295) }
+    let .Ok(id_key) = try std.crypto.SipKey.random() else { return usage("the system has no random numbers") }
+    opts.id_key = id_key
+    let .Ok(random) = try std.sys.Random.bytes(16) else { return usage("the system has no random numbers") }
+    opts.new_data_id = std.enc.hex_str(random)
+    let host = arg(args,"host") ?? "127.0.0.1"
+    let port = number(args,"port",0)
+    opts.lanes = number(args,"lanes",4)
+    let threads = number(args,"threads",0)
+    opts.workers = if threads == 0 { 8 } else { std.num.min(threads,256) }
+    opts.reactors = std.num.max(1,std.num.min(std.tasks.Tasks.width(),8))
+    opts.readers = std.num.max(2,std.num.min(std.tasks.Tasks.width(),16))
+    let rt = Runtime.new(arg(args,"data-dir") ?? ".syncbase-data",opts)
+    let ok = provide { syncbase.native_store.EagerFs(opts.wal_fsync) } { serve(rt,host,if port > 65535 { 0 } else { port.to_u16() }) }
+    rt.close()
+    if ok { 0 } else { usage("serve failed") }
 }

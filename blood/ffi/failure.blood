@@ -1,4 +1,4 @@
-/// Why a call fails, as `FfiError` of `crates/syncbase-ffi` tells it.
+/// Why a call fails, as `FfiError` of the Swift and Kotlin sources tells it.
 namespace syncbase.ffi
 
 pub enum Failure {

@@ -1,14 +1,14 @@
 /**
  * RFC 0003 Phase 4a: compaction of the server's search index, and reindex.
  *
- * Index files form tiered sorted runs (RFC 0003 section 6.3, Rust
- * `index::runs`, the same policy the engine uses): consolidation adds a
+ * Index files form tiered sorted runs (RFC 0003 section 6.3,
+ * `blood/core/index_runs.blood`, the same policy the engine uses): consolidation adds a
  * one-file run of tier 0; when a tier holds `fanIn` (8) runs they are
  * merged into one run of the next tier; a run whose superseded share passes
  * 30% is rewritten on its own (reclaim); `force` merges every run into one.
  * `manifest.json` lists every run's summary and the files of the runs
  * consolidation wrote; an immutable `manifests/idx-<id>.json`
- * (`manifest.index.levels`) lists the files of the others. Rust picks each
+ * (`manifest.index.levels`) lists the files of the others. The engine picks each
  * step (`indexPickJob`), merges with a resumable `IndexMergeJob` over range
  * reads (`runIndexMerge`), lays out the result (`indexAfterJob`) and
  * computes the swap (`indexRebase`); this module moves the bytes and
@@ -212,7 +212,7 @@ export function indexNeedsReindex(index: ManifestIndex, fingerprints: Readonly<R
   return neverIndexed(index, segments) || Object.keys(fingerprints).some((model) => !indexedFor(index, model, fingerprints[model]));
 }
 
-/** Rust `IndexCompactionOptions` JSON with the host defaults. */
+/** `IndexCompactionOptions` as the engine's JSON, with the host defaults. */
 export function indexCompactionOptionsJson(opts: IndexCompactionOptions = {}): string {
   return JSON.stringify({
     fanIn: Math.max(2, opts.fanIn ?? 8),
@@ -501,7 +501,7 @@ function replacedPin(params: CompactIndexParams, keys: string[]): CompactionChec
 /**
  * CAS-swap `manifest.json` to `base`'s index with its runs replaced by
  * `layout.runs` and `levels` set to `levelsKey`, rebased onto manifests that
- * only gained runs from consolidation (Rust `rebase_index`). The swap adds
+ * only gained runs from consolidation (the engine's `rebase_index`). The swap adds
  * `pin`'s checkpoint. `fenced`: the manifest names another compactor epoch
  * than `base`. A swap given up leaves the step's outputs to the caller
  * (`discardStepOutputs` on the returned manifest).

@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Write `exports.c`, the C functions of `syncbase_ffiFFI.h`, and `ops.h`, the numbers of `ops.blood`.
 
-    python3 blood/ffi/generate.py <the Rust library>
+    python3 blood/ffi/generate.py
 
-The checksums come from the Rust library, which has them from the same scaffolding as the
-generated Swift and Kotlin. Run it again when `crates/syncbase-ffi` changes what it exports.
+The checksums are those that the Swift and Kotlin sources ask for. Run it again when the
+header changes.
 """
-import ctypes, os, re, sys
+import os, re
 
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.join(here, "..", "..")
 header = open(os.path.join(root, "packages/swift/Sources/CSyncbaseFFI/syncbase_ffiFFI.h")).read()
-rust = ctypes.CDLL(os.path.abspath(sys.argv[1]))
+swift = open(os.path.join(root, "packages/swift/Sources/SyncbaseFFI/syncbase_ffi.swift")).read()
+checksums = dict(re.findall(r"if \((uniffi_\w+_checksum_\w+)\(\) != (\d+)\)", swift))
 ops = dict(re.findall(r"const ((?:OP|FIRST|MARK)_\w+): [ui]32 = (\d+)", open(os.path.join(here, "ops.blood")).read()))
 
 flat = re.sub(r"(?m)^#.*$", "", re.sub(r"//.*", "", header))
@@ -41,9 +42,7 @@ def function(ret, name, ps, body, status=True):
 
 for kind, name, args in found:
     if "_checksum_" in name:
-        fn = getattr(rust, name)
-        fn.restype = ctypes.c_uint16
-        CHECKS.append(function(kind, name, [], f"return {fn()};", False))
+        CHECKS.append(function(kind, name, [], f"return {checksums[name]};", False))
         continue
     if "_rust_future_" in name:
         if "_complete_" not in name:

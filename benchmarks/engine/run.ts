@@ -9,13 +9,11 @@
  * Every load runs `src/scenario.ts` in its own Bun process; with `--runs n`
  * each runs n times and every number is the median.
  * Writes `results/<label>.json` and `results/<label>.md`.
- * `SYNCBASE_ENGINE=rust` benchmarks the Rust engine instead of the Blood one.
  * `SB_WASM_FILE=<path>` benchmarks another build of the WASM bundle.
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { engineEnv } from "../../scripts/rust-engine.ts";
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -35,7 +33,7 @@ type Result = Record<string, unknown>;
 async function scenario(engine: string, load: string): Promise<Result> {
   const child = Bun.spawn(
     ["bun", path.join(import.meta.dir, "src/scenario.ts"), "--load", load, "--rows", rows],
-    { stdout: "pipe", stderr: "inherit", env: engineEnv() },
+    { stdout: "pipe", stderr: "inherit" },
   );
   const text = await new Response(child.stdout).text();
   if ((await child.exited) !== 0) throw new Error(`${engine}/${load} failed:\n${text}`);

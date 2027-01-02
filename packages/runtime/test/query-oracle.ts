@@ -1,8 +1,8 @@
 /**
  * Brute force for declarative queries, the oracle of the edge reader's differential suite
  * (`edge-read-concurrency.test.ts`): every row is tested against the filter, then sorted and
- * paged. It shares no code with what it checks (the Rust planner, `index_exec`, posting lists,
- * segments, the edge reader); its rows come from a rows-only Rust engine folding the committed
+ * paged. It shares no code with what it checks (the engine's planner, its index executor, posting lists,
+ * segments, the edge reader); its rows come from a rows-only engine folding the committed
  * events, a different engine path (`RowState` merges and key-range scans, no index).
  *
  * It covers the shapes the suite sends, with the engine's contract (RFC 0003 section 9):
@@ -119,7 +119,7 @@ function scoreTerms(f: FilterExpr | null | undefined): Array<[string, string]> {
 const K1 = 1.2;
 const B = 0.75;
 
-/** fdlibm `__ieee754_log` (Rust's `ln`), with basic operations only: `Math.log` may differ in the last bit. */
+/** fdlibm `__ieee754_log` (the engine's `det_ln`), with basic operations only: `Math.log` may differ in the last bit. */
 function ln(x: number): number {
   const view = new DataView(new ArrayBuffer(8));
   view.setFloat64(0, x);

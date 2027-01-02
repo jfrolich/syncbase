@@ -1,5 +1,5 @@
-/// What queries do with rows: filters, sort order, pages and aggregates. Rust's
-/// `query/exec.rs`. Rows are read as they are stored, a field at a time.
+/// What queries do with rows: filters, sort order, pages and aggregates. Rows are
+/// read as they are stored, a field at a time.
 namespace syncbase.core
 
 /// Something that has fields by name: a row, stored or decoded, or a group of an aggregate.

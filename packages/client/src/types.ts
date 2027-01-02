@@ -1,5 +1,5 @@
 /**
- * Wire & engine types mirroring `crates/syncbase-core`.
+ * Wire & engine types mirroring the engine's (`blood/core`).
  */
 
 export * from "./query-types.ts";
@@ -20,7 +20,7 @@ export interface FieldSchema {
   lazy: boolean;
   /** Tokenize string values into full-text posting lists (`__ft:<name>`) inside SBSEG001 segments. */
   fullText?: boolean;
-  /** Built-in CRDT codec identifier (`pn_counter`, `lww_set`, `fractional_order`, `yrs`) for Rust compaction. */
+  /** Built-in CRDT codec identifier (`pn_counter`, `lww_set`, `fractional_order`, `yrs`) for the engine's compaction. */
   crdtCodec?: string;
 }
 
@@ -98,7 +98,7 @@ export interface RowState {
 }
 
 /**
- * Hidden-row predicate matching Rust `syncbase_core::RowState::is_deleted`: an incomplete row,
+ * Hidden-row predicate matching the engine's `RowState.is_deleted`: an incomplete row,
  * or a tombstone (`deletedAt !== null && deletedAt >= (recreatedSeq ?? 0)`; only a newer `Put` resurrects).
  */
 export function isRowDeleted(row: RowState): boolean {
@@ -335,7 +335,7 @@ export function modelSubscriptionHash(model: string): number {
 }
 
 /**
- * 30-bit FNV-1a subscription hash identical to `syncbase_core::subscription_hash`.
+ * 30-bit FNV-1a subscription hash identical to the engine's `subscription_hash`.
  */
 export function subscriptionHash(
   model: string,

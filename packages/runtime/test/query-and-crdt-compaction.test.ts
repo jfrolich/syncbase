@@ -51,7 +51,7 @@ class Doc extends Model {
   @crdtField(FractionalOrderCrdtCodec) accessor order!: any;
 }
 
-describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerger compaction", () => {
+describe("Server-side /sync/query (range, full-text) & WASM built-in CRDT compaction", () => {
   test("Edge /sync/query serves paginated range scans and multi-token full-text searches through the index over range reads", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Doc]);
@@ -148,7 +148,7 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
     expect(encodeCompositeIndexKey(["eng", "2026-01-05"])).toBe("eng\x1f2026-01-05");
   });
 
-  test("L0->L1 Rust WASM compaction folds built-in PN-Counter, LWW-Set, and FractionalOrder CRDT logs without JS hooks", async () => {
+  test("L0->L1 WASM compaction folds built-in PN-Counter, LWW-Set, and FractionalOrder CRDT logs without JS hooks", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Doc]);
     const r2 = new MemoryR2Bucket();
@@ -282,7 +282,7 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
     });
     await seq.flushL0ToR2();
 
-    // Compact L0->L1 purely inside Rust WASM (no JS crdtCompactors passed!)
+    // Compact L0->L1 purely inside WASM (no JS crdtCompactors passed!)
     const compacted = await compactWorkspaceR2({
       r2,
       workspaceId: "ws-crdt-compact",

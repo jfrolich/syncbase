@@ -16,7 +16,7 @@ export type DeclarativeMigrationStep =
 
 /**
  * Language-neutral declarative migration matching `@syncbase/schema`'s
- * `MigrationIR` and Rust `syncbase-core::MigrationIR`.
+ * `MigrationIR` and the engine's `MigrationIR`.
  */
 export interface DeclarativeMigration {
   readonly fromVersion: number;

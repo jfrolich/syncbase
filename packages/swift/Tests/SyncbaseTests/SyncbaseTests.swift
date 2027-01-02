@@ -1030,7 +1030,7 @@ final class SyncbaseTests: XCTestCase {
     }
 
     func testFractionalKeysMatchTheWeb() throws {
-        // Vectors from rocicorp/fractional-indexing, shared with the TS and Rust tests.
+        // Vectors from rocicorp/fractional-indexing, shared with the TS tests.
         let vectors: [(String?, String?, String)] = [
             (nil, nil, "a0"), (nil, "a0", "Zz"), ("a0", nil, "a1"), ("a0", "a1", "a0V"), ("a0V", "a1", "a0l"),
             ("Zz", "a01", "a0"), (nil, "Y00", "Xzzz"), ("bzz", nil, "c000"), ("a0", "a0G", "a08"), ("b125", "b129", "b127"),

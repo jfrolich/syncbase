@@ -24,11 +24,11 @@ OUT="${2:-$ROOT/target/ffi/$TARGET}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
-# Any 64-bit x86, as Rust builds for, and not only those with AVX2.
+# Any 64-bit x86, and not only those with AVX2.
 export BLOOD_CPU="${BLOOD_CPU:-generic}"
 # The oldest macOS and iOS of `packages/swift/Package.swift`; the default is that of the build machine.
-export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
-IOS_TARGET=17.0
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}"
+IOS_TARGET=17.4
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

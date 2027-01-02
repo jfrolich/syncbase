@@ -2,7 +2,7 @@
  * The store's query API on an engine host (RFC 0004 section 8.2): the wire contract of query
  * specs, values and cursors, the `SyncbaseQuery` builder, JS `.filter()` predicates, aggregates,
  * explain, reactivity, partial-load slices and the engine's error messages. The executor itself
- * is the Rust engine's (`crates/syncbase-core/src/query`), tested there.
+ * is the engine's (`blood/core`), tested there.
  */
 import { beforeAll, describe, expect, test } from "bun:test";
 import { autorun } from "@syncbase/reactive";
@@ -118,7 +118,7 @@ async function makeStore() {
 }
 
 describe("query wire contract", () => {
-  test("JS values encode to Rust Value JSON and back", () => {
+  test("JS values encode to the engine's Value JSON and back", () => {
     expect(jsValueToWireValue(5)).toEqual({ t: "I64", v: 5 });
     expect(jsValueToWireValue(-0)).toEqual({ t: "I64", v: -0 });
     expect(jsValueToWireValue(2.5)).toEqual({ t: "F64", v: 2.5 });

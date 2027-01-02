@@ -163,7 +163,7 @@ export function tryGetModelMeta(ctor: Function): ModelMeta | undefined {
 }
 
 /**
- * Build the serializable `SchemaDescriptor` passed to `syncbase-core` / `syncbase-wasm`
+ * Build the serializable `SchemaDescriptor` passed to the engine (`@syncbase/wasm`)
  * and the Cloudflare Sequencer DO.
  */
 export function buildSchemaDescriptor(models: ModelClass[]): SchemaDescriptor {

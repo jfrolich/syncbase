@@ -362,7 +362,7 @@ describe("@syncbase/client", () => {
     expect(engTeam.todos.items.map((t) => t.title)).toEqual(["Public eng task"]);
     expect(await reader.load(Todo, rid("t-sec"))).toBeUndefined();
 
-    // FNV-1a 30-bit subscription hash matches Rust bounds.
+    // FNV-1a 30-bit subscription hash stays within the engine's bounds.
     const h = subscriptionHash("Todo", "teamId", rid("eng"));
     expect(h).toBeGreaterThanOrEqual(0);
     expect(h).toBeLessThanOrEqual(0x3fffffff);

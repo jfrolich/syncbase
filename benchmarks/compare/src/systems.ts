@@ -437,7 +437,7 @@ const NATIVE_SERVER = path.resolve(import.meta.dir, "../../../target/syncbase-se
 
 /**
  * The native server (`blood/server`, built in `blood/` with
- * `blood build server --release --lto full -o ../target/syncbase-server`) in a child process, over the
+ * `blood build server-main --release --lto full -o ../target/syncbase-server`) in a child process, over the
  * same HTTP contract: JSON bodies, or `SBW1` both ways with `binary`.
  */
 export function syncbaseNative(dataDir: string, opts: { binary?: boolean; ws?: boolean } = {}): System {
@@ -447,7 +447,7 @@ export function syncbaseNative(dataDir: string, opts: { binary?: boolean; ws?: b
     binary: opts.binary || opts.ws,
     ws: opts.ws,
     spawn: () => {
-      if (!existsSync(NATIVE_SERVER)) throw new Error(`${NATIVE_SERVER} is missing: run \`blood build server --release --lto full -o ../target/syncbase-server\` in blood/`);
+      if (!existsSync(NATIVE_SERVER)) throw new Error(`${NATIVE_SERVER} is missing: run \`blood build server-main --release --lto full -o ../target/syncbase-server\` in blood/`);
       writeFileSync(schemaFile, JSON.stringify(SCHEMA));
       return [NATIVE_SERVER, "--dev-auth", "--data-dir", dataDir, "--schema", schemaFile];
     },

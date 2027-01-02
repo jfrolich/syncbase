@@ -1,6 +1,6 @@
 /**
  * RFC 0003 Phase 4b: the edge reader's host loop (`runEdgeQuery`) over the
- * Rust `PartitionedExecution` (through WASM). It fetches exactly the ranges
+ * engine's `PartitionedExecution` (through WASM). It fetches exactly the ranges
  * the execution asks for, in one parallel round per step, and is checked
  * against a brute-force evaluation over every row, flushed and hot.
  */

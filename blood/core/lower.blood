@@ -1,4 +1,4 @@
-/// Filters as operations on sets of documents: Rust's `query/index_exec/lower.rs`.
+/// Filters as operations on sets of documents.
 ///
 /// Every node stands for two sets: the documents that surely match, and those that may, whose
 /// rows are then checked against the whole filter. No other document matches. What the index

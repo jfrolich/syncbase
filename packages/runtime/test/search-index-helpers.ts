@@ -1,4 +1,4 @@
-/** Shared by the search index server tests: the schema, a seeded generator of writes, and the Rust invariant check. */
+/** Shared by the search index server tests: the schema, a seeded generator of writes, and the engine's invariant check. */
 
 import type { MutationOp, SchemaDescriptor, SchemaMigration } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";

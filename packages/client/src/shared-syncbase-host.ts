@@ -1,6 +1,6 @@
 /**
  * The engine host (`SharedSyncbaseHost`, RFC 0004) serving every tab of an app, owning:
- * 1. **ONE** Rust `syncbase-wasm` engine with its OPFS replica (`OpfsWorkerHost`), on which
+ * 1. **ONE** `@syncbase/wasm` engine with its OPFS replica (`OpfsWorkerHost`), on which
  *    the tabs' live queries and writes run (`host.ts`).
  * 2. **ONE** upstream `SyncTransport` (one WebSocket per browser) and the sync loop
  *    (`host-sync.ts`); presence, CRDT relays and connection state are fanned out to tabs.
@@ -166,7 +166,7 @@ export type SharedHostMessage =
   | { type: "tokenRequest"; id: number };
 
 export interface SharedSyncbaseHostOptions {
-  /** Lazy or eager Rust `syncbase-wasm` module loader (loaded once across all tabs!). */
+  /** Lazy or eager `@syncbase/wasm` module loader (loaded once across all tabs!). */
   loadWasm: () => Promise<RustWasmModule> | RustWasmModule;
   /** Optional OPFS host tuning / test root directory. */
   opfsOptions?: OpfsWorkerHostOptions;

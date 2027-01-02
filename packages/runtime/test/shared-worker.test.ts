@@ -138,9 +138,9 @@ function createTestHub() {
   return new InMemorySyncHub(backend);
 }
 
-describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS across tabs)", () => {
+describe("SharedWorker and Web-Locks leader hosts (1 WASM engine + OPFS + 1 WS across tabs)", () => {
   // Host-backed tabs (RFC 0004 Phase 2b): the host runs the sync loop for both.
-  test("two host-backed tabs share one Rust WASM instance, one upstream WS, live cross-tab sync, and OPFS SBSEG001 persistence", async () => {
+  test("two host-backed tabs share one WASM instance, one upstream WS, live cross-tab sync, and OPFS SBSEG001 persistence", async () => {
     const wasm = await loadSyncbaseWasm();
     const schema = buildSchemaDescriptor([Card]);
     const hub = createTestHub();
@@ -199,7 +199,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     await storeA.connect();
     await storeB.connect();
 
-    // ONE Rust WASM load and ONE upstream WebSocket connect across both tabs!
+    // ONE WASM load and ONE upstream WebSocket connect across both tabs!
     expect(wasmLoads).toBe(1);
     expect(upstreamConnects).toBe(1);
     expect(storeA.persistenceBackend).toBe("host:opfs");
@@ -628,7 +628,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const opfs = createMemoryOpfsRoot();
     const env = createMultiTabEnv();
 
-    // The leader tab's host: one Rust engine on the shared OPFS root and one upstream.
+    // The leader tab's host: one engine on the shared OPFS root and one upstream.
     let hostsOpened = 0;
     const openHost = () => {
       hostsOpened++;

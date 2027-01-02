@@ -24,8 +24,8 @@ import {
   createWasmSegmentCodec,
 } from "../src/index.ts";
 
-describe("Layer 6: Rust/WASM vs TypeScript CRDT codecs and migrations, differential (fast-check)", () => {
-  test("Rust mergeBuiltinCrdt is byte-identical to TS mergeUpdates on random PN-Counter, LWW-Set, FractionalOrder streams", async () => {
+describe("Layer 6: WASM vs TypeScript CRDT codecs and migrations, differential (fast-check)", () => {
+  test("the engine's mergeBuiltinCrdt is byte-identical to TS mergeUpdates on random PN-Counter, LWW-Set, FractionalOrder streams", async () => {
     const wasm = await loadSyncbaseWasm();
 
     fc.assert(
@@ -103,7 +103,7 @@ describe("Layer 6: Rust/WASM vs TypeScript CRDT codecs and migrations, different
     );
   });
 
-  test("Rust SchemaIR declarative migrations, syncGroups and commands match TS across random rows", async () => {
+  test("the engine's SchemaIR declarative migrations, syncGroups and commands match TS across random rows", async () => {
     const wasm = await loadSyncbaseWasm();
     const schemaDef = defineSchema({
       version: 2,
@@ -192,7 +192,7 @@ describe("Layer 6: Rust/WASM vs TypeScript CRDT codecs and migrations, different
     );
   });
 
-  test("Rust spells every number as JavaScript does", async () => {
+  test("the engine spells every number as JavaScript does", async () => {
     const wasm = (await loadSyncbaseWasm()) as any;
     const step = JSON.stringify([{ fromVersion: 1, toVersion: 2, steps: [{ kind: "castField", model: "N", field: "n", toKind: "string" }] }]);
     const bits = new DataView(new ArrayBuffer(8));

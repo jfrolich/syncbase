@@ -1,6 +1,6 @@
 /// Steps in the life of a whole store, for `compare/store.ts`. The files are objects of the
 /// host; the runner holds the manifest as JSON text and passes it in, so that it can hand a
-/// store to the other engine between any two steps. Mirrored by `compare/rust/src/history.rs`.
+/// store to the other engine between any two steps.
 namespace syncbase.trial
 
 priv fn read_texts(mut r: syncbase.core.Input) -> Vec<str> fails { syncbase.core.Error } {

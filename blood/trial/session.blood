@@ -1,6 +1,5 @@
-/// Queries of views and of partitions, for `compare/query.ts`. Mirrored by
-/// `compare/rust/src/session.rs`. What a call answers begins with a byte: 1, or the number of
-/// its error.
+/// Queries of views and of partitions, for `compare/query.ts`. What a call
+/// answers begins with a byte: 1, or the number of its error.
 namespace syncbase.trial
 
 priv fn session_op(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {

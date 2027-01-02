@@ -1,5 +1,5 @@
-// The C side of the interface that UniFFI 0.28 gives `crates/syncbase-ffi`: `exports.c` has its
-// functions and `boundary.c` what they share.
+// The C side of the interface that UniFFI 0.28 generated for the Rust library before this one:
+// `exports.c` has its functions and `boundary.c` what they share.
 //
 // C owns the C memory: it frees the arguments and lets go of the object whatever happens, and
 // calls Blood only for work that needs it, through `sbffi_run`. A trap in Blood ends only that call.

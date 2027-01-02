@@ -29,9 +29,9 @@ pub struct SyncbaseEngine {
     unlogged: bool = false
     followup: Option<JobRequest> = .None
     defer_jobs: bool = false
-    priv clashes: Clashes = Clashes {}
+    clashes: Clashes = Clashes {}
     /// What `take_dropped_writes` reports.
-    priv dropped: Vec<DroppedWrite> = []
+    dropped: Vec<DroppedWrite> = []
     /// Grows when what was fetched before may no longer go in (`read_token`).
     priv token: u64 = 0
     /// Rows the server took away since `token` changed, each by the partition that says so, with its
@@ -53,7 +53,8 @@ pub struct Settled { confirmed: std.BTreeSet<str> = std.BTreeSet.new<str>(), rej
 pub fn SyncbaseEngine.set_rows_only(mut e: SyncbaseEngine, rows_only: bool) fails { Error } {
     e.memtable.set_rows_only(rows_only,e.schema)?
     if move std.mem.replace(mut e.frozen,.None) is .Some(f) {
-        let result = try f.slot[0u64].mem.set_rows_only(rows_only,e.schema)
+        let frozen = f.view_of_mut()
+        let result = try frozen[0].mem.set_rows_only(rows_only,e.schema)
         e.frozen = .Some(move f)
         if result.is_err() { fail .Corrupt }
     }

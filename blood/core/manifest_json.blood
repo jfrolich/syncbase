@@ -1,4 +1,4 @@
-/// Manifests as serde_json writes them, byte for byte, for Rust and the TypeScript hosts.
+/// Manifests as serde_json writes them, byte for byte, for the TypeScript hosts.
 /// `to_json` writes one.
 namespace syncbase.core
 

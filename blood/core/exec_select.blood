@@ -249,7 +249,7 @@ priv fn ordered_key_value(key: str) -> Option<Value> {
 
 priv fn add_count(mut counts: SortedMap<str, u64>, key: str, n: u64) {
     if n == 0 { return }
-    let old = if counts.get_view(key) is .Some(x) { x.to_owned() } else { 0u64 }
+    let old = if counts.get_view(key) is .Some(x) { x } else { 0u64 }
     let _ = counts.insert(key.clone(), old + n)
 }
 

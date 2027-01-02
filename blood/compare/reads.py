@@ -1,6 +1,6 @@
-"""Run in blood/: python compare/reads.py BLOOD_SERVER RUST_SERVER [--histories N] [--seed N].
+"""Run in blood/: python compare/reads.py CURRENT_SERVER PRIOR_SERVER [--histories N] [--seed N].
 Rows that are written again and deleted over many flushes, with few compactions, so that a read
-joins versions from several segments. Many readers at once ask both servers the same, and Blood with
+joins versions from several segments. Many readers at once ask both servers the same, and the current one with
 caches that hold no block, a few of them and all.
 """
 import argparse
@@ -13,12 +13,12 @@ import sys
 import tempfile
 
 parser = argparse.ArgumentParser()
-parser.add_argument('blood')
-parser.add_argument('rust')
+parser.add_argument('current')
+parser.add_argument('prior')
 parser.add_argument('--histories', type=int, default=4)
 parser.add_argument('--seed', type=int, default=1)
 opts = parser.parse_args()
-sys.argv = sys.argv[:1]+[opts.blood, opts.rust]
+sys.argv = sys.argv[:1]+[opts.current, opts.prior]
 from faults import Server  # noqa: E402
 from rows import covered, same_data  # noqa: E402
 
@@ -39,9 +39,9 @@ def history(seed, directory):
     kind, words = rng.randrange(3), 'x'*rng.choice([10, 300, 3000])
     args = ['--flush-rows', '1000000', '--compact-l0', str(rng.choice([4, 100, 100])), '--delta-retain', '500']
     caches = ['0', '1', str(rng.choice([4, 8, 16])), '256']
-    same_data(directory/'rust', *(directory/f'blood{mb}' for mb in caches))
-    servers = [Server(opts.rust, directory/'rust', *args, descriptor=SCHEMA)]
-    servers += [Server(opts.blood, directory/f'blood{mb}', *args, '--cache-mb', mb, descriptor=SCHEMA) for mb in caches]
+    same_data(directory/'prior', *(directory/f'current{mb}' for mb in caches))
+    servers = [Server(opts.prior, directory/'prior', *args, descriptor=SCHEMA)]
+    servers += [Server(opts.current, directory/f'current{mb}', *args, '--cache-mb', mb, descriptor=SCHEMA) for mb in caches]
     head = 0
     for step in range(rng.randint(4, 14)):
         ops = []

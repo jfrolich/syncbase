@@ -39,7 +39,7 @@ pub fn PinCache.contains<V>(c: PinCache<V>, k: str) -> bool { !c.table.is_empty(
 /// The slot of an entry, without marking it as used.
 priv fn PinCache.find<V>(c: PinCache<V>, k: str) -> Option<u64> {
     if c.table.is_empty() { return .None }
-    let slot: u32 = c.table[0].names.get_view(k)?.to_owned()
+    let slot: u32 = c.table[0].names.get_view(k)?
     .Some(slot.to_u64())
 }
 

@@ -23,8 +23,8 @@ const schema = {
 
 describe("row codec", () => {
   // fast-check seed 570067444: fields "0" and "" (a JS object lists the integer-like "0"
-  // first; Rust writes "" first), and characters whose UTF-16 and UTF-8 orders differ.
-  test("fields and sync groups are written in Rust's byte order, whatever the object order", async () => {
+  // first; the engine writes "" first), and characters whose UTF-16 and UTF-8 orders differ.
+  test("fields and sync groups are written in the engine's byte order, whatever the object order", async () => {
     const wasm = await loadSyncbaseWasm();
     const e = (v: unknown): FieldEntry => ({ seq: 1, kind: "scalar", value: v }) as FieldEntry;
     const rows: RowState[] = [

@@ -43,7 +43,7 @@ pub fn JsObject.insert<T>(mut m: JsObject<T>, key: str, move v: T) fails { Error
     m.entries.push((key.clone(), move v))
 }
 priv fn count(m: JsObject<f64>, k: str) -> f64 {
-    if m.get(k) is .Some(n) { return n.to_owned() }
+    if m.get(k) is .Some(n) { return n }
     0.0
 }
 priv fn field_object(v: WireValue, name: str) -> view Vec<(str, WireValue)> fails { Error } {

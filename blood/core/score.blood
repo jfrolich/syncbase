@@ -1,5 +1,5 @@
-/// BM25, bit for bit as Rust computes it in `query/index_exec/score.rs`: clients and servers
-/// page by score, so an engine must not disagree with another in the last bit. Only `+ - * /`
+/// BM25, bit for bit as the Rust version computed it: clients and servers page by score, so an
+/// engine must not disagree with another in the last bit. Only `+ - * /`
 /// are used, in the order written here.
 namespace syncbase.core
 

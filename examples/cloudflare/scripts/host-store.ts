@@ -1,4 +1,4 @@
-// A `SyncedStore` as the hosted apps run it (RFC 0004): the engine host (the Rust engine and
+// A `SyncedStore` as the hosted apps run it (RFC 0004): the engine host (the engine and
 // the one WebSocket to the room) in process, the store a tab of it over a port, with the
 // main-thread cache. The e2e and hibernation scripts drive these, not stores with an engine of
 // their own.

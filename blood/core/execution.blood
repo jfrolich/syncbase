@@ -1,5 +1,5 @@
 /// Runs one query, count, aggregate or scan of a list over the files a manifest names and the
-/// rows in memory above them: Rust's `query/index_exec/mod.rs`.
+/// rows in memory above them.
 ///
 /// It reads nothing itself. A step answers the byte ranges it needs next, all of them at
 /// once, or the result:
@@ -180,7 +180,7 @@ pub struct IndexExecution {
     priv scan: ScanSpec
     priv filter: Option<SyncFilter>
     priv limits: QueryLimits
-    priv io: ExecIo
+    io: ExecIo
     priv counts: ExecCounts = ExecCounts {}
     /// Of the index, by full-text field, and how many documents it may have at most.
     priv stats: std.BTreeMap<str, FieldStats> = std.BTreeMap.new<str, FieldStats>()
