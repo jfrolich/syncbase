@@ -24,6 +24,7 @@ import {
   toMigrationRegistry,
 } from "@syncbase/client";
 import { mergeRowStates } from "./row-merge.ts";
+import { chainSegments } from "./leveled-compaction.ts";
 import {
   type R2BucketLike,
   type SegmentCodec,
@@ -50,7 +51,10 @@ import { DeltaFold, catchUpFromPacks, visibleSegmentBytes } from "./pack.ts";
 import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds, segmentFooterLoc } from "./row-source.ts";
 import type { RangeReadStats, SyncbaseIndexWasm, TailSnapshot } from "./search-index.ts";
 import type { WorkspaceSequencer } from "./sequencer.ts";
-import { DeclarativeQueryError, isRangeReadableCodec, resolveDefaultSegmentCodec } from "./wasm-codec.ts";
+import { DeclarativeQueryError, SegmentObjectMissingError, cmpRowKeysBytewise, isRangeReadableCodec, resolveDefaultSegmentCodec } from "./wasm-codec.ts";
+
+/** What a streamed bootstrap reads of a file at once: more is fewer requests, and is in memory for every level. */
+const BOOTSTRAP_READ_AHEAD_BYTES = 1024 * 1024;
 
 /** A JSON HTTP response body: `JSON.stringify` with each `Uint8Array` as `{ __u8: [...] }`. */
 export function responseJson(payload: unknown): string {
@@ -743,6 +747,80 @@ export class EdgeSegmentReader {
       for (const r of result.rows) r.row = { ...r.row, syncGroups: groups };
       return result;
     });
+  }
+
+  /**
+   * `readScopeBootstrap` a batch of rows at a time, in key order, so a large scope is never in memory
+   * whole. It merges one open file per chain of disjoint segments, each read `BOOTSTRAP_READ_AHEAD_BYTES`
+   * at a time. `null` when that can't be done and the scope has to be read at once: with a codec that
+   * can't read ranges, or segments of an older schema, whose migration may change keys.
+   */
+  async streamScopeBootstrap(workspaceId: string, hotRows: Array<{ key: RowKey; row: RowState }>, groups: string[]): Promise<{
+    headSeq: number; schemaVersion: number; rows: AsyncGenerator<Array<{ key: RowKey; row: RowState }>>;
+  } | null> {
+    type Item = { key: RowKey; row: RowState };
+    interface Chain { next: () => Promise<IteratorResult<Item[]>>; close: () => Promise<unknown>; block: Item[]; at: number }
+    const codec = await this.getCodec();
+    if (!isRangeReadableCodec(codec) || !codec.streamRowsRange) return null;
+    const read = codec.streamRowsRange.bind(codec), r2 = this._r2, keyOf = (id: string) => this.segmentKey(workspaceId, id);
+    /** Goes to the next block when this one is done. False at the end. */
+    const fill = async (c: Chain): Promise<boolean> => {
+      while (c.at >= c.block.length) {
+        const { done, value } = await c.next();
+        if (done) return false;
+        c.block = value; c.at = 0;
+      }
+      return true;
+    };
+    const open = async (manifest: WorkspaceManifest | null): Promise<Chain[] | null> => {
+      const segments = (manifest?.segments ?? []).filter((seg) => !isDedupOnlySegment(seg));
+      if (segments.some((seg) => this._migrations.canMigrate(seg.schemaVersion ?? 1, this._schemaVersion) && (seg.schemaVersion ?? 1) < this._schemaVersion)) return null;
+      const byLevel = new Map<number, SegmentMeta[]>();
+      for (const seg of segments) byLevel.set(seg.level, [...(byLevel.get(seg.level) ?? []), seg]);
+      const chains = [...byLevel.keys()].sort((a, b) => b - a).flatMap((level) => chainSegments(byLevel.get(level)!)).map((files): Chain => {
+        const blocks = (async function* () { for (const seg of files) yield* read(r2, keyOf(seg.id), undefined, BOOTSTRAP_READ_AHEAD_BYTES, "compactor"); })();
+        return { next: () => blocks.next(), close: () => blocks.return(undefined), block: [], at: 0 };
+      });
+      const hot = [...hotRows].sort((a, b) => cmpRowKeysBytewise(a.key, b.key));
+      chains.push({ next: async () => ({ done: true, value: undefined }), close: async () => {}, block: hot, at: 0 });
+      const more = await Promise.all(chains.map(fill));
+      return chains.filter((_, i) => more[i]);
+    };
+    let manifest = await this.readManifest(workspaceId), chains: Chain[] | null;
+    try { chains = await open(manifest); } catch (err) {
+      // Merged into another file since the manifest was read.
+      if (!(err instanceof SegmentObjectMissingError)) throw err;
+      this.manifestReloads++;
+      manifest = await this.readManifest(workspaceId);
+      chains = await open(manifest);
+    }
+    if (!chains) return null;
+    let left = chains;
+    async function* rows(): AsyncGenerator<Item[]> {
+      try {
+        let batch: Item[] = [];
+        while (left.length) {
+          let key = left[0]!.block[left[0]!.at]!.key;
+          for (const c of left) { const k = c.block[c.at]!.key; if (cmpRowKeysBytewise(k, key) < 0) key = k; }
+          let row: RowState | undefined, ended = false;
+          for (const c of left) {
+            // A file of before keys were unique in it can have one twice.
+            while (c.at < c.block.length && cmpRowKeysBytewise(c.block[c.at]!.key, key) === 0) {
+              const version = c.block[c.at++]!.row;
+              row = row ? mergeRowStates(row, version) : version;
+              if (c.at < c.block.length) continue;
+              if (batch.length) { yield batch; batch = []; }
+              if (!await fill(c)) { ended = true; break; }
+            }
+          }
+          if (ended) left = left.filter((c) => c.at < c.block.length);
+          if (row && !isRowDeleted(row) && !isSystemModel(key.model)) batch.push({ key, row: { ...row, syncGroups: groups } });
+        }
+        if (batch.length) yield batch;
+      } finally { await Promise.all(chains!.map((c) => c.close().catch(() => {}))); }
+    }
+    const headSeq = hotRows.reduce((most, { row }) => Math.max(most, row.updatedSeq), manifest?.headSeq ?? 0);
+    return { headSeq, schemaVersion: this._schemaVersion, rows: rows() };
   }
 
   private async readBootstrapWith(

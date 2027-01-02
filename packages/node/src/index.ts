@@ -11,6 +11,7 @@ import {
   statSync,
   unlinkSync,
 } from "node:fs";
+import { appendFile, rm } from "node:fs/promises";
 import path from "node:path";
 import {
   type CommandDefinition,
@@ -47,6 +48,7 @@ import {
   type ObjectStoreListOptions,
   type ObjectStoreListResult,
   type ObjectStorePutOptions,
+  type ObjectUpload,
   type R2BucketLike,
   type ReceiptRetention,
   type R2GetOptionsLike,
@@ -234,12 +236,7 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
     options?: ObjectStorePutOptions,
   ): Promise<{ etag: string } | "conflict"> {
     const filePath = this.resolveKey(key);
-    mkdirSync(path.dirname(filePath), { recursive: true });
-    mkdirSync(this._tmpDir, { recursive: true });
-    const tmpPath = path.join(
-      this._tmpDir,
-      `${process.pid}-${Date.now().toString(36)}-${(this._tmpSeq++).toString(36)}-${Math.random().toString(36).slice(2)}.tmp`,
-    );
+    const tmpPath = this.tmpFileFor(filePath);
     const cond = options?.onlyIf;
     try {
       if (value instanceof ReadableStream) {
@@ -281,6 +278,26 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
         unlinkSync(tmpPath);
       } catch {}
     }
+  }
+
+  /** A new name to write what goes to `filePath`, whose folder is there. */
+  private tmpFileFor(filePath: string): string {
+    mkdirSync(path.dirname(filePath), { recursive: true });
+    mkdirSync(this._tmpDir, { recursive: true });
+    return path.join(
+      this._tmpDir,
+      `${process.pid}-${Date.now().toString(36)}-${(this._tmpSeq++).toString(36)}-${Math.random().toString(36).slice(2)}.tmp`,
+    );
+  }
+
+  async upload(key: string): Promise<ObjectUpload> {
+    const filePath = this.resolveKey(key);
+    const tmpPath = this.tmpFileFor(filePath);
+    return {
+      part: async (_number, bytes) => appendFile(tmpPath, bytes),
+      finish: async () => this.withKeyLock(filePath, () => renameSync(tmpPath, filePath)),
+      abort: () => rm(tmpPath, { force: true }),
+    };
   }
 
   async deleteIfMatch(key: string, etag: string) {

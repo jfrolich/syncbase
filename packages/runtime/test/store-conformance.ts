@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { ObjectStoreBody, ObjectStoreLike } from "../src/index.ts";
+import { type ObjectStoreBody, type ObjectStoreLike, PartWriter, UPLOAD_PART_BYTES } from "../src/index.ts";
 
 async function bodyText(res: ObjectStoreBody | "not-modified" | null): Promise<string> {
   if (!res || res === "not-modified") throw new Error(`expected an object, got ${String(res)}`);
@@ -210,6 +210,23 @@ export function runObjectStoreConformance(
     await store.put("d/b", "2");
     await store.delete(["d/a", "d/b", "d/never-existed"]);
     expect((await store.list({ prefix: "d/" })).objects.map((o) => o.key)).toEqual(["d/seal"]);
+  });
+
+  withStore("an object written in parts is there whole once it is finished, and not at all when aborted", async (store) => {
+    const chunk = new Uint8Array(UPLOAD_PART_BYTES / 2 + 1000).map((_, i) => i % 251);
+    const file = new PartWriter(store, "u/large");
+    for (let i = 0; i < 3; i++) await file.write(chunk);
+    expect((await store.list({ prefix: "u/" })).objects).toEqual([]);
+    await file.finish();
+    const got = await store.get("u/large");
+    if (!got || got === "not-modified") throw new Error("unreachable");
+    expect(file.size).toBe(3 * chunk.length);
+    expect(Buffer.from(await got.arrayBuffer()).equals(Buffer.concat([chunk, chunk, chunk]))).toBe(true);
+
+    const dropped = new PartWriter(store, "u/dropped");
+    for (let i = 0; i < 3; i++) await dropped.write(chunk);
+    await dropped.abort();
+    expect((await store.list({ prefix: "u/" })).objects.map((o) => o.key)).toEqual(["u/large"]);
   });
 
   withStore("head reports size and etag without a body", async (store) => {

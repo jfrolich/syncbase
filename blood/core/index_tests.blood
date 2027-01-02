@@ -27,6 +27,58 @@ test "a merge job takes exactly the ranges it asked for, and is over after a fai
     }
 }
 
+/// What a merge of `inputs` writes: the files, and how many parts they came in.
+priv fn merged_index(inputs: Vec<IndexOutput>, part_bytes: u64, target: u64) -> (Vec<IndexOutput>, u64) needs { BlockHost } fails { Error, StoreError } {
+    let spec = IndexMergeSpec { inputs: [[MergeFile.of(f.meta)] for f in inputs], id_prefix: "m", part_bytes, target_file_bytes: target }
+    let job = IndexMergeJob.new(spec)?
+    let (out, parts): (Vec<IndexOutput>, u64) = ([], 0)
+    let asked: Vec<BlockRequest> = []
+    let whole: Vec<u8> = []
+    loop {
+        let given: Vec<[u8]> = []
+        for q in asked {
+            let i = inputs.find_index({ f => index_object_key(f.meta.id) == q.object }) ?? 0
+            given.push(inputs[i].bytes.view_range(q.offset, q.offset + q.len))
+        }
+        let step = job.step(given)?
+        asked = []
+        match move step {
+            .Need { requests } => { asked = requests }
+            .Part { bytes, .. } => {
+                parts += 1
+                for b in bytes { whole.push(b) }
+            }
+            .Output { file } => {
+                for b in file.bytes { whole.push(b) }
+                out.push(IndexOutput { bytes: std.mem.take(mut whole), meta: file.meta.clone() })
+            }
+            .Done(_) => return (out, parts)
+        }
+    }
+}
+
+test "an index merge in parts writes the same files" {
+    provide { BlockHost.None } {
+        let inputs: Vec<IndexOutput> = []
+        for n in 0u64..3 {
+            let w = IndexWriter.new("$n")
+            for k in 1000u64..2500 { for d in 0u64..40 { w.add(PostingKey { model: "M", index: "status", key: "k$k" }, Posting { doc: n * 10_000 + 1 + d * (k % 7 + 1) })? } }
+            inputs.push(w.finish()?)
+        }
+        for target in [100_000u64, std.u64.MAX] {
+            let (whole, none) = merged_index(inputs, std.u64.MAX, target)?
+            let (parted, parts) = merged_index(inputs, 1000, target)?
+            assert none == 0 && parts > 1
+            assert whole.len() == parted.len()
+            for i in 0..whole.len() {
+                assert whole[i].bytes == parted[i].bytes
+                assert to_json(whole[i].meta).into_vec() == to_json(parted[i].meta).into_vec()
+                let _ = IndexFile.read(parted[i].bytes, "index/m.sbidx")?
+            }
+        }
+    }
+}
+
 test "a merge job refuses a footer location that does not end its file" {
     provide { BlockHost.None } {
         let f = MergeFile.of(plain_file("a", 1)?.meta)

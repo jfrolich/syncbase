@@ -28,6 +28,8 @@ import {
   indexObjectKey,
   resolveIndexLevels,
   sweepOrphans,
+  MERGE_PART_BYTES,
+  UPLOAD_PART_BYTES,
   syncGroupPartitionResolver,
   workspaceStoragePrefix,
 } from "../src/index.ts";
@@ -93,6 +95,54 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
     expect(r.manifest.index.levels).not.toBeNull();
     expect(r.report.deletedIds).toBe(0);
     expect(r.manifest.index.nextDocId.Issue).toBe(firstIds + 1);
+  });
+
+  test("a merge stores a large segment and index file in parts, and a failed part leaves nothing", async () => {
+    const { wasm, codec } = await loadIndexWasm();
+    const schema = issueSchema(), random = rng(7);
+    const text = (length: number) => Array.from({ length }, () => String.fromCharCode(33 + random.int(94))).join("");
+    /** The largest write at once, and the uploads that neither finished nor were aborted. */
+    let largest = 0, open = 0;
+    const inner = new MemoryObjectStore(), faults = new FaultInjectingObjectStore(inner);
+    const put = inner.put.bind(inner), upload = inner.upload.bind(inner);
+    inner.put = (key, body, o) => { if (body instanceof Uint8Array) largest = Math.max(largest, body.byteLength); return put(key, body, o); };
+    inner.upload = async (key) => {
+      const u = await upload(key), parts: Uint8Array[] = [];
+      open++;
+      return {
+        part: async (n, bytes) => { largest = Math.max(largest, bytes.byteLength); parts[n - 1] = bytes; },
+        finish: async () => { await put(key, Buffer.concat(parts)); open--; },
+        abort: async () => { await u.abort(); open--; },
+      };
+    };
+    const seq = new WorkspaceSequencer({
+      workspaceId: "ws-parts", schema, sql: bunSqlite(), objectStore: faults, segmentCodec: codec,
+      flushThresholdEvents: 1_000_000, flushThresholdBytes: 0,
+    });
+    const prefix = workspaceStoragePrefix("ws-parts");
+    for (let round = 0; round < 2; round++) {
+      await seq.commitBatch(entry(uniqueTag("p"), Array.from({ length: 70 }, (_, i): MutationOp => ({
+        op: "put", model: "Issue", id: rid(`${round}-${i}`), syncGroups: ["team:a"],
+        fields: { title: Array.from({ length: 600 }, () => random.next().toString(36).slice(2, 12)).join(" "), body: text(50_000), votes: i, teamId: "a" },
+      }))));
+      await seq.flushL0ToR2();
+    }
+    largest = 0;
+    const before = inner.keys().sort();
+    // The first put of the merge starts its upload, and the second is its first part.
+    faults.inject({ op: "put", kind: "timeout", key: /\.sbseg$/, skip: 1 });
+    await expect(seq.compactLeveled({ force: true })).rejects.toThrow();
+    expect([open, inner.keys().sort()]).toEqual([0, before]);
+
+    await seq.compactLeveled({ force: true });
+    expect(open).toBe(0);
+    expect(largest).toBe(UPLOAD_PART_BYTES);
+    const { manifest } = await checkRoot(wasm, inner, prefix, schema, 1);
+    const index = indexFilesOf(manifest.index, await resolveIndexLevels(inner, manifest.index));
+    // More than the engine gives out at once.
+    expect(Math.max(...index.map((f) => f.byteSize))).toBeGreaterThan(MERGE_PART_BYTES);
+    const sizes = (await inner.list({ prefix: `${prefix}/segments/` })).objects.map((o) => o.size);
+    expect(Math.max(...sizes)).toBeGreaterThan(UPLOAD_PART_BYTES);
   });
 
   test("an index step rebases over a consolidation that lands before its swap", async () => {

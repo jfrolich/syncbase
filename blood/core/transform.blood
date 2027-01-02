@@ -71,11 +71,13 @@ pub fn Transformer.apply(t: Transformer, write: bool, kind: BlockKind, object: s
 }
 
 /// Append `data` to `out` as it is stored at `out`'s end; answers where it lies.
-pub fn Transformer.store(t: Transformer, kind: BlockKind, object: str, data: [u8], mut out: std.bytes.Bytes) -> FooterLoc needs { BlockHost } fails { StoreError } {
-    let offset = out.len()
+/// `before`: the bytes of the object that are not in `out` any more.
+pub fn Transformer.store(t: Transformer, kind: BlockKind, object: str, data: [u8], mut out: std.bytes.Bytes, before: u64 = 0) -> FooterLoc needs { BlockHost } fails { StoreError } {
+    let at = out.len()
+    let offset = before + at
     if t.is_identity() { out.push_bytes(data) } else { out.push_bytes(t.apply(true, kind, object, offset, data)?) }
-    let len = out.len() - offset
+    let len = out.len() - at
     // Files name lengths in 32 bits.
     if len > std.u32.MAX.to_u64() { fail .Invalid }
-    FooterLoc { offset, len: len.to_u32(), crc32: crc32(out.view_range(offset, out.len())) }
+    FooterLoc { offset, len: len.to_u32(), crc32: crc32(out.view_range(at, out.len())) }
 }

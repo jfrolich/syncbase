@@ -622,7 +622,7 @@ class SyncbaseClient(
     ): JSONObject {
         val url = url(path).newBuilder().apply { (groupsParam + query).forEach { (k, v) -> addQueryParameter(k, v) } }.build()
         val request = Request.Builder().url(url)
-            .header("Accept", SBW1_MIME)
+            .header("Accept", "$SBW1_MIME;stream=1")
             .header("x-syncbase-schema-version", config.schemaVersion.toString())
             .header("x-user", headerValue(config.userId))
             .apply {

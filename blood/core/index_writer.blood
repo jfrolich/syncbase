@@ -7,7 +7,9 @@ pub struct IndexWriter {
     priv object: str
     priv block_size: u64
     priv transformer: Transformer
+    /// The file, without the `taken` bytes that `take_part` gave out.
     priv out: std.bytes.Bytes
+    priv taken: u64 = 0
     priv packer: Packer = Packer.new()
     priv blocks: IndexTable = IndexTable {}
 
@@ -40,7 +42,7 @@ pub struct IndexWriter {
     priv deletes: u64 = 0
 }
 
-/// A finished index file.
+/// A finished index file. `bytes` are what `take_part` left of it.
 pub struct IndexOutput { bytes: Vec<u8>, meta: IndexFileMeta }
 
 /// A writer of the file `id`, whose blocks are stored under `index_object_key(id)`.
@@ -54,7 +56,15 @@ pub fn IndexWriter.new(id: str, block_size: u64 = INDEX_BLOCK_BYTES, transformer
 pub fn IndexWriter.is_empty(w: IndexWriter) -> bool { w.min_key.is_none() }
 
 /// Bytes written so far, and about those that wait in the open block.
-pub fn IndexWriter.size(w: IndexWriter) -> u64 { w.out.len() + w.estimate }
+pub fn IndexWriter.size(w: IndexWriter) -> u64 { w.taken + w.out.len() + w.estimate }
+
+/// The bytes of the file so far, once there are `least`, for a host that stores a file in
+/// parts. They leave the writer.
+pub fn IndexWriter.take_part(mut w: IndexWriter, least: u64) -> Option<Vec<u8>> {
+    if w.out.len() < least { return .None }
+    w.taken += w.out.len()
+    .Some(std.mem.take(mut w.out).into_vec())
+}
 
 /// End the open list and start that of `key`. Fails `Invalid` unless `key` is above
 /// every list written.
@@ -247,7 +257,7 @@ priv fn IndexWriter.close_block(mut w: IndexWriter) needs { BlockHost } fails { 
     let size = w.packer.pack(raw)
     let compressed = if size is .Some(n) { n * 8 <= raw.len() * 7 } else { false }
     let t = w.transformer
-    let loc = if compressed { t.store(.IndexData, w.object, w.packer.packed(), mut w.out)? } else { t.store(.IndexData, w.object, raw, mut w.out)? }
+    let loc = if compressed { t.store(.IndexData, w.object, w.packer.packed(), mut w.out, w.taken)? } else { t.store(.IndexData, w.object, raw, mut w.out, w.taken)? }
     w.blocks.push(w.first, w.last, loc, compressed, w.postings, w.bound)
     w.table.clear()
     w.headers.clear()
@@ -265,11 +275,11 @@ pub fn IndexWriter.finish(move w: IndexWriter, analyzers: std.BTreeMap<str, str>
     let .Some(min_key) = w.min_key.clone() else { fail .Invalid }
     let footer = std.bytes.Bytes.new()
     IndexFooter { blocks: std.mem.take(mut w.blocks) }.encode(mut footer)
-    let loc = w.transformer.store(.IndexFooter, w.object, footer, mut w.out)?
+    let loc = w.transformer.store(.IndexFooter, w.object, footer, mut w.out, w.taken)?
     write_trailer(mut w.out, loc, INDEX_VERSION, 0, INDEX_MAGIC)
     let meta = IndexFileMeta {
         id: w.id.clone(), min_key, max_key: w.max_key.clone(), doc_ranges: std.mem.take(mut w.doc_ranges),
-        docs: w.docs, deletes: w.deletes, byte_size: w.out.len(), analyzers: analyzers.clone(), footer: loc
+        docs: w.docs, deletes: w.deletes, byte_size: w.taken + w.out.len(), analyzers: analyzers.clone(), footer: loc
     }
     IndexOutput { bytes: std.mem.take(mut w.out).into_vec(), meta }
 }

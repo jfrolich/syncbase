@@ -11,6 +11,7 @@ import {
   type PageCacheSql,
   type SegmentBlockCache,
   SqlPageCache,
+  UPLOAD_PART_BYTES,
   cacheForRole,
   cachePolicy,
   ObjectStoreCapabilityError,
@@ -122,6 +123,25 @@ function fakeR2Binding() {
       const res = await mem.put(key, value, cond ? { onlyIf: cond } : undefined);
       // R2 resolves null when the precondition fails.
       return res === "conflict" ? null : { key, etag: res.etag, httpEtag: `"${res.etag}"` };
+    },
+    async createMultipartUpload(key: string) {
+      const upload = await mem.upload(key);
+      const sizes: number[] = [];
+      return {
+        async uploadPart(partNumber: number, value: ArrayBufferView) {
+          sizes[partNumber - 1] = value.byteLength;
+          await upload.part(partNumber, value as Uint8Array);
+          return { partNumber, etag: `part-${partNumber}` };
+        },
+        async complete(parts: Array<{ partNumber: number; etag: string }>) {
+          // What R2 refuses: a part that is missing, and parts of unequal or too small size.
+          expect(parts).toEqual(sizes.map((_, i) => ({ partNumber: i + 1, etag: `part-${i + 1}` })));
+          for (const size of sizes.slice(0, -1)) expect(size).toBe(UPLOAD_PART_BYTES);
+          expect(sizes.at(-1)).toBeLessThanOrEqual(UPLOAD_PART_BYTES);
+          await upload.finish();
+        },
+        abort: () => upload.abort(),
+      };
     },
     async delete(key: string | string[]) {
       await mem.delete(key);

@@ -49,6 +49,9 @@ export function storage(bucket: Bucket, l: Location, io?: Metrics, useEdgeCache 
     },
     head: key => bucket.head(physical(key)),
     put: (key, body, options) => bucket.put(physical(key), body, options),
+    ...(bucket.createMultipartUpload && {
+      createMultipartUpload: (key, options) => bucket.createMultipartUpload!(physical(key), options),
+    } satisfies Partial<Bucket>),
     delete: keys => bucket.delete(Array.isArray(keys) ? keys.map(physical) : physical(keys)),
     async list(options) {
       const page = await bucket.list({ ...options, prefix: physical(options.prefix), ...(options.startAfter ? { startAfter: physical(options.startAfter) } : {}) });

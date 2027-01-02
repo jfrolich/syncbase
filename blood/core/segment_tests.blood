@@ -173,6 +173,50 @@ test "a row merge takes exactly the ranges it asked for, and is over after a fai
     }
 }
 
+/// What a merge of `inputs` writes: the segments, and how many parts they came in.
+priv fn merged_rows(inputs: Vec<SegmentFile>, part_bytes: u64, most: u64) -> (Vec<(Vec<u8>, str)>, u64) needs { BlockHost, CrdtHost } fails { Error, StoreError } {
+    let files: Vec<Vec<RowMergeFile>> = [[RowMergeFile { object: f.meta.id.clone(), byte_size: f.bytes.len(), footer: .Some(f.meta.footer) }] for f in inputs]
+    let job = RowMergeJob.new(RowMergeSpec { inputs: files, id_prefix: "m", max_segment_bytes: most, part_bytes, options: SegmentOptions { block_size: 512 } })
+    let (out, parts): (Vec<(Vec<u8>, str)>, u64) = ([], 0)
+    let given: Vec<Vec<u8>> = []
+    let whole: Vec<u8> = []
+    loop {
+        match move job.step(std.mem.take(mut given))? {
+            .Need { requests } => for q in requests {
+                let i = inputs.find_index({ f => f.meta.id == q.object }) ?? 0
+                given.push(copy_bytes(inputs[i].bytes.view_range(q.offset, q.offset + q.len)))
+            }
+            .Fold { .. } => {}
+            .Part { bytes, .. } => {
+                parts += 1
+                for b in bytes { whole.push(b) }
+            }
+            .Output { bytes, meta } => {
+                for b in bytes { whole.push(b) }
+                out.push((std.mem.take(mut whole), utf8(to_json(meta))?))
+            }
+            .Done(_) => return (out, parts)
+        }
+    }
+}
+
+test "a row merge in parts writes the same segments" {
+    provide { BlockHost.None, CrdtHost.None } {
+        let inputs: Vec<SegmentFile> = []
+        for n in 0u64..3 {
+            let w = SegmentWriter.new("$n", SegmentOptions { block_size: 512 })
+            for i in 1000u64..1900 { if i % (n + 2) == 0 { w.push(RowKey { model: "M", id: "$i" }, Packed.encode(RowState { updated: i * (n + 1) }), .Some(i))? } }
+            inputs.push(w.finish()?)
+        }
+        for most in [6000u64, std.u64.MAX] {
+            let (whole, none) = merged_rows(inputs, std.u64.MAX, most)?
+            let (parted, parts) = merged_rows(inputs, 1000, most)?
+            assert none == 0 && parts > whole.len()
+            assert whole == parted
+        }
+    }
+}
+
 test "a hint does not change which block may hold a key" {
     let t = BlockTable {}
     for i in 1u64..5 { t.push(RowKey { model: "m", id: "${i}b" }, RowKey { model: "m", id: "${i}d" }, FooterLoc { offset: 0, len: 0, crc32: 0 }, 1, false) }

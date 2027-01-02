@@ -19,7 +19,7 @@
 
 import { type RowKey, type RowState, rowStateToRustJson } from "@syncbase/client";
 import type { FooterLoc, SegmentMeta } from "./bindings.ts";
-import { type CacheRole, type SegmentBlockCache, cacheForRole } from "./object-store.ts";
+import { type CacheRole, PartWriter, type SegmentBlockCache, cacheForRole } from "./object-store.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
 import { isDedupOnlySegment } from "./row-source.ts";
 
@@ -493,7 +493,8 @@ export function indexFilesOf(index: ManifestIndex, levels: IndexLevelsObject | n
   return index.runs.flatMap((r) => (r.files && r.files.length > 0 ? r.files : (levels?.runs[r.id] ?? [])));
 }
 
-const IMMUTABLE = { contentType: "application/octet-stream", cacheControl: "public, max-age=31536000, immutable" };
+/** Of an object that is written once. */
+export const IMMUTABLE_METADATA = { contentType: "application/octet-stream", cacheControl: "public, max-age=31536000, immutable" };
 
 /**
  * Upload one immutable `manifests/idx-<id>.json` and return its key and size.
@@ -525,9 +526,12 @@ export async function putIndexFile(
   bytes: Uint8Array,
 ): Promise<string> {
   const key = indexObjectKey(prefix, id);
-  await store.put(key, bytes, { httpMetadata: IMMUTABLE });
+  await store.put(key, bytes, { httpMetadata: IMMUTABLE_METADATA });
   return key;
 }
+
+/** How much of a merged file the engine gives out at once. Its own memory never shrinks, so it holds little. */
+export const MERGE_PART_BYTES = 1024 * 1024;
 
 /** Bytes read by `fetchRanges`, for tests and benchmarks. */
 export interface RangeReadStats {
@@ -685,7 +689,11 @@ export async function runIndexMerge(params: {
   pausedAfterKey: PostingKey | null;
 }> {
   const { wasm, store, prefix, slice } = params;
-  const job = new wasm.WasmIndexMerge(params.specJson, params.footerCache);
+  const job = new wasm.WasmIndexMerge(
+    store.upload ? JSON.stringify({ ...JSON.parse(params.specJson), partBytes: MERGE_PART_BYTES }) : params.specJson,
+    params.footerCache,
+  );
+  let file: PartWriter | undefined;
   const outputs: IndexFileMeta[] = [];
   let bytesWritten = 0;
   let sliceBytesRead = 0;
@@ -705,12 +713,18 @@ export async function runIndexMerge(params: {
         sliceRequests += reqs.length;
         for (const b of blobs) sliceBytesRead += b.byteLength;
         reqsJson = step[1] as string;
+      } else if (kind === "part") {
+        file ??= new PartWriter(store, indexObjectKey(prefix, step[1] as string), IMMUTABLE_METADATA);
+        await file.write(step[2] as Uint8Array);
       } else if (kind === "output") {
         const meta = JSON.parse(step[1] as string) as IndexFileMeta;
-        const bytes = step[2] as Uint8Array;
-        params.uploaded.push(await putIndexFile(store, prefix, meta.id, bytes));
-        bytesWritten += bytes.byteLength;
-        sliceRequests += 1;
+        file ??= new PartWriter(store, indexObjectKey(prefix, meta.id), IMMUTABLE_METADATA);
+        await file.write(step[2] as Uint8Array);
+        params.uploaded.push(file.key);
+        await file.finish();
+        bytesWritten += file.size;
+        sliceRequests += file.requests;
+        file = undefined;
         outputs.push(meta);
         if (
           slice &&
@@ -738,6 +752,9 @@ export async function runIndexMerge(params: {
         };
       }
     }
+  } catch (err) {
+    await file?.abort();
+    throw err;
   } finally {
     job.free?.();
   }

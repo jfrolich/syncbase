@@ -39,7 +39,7 @@ priv struct SharedCaches { c: syncbase.core.ReadCaches, uses: u64 = 1 }
 
 priv struct Tail { schema: syncbase.core.SchemaDescriptor, tail: syncbase.core.HostTail }
 priv struct IndexMerge { job: syncbase.core.IndexMergeJob, asked: Vec<syncbase.core.BlockRequest> = [], failed: bool = false }
-priv struct RowMerge { job: syncbase.core.RowMergeJob, asked: Vec<syncbase.core.BlockRequest> = [], failed: bool = false }
+priv struct RowMerge { job: syncbase.core.RowMergeJob, asked: Vec<syncbase.core.BlockRequest> = [], folding: bool = false, failed: bool = false }
 priv struct RunBuilder { schema: syncbase.core.SchemaDescriptor, job: syncbase.core.Reindex, runs: u64 = 0 }
 
 priv struct Execution {
@@ -521,6 +521,11 @@ priv fn index_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Inp
             put_requests(requests)
             m.asked = requests
         }
+        .Part { id, bytes } => {
+            put_text("part")
+            put_text(id)
+            put_bytes(bytes)
+        }
         .Output { file } => {
             put_text("output")
             put_json(file.meta)
@@ -541,10 +546,17 @@ priv fn row_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input
     }
     if op == 251 { s.row_merges.drop(id); return }
     if op == 253 { put_json(s.row_merges.at(id)?.job.io); return }
-    let given = supplied_arg(mut r)?
     let m = s.row_merges.take(id)?
     defer s.row_merges.put(id, move m)
     if m.failed { fail invalid_arg("row merge already failed") }
+    let given = Supplied {}
+    if std.mem.take(mut m.folding) {
+        let data = arg(mut r)?
+        if !is_blank(data) {
+            let row = try { syncbase.core.RowState.of(syncbase.core.Json.parse(data)?)? } catch { _ => fail bad_json("row") }
+            m.job.fold(row)?
+        }
+    } else { given = supplied_arg(mut r)? }
     m.failed = true
     let next = m.job.step(in_order("row merge", given, m.asked)?)?
     m.failed = false
@@ -553,6 +565,17 @@ priv fn row_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input
         .Need { requests } => {
             put_requests(requests)
             m.asked = requests
+        }
+        .Fold { key, row } => {
+            put_text("fold")
+            put_json(key)
+            put_json(row)
+            m.folding = true
+        }
+        .Part { id, bytes } => {
+            put_text("part")
+            put_text(id)
+            put_bytes(bytes)
         }
         .Output { bytes, meta } => {
             put_text("output")

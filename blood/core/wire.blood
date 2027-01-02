@@ -107,6 +107,13 @@ priv fn Input.read_wire(mut r: Input, depth: u64) -> WireValue fails { Error } {
             for _ in 0..n { items.push((r.wire_text()?, r.read_wire(depth + 1)?)) }
             .Object(move items)
         }
+        // A list whose length was not known when it began: items up to an 11.
+        10 => {
+            let items: Vec<WireValue> = []
+            while r.pos < r.data.len() && r.data[r.pos] != 11 { items.push(r.read_wire(depth + 1)?) }
+            let _ = r.byte()?
+            .Array(move items)
+        }
         _ => fail .InvalidTag
     }
 }

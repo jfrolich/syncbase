@@ -84,6 +84,97 @@ export interface ObjectStoreHead {
 /** Symbol marking objects that natively implement `ObjectStoreLike`. */
 export const OBJECT_STORE_BRAND: unique symbol = Symbol.for("syncbase.ObjectStoreLike") as unknown as typeof OBJECT_STORE_BRAND;
 
+/**
+ * An object that is stored in parts, and is there once `finish` is done. All parts but the last
+ * are of one size, at least `UPLOAD_PART_BYTES`, which is what R2 and S3 ask for.
+ */
+export interface ObjectUpload {
+  /** `number` counts from 1. Parts are sent one after the other. */
+  part(number: number, bytes: Uint8Array): Promise<void>;
+  finish(): Promise<void>;
+  /** Drop what was sent. */
+  abort(): Promise<void>;
+}
+
+export const UPLOAD_PART_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Stores an object from bytes as they come, holding one part of it. An object that fits in one
+ * part, or a store without `upload`, gets a plain `put`.
+ */
+export class PartWriter {
+  private _held: Uint8Array[] = [];
+  private _heldBytes = 0;
+  private _upload?: ObjectUpload;
+  private _sent = 0;
+  size = 0;
+  /** Requests made to the store. */
+  requests = 0;
+
+  constructor(
+    private readonly store: ObjectStoreLike,
+    readonly key: string,
+    private readonly httpMetadata?: ObjectStorePutOptions["httpMetadata"],
+  ) {}
+
+  async write(bytes: Uint8Array): Promise<void> {
+    this._held.push(bytes);
+    this._heldBytes += bytes.byteLength;
+    this.size += bytes.byteLength;
+    // One byte more than a part: the last part may not be empty.
+    while (this.store.upload && this._heldBytes > UPLOAD_PART_BYTES) {
+      if (!this._upload) {
+        this.requests++;
+        this._upload = await this.store.upload(this.key, this.httpMetadata);
+      }
+      await this.send(UPLOAD_PART_BYTES);
+    }
+  }
+
+  async finish(): Promise<void> {
+    if (!this._upload) {
+      this.requests++;
+      await this.store.put(this.key, this.take(this._heldBytes), { httpMetadata: this.httpMetadata });
+      return;
+    }
+    await this.send(this._heldBytes);
+    this.requests++;
+    await this._upload.finish();
+    this._upload = undefined;
+  }
+
+  /** After a failure. Does nothing once finished. */
+  async abort(): Promise<void> {
+    this._held = [];
+    await this._upload?.abort().catch(() => {});
+  }
+
+  private async send(length: number): Promise<void> {
+    this.requests++;
+    await this._upload!.part(++this._sent, this.take(length));
+  }
+
+  private take(length: number): Uint8Array {
+    const first = this._held[0];
+    if (first && this._held.length === 1 && first.byteLength === length) {
+      this._held = [];
+      this._heldBytes = 0;
+      return first;
+    }
+    const out = new Uint8Array(length);
+    let at = 0;
+    while (at < length) {
+      const next = this._held[0]!, used = Math.min(next.byteLength, length - at);
+      out.set(next.subarray(0, used), at);
+      at += used;
+      if (used === next.byteLength) this._held.shift();
+      else this._held[0] = next.subarray(used);
+    }
+    this._heldBytes -= length;
+    return out;
+  }
+}
+
 export interface ObjectStoreLike {
   readonly [OBJECT_STORE_BRAND]?: true;
   get(key: string, opts?: ObjectStoreGetOptions): Promise<ObjectStoreBody | "not-modified" | null>;
@@ -93,6 +184,8 @@ export interface ObjectStoreLike {
     body: ObjectStoreValue,
     opts?: ObjectStorePutOptions,
   ): Promise<{ etag: string } | "conflict">;
+  /** Store an object in parts (`PartWriter`). Without it a large one is in memory whole. */
+  upload?(key: string, httpMetadata?: ObjectStorePutOptions["httpMetadata"]): Promise<ObjectUpload>;
   list(opts: ObjectStoreListOptions): Promise<ObjectStoreListResult>;
   /** Atomic If-Match removal. Hosts without it must leave stale discovery records alone. */
   deleteIfMatch?(key: string, etag: string): Promise<boolean>;
@@ -351,6 +444,15 @@ export class MemoryObjectStore implements ObjectStoreLike, R2BucketLike {
     return { etag };
   }
 
+  async upload(key: string): Promise<ObjectUpload> {
+    const parts: Uint8Array[] = [];
+    return {
+      part: async (number, bytes) => { parts[number - 1] = bytes.slice(); },
+      finish: async () => { await this.put(key, await new Blob(parts as BlobPart[]).arrayBuffer()); },
+      abort: async () => { parts.length = 0; },
+    };
+  }
+
   async list(opts: ObjectStoreListOptions): Promise<ObjectStoreListResult> {
     const keys = Array.from(this._objects.keys())
       .filter((k) => k.startsWith(opts.prefix) && (opts.startAfter === undefined || k > opts.startAfter))
@@ -545,6 +647,19 @@ export class FaultInjectingObjectStore implements ObjectStoreLike, R2BucketLike 
     return res;
   }
 
+  /** Each request counts as a `put`, and fails as one. */
+  get upload(): ObjectStoreLike["upload"] {
+    if (!this.inner.upload) return undefined;
+    return async (key, httpMetadata) => {
+      const inner = await this.run("put", key, () => this.inner.upload!(key, httpMetadata));
+      return {
+        part: (number, bytes) => this.run("put", key, () => inner.part(number, bytes)),
+        finish: () => this.run("put", key, () => inner.finish()),
+        abort: () => inner.abort(),
+      };
+    };
+  }
+
   list(opts: ObjectStoreListOptions): Promise<ObjectStoreListResult> {
     return this.run("list", opts.prefix, () => this.inner.list(opts));
   }
@@ -581,6 +696,14 @@ export interface R2ConditionalBucketLike {
   ): Promise<unknown>;
   delete(key: string | string[]): Promise<unknown>;
   head?(key: string): Promise<unknown>;
+  createMultipartUpload?(
+    key: string,
+    options?: { httpMetadata?: { contentType?: string; cacheControl?: string } },
+  ): Promise<{
+    uploadPart(number: number, value: ArrayBufferView): Promise<{ partNumber: number; etag: string }>;
+    complete(parts: Array<{ partNumber: number; etag: string }>): Promise<unknown>;
+    abort(): Promise<void>;
+  }>;
   list?(options?: {
     prefix?: string;
     startAfter?: string;
@@ -718,6 +841,25 @@ export function wrapR2Bucket(
       if (cond && (res === null || res === undefined)) return "conflict";
       return { etag: r2Etag(res as R2ObjectShape | null) };
     },
+
+    ...(typeof bucket.createMultipartUpload === "function" && {
+      async upload(key: string, httpMetadata?: ObjectStorePutOptions["httpMetadata"]): Promise<ObjectUpload> {
+        // Nothing here has a precondition, so none of it can be a conflict.
+        const sure = async <T>(fn: () => Promise<T>, once = false): Promise<T> => {
+          const res = await call(fn, once);
+          if (res === "conflict") throw new ObjectStoreError(`upload of ${key} was refused`, { status: 412 });
+          return res;
+        };
+        const upload = await sure(() => bucket.createMultipartUpload!(key, httpMetadata ? { httpMetadata } : {}));
+        const parts: Array<{ partNumber: number; etag: string }> = [];
+        return {
+          async part(number, bytes) { parts.push(await sure(() => upload.uploadPart(number, bytes))); },
+          // Once: a second try after one that did complete would find no upload.
+          async finish() { await sure(() => upload.complete(parts), true); },
+          abort: () => upload.abort(),
+        };
+      },
+    }),
 
     async list(opts) {
       if (!bucket.list) {

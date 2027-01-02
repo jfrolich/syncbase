@@ -35,6 +35,7 @@ priv fn step_merge(mut e: SyncbaseEngine, mut j: MergeJob, mut budget: StepBudge
             .Need { requests } => {
                 for r in requests { j.supplied.push(ObjectStore.get_range(r.object,r.offset,r.len)?) }
             }
+            .Part { .. } => fail Error.Corrupt // none were asked for
             .Output { file } => {
                 let key = index_object_key(file.meta.id)
                 j.written.push(key.clone())

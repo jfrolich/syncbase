@@ -1,4 +1,4 @@
-import { pickFanoutShard, type DurableObjectStateLike, type R2BucketLike, type HibernatableWebSocket } from "@syncbase/cf";
+import { pickFanoutShard, type DurableObjectStateLike, type R2BucketLike, type R2ConditionalBucketLike, type HibernatableWebSocket } from "@syncbase/cf";
 import type { PendingMutation, SchemaMigration } from "@syncbase/client";
 import type { AuthConfig, Project, ProjectKey, Provision, Workspace, Scope } from "../shared/types.ts";
 import type { AccountDO } from "./account.ts";
@@ -57,6 +57,7 @@ export interface BucketObject {
   arrayBuffer(): Promise<ArrayBuffer>;
 }
 export interface Bucket extends R2BucketLike {
+  createMultipartUpload?: R2ConditionalBucketLike["createMultipartUpload"];
   head(key: string): Promise<Partial<BucketObject> | null>;
   list(options: {
     prefix: string;

@@ -19,6 +19,7 @@ import type {
 } from "./types.ts";
 import {
   SYNCBASE_BINARY_MIME,
+  SYNCBASE_BINARY_STREAM_ACCEPT,
   decodeWire,
   encodeWire,
   isSyncbaseBinary,
@@ -1203,7 +1204,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       ...httpAuthHeaders(token, this.userId),
       "x-syncbase-schema-version": String(schemaVersion ?? this._schemaVersion),
     };
-    if (this._useBinary) h.accept = `${SYNCBASE_BINARY_MIME}, application/json`;
+    if (this._useBinary) h.accept = `${SYNCBASE_BINARY_STREAM_ACCEPT}, application/json`;
     return h;
   }
 }

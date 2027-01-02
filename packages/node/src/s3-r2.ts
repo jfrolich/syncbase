@@ -18,6 +18,7 @@ import {
   type ObjectStoreListOptions,
   type ObjectStoreListResult,
   type ObjectStorePutOptions,
+  type ObjectUpload,
   type R2BucketLike,
   type R2GetOptionsLike,
   normalizeEtag,
@@ -444,6 +445,39 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
     }
     await res.arrayBuffer();
     return { etag: normalizeEtag(res.headers.get("etag")) };
+  }
+
+  /** An S3 multipart upload. One that neither finishes nor aborts (a crash) takes room until a lifecycle rule of the bucket ends it. */
+  async upload(key: string, httpMetadata?: ObjectStorePutOptions["httpMetadata"]): Promise<ObjectUpload> {
+    const request = async (method: string, query: Record<string, string>, headers: Record<string, string> = {}, body?: Uint8Array) => {
+      const url = this.objectUrl(key);
+      for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
+      const res = await this.send(method, url, headers, body, `${method} ${key} (multipart)`);
+      const text = await res.text();
+      // S3 can answer 200 to the request that completes an upload and then an error.
+      if (!res.ok || /<Error>/.test(text)) {
+        throw new ObjectStoreError(`S3 ${method} ${key} (multipart) failed (${res.status}): ${text}`, { status: res.status });
+      }
+      return { text, etag: res.headers.get("etag") ?? "" };
+    };
+    const started = await request("POST", { uploads: "" }, {
+      "content-type": httpMetadata?.contentType ?? "application/octet-stream",
+      ...(httpMetadata?.cacheControl ? { "cache-control": httpMetadata.cacheControl } : {}),
+    });
+    const uploadId = xmlTag(started.text, "UploadId");
+    if (!uploadId) throw new ObjectStoreError(`S3 POST ${key} (multipart) gave no UploadId`);
+    const parts: string[] = [];
+    return {
+      async part(number, bytes) {
+        const { etag } = await request("PUT", { partNumber: String(number), uploadId }, {}, bytes);
+        parts.push(`<Part><PartNumber>${number}</PartNumber><ETag>"${normalizeEtag(etag)}"</ETag></Part>`);
+      },
+      async finish() {
+        const xml = `<CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${parts.join("")}</CompleteMultipartUpload>`;
+        await request("POST", { uploadId }, { "content-type": "application/xml" }, textEncoder.encode(xml));
+      },
+      async abort() { await request("DELETE", { uploadId }); },
+    };
   }
 
   /**

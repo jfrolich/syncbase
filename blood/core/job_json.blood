@@ -243,7 +243,7 @@ impl ToJson for MergeFile {
     }
 }
 
-priv const INDEX_MERGE_FIELDS: [str; 11] = ["inputs", "idPrefix", "deleteSources", "models", "targetFileBytes", "analyzers", "keepDeletes", "interleave", "readAheadBytes", "resumeAfterKey", "startOutputNum"]
+priv const INDEX_MERGE_FIELDS: [str; 12] = ["inputs", "idPrefix", "deleteSources", "models", "targetFileBytes", "analyzers", "keepDeletes", "interleave", "readAheadBytes", "resumeAfterKey", "startOutputNum", "partBytes"]
 
 pub fn json_index_merge_spec(mut p: JsonReader) -> IndexMergeSpec fails { std.json.Bad } {
     let out = IndexMergeSpec { inputs: [], id_prefix: "" }
@@ -264,14 +264,15 @@ pub fn json_index_merge_spec(mut p: JsonReader) -> IndexMergeSpec fails { std.js
             7 => { out.interleave = p.read_bool()? }
             8 => { out.read_ahead_bytes = p.read_u64()? }
             9 => { out.resume_after = json_opt_posting_key(mut p)? }
-            _ => { out.outputs_before = json_u32(mut p)?.to_u64() }
+            10 => { out.outputs_before = json_u32(mut p)?.to_u64() }
+            _ => { out.part_bytes = p.read_u64()? }
         }
     }
     json_require(p, seen, 2)?
     out
 }
 
-/// Without `transformer` and `step_limit`, which are the host's.
+/// Without `transformer`, `step_limit` and `part_bytes`, which are the host's.
 impl ToJson for IndexMergeSpec {
     fn write_json(x: IndexMergeSpec, mut w: JsonWriter) {
         w.begin_object()
@@ -341,9 +342,9 @@ priv fn json_key_range(mut p: JsonReader) -> KeyRange fails { std.json.Bad } {
     out
 }
 
-priv const ROW_MERGE_FIELDS: [str; 17] = [
+priv const ROW_MERGE_FIELDS: [str; 19] = [
     "inputs", "targetLevel", "maxSegmentBytes", "idPrefix", "schemaVersion", "blockSize", "readAheadBytes", "maxSyncGroups", "startOutputNum",
-    "tombstoneWatermark", "pruneTombstones", "deeperRanges", "dedupBeforeSeq", "dedupBeforeCreatedAtMs", "compactBuiltinCrdts", "schema", "resumeAfterKey"
+    "tombstoneWatermark", "pruneTombstones", "deeperRanges", "dedupBeforeSeq", "dedupBeforeCreatedAtMs", "compactBuiltinCrdts", "schema", "resumeAfterKey", "partBytes", "hostFolds"
 ]
 
 /// Row merges are made by hosts, so nothing here writes one.
@@ -372,7 +373,9 @@ pub fn json_row_merge_spec(mut p: JsonReader) -> RowMergeSpec fails { std.json.B
             13 => { out.dedup_before_ms = json_opt_u64(mut p)? }
             14 => { folds = p.read_bool()? }
             15 => { schema = if json_null(mut p)? { .None } else { .Some(json_schema(mut p)?) } }
-            _ => { out.resume_after = json_opt_row_key(mut p)? }
+            16 => { out.resume_after = json_opt_row_key(mut p)? }
+            17 => { out.part_bytes = p.read_u64()? }
+            _ => { out.host_folds = p.read_bool()? }
         }
     }
     json_require(p, seen, 4)?

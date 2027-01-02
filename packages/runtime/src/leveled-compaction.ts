@@ -43,6 +43,8 @@ import {
   type SchemaMigration,
   isRowDeleted,
   toMigrationRegistry,
+  rowStateToRustJson,
+  rustJsonToRowState,
 } from "@syncbase/client";
 import { mergeRowStates } from "./row-merge.ts";
 import type { R2BucketLike, SegmentCodec, SegmentMeta } from "./bindings.ts";
@@ -81,14 +83,16 @@ import {
   toManifestV2,
   writeLevelsManifest,
 } from "./manifest-v2.ts";
-import { type ObjectStoreLike, objectStoreAsR2Bucket } from "./object-store.ts";
+import { type ObjectStoreLike, PartWriter, objectStoreAsR2Bucket } from "./object-store.ts";
 import { approxBytes } from "./pack.ts";
 import { decodeDedupRow, isDedupOnlySegment, isSystemModel, rowKeyBounds, segmentFooterLoc } from "./row-source.ts";
 import {
   type BlockRequest,
   type CompactionSliceBudget,
+  IMMUTABLE_METADATA,
   type IndexLevelsCache,
   IndexLevelsMissingError,
+  MERGE_PART_BYTES,
   type WasmRowMergeLike,
 } from "./search-index.ts";
 import {
@@ -580,13 +584,15 @@ async function runWasmRowMerge(params: {
   spec: Record<string, unknown>;
   uploadedKeys: string[];
   slice?: CompactionSliceBudget;
+  crdtCompactors?: Record<string, CrdtMergeFn>;
 }): Promise<{
   outputs: SegmentMeta[];
   prunedTombstones: number;
   pausedAfterKey: RowKey | null;
 }> {
   const { store, slice } = params;
-  const job = new params.WasmRowMerge(JSON.stringify(params.spec));
+  const job = new params.WasmRowMerge(JSON.stringify(store.upload ? { ...params.spec, partBytes: MERGE_PART_BYTES } : params.spec));
+  let file: PartWriter | undefined;
   const outputs: SegmentMeta[] = [];
   let sliceBytesRead = 0;
   let sliceBytesWritten = 0;
@@ -615,20 +621,24 @@ async function runWasmRowMerge(params: {
         sliceRequests += reqs.length;
         for (const b of blobs) sliceBytesRead += b.byteLength;
         reqsJson = step[1] as string;
+      } else if (kind === "fold") {
+        const { model } = JSON.parse(step[1] as string) as RowKey;
+        const row = rustJsonToRowState(JSON.parse(step[2] as string));
+        const folded = compactRowCrdtFields(model, row, params.crdtCompactors!);
+        if (folded !== row) reqsJson = JSON.stringify(rowStateToRustJson(folded));
+      } else if (kind === "part") {
+        file ??= new PartWriter(store, segmentObjectKey(params.prefix, step[1] as string), IMMUTABLE_METADATA);
+        await file.write(step[2] as Uint8Array);
       } else if (kind === "output") {
         const meta = JSON.parse(step[1] as string) as SegmentMeta;
-        const bytes = step[2] as Uint8Array;
-        const objectKey = segmentObjectKey(params.prefix, meta.id);
-        await store.put(objectKey, bytes, {
-          httpMetadata: {
-            contentType: "application/octet-stream",
-            cacheControl: "public, max-age=31536000, immutable",
-          },
-        });
-        params.uploadedKeys.push(objectKey);
+        file ??= new PartWriter(store, segmentObjectKey(params.prefix, meta.id), IMMUTABLE_METADATA);
+        await file.write(step[2] as Uint8Array);
+        await file.finish();
+        params.uploadedKeys.push(file.key);
         outputs.push(meta);
-        sliceBytesWritten += bytes.byteLength;
-        sliceRequests += 1;
+        sliceBytesWritten += file.size;
+        sliceRequests += file.requests;
+        file = undefined;
         if (
           slice &&
           meta.maxKey &&
@@ -651,6 +661,9 @@ async function runWasmRowMerge(params: {
         };
       }
     }
+  } catch (err) {
+    await file?.abort();
+    throw err;
   } finally {
     job.free?.();
   }
@@ -916,7 +929,7 @@ export async function compactLeveledOnce(
   /** Outputs of this step that a later phase of it merged away again. */
   const supersededKeys: string[] = [];
   let outVersion = resume ? resume.outVersion : targetVersion;
-  const WasmRowMerge = !params.crdtCompactors ? wasmRowMergeOf(codec) : null;
+  const WasmRowMerge = wasmRowMergeOf(codec);
 
   try {
     if (job) {
@@ -963,6 +976,7 @@ export async function compactLeveledOnce(
           ...(retention?.beforeSeq !== undefined ? { dedupBeforeSeq: retention.beforeSeq } : {}),
           ...(retention?.beforeCreatedAtMs !== undefined ? { dedupBeforeCreatedAtMs: retention.beforeCreatedAtMs } : {}),
           compactBuiltinCrdts: false,
+          hostFolds: params.crdtCompactors !== undefined,
           ...(resume ? { resumeAfterKey: resume.resumeAfterKey } : {}),
         };
         const res = await runWasmRowMerge({
@@ -972,6 +986,7 @@ export async function compactLeveledOnce(
           spec,
           uploadedKeys,
           slice: params.slice,
+          crdtCompactors: params.crdtCompactors,
         });
         prunedTombstones += res.prunedTombstones;
         const allOutputs = resume ? [...resume.outputs, ...res.outputs] : res.outputs;
