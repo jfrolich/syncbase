@@ -185,7 +185,8 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
    * bytes when given (the trailer and footer also use the codec's own
    * `blockCache`). `role` (default `"main"`) is who reads (`cachePolicy`): a
    * compaction passes `"compactor"`, and its scan then leaves `cache`, the
-   * codec's `blockCache` and the codec's footer cache as they were. Throws
+   * codec's `blockCache` and the codec's footer cache as they were. Blocks for
+   * which `wanted` is false of their first and last key are skipped. Throws
    * `SegmentObjectMissingError` when the segment object does not exist.
    */
   streamRowsRange?(
@@ -194,6 +195,7 @@ export interface RangeReadableSegmentCodec extends SegmentCodec {
     cache?: SegmentBlockCache,
     readAheadBytes?: number,
     role?: CacheRole,
+    wanted?: (first: RowKey, last: RowKey) => boolean,
   ): AsyncIterable<SegmentRow[]>;
 
   /** Smallest and largest row key of a segment, from its footer (null for an empty or missing segment). */
@@ -475,7 +477,7 @@ export function createWasmSegmentCodec(
       return perBlock.flat();
     },
 
-    async *streamRowsRange(r2, r2Key, blockCache, readAheadBytes = DEFAULT_READ_AHEAD_BYTES, role = "main") {
+    async *streamRowsRange(r2, r2Key, blockCache, readAheadBytes = DEFAULT_READ_AHEAD_BYTES, role = "main", wanted) {
       const footer = await loadFooter(r2, r2Key, blockCache, role);
       if (!footer) throw new SegmentObjectMissingError(r2Key);
       // Data blocks only go through a cache the caller gave.
@@ -487,7 +489,8 @@ export function createWasmSegmentCodec(
           ) as Array<[RowKey, RustRowStateJson, number | null]>
         ).map(([key, raw, docId]) => ({ key, row: rustJsonToRowState(raw), docId: docId ?? null }));
 
-      for (const window of readAheadWindows(footer.data_blocks, readAheadBytes)) {
+      const blocks = wanted ? footer.data_blocks.filter((b) => wanted(b.min_key, b.max_key)) : footer.data_blocks;
+      for (const window of readAheadWindows(blocks, readAheadBytes)) {
         const cacheKeys = window.map((b) => segmentBlockCacheKey(r2Key, "block", b.offset, b.len));
         const cached = cache ? await Promise.all(cacheKeys.map((k) => cache.get(k))) : [];
         if (cache && cached.every((hit) => hit)) {

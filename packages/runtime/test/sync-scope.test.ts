@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { PnCounterCrdtCodec, SYNCBASE_BINARY_MIME, SYNCBASE_BINARY_STREAM_ACCEPT, type SchemaDescriptor, decodeWire } from "@syncbase/client";
-import { MemoryObjectStore, SyncScope, createSyncbaseWorker, deleteScope, objectStoreAsR2Bucket, scopeStoragePrefix, scopeTombstoneKey, workspaceStoragePrefix } from "../src/index.ts";
+import { type DeclarativeMigration, PnCounterCrdtCodec, type RowKey, type RowState, SYNCBASE_BINARY_MIME, SYNCBASE_BINARY_STREAM_ACCEPT, type SchemaDescriptor, type SchemaMigration, decodeWire, defineMigration } from "@syncbase/client";
+import { EdgeSegmentReader, MemoryObjectStore, SyncScope, createSyncbaseWorker, deleteScope, objectStoreAsR2Bucket, scopeStoragePrefix, scopeTombstoneKey, workspaceStoragePrefix } from "../src/index.ts";
 import { DoSqliteScopeStateStore, type ScopeMeta } from "../src/scope-state.ts";
 import { bunSqlite, del, entry, patch, put } from "./phase3-helpers.ts";
 import { acl, common, source } from "./scope-helpers.ts";
@@ -133,6 +133,59 @@ test.each([true, false])("a scope's bootstrap is streamed, with the rows of one 
   const res = await worker.fetch(new Request("https://app/sync/scopes/session%3Aeng/bootstrap"), undefined), reader = res.body!.getReader();
   await reader.read(); await reader.cancel();
   scope.dispose();
+});
+
+test("a scope's bootstrap is streamed while its files wait for a migration, unless that may change row IDs", async () => {
+  const issue = common.schema.models.Issue!;
+  const older = { ...common, schema: { models: { ...common.schema.models, ...Object.fromEntries(["Card", "Note", "Task"].map((name) => [name, { ...issue, name }])) } } };
+  const objectStore = new MemoryObjectStore(), sql = bunSqlite();
+  const first = new SyncScope({ ...older, acl, objectStore, scopeKey: source.scopeKey, sql });
+  const ids = Array.from({ length: 240 }, (_, i) => rid(`move-${i}`)), models = ["Card", "Issue", "Note", "Task"];
+  const write = async (scope: SyncScope, name: string, ops: ReturnType<typeof put>[]) => { expect((await scope.commitBatch(entry(name, ops))).rejected).toBeEmpty(); await scope.flushL0ToR2(); };
+  const row = (i: number, title: string) => ({ ...put(ids[i]!, { teamId: "eng", title: `${title} `.repeat(300) }, acl.syncGroups), model: models[i % 4]! });
+  const some = (from: number, to: number, title: string) => Array.from({ length: to - from }, (_, i) => row(from + i, title));
+  await write(first, "a", some(0, 120, "first")); await first.compactLeveled();
+  await write(first, "b", some(100, 240, "second"));
+  // A task and a card with one ID become one row.
+  await write(first, "c", [{ ...row(0, "card as task"), model: "Task" }, ...some(8, 20, "gone").map((op) => ({ ...del(op.id), model: op.model }))]);
+  first.dispose();
+  const reader = (schemaVersion: number, migrations: Array<DeclarativeMigration | SchemaMigration>) => {
+    const r2 = objectStoreAsR2Bucket(objectStore), reads: boolean[] = [];
+    const counted = { ...r2, put: r2.put.bind(r2), delete: r2.delete.bind(r2), get: ((key, options) => { if (key.endsWith(".sbseg")) reads.push(!!options?.range); return r2.get(key, options); }) as typeof r2.get };
+    return { reads, edge: new EdgeSegmentReader(counted, common.segmentCodec, { schemaVersion, migrations, storagePrefix: scopeStoragePrefix("org", source.scopeKey) }) };
+  };
+  const steps: DeclarativeMigration["steps"] = [{ kind: "renameModel", from: "Task", to: "Aim" }, { kind: "renameModel", from: "Card", to: "Aim" }, { kind: "dropModel", model: "Note" }, { kind: "renameField", model: "Aim", from: "title", to: "name" }];
+  const hand = (version: number, keepsKeys?: boolean) => defineMigration({ fromVersion: version, toVersion: version + 1, model: "Issue", keepsKeys, up: (r) => ({ ...r, fields: { ...r.fields, votes: { seq: 1, kind: "scalar", value: 7 } } }) });
+  const hot = [{ key: { model: "Aim", id: ids[3]! }, row: { fields: { name: { seq: 900, kind: "scalar" as const, value: "hot" } }, deletedAt: null, recreatedSeq: 0, syncGroupsSeq: 0, syncGroups: [], updatedSeq: 900 } }];
+  const check = async (version: number, migrations: Array<DeclarativeMigration | SchemaMigration>) => {
+    const { edge, reads } = reader(version, migrations);
+    const stream = (await edge.streamScopeBootstrap("org", hot, acl.syncGroups))!, rows: Array<{ key: RowKey; row: RowState }> = [];
+    for await (const batch of stream.rows) rows.push(...batch);
+    expect(reads.every((ranged) => ranged)).toBe(true);
+    const atOnce = await edge.readScopeBootstrap("org", hot, acl.syncGroups);
+    const sorted = (all: typeof rows) => [...all].sort((a, b) => (`${a.key.model} ${a.key.id}` < `${b.key.model} ${b.key.id}` ? -1 : 1));
+    // In key order, which the merge depends on.
+    expect(rows).toEqual(sorted(atOnce.rows));
+    expect([stream.headSeq, stream.schemaVersion]).toEqual([atOnce.headSeq, version]);
+    return rows;
+  };
+  const rows = await check(3, [{ fromVersion: 1, toVersion: 2, steps }, hand(2, true)]);
+  expect(new Set(rows.map((r) => r.key.model))).toEqual(new Set(["Aim", "Issue"]));
+  expect(rows.find((r) => r.key.id === ids[0])!.row.fields.name).toMatchObject({ value: "card as task ".repeat(300) });
+  expect(rows.filter((r) => r.key.model === "Issue").every((r) => r.row.fields.votes?.value === 7)).toBe(true);
+  // Without `keepsKeys` only reading everything tells where its rows go.
+  expect(await reader(3, [{ fromVersion: 1, toVersion: 2, steps }, hand(2)]).edge.streamScopeBootstrap("org", hot, acl.syncGroups)).toBeNull();
+
+  // The scope itself finds the row of a write under its old name, without reading a file whole.
+  const aim = { ...issue, name: "Aim", fields: issue.fields.map((f) => (f.name === "title" ? { ...f, name: "name" } : f)) };
+  const migrations = [{ fromVersion: 1, toVersion: 2, steps }];
+  const second = new SyncScope({ ...common, schema: { models: { ...common.schema.models, Aim: aim } }, schemaVersion: 2, migrations, acl, objectStore, scopeKey: source.scopeKey, sql });
+  await write(second, "d", [{ ...patch(ids[4]!, { name: "changed" }), model: "Aim" }]);
+  expect((await second.sequencer.getAuthoritativeRow("Aim", ids[4]!))!.fields).toMatchObject({ name: { value: "changed" }, teamId: { value: "eng" } });
+  // Files of both versions side by side.
+  const mixed = await check(2, migrations);
+  expect(mixed.find((r) => r.key.id === ids[4])!.row.fields).toMatchObject({ name: { value: "changed" }, teamId: { value: "eng" } });
+  second.dispose();
 });
 
 test("cold scope snapshots, partial and query bypass the owner; external tombstone survives prefix sweep", async () => {

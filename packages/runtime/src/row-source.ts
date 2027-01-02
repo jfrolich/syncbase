@@ -207,13 +207,18 @@ export interface RowSourceOptions {
   maxCachedRows?: number;
   /** About how many bytes of rows the row LRU keeps (default 4 MB). */
   maxCachedBytes?: number;
-  /** Schema version segment rows are read at. Older segments are read whole and migrated. */
+  /** Schema version segment rows are read at. Rows of older segments are migrated. */
   schemaVersion?: number;
   /** Upgrade the rows of a segment written at `fromVersion` (< `schemaVersion`). */
   migrateRows?: (
     rows: Array<{ key: RowKey; row: RowState }>,
     fromVersion: number,
   ) => Array<{ key: RowKey; row: RowState }>;
+  /**
+   * The models that the migrations from `fromVersion` rename or drop (`MigrationRegistry.keyChanges`).
+   * `null` or left out: they may give rows any key, so older segments are read whole.
+   */
+  movedModels?: (fromVersion: number) => ReadonlyMap<string, string | null> | null;
   /**
    * Called when a listed segment object is gone (a compaction deleted it).
    * Reload the manifest here; the lookup is then retried once.
@@ -232,6 +237,11 @@ export interface RowSourceStats {
   segmentLookups: number;
   /** Segments read whole (no range-readable codec, or older schema version). */
   fullSegmentReads: number;
+}
+
+/** One row at a time, so each keeps its document id (also when its key changes). */
+function migrateEach(rows: SegmentRow[], from: number, migrate: NonNullable<RowSourceOptions["migrateRows"]>): SegmentRow[] {
+  return rows.flatMap((r) => migrate([{ key: r.key, row: r.row }], from).map((m) => ({ ...m, docId: r.docId ?? null })));
 }
 
 /**
@@ -258,6 +268,7 @@ export class RowSource {
   private readonly _maxCachedBytes: number;
   private readonly _schemaVersion?: number;
   private readonly _migrateRows?: RowSourceOptions["migrateRows"];
+  private readonly _movedModels?: RowSourceOptions["movedModels"];
   private readonly _onSegmentMissing?: () => Promise<void> | void;
 
   /** Full state of rows changed by committed batches that are not in a segment yet. */
@@ -289,6 +300,7 @@ export class RowSource {
     this._maxCachedBytes = Math.max(0, options.maxCachedBytes ?? 4 << 20);
     this._schemaVersion = options.schemaVersion;
     this._migrateRows = options.migrateRows;
+    this._movedModels = options.movedModels;
     this._onSegmentMissing = options.onSegmentMissing;
   }
 
@@ -398,7 +410,7 @@ export class RowSource {
     const segments = this._segments();
     const perSegment = await Promise.all(
       segments.map(async (seg) => {
-        const candidates = keys.filter((key) => segmentCanHoldKey(seg, key));
+        const candidates = keys.filter((key) => this.storedKeys(seg, key)?.some((stored) => segmentCanHoldKey(seg, stored)) ?? true);
         if (candidates.length === 0) return [];
         try {
           return await this.lookupInSegment(seg, candidates);
@@ -424,6 +436,16 @@ export class RowSource {
     return merged;
   }
 
+  /** The keys a row with this key can have in `seg`, which may be of an older schema. `null`: any. */
+  private storedKeys(seg: SegmentMeta, key: RowKey): RowKey[] | null {
+    const version = seg.schemaVersion ?? 1;
+    if (this._schemaVersion === undefined || !this._migrateRows || version >= this._schemaVersion || isSystemModel(key.model)) return [key];
+    const moved = this._movedModels?.(version);
+    if (!moved) return null;
+    const before = [...moved].flatMap(([model, now]) => (now === key.model ? [{ model, id: key.id }] : []));
+    return moved.has(key.model) ? before : [key, ...before];
+  }
+
   private async lookupInSegment(
     seg: SegmentMeta,
     keys: RowKey[],
@@ -438,8 +460,14 @@ export class RowSource {
       return codec.getRawRowsRange(this._store, objectKey, keys, this._blockCache);
     }
 
-    // No point lookups for this segment: a migration may rename models and
-    // fields, so its keys are only known after reading and upgrading it whole.
+    const stored = keys.map((key) => this.storedKeys(seg, key));
+    if (outdated && hasPointLookups(codec) && stored.every((k) => k !== null)) {
+      this.stats.segmentLookups++;
+      return migrateEach(await codec.getRawRowsRange(this._store, objectKey, stored.flat(), this._blockCache), segVersion, this._migrateRows!);
+    }
+
+    // No point lookups for this segment: a migration may give rows other keys,
+    // so its keys are only known after reading and upgrading it whole.
     let loading = this._fullSegments.get(seg.id);
     if (!loading) {
       loading = this.readWholeSegment(seg, objectKey, outdated ? segVersion : null);
@@ -470,10 +498,7 @@ export class RowSource {
     let rows: SegmentRow[] = this._codec.readRows(new Uint8Array(await obj.arrayBuffer()));
     const migrate = this._migrateRows;
     if (migrateFrom !== null && migrate) {
-      // One row at a time, so each keeps its document id (also when its key changes).
-      rows = rows.flatMap((r) =>
-        migrate([{ key: r.key, row: r.row }], migrateFrom).map((m) => ({ ...m, docId: r.docId ?? null })),
-      );
+      rows = migrateEach(rows, migrateFrom, migrate);
     }
     const map = new Map<string, FlushedRow>();
     for (const { key, row, docId } of rows) {

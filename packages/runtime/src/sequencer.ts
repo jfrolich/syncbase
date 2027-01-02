@@ -970,6 +970,9 @@ export class WorkspaceSequencer {
         this.migrations.canMigrate(fromVersion, this.schemaVersion)
           ? this.migrations.migrateRows(rows, fromVersion, this.schemaVersion)
           : rows,
+      movedModels: (fromVersion) => this.migrations.canMigrate(fromVersion, this.schemaVersion)
+        ? this.migrations.keyChanges(fromVersion, this.schemaVersion).moved
+        : new Map(),
     });
 
     if (this._sql && this._walStore) {

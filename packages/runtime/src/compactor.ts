@@ -752,8 +752,10 @@ export class EdgeSegmentReader {
   /**
    * `readScopeBootstrap` a batch of rows at a time, in key order, so a large scope is never in memory
    * whole. It merges one open file per chain of disjoint segments, each read `BOOTSTRAP_READ_AHEAD_BYTES`
-   * at a time. `null` when that can't be done and the scope has to be read at once: with a codec that
-   * can't read ranges, or segments of an older schema, whose migration may change keys.
+   * at a time. Rows of segments of an older schema are migrated as they are read. Those of a renamed model
+   * are in the order of its old name, so they are read as if they were a file of their own. `null` when that
+   * can't be done and the scope has to be read at once: with a codec that can't read ranges, or segments whose
+   * migration may give rows other ids (`MigrationRegistry.keyChanges`).
    */
   async streamScopeBootstrap(workspaceId: string, hotRows: Array<{ key: RowKey; row: RowState }>, groups: string[]): Promise<{
     headSeq: number; schemaVersion: number; rows: AsyncGenerator<Array<{ key: RowKey; row: RowState }>>;
@@ -763,6 +765,7 @@ export class EdgeSegmentReader {
     const codec = await this.getCodec();
     if (!isRangeReadableCodec(codec) || !codec.streamRowsRange) return null;
     const read = codec.streamRowsRange.bind(codec), r2 = this._r2, keyOf = (id: string) => this.segmentKey(workspaceId, id);
+    const versionOf = (seg: SegmentMeta) => seg.schemaVersion ?? 1;
     /** Goes to the next block when this one is done. False at the end. */
     const fill = async (c: Chain): Promise<boolean> => {
       while (c.at >= c.block.length) {
@@ -774,13 +777,36 @@ export class EdgeSegmentReader {
     };
     const open = async (manifest: WorkspaceManifest | null): Promise<Chain[] | null> => {
       const segments = (manifest?.segments ?? []).filter((seg) => !isDedupOnlySegment(seg));
-      if (segments.some((seg) => this._migrations.canMigrate(seg.schemaVersion ?? 1, this._schemaVersion) && (seg.schemaVersion ?? 1) < this._schemaVersion)) return null;
+      /** Of each older version there are migrations for: the models it renames or drops. */
+      const older = new Map<number, Map<string, string | null>>();
+      for (const version of new Set(segments.map(versionOf))) {
+        if (version >= this._schemaVersion || !this._migrations.canMigrate(version, this._schemaVersion)) continue;
+        const { moved } = this._migrations.keyChanges(version, this._schemaVersion);
+        if (!moved) return null;
+        older.set(version, moved);
+      }
+      const migrations = this._migrations, target = this._schemaVersion;
+      /** The rows of `files` as they are now: of the models that keep their name, or of `renamed` alone. */
+      async function* rowsOf(files: SegmentMeta[], renamed?: string): AsyncGenerator<Item[]> {
+        for (const seg of files) {
+          const version = versionOf(seg), moved = older.get(version);
+          const has = (model: string) => renamed === undefined ? !moved?.has(model) : model === renamed;
+          const wanted = (a: RowKey, b: RowKey) => renamed === undefined ? a.model !== b.model || has(a.model)
+            : cmpRowKeysBytewise({ model: a.model, id: "" }, { model: renamed, id: "" }) <= 0 && cmpRowKeysBytewise({ model: renamed, id: "" }, { model: b.model, id: "" }) <= 0;
+          for await (const block of read(r2, keyOf(seg.id), undefined, BOOTSTRAP_READ_AHEAD_BYTES, "compactor", wanted)) {
+            yield moved ? migrations.migrateRows(block.filter((r) => has(r.key.model)), version, target) : block;
+          }
+        }
+      }
       const byLevel = new Map<number, SegmentMeta[]>();
       for (const seg of segments) byLevel.set(seg.level, [...(byLevel.get(seg.level) ?? []), seg]);
-      const chains = [...byLevel.keys()].sort((a, b) => b - a).flatMap((level) => chainSegments(byLevel.get(level)!)).map((files): Chain => {
-        const blocks = (async function* () { for (const seg of files) yield* read(r2, keyOf(seg.id), undefined, BOOTSTRAP_READ_AHEAD_BYTES, "compactor"); })();
-        return { next: () => blocks.next(), close: () => blocks.return(undefined), block: [], at: 0 };
-      });
+      const chains = [...byLevel.keys()].sort((a, b) => b - a).flatMap((level) => chainSegments(byLevel.get(level)!)).flatMap((files) => [
+        rowsOf(files),
+        ...[...older].flatMap(([version, moved]) => {
+          const old = files.filter((seg) => versionOf(seg) === version);
+          return old.length ? [...moved].flatMap(([model, now]) => now === null ? [] : [rowsOf(old, model)]) : [];
+        }),
+      ]).map((blocks): Chain => ({ next: () => blocks.next(), close: () => blocks.return(undefined), block: [], at: 0 }));
       const hot = [...hotRows].sort((a, b) => cmpRowKeysBytewise(a.key, b.key));
       chains.push({ next: async () => ({ done: true, value: undefined }), close: async () => {}, block: hot, at: 0 });
       const more = await Promise.all(chains.map(fill));

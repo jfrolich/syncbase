@@ -25,13 +25,14 @@
  * Memory: a step is a streaming k-way merge. Each input stream (one per
  * overlapping upper segment, one for a chain of disjoint lower segments) holds
  * a single decoded data block, read with a range request, and the rows go
- * straight into the output segment being built: `O(k blocks + 1 output
- * segment)`, whatever the segments or the workspace weigh. This needs a
- * range-readable codec (the WASM one); `JsonFallbackSegmentCodec` still loads
- * each input object whole.
+ * straight into the output segment being built, which is uploaded in parts:
+ * `O(k blocks + 2 parts)`, whatever the segments or the workspace weigh. This
+ * needs the WASM codec and a store with `upload`. Without `upload` an output is
+ * in memory whole, and so is its input with `JsonFallbackSegmentCodec`.
  *
  * Schema migrations rewrite the outdated segments one at a time in place, in
- * the same step and with the same bound (see `compactLeveledOnce`).
+ * the same step and with the same bound, plus `MIGRATION_RUN_BYTES` of rows
+ * whose key they change (see `compactLeveledOnce`).
  */
 
 import {
@@ -96,6 +97,7 @@ import {
   type WasmRowMergeLike,
 } from "./search-index.ts";
 import {
+  DEFAULT_READ_AHEAD_BYTES,
   SegmentObjectMissingError,
   cmpRowKeysBytewise,
   isRangeReadableCodec,
@@ -105,6 +107,10 @@ import {
 export const DEFAULT_MAX_SEGMENT_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_L0_FAN_IN = 8;
 export const DEFAULT_LEVEL_SIZE_MULTIPLIER = 8;
+/** How many bytes of rows with a new key a migration collects, before it sorts them and writes them out. */
+const MIGRATION_RUN_BYTES = 4 * 1024 * 1024;
+/** What the merge of those reads ahead for all its streams together: with many, each gets less. */
+const MIGRATION_READ_AHEAD_BYTES = 16 * 1024 * 1024;
 
 export interface LeveledCompactionOptions {
   /** Largest segment a compaction writes (default 16 MB). A single row larger than this still gets its own segment. */
@@ -585,6 +591,8 @@ async function runWasmRowMerge(params: {
   uploadedKeys: string[];
   slice?: CompactionSliceBudget;
   crdtCompactors?: Record<string, CrdtMergeFn>;
+  /** What becomes of a row of the models in `spec.hostMigrates`. `null` leaves it out. */
+  migrate?: (item: Row) => Promise<RowState | null>;
 }): Promise<{
   outputs: SegmentMeta[];
   prunedTombstones: number;
@@ -626,6 +634,13 @@ async function runWasmRowMerge(params: {
         const row = rustJsonToRowState(JSON.parse(step[2] as string));
         const folded = compactRowCrdtFields(model, row, params.crdtCompactors!);
         if (folded !== row) reqsJson = JSON.stringify(rowStateToRustJson(folded));
+      } else if (kind === "migrate") {
+        const row = await params.migrate!({
+          key: JSON.parse(step[1] as string) as RowKey,
+          row: rustJsonToRowState(JSON.parse(step[2] as string)),
+          docId: step[3] ? Number(step[3]) : null,
+        });
+        reqsJson = JSON.stringify(row && rowStateToRustJson(row));
       } else if (kind === "part") {
         file ??= new PartWriter(store, segmentObjectKey(params.prefix, step[1] as string), IMMUTABLE_METADATA);
         await file.write(step[2] as Uint8Array);
@@ -833,7 +848,8 @@ export async function compactLeveledOnce(
   };
 
   /**
-   * Builds output segments from rows arriving in key order. A chunk is cut
+   * Builds output segments from rows arriving in key order, where the engine
+   * doesn't (`runWasmRowMerge`): sorted runs, and everything with a codec without it. A chunk is cut
    * once its estimated size reaches the cap (and halved when its encoding is
    * still too big), so one output segment is buffered at a time.
    */
@@ -930,6 +946,33 @@ export async function compactLeveledOnce(
   const supersededKeys: string[] = [];
   let outVersion = resume ? resume.outVersion : targetVersion;
   const WasmRowMerge = wasmRowMergeOf(codec);
+  const codecBlockSize = (codec as { blockSize?: number }).blockSize;
+  /** What every merge in the engine has in its spec. */
+  const mergeSpec = (chains: SegmentMeta[][], level: number, version: number): Record<string, unknown> => ({
+    inputs: chains.map((chain) =>
+      chain.map((seg) => ({
+        key: segmentObjectKey(prefix, seg.id),
+        byteSize: seg.byteSize,
+        ...(seg.footer ? { footer: seg.footer } : {}),
+        ...(seg.minKey ? { minKey: seg.minKey } : {}),
+        ...(seg.maxKey ? { maxKey: seg.maxKey } : {}),
+        ...(seg.dedupMinKey ? { dedupMinKey: seg.dedupMinKey } : {}),
+        ...(seg.dedupMaxKey ? { dedupMaxKey: seg.dedupMaxKey } : {}),
+      })),
+    ),
+    targetLevel: level,
+    schemaVersion: version,
+    ...(codecBlockSize !== undefined ? { blockSize: codecBlockSize } : {}),
+    maxSegmentBytes,
+    ...(readAheadBytes !== undefined ? { readAheadBytes } : {}),
+    maxSyncGroups: maxGroups,
+    idPrefix: `seg-l${level}-${runId}`,
+    startOutputNum: outputNum,
+    ...(retention?.beforeSeq !== undefined ? { dedupBeforeSeq: retention.beforeSeq } : {}),
+    ...(retention?.beforeCreatedAtMs !== undefined ? { dedupBeforeCreatedAtMs: retention.beforeCreatedAtMs } : {}),
+    compactBuiltinCrdts: false,
+    hostFolds: params.crdtCompactors !== undefined,
+  });
 
   try {
     if (job) {
@@ -947,36 +990,14 @@ export async function compactLeveledOnce(
         const { pruneTombstones, deeperRanges } = resume
           ? { pruneTombstones: resume.pruneTombstones, deeperRanges: resume.deeperRanges }
           : buildDeeperRanges(deeper);
-        const toMergeFile = (seg: SegmentMeta) => ({
-          key: segmentObjectKey(prefix, seg.id),
-          byteSize: seg.byteSize,
-          ...(seg.footer ? { footer: seg.footer } : {}),
-          ...(seg.minKey ? { minKey: seg.minKey } : {}),
-          ...(seg.maxKey ? { maxKey: seg.maxKey } : {}),
-          ...(seg.dedupMinKey ? { dedupMinKey: seg.dedupMinKey } : {}),
-          ...(seg.dedupMaxKey ? { dedupMaxKey: seg.dedupMaxKey } : {}),
-        });
-        const inputChains = [...chainSegments(job.lower), ...chainSegments(job.upper)].map((chain) =>
-          chain.map(toMergeFile),
-        );
-        const codecBlockSize = (codec as { blockSize?: number }).blockSize;
         const spec = {
-          inputs: inputChains,
-          targetLevel,
-          schemaVersion: outVersion,
-          ...(codecBlockSize !== undefined ? { blockSize: codecBlockSize } : {}),
+          ...mergeSpec([...chainSegments(job.lower), ...chainSegments(job.upper)], targetLevel, outVersion),
           maxSegmentBytes: effMaxSegBytes,
           ...(effReadAhead !== undefined ? { readAheadBytes: effReadAhead } : {}),
           maxSyncGroups: effMaxGroups,
-          idPrefix: `seg-l${targetLevel}-${runId}`,
-          startOutputNum: outputNum,
           tombstoneWatermark: watermark,
           pruneTombstones,
           deeperRanges,
-          ...(retention?.beforeSeq !== undefined ? { dedupBeforeSeq: retention.beforeSeq } : {}),
-          ...(retention?.beforeCreatedAtMs !== undefined ? { dedupBeforeCreatedAtMs: retention.beforeCreatedAtMs } : {}),
-          compactBuiltinCrdts: false,
-          hostFolds: params.crdtCompactors !== undefined,
           ...(resume ? { resumeAfterKey: resume.resumeAfterKey } : {}),
         };
         const res = await runWasmRowMerge({
@@ -1059,7 +1080,8 @@ export async function compactLeveledOnce(
         ...Array.from(resolved.byLevel, ([level, segments]) => segments.map((seg) => ({ seg, level }))).flat(),
       ].filter(({ seg }) => needsMigration(seg));
 
-      const runs: SegmentMeta[][] = [];
+      const runs: SegmentMeta[] = [];
+      const runBytes = Math.min(maxSegmentBytes, MIGRATION_RUN_BYTES);
       let moved: Row[] = [];
       let movedBytes = 0;
       const flushRun = async (): Promise<void> => {
@@ -1069,29 +1091,49 @@ export async function compactLeveledOnce(
         movedBytes = 0;
         const writer = newWriter(deepestLevel, targetVersion, "run");
         for (const item of rows) await writer.add(item);
-        runs.push(await writer.finish());
+        runs.push(...await writer.finish());
+      };
+      /** The row at the target version when it keeps its key. Otherwise `null`, and a row with a new key joins a run. */
+      const migrate = async (item: Row, segVersion: number): Promise<Row | null> => {
+        const out = registry.migrateRows([{ key: item.key, row: item.row }], segVersion, targetVersion)[0];
+        if (!out) return null;
+        // The document id follows the row, also to a new key.
+        const migrated: Row = { ...out, docId: item.docId ?? null };
+        if (cmpRowKeysBytewise(migrated.key, item.key) === 0) return prepare(migrated, false);
+        moved.push(migrated);
+        movedBytes += approxBytes(migrated.row) + migrated.key.model.length + migrated.key.id.length;
+        if (movedBytes >= runBytes) await flushRun();
+        return null;
       };
 
       for (const { seg, level } of located) {
         const segVersion = seg.schemaVersion ?? 1;
-        const writer = newWriter(level, targetVersion);
-        for await (const block of segmentBlocks(store, r2, codec, segmentObjectKey(prefix, seg.id), readAheadBytes)) {
-          for (const item of block) {
-            const out = registry.migrateRows([{ key: item.key, row: item.row }], segVersion, targetVersion)[0];
-            if (!out) continue;
-            // The document id follows the row, also to a new key.
-            const migrated: Row = { ...out, docId: item.docId ?? null };
-            if (cmpRowKeysBytewise(migrated.key, item.key) === 0) {
-              const out = prepare(migrated, false);
+        let outs: SegmentMeta[];
+        if (WasmRowMerge) {
+          const spec = {
+            ...mergeSpec([[seg]], level, targetVersion),
+            hostMigrates: registry.keyChanges(segVersion, targetVersion).models ?? ["*"],
+          };
+          ({ outputs: outs } = await runWasmRowMerge({
+            WasmRowMerge,
+            store,
+            prefix,
+            spec,
+            uploadedKeys,
+            crdtCompactors: params.crdtCompactors,
+            migrate: async (item) => (await migrate(item, segVersion))?.row ?? null,
+          }));
+          outputNum += outs.length;
+        } else {
+          const writer = newWriter(level, targetVersion);
+          for await (const block of segmentBlocks(store, r2, codec, segmentObjectKey(prefix, seg.id), readAheadBytes)) {
+            for (const item of block) {
+              const out = isSystemModel(item.key.model) ? prepare(item, false) : await migrate(item, segVersion);
               if (out) await writer.add(out);
-              continue;
             }
-            moved.push(migrated);
-            movedBytes += approxBytes(migrated.row) + migrated.key.model.length + migrated.key.id.length;
-            if (movedBytes >= maxSegmentBytes) await flushRun();
           }
+          outs = await writer.finish();
         }
-        const outs = await writer.finish();
         inputs.push(seg);
         if (level === 0) {
           l0Replace.set(seg.id, outs);
@@ -1102,8 +1144,7 @@ export async function compactLeveledOnce(
       }
       await flushRun();
 
-      const runSegments = runs.flat();
-      if (runSegments.length > 0) {
+      if (runs.length > 0) {
         // Merge the runs with the segments of the deepest level they overlap
         // (as that level stands after the rewrite above), keeping it disjoint.
         const ownOutputs = addedToLevel.get(deepestLevel) ?? [];
@@ -1112,21 +1153,35 @@ export async function compactLeveledOnce(
           ...(resolved.byLevel.get(deepestLevel) ?? []).filter((s) => !removedFromLevels.has(s.id)),
           ...ownOutputs,
         ];
-        const lower = overlapping(levelNow, runSegments);
+        const lower = overlapping(levelNow, runs);
         for (const seg of lower) {
           if ((seg.schemaVersion ?? 1) < targetVersion) outVersion = Math.min(outVersion, seg.schemaVersion ?? 1);
         }
-        const writer = newWriter(deepestLevel, outVersion);
-        const runStreams = runs.map((run) =>
-          (async function* () {
-            for (const seg of run) yield* segmentBlocks(store, r2, codec, segmentObjectKey(prefix, seg.id), readAheadBytes);
-          })(),
-        );
-        await mergeSortedStreams([...chainStreams(lower), ...runStreams], async (item) => {
-          const out = prepare(item, false);
-          if (out) await writer.add(out);
-        });
-        const merged = await writer.finish();
+        let merged: SegmentMeta[];
+        if (WasmRowMerge) {
+          const chains = [...chainSegments(lower), ...chainSegments(runs)];
+          const share = Math.max(64 * 1024, Math.floor(MIGRATION_READ_AHEAD_BYTES / chains.length));
+          const spec = {
+            ...mergeSpec(chains, deepestLevel, outVersion),
+            readAheadBytes: Math.min(readAheadBytes ?? DEFAULT_READ_AHEAD_BYTES, share),
+          };
+          ({ outputs: merged } = await runWasmRowMerge({
+            WasmRowMerge,
+            store,
+            prefix,
+            spec,
+            uploadedKeys,
+            crdtCompactors: params.crdtCompactors,
+          }));
+          outputNum += merged.length;
+        } else {
+          const writer = newWriter(deepestLevel, outVersion);
+          await mergeSortedStreams([...chainStreams(lower), ...chainStreams(runs)], async (item) => {
+            const out = prepare(item, false);
+            if (out) await writer.add(out);
+          });
+          merged = await writer.finish();
+        }
         const lowerIds = new Set(lower.map((s) => s.id));
         for (const seg of lower) {
           if (ownIds.has(seg.id)) {
@@ -1138,7 +1193,7 @@ export async function compactLeveledOnce(
         }
         addedToLevel.set(deepestLevel, [...ownOutputs.filter((s) => !lowerIds.has(s.id)), ...merged]);
         // The runs were only ever inputs of the merge above.
-        const runKeys = runSegments.map((s) => segmentObjectKey(prefix, s.id));
+        const runKeys = runs.map((s) => segmentObjectKey(prefix, s.id));
         await store.delete(runKeys);
         for (const key of runKeys) uploadedKeys.splice(uploadedKeys.indexOf(key), 1);
       }

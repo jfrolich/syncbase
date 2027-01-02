@@ -621,6 +621,9 @@ export class WasmReadCaches {
  * size, and its `output` then has the bytes after them. With `hostFolds`, a
  * row with CRDT updates comes as `["fold", keyJson, rowJson]`: the next `step`
  * takes the row as the host folded it, or nothing when it stays as it is.
+ * With `hostMigrates`, a list of models or `["*"]`, each row of those comes as
+ * `["migrate", keyJson, rowJson, docId]` instead: the next `step` takes the row
+ * migrated and folded, `null` to leave it out, or nothing when it stays as it is.
  */
 export class WasmRowMerge {
     free(): void;

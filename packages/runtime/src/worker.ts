@@ -373,8 +373,15 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
               tail: model => scope ? scope.readScopeTail(model).then(snapshot => ({ "": snapshot })) : {},
               ...(scope && { head: () => scope!.getHeadSeq() }),
               fallback: async () => {
-                const result = await all();
-                return { ...result, rows: result.rows.filter(r => !parts.includes(r.key.model)) };
+                const wanted = (r: { key: RowKey }) => !parts.includes(r.key.model) && config.schema.models[r.key.model]?.syncMode !== "server-only";
+                const stream = await reader.streamScopeBootstrap(auth.workspaceId, scope ? await scope.readScopeHotRows() : [], scopeGroups!);
+                if (!stream) {
+                  const result = await all();
+                  return { ...result, rows: result.rows.filter(wanted) };
+                }
+                const rows: Array<{ key: RowKey; row: RowState }> = [];
+                for await (const batch of stream.rows) rows.push(...batch.filter(wanted));
+                return { headSeq: stream.headSeq, rows };
               },
             });
             for (const r of result.rows) r.row = { ...r.row, syncGroups: scopeGroups };

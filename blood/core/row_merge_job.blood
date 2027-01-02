@@ -57,6 +57,9 @@ pub struct RowMergeSpec {
     crdts: CrdtRegistry = CrdtRegistry.new()
     /// The host folds CRDT fields itself: it is given each row with updates in one.
     host_folds: bool = false
+    /// The host migrates the rows of these models, or with "*" of every model but the system's.
+    /// It folds their CRDT fields along with that.
+    host_migrates: Vec<str> = []
     /// To resume an interrupted merge: the last key of its last output, and the number of
     /// its outputs.
     resume_after: Option<RowKey> = .None
@@ -107,6 +110,9 @@ pub enum RowMergeStep {
     Need { requests: Vec<BlockRequest> },
     /// Fold the updates of this row, give it to `fold` if that changed it, then take the next step.
     Fold { key: RowKey, row: RowState },
+    /// Migrate this row to the schema of the output. Give it to `fold` if that changed it, or
+    /// call `drop_row` when it is no longer there under this key, then take the next step.
+    Migrate { key: RowKey, row: RowState, doc: Option<u64> },
     /// The next bytes of the segment `id`, which is being written. More follow, and then its `Output`.
     Part { id: str, bytes: Vec<u8> },
     /// A finished segment: store it, after its parts if it had any, then take the next step.
@@ -151,7 +157,7 @@ pub struct RowMergeJob {
     priv public: bool = false
     /// The row that did not fit the last output.
     priv held: Option<MergedRow> = .None
-    /// The row that the host folds.
+    /// The row that the host folds or migrates.
     priv folding: Option<MergedRow> = .None
     priv last: Option<RowKey> = .None
     /// Outputs so far, those before a resumed job included.
@@ -182,10 +188,15 @@ priv fn RowChain.skip_files(mut c: RowChain, resume_after: Option<RowKey>) {
     }
 }
 
-/// Take the row of a `Fold` step as the host folded it.
+/// Take the row of a `Fold` or `Migrate` step as the host made it.
 pub fn RowMergeJob.fold(mut j: RowMergeJob, row: RowState) fails { StoreError } {
     let .Some(r) = std.mem.take(mut j.folding) else { fail .Invalid }
     j.folding = .Some(MergedRow { key: r.key, row: Packed.encode(row), doc: r.doc })
+}
+
+/// Leave the row of a `Migrate` step out.
+pub fn RowMergeJob.drop_row(mut j: RowMergeJob) fails { StoreError } {
+    if std.mem.take(mut j.folding).is_none() { fail .Invalid }
 }
 
 /// Go on with the bytes of the ranges that the last step asked for, in the same order. The
@@ -225,6 +236,11 @@ priv fn RowMergeJob.advance(mut j: RowMergeJob, move supplied: Vec<Vec<u8>>) -> 
                 return if j.writer.is_some() { j.cut()? } else { .Done(j.stats) }
             }
             next = j.merge_from(f)?
+            if next is .Some(r) && j.spec.migrates(r.key.model) {
+                let (key, row, doc) = (r.key.clone(), r.row.decode()?, r.doc)
+                j.folding = next
+                return .Migrate { key, row, doc }
+            }
             if j.spec.host_folds && next is .Some(r) && r.row.crdts {
                 let row = r.row.decode()?
                 if row.fields.any({ x => !x.crdt.updates.is_empty() }) {
@@ -283,6 +299,10 @@ priv fn unsigned_field(row: Packed, name: str) -> Option<u64> fails { Error } {
         .Some(.F64(x)) if x.is_finite() && x >= 0.0 => .Some(if x >= 18446744073709551616.0 { std.u64.MAX } else { x.to_u64() })
         _ => .None
     }
+}
+
+priv fn RowMergeSpec.migrates(s: RowMergeSpec, model: str) -> bool {
+    !s.host_migrates.is_empty() && !is_system_model(model) && s.host_migrates.any({ m => m == model || m == "*" })
 }
 
 priv fn RowMergeSpec.is_expired(s: RowMergeSpec, key: RowKey, row: Packed) -> bool fails { Error } {
