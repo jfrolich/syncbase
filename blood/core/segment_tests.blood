@@ -186,7 +186,7 @@ priv fn merged_rows(inputs: Vec<SegmentFile>, part_bytes: u64, most: u64) -> (Ve
                 let i = inputs.find_index({ f => f.meta.id == q.object }) ?? 0
                 given.push(copy_bytes(inputs[i].bytes.view_range(q.offset, q.offset + q.len)))
             }
-            .Fold { .. } => {}
+            .Fold { .. } | .Migrate { .. } => {}
             .Part { bytes, .. } => {
                 parts += 1
                 for b in bytes { whole.push(b) }

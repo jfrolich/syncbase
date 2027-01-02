@@ -552,7 +552,7 @@ priv fn row_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input
     let given = Supplied {}
     if std.mem.take(mut m.folding) {
         let data = arg(mut r)?
-        if !is_blank(data) {
+        if std.bytes.cmp(data, "null") == .Equal { m.job.drop_row()? } else if !is_blank(data) {
             let row = try { syncbase.core.RowState.of(syncbase.core.Json.parse(data)?)? } catch { _ => fail bad_json("row") }
             m.job.fold(row)?
         }
@@ -570,6 +570,13 @@ priv fn row_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input
             put_text("fold")
             put_json(key)
             put_json(row)
+            m.folding = true
+        }
+        .Migrate { key, row, doc } => {
+            put_text("migrate")
+            put_json(key)
+            put_json(row)
+            put_text(if doc is .Some(id) { "$id" } else { "" })
             m.folding = true
         }
         .Part { id, bytes } => {

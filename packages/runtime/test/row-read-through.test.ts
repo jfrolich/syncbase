@@ -11,6 +11,7 @@ import {
   type ServerBatch,
   defineCommand,
   isRowDeleted,
+  MigrationRegistry,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
@@ -612,6 +613,34 @@ describe("RowSource point lookups", () => {
     });
     expect((await migrating.getRawRow("Issue", "x1"))!.fields.title).toMatchObject({ value: "legacy" });
     expect(migrating.stats.fullSegmentReads).toBe(1);
+  });
+
+  test("a row of an older segment is looked up by the keys it can have there", async () => {
+    const store = new MemoryObjectStore(), codec = await wasmCodec(), whole: string[] = [];
+    const key = (model: string, id: string) => ({ model, id });
+    const rows = [
+      { key: key("Draft", "x1"), row: scalarRow(1, { title: "draft" }) },
+      { key: key("Issue", "x1"), row: scalarRow(2, { votes: 3 }) },
+      { key: key("Issue", "x2"), row: scalarRow(3, { title: "issue" }) },
+      { key: key("Note", "x3"), row: scalarRow(4, { title: "note" }) },
+    ];
+    const bytes = codec.buildSegment(schema, rows, "old", 0, 1);
+    await store.put("ws/segments/old.sbseg", bytes);
+    const meta: SegmentMeta = { id: "old", level: 0, minSeq: 1, maxSeq: 4, byteSize: bytes.byteLength, rowCount: 4, syncGroups: [], schemaVersion: 1, footer: segmentFooterLoc(bytes) };
+    const registry = new MigrationRegistry([{ fromVersion: 1, toVersion: 2, steps: [{ kind: "renameModel", from: "Draft", to: "Issue" }, { kind: "renameModel", from: "Note", to: "Memo" }] }]);
+    const get = store.get.bind(store) as (k: string, o?: { range?: unknown }) => Promise<unknown>;
+    (store as { get: unknown }).get = (k: string, o?: { range?: unknown }) => { if (!o?.range) whole.push(k); return get(k, o); };
+    const source = new RowSource({
+      store, codec, segments: () => [meta], segmentKey: (id) => `ws/segments/${id}.sbseg`, schemaVersion: 2,
+      migrateRows: (rs, from) => registry.migrateRows(rs, from, 2), movedModels: (from) => registry.keyChanges(from, 2).moved,
+    });
+    // Two rows that became one.
+    expect((await source.getRawRow("Issue", "x1"))!.fields).toMatchObject({ title: { value: "draft" }, votes: { value: 3 } });
+    expect((await source.getRawRow("Issue", "x2"))!.fields).toMatchObject({ title: { value: "issue" } });
+    expect((await source.getRawRow("Memo", "x3"))!.fields).toMatchObject({ title: { value: "note" } });
+    // Nothing is left under the old names.
+    expect([await source.getRawRow("Draft", "x1"), await source.getRawRow("Note", "x3")]).toEqual([null, null]);
+    expect([source.stats.fullSegmentReads, whole]).toEqual([0, []]);
   });
 
   test("dedup rows encode and decode", () => {

@@ -36,6 +36,11 @@ export interface SchemaMigration {
   readonly toVersion: number;
   /** Optional model filter; if omitted, runs for all models. */
   readonly model?: string;
+  /**
+   * `up` never returns another key. Openings of a scope and single rows are then read from files of the
+   * old version a block at a time. Without it those files are read whole, until compaction has rewritten them.
+   */
+  readonly keepsKeys?: boolean;
   /** Declarative IR: the engine runs it (`setMigrationWasm`); `up` and `upOp` are not used. */
   readonly declarative?: DeclarativeMigration;
   /** Pure transform returning the migrated `RowState`, `{ key, row }`, or `null` to drop (a migration without `declarative`). */
@@ -172,6 +177,43 @@ export class MigrationRegistry {
   }
 
   /**
+   * What the migrations from `fromVersion` to `targetVersion` do to row keys, by the models of `fromVersion`.
+   * `models` are those with rows they may change, or `null` for any. `moved` has the new name of each model they
+   * rename and `null` for one they drop: rows of other models keep their key, and no row gets another id. It is
+   * `null` itself when that isn't known, which is with an `up` that doesn't say `keepsKeys`.
+   */
+  keyChanges(fromVersion: number, targetVersion: number): { models: string[] | null; moved: Map<string, string | null> | null } {
+    const named = new Set<string>(), steps: DeclarativeMigrationStep[] = [];
+    let any = false, known = true;
+    for (let ver = fromVersion; ver < targetVersion;) {
+      const matching = this._migrations.filter((m) => m.fromVersion === ver && m.toVersion <= targetVersion);
+      if (matching.length === 0) break;
+      const nextVer = Math.max(...matching.map((m) => m.toVersion));
+      for (const mig of matching.filter((m) => m.toVersion === nextVer)) {
+        if (mig.declarative) {
+          steps.push(...mig.declarative.steps);
+          continue;
+        }
+        known &&= mig.keepsKeys === true;
+        if (mig.model) named.add(mig.model);
+        else any = true;
+      }
+      ver = nextVer;
+    }
+    for (const s of steps) named.add(s.kind === "renameModel" ? s.from : s.model);
+    const moved = new Map<string, string | null>();
+    for (const model of named) {
+      let now: string | null = model;
+      for (const s of steps) {
+        if (s.kind === "renameModel" && s.from === now) now = s.to;
+        else if (s.kind === "dropModel" && s.model === now) now = null;
+      }
+      if (now !== model) moved.set(model, now);
+    }
+    return { models: any ? null : [...named], moved: known ? moved : null };
+  }
+
+  /**
    * Returns true if upgrading from `fromVersion` to `targetVersion` may change
    * indexed fields, model names, or sync groups (requiring posting-list re-indexing).
    */
@@ -249,6 +291,9 @@ export class MigrationRegistry {
           const rekeyed = "key" in res && "row" in res;
           const next = rekeyed ? { key: res.key, row: res.row } : { key: item.key, row: res };
           const invalid = rekeyed && rowIdError(next.key.id);
+          if (rekeyed && mig.keepsKeys && (next.key.model !== item.key.model || next.key.id !== item.key.id)) {
+            throw new Error(`migration v${mig.fromVersion} -> v${mig.toVersion} of ${item.key.model} '${item.key.id}' returned another key, but says keepsKeys`);
+          }
           if (invalid) throw new Error(`migration v${mig.fromVersion} -> v${mig.toVersion} of ${item.key.model} '${item.key.id}': ${invalid}`);
           // The row stays in its partition, which a migration need not know about.
           if (item.row.partition !== undefined && next.row.partition === undefined) next.row = { ...next.row, partition: item.row.partition };

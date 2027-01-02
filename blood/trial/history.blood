@@ -199,7 +199,7 @@ priv fn run_row_merge(move spec: syncbase.core.RowMergeSpec, interrupt: bool, mu
                     put_json(mut log, requests)
                     for q in requests { supplied.push(syncbase.core.ObjectStore.get_range(q.object, q.offset, q.len)?) }
                 }
-                .Part { .. } | .Fold { .. } => fail syncbase.core.Error.Corrupt // none were asked for
+                .Part { .. } | .Fold { .. } | .Migrate { .. } => fail syncbase.core.Error.Corrupt // none were asked for
                 .Output { bytes, meta } => {
                     syncbase.core.ObjectStore.put(meta.segment.id, bytes)?
                     put_json(mut w, meta)

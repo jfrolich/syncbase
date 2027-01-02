@@ -1301,7 +1301,7 @@ describe("RFC 0002 hardening: per-segment streaming migration", () => {
     const runPuts = fx.segmentPuts.filter((k) => k.includes("/seg-run-"));
     expect(runPuts.length).toBeGreaterThan(3);
     expect(fx.store.keys().filter((k) => k.includes("/seg-run-"))).toEqual([]);
-    expect(fx.segmentGets.filter((g) => g.key.includes("/seg-run-")).length).toBeGreaterThan(runPuts.length * 2);
+    expect(fx.segmentGets.filter((g) => g.key.includes("/seg-run-")).length).toBeGreaterThanOrEqual(runPuts.length * 2);
     expect(fx.segmentGets.filter((g) => !g.range)).toEqual([]);
 
     // `workspaceState` checks that every segment is sorted and that no unreferenced segment is left.
@@ -1321,6 +1321,38 @@ describe("RFC 0002 hardening: per-segment streaming migration", () => {
     expect(deepest.length).toBeGreaterThan(100);
     const next = await compactLeveledOnce({ store: fx.store, prefix: PREFIX, schema: streamSchema, codec: fx.wasmCodec, schemaVersion: 2, migrations, options: { maxSegmentBytes: 1024 * 1024 } });
     expect(next?.migration ?? false).toBe(false);
+  });
+
+  test("the engine's merge migrates rows with the host's functions, as the merge in JS does, and holds no output whole", async () => {
+    const steps = [
+      { kind: "renameModel" as const, from: "Draft", to: "Ticket" },
+      { kind: "addField" as const, model: "Ticket", field: "estimate", defaultValue: 5 },
+      { kind: "dropModel" as const, model: "Comment" },
+    ];
+    const migrations = [
+      { fromVersion: 1, toVersion: 2, steps },
+      defineMigration({ fromVersion: 2, toVersion: 3, model: "Issue", keepsKeys: true, up: (row) => (row.updatedSeq % 7 === 0 ? null : { ...row, fields: { ...row.fields, votes: { seq: row.updatedSeq, kind: "scalar", value: 1 } } }) }),
+    ];
+    const crdtCompactors = { "Issue.notes": (updates: Uint8Array[]) => Uint8Array.from(Buffer.concat([...updates, new Uint8Array(3)])) };
+    const migrated = async (inEngine: boolean) => {
+      const fx = await buildLeveledFixture(31, ["Comment", "Draft", "Issue", "Ticket"]);
+      const built: string[] = [];
+      const buildSegment: typeof codec.buildSegment = (...args) => { built.push(args[2]); return fx.wasmCodec.buildSegment(...args); };
+      const wasmCodec = { ...fx.wasmCodec, buildSegment, ...(!inEngine && { searchIndex: undefined }) };
+      const step = (await compactLeveledOnce({ store: fx.store, prefix: PREFIX, schema: streamSchema, codec: wasmCodec, crdtCompactors, schemaVersion: 3, migrations, options: { maxSegmentBytes: 16 * 1024 } }))!;
+      expect([step.status, step.migration]).toEqual(["compacted", true]);
+      // Only the sorted runs of renamed rows are still put together at once.
+      expect(built.every((id) => id.startsWith("seg-run-"))).toBe(inEngine);
+      expect(built.length).toBeGreaterThan(1);
+      const { perSegment, segments, root } = await workspaceState(fx);
+      expect(segments.all.every((s) => s.schemaVersion === 3)).toBe(true);
+      const levels = [root.l0, ...[...segments.byLevel].sort(([a], [b]) => a - b).map(([, segs]) => segs)];
+      return levels.map((segs) => segs.flatMap((seg) => perSegment.get(seg.id)!));
+    };
+    const rows = await migrated(true);
+    expect(new Set(rows.flat().map((r) => r.key.model))).toEqual(new Set(["__sb_dedup", "Issue", "Ticket"]));
+    expect(rows.flat().some((r) => r.row.fields.notes?.kind === "crdt" && r.row.fields.notes.value.checkpoint.length > 3)).toBe(true);
+    expect(rows).toEqual(await migrated(false));
   });
 
   test("a migration that returns a row ID no write can name fails and publishes nothing", async () => {

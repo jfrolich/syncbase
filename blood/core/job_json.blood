@@ -342,9 +342,9 @@ priv fn json_key_range(mut p: JsonReader) -> KeyRange fails { std.json.Bad } {
     out
 }
 
-priv const ROW_MERGE_FIELDS: [str; 19] = [
+priv const ROW_MERGE_FIELDS: [str; 20] = [
     "inputs", "targetLevel", "maxSegmentBytes", "idPrefix", "schemaVersion", "blockSize", "readAheadBytes", "maxSyncGroups", "startOutputNum",
-    "tombstoneWatermark", "pruneTombstones", "deeperRanges", "dedupBeforeSeq", "dedupBeforeCreatedAtMs", "compactBuiltinCrdts", "schema", "resumeAfterKey", "partBytes", "hostFolds"
+    "tombstoneWatermark", "pruneTombstones", "deeperRanges", "dedupBeforeSeq", "dedupBeforeCreatedAtMs", "compactBuiltinCrdts", "schema", "resumeAfterKey", "partBytes", "hostFolds", "hostMigrates"
 ]
 
 /// Row merges are made by hosts, so nothing here writes one.
@@ -375,7 +375,8 @@ pub fn json_row_merge_spec(mut p: JsonReader) -> RowMergeSpec fails { std.json.B
             15 => { schema = if json_null(mut p)? { .None } else { .Some(json_schema(mut p)?) } }
             16 => { out.resume_after = json_opt_row_key(mut p)? }
             17 => { out.part_bytes = p.read_u64()? }
-            _ => { out.host_folds = p.read_bool()? }
+            18 => { out.host_folds = p.read_bool()? }
+            _ => { while json_item(mut p, mut inside)? { out.host_migrates.push(p.read_str()?) } }
         }
     }
     json_require(p, seen, 4)?
