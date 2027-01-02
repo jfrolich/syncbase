@@ -2917,7 +2917,10 @@ if (Symbol.dispose) WasmReadCaches.prototype[Symbol.dispose] = WasmReadCaches.pr
 /**
  * A resumable, streaming row merge (`RowMergeSpec` JSON). `step` returns
  * `["need", requestsJson]`, `["output", metaJson, bytes]` (upload, then
- * `step` with nothing) or `["done", statsJson]`.
+ * `step` with nothing) or `["done", statsJson]`. With `hostFolds` in the
+ * spec, a row with CRDT updates comes as `["fold", keyJson, rowJson]`: the
+ * next `step` takes the row as the host folded it, or nothing when it stays
+ * as it is.
  */
 export class WasmRowMerge {
     __destroy_into_raw() {

@@ -152,6 +152,9 @@ pub struct RowMergeSpec {
     /// Schema required when `compact_builtin_crdts` is true.
     #[serde(default)]
     pub schema: Option<SchemaDescriptor>,
+    /// The host folds CRDT fields itself: it is given each row with updates in one.
+    #[serde(default)]
+    pub host_folds: bool,
     /// Resume strictly after this key: skips input files and blocks `<= key`
     /// without reading them.
     #[serde(default)]
@@ -206,6 +209,9 @@ pub struct RowMergeStats {
 pub enum RowMergeStep {
     /// Fetch all ranges in parallel and pass them to the next `step` call.
     Need(Vec<BlockRequest>),
+    /// Fold the updates of this row, give it to [`RowMergeJob::fold`] if that
+    /// changed it, then call `step` with nothing.
+    Fold(Box<RowKey>, Box<RowState>),
     /// A finished, compressed output segment ready to upload. Pausing right
     /// after uploading this segment leaves the writer empty with every key
     /// `<= meta.max_key` persisted, so a new job with `resume_after_key =
@@ -505,6 +511,12 @@ impl ActiveWriter {
     }
 }
 
+fn has_crdt_updates(row: &RowState) -> bool {
+    row.fields
+        .values()
+        .any(|f| matches!(&f.value, FieldValue::Crdt(c) if !c.updates.is_empty()))
+}
+
 /// Resumable, streaming k-way row compaction over byte-range reads.
 pub struct RowMergeJob {
     spec: RowMergeSpec,
@@ -517,6 +529,8 @@ pub struct RowMergeJob {
     /// Row held across an `Output` yield so pausing right after `Output` leaves
     /// the next writer empty and `resume_after_key = meta.max_key` lossless.
     pending_row: Option<(RowKey, RowState, Vec<u8>, Option<u64>)>,
+    /// The row of a `Fold` step.
+    folding: Option<(RowKey, RowState, Option<u64>)>,
     /// Reusable buffer for encoding `RowState` once before size-check + push.
     row_buf: BinWriter,
     /// Last merged key emitted to `prepare`, verifying global ascending order.
@@ -547,6 +561,7 @@ impl RowMergeJob {
             writer: None,
             output_num,
             pending_row: None,
+            folding: None,
             row_buf: BinWriter::new(),
             last_merged_key: None,
             io: RowMergeIo::default(),
@@ -573,6 +588,15 @@ impl RowMergeJob {
     /// Next output sequence number (`start_output_num` for a resumed job).
     pub fn next_output_num(&self) -> usize {
         self.output_num
+    }
+
+    /// Take the row of a [`RowMergeStep::Fold`] as the host folded it.
+    pub fn fold(&mut self, row: RowState) -> Result<()> {
+        let Some(held) = &mut self.folding else {
+            return Err(Error::Validation("row merge: no row to fold".into()));
+        };
+        held.1 = row;
+        Ok(())
     }
 
     /// Advance with the byte ranges requested by the previous [`RowMergeStep::Need`].
@@ -621,86 +645,95 @@ impl RowMergeJob {
                 return Ok(RowMergeStep::Done(self.stats));
             }
 
-            // Ensure every non-exhausted chain has its head row loaded; batch all
-            // missing trailers, footers, and read-ahead windows into one round.
-            let mut need: Vec<(BlockRequest, Pending)> = Vec::new();
-            let read_ahead = self.spec.read_ahead_bytes;
-            let resume_after = self.spec.resume_after_key.clone();
-            for (idx, chain) in self.chains.iter_mut().enumerate() {
-                if let Some(req) = chain.prepare_head(idx, read_ahead, resume_after.as_ref())? {
-                    need.push(req);
+            let (key, row, merged_doc_id) = if let Some(folded) = self.folding.take() {
+                folded
+            } else {
+                // Ensure every non-exhausted chain has its head row loaded; batch all
+                // missing trailers, footers, and read-ahead windows into one round.
+                let mut need: Vec<(BlockRequest, Pending)> = Vec::new();
+                let read_ahead = self.spec.read_ahead_bytes;
+                let resume_after = self.spec.resume_after_key.clone();
+                for (idx, chain) in self.chains.iter_mut().enumerate() {
+                    if let Some(req) = chain.prepare_head(idx, read_ahead, resume_after.as_ref())? {
+                        need.push(req);
+                    }
                 }
-            }
-            if !need.is_empty() {
-                return Ok(self.emit_need(need));
-            }
-
-            // Pick the smallest head key across all active chains.
-            let min_key = self
-                .chains
-                .iter()
-                .filter_map(Chain::peek_key)
-                .min()
-                .cloned();
-            let Some(key) = min_key else {
-                self.finished = true;
-                if let Some(active) = self.writer.take() {
-                    let (bytes, meta) = active.finish(self.spec.max_sync_groups)?;
-                    self.output_num += 1;
-                    self.stats.segments_written += 1;
-                    return Ok(RowMergeStep::Output(bytes, Box::new(meta)));
+                if !need.is_empty() {
+                    return Ok(self.emit_need(need));
                 }
-                return Ok(RowMergeStep::Done(self.stats));
-            };
 
-            if let Some(prev) = &self.last_merged_key {
-                if key <= *prev {
-                    return Err(Error::Validation(format!(
-                        "compaction input is not sorted: {}/{} after {}/{}",
-                        key.model, key.id, prev.model, prev.id
-                    )));
+                // Pick the smallest head key across all active chains.
+                let min_key = self
+                    .chains
+                    .iter()
+                    .filter_map(Chain::peek_key)
+                    .min()
+                    .cloned();
+                let Some(key) = min_key else {
+                    self.finished = true;
+                    if let Some(active) = self.writer.take() {
+                        let (bytes, meta) = active.finish(self.spec.max_sync_groups)?;
+                        self.output_num += 1;
+                        self.stats.segments_written += 1;
+                        return Ok(RowMergeStep::Output(bytes, Box::new(meta)));
+                    }
+                    return Ok(RowMergeStep::Done(self.stats));
+                };
+
+                if let Some(prev) = &self.last_merged_key {
+                    if key <= *prev {
+                        return Err(Error::Validation(format!(
+                            "compaction input is not sorted: {}/{} after {}/{}",
+                            key.model, key.id, prev.model, prev.id
+                        )));
+                    }
                 }
-            }
 
-            // Fold every chain whose current head equals `key`, in chain order.
-            let mut merged_row: Option<RowState> = None;
-            let mut merged_doc_id: Option<u64> = None;
-            for chain in &mut self.chains {
-                while chain.peek_key() == Some(&key) {
-                    let (k, r, d) = chain.pop_row().expect("peeked");
-                    if let Some(prev) = &chain.last_key {
-                        if k <= *prev {
-                            return Err(Error::Validation(format!(
-                                "compaction input is not sorted: {}/{} after {}/{}",
-                                k.model, k.id, prev.model, prev.id
-                            )));
+                // Fold every chain whose current head equals `key`, in chain order.
+                let mut merged_row: Option<RowState> = None;
+                let mut merged_doc_id: Option<u64> = None;
+                for chain in &mut self.chains {
+                    while chain.peek_key() == Some(&key) {
+                        let (k, r, d) = chain.pop_row().expect("peeked");
+                        if let Some(prev) = &chain.last_key {
+                            if k <= *prev {
+                                return Err(Error::Validation(format!(
+                                    "compaction input is not sorted: {}/{} after {}/{}",
+                                    k.model, k.id, prev.model, prev.id
+                                )));
+                            }
+                        }
+                        chain.last_key = Some(k);
+                        self.stats.rows_in += 1;
+                        merged_doc_id = max_doc_id(merged_doc_id, d);
+                        match &mut merged_row {
+                            None => merged_row = Some(r),
+                            Some(acc) => acc.merge_from(&r),
                         }
                     }
-                    chain.last_key = Some(k);
-                    self.stats.rows_in += 1;
-                    merged_doc_id = max_doc_id(merged_doc_id, d);
-                    match &mut merged_row {
-                        None => merged_row = Some(r),
-                        Some(acc) => acc.merge_from(&r),
+                }
+                self.last_merged_key = Some(key.clone());
+
+                let mut row = merged_row.expect("at least one chain had min_key");
+                if self.dedup_expired(&key, &row) {
+                    self.stats.expired_dedups += 1;
+                    continue;
+                }
+                if self.should_prune_tombstone(&key, &row) {
+                    self.stats.pruned_tombstones += 1;
+                    continue;
+                }
+                if self.spec.compact_builtin_crdts {
+                    if let Some(schema) = &self.spec.schema {
+                        compact_crdt_fields(&key, &mut row, &BuiltInCrdtMerger::new(schema))?;
                     }
                 }
-            }
-            self.last_merged_key = Some(key.clone());
-
-            let mut row = merged_row.expect("at least one chain had min_key");
-            if self.dedup_expired(&key, &row) {
-                self.stats.expired_dedups += 1;
-                continue;
-            }
-            if self.should_prune_tombstone(&key, &row) {
-                self.stats.pruned_tombstones += 1;
-                continue;
-            }
-            if self.spec.compact_builtin_crdts {
-                if let Some(schema) = &self.spec.schema {
-                    compact_crdt_fields(&key, &mut row, &BuiltInCrdtMerger::new(schema))?;
+                if self.spec.host_folds && has_crdt_updates(&row) {
+                    self.folding = Some((key.clone(), row.clone(), merged_doc_id));
+                    return Ok(RowMergeStep::Fold(Box::new(key), Box::new(row)));
                 }
-            }
+                (key, row, merged_doc_id)
+            };
 
             self.row_buf.clear();
             row.encode(&mut self.row_buf);
@@ -964,6 +997,7 @@ mod tests {
                         supplied.push((r, bytes));
                     }
                 }
+                RowMergeStep::Fold(..) => unreachable!("not asked for"),
                 RowMergeStep::Output(bytes, meta) => outputs.push((bytes, *meta)),
                 RowMergeStep::Done(stats) => return (outputs, stats, job.io()),
             }
@@ -1075,6 +1109,7 @@ mod tests {
             dedup_before_created_at_ms: None,
             compact_builtin_crdts: false,
             schema: None,
+            host_folds: false,
             resume_after_key: None,
         };
 
@@ -1122,6 +1157,7 @@ mod tests {
                             supplied.push((r, bytes));
                         }
                     }
+                    RowMergeStep::Fold(..) => unreachable!("not asked for"),
                     RowMergeStep::Output(bytes, meta) => {
                         resume_after = meta.max_key.clone();
                         next_num = job.next_output_num();

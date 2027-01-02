@@ -251,7 +251,7 @@ fn merge_rows(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     let spec = RowMergeSpec {
         inputs, target_level, schema_version, block_size: Some(block as usize), max_segment_bytes, read_ahead_bytes, max_sync_groups, id_prefix,
         start_output_num: 0, tombstone_watermark: watermark.unwrap_or(0), prune_tombstones: watermark.is_some(), deeper_ranges, dedup_before_seq,
-        dedup_before_created_at_ms, compact_builtin_crdts, schema: Some(schema), resume_after_key: None,
+        dedup_before_created_at_ms, compact_builtin_crdts, schema: Some(schema), host_folds: false, resume_after_key: None,
     };
     run_row_merge(spec, &t, interrupt, w)
 }
@@ -272,6 +272,7 @@ fn run_row_merge(mut spec: RowMergeSpec, t: &BlockTransformerRef, interrupt: boo
                         supplied.push((q, bytes));
                     }
                 }
+                RowMergeStep::Fold(..) => unreachable!("no merge asks for it"),
                 RowMergeStep::Output(bytes, meta) => {
                     S.put(&meta.id, bytes)?;
                     put_json(w, &meta);

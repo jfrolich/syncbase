@@ -594,10 +594,14 @@ impl WasmIndexMerge {
 
 /// A resumable, streaming row merge (`RowMergeSpec` JSON). `step` returns
 /// `["need", requestsJson]`, `["output", metaJson, bytes]` (upload, then
-/// `step` with nothing) or `["done", statsJson]`.
+/// `step` with nothing) or `["done", statsJson]`. With `hostFolds` in the
+/// spec, a row with CRDT updates comes as `["fold", keyJson, rowJson]`: the
+/// next `step` takes the row as the host folded it, or nothing when it stays
+/// as it is.
 #[wasm_bindgen]
 pub struct WasmRowMerge {
     job: RowMergeJob,
+    folding: bool,
 }
 
 #[wasm_bindgen]
@@ -607,13 +611,25 @@ impl WasmRowMerge {
         let spec: RowMergeSpec = parse(spec_json, "spec")?;
         Ok(WasmRowMerge {
             job: RowMergeJob::new(spec).map_err(err)?,
+            folding: false,
         })
     }
 
     pub fn step(&mut self, requests_json: &str, blobs: Array) -> Result<Array, JsValue> {
-        let supplied = supplied(requests_json, &blobs)?;
+        let supplied = if std::mem::take(&mut self.folding) {
+            if !requests_json.trim().is_empty() {
+                self.job.fold(parse(requests_json, "row")?).map_err(err)?;
+            }
+            Vec::new()
+        } else {
+            supplied(requests_json, &blobs)?
+        };
         Ok(match self.job.step(supplied).map_err(err)? {
             RowMergeStep::Need(reqs) => arr(&["need".into(), to_json(&reqs)?.into()]),
+            RowMergeStep::Fold(key, row) => {
+                self.folding = true;
+                arr(&["fold".into(), to_json(&key)?.into(), to_json(&row)?.into()])
+            }
             RowMergeStep::Output(bytes, meta) => arr(&[
                 "output".into(),
                 to_json(&meta)?.into(),

@@ -19,6 +19,9 @@ const TAG_STRING: u8 = 0x06;
 const TAG_BYTES: u8 = 0x07;
 const TAG_ARRAY: u8 = 0x08;
 const TAG_OBJECT: u8 = 0x09;
+/// A list whose length was not known when it began: values up to a `TAG_END`. Only read here.
+const TAG_LIST: u8 = 0x0a;
+const TAG_END: u8 = 0x0b;
 
 /// Dynamic value carried by an `SBW1` frame.
 ///
@@ -225,6 +228,14 @@ impl<'a> Reader<'a> {
                 }
                 WireValue::Object(entries)
             }
+            TAG_LIST => {
+                let mut items = Vec::new();
+                while self.buf.get(self.pos).is_some_and(|&b| b != TAG_END) {
+                    items.push(self.value(depth + 1)?);
+                }
+                self.u8()?;
+                WireValue::Array(items)
+            }
             tag => {
                 return Err(Error::InvalidTag {
                     context: "SBW1",
@@ -312,6 +323,20 @@ mod tests {
         assert_eq!(decode_wire(&bytes).unwrap(), v);
         assert_eq!(WireValue::number(3_000_000_000.0), WireValue::Float(3e9));
         assert_eq!(WireValue::number(-0.0), WireValue::Int(0));
+    }
+
+    #[test]
+    fn a_list_may_come_without_its_length() {
+        let frame = b"SBW\x01\x0a\x03\x0a\x0b\x04\x05\x00\x00\x00\x0b";
+        let list = WireValue::Array(vec![
+            WireValue::Bool(true),
+            WireValue::Array(vec![]),
+            WireValue::Int(5),
+        ]);
+        assert_eq!(decode_wire(frame).unwrap(), list);
+        for n in 4..frame.len() {
+            assert!(decode_wire(&frame[..n]).is_err());
+        }
     }
 
     #[test]
