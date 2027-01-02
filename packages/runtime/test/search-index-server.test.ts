@@ -143,7 +143,7 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
     expect(Math.max(...index.map((f) => f.byteSize))).toBeGreaterThan(MERGE_PART_BYTES);
     const sizes = (await inner.list({ prefix: `${prefix}/segments/` })).objects.map((o) => o.size);
     expect(Math.max(...sizes)).toBeGreaterThan(UPLOAD_PART_BYTES);
-  });
+  }, 30_000); // Megabytes of text: a busy machine with two cores took 6 seconds.
 
   test("an index step rebases over a consolidation that lands before its swap", async () => {
     const { wasm, codec } = await loadIndexWasm();
