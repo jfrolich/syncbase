@@ -9,8 +9,11 @@ priv const IDS_VERSION: u8 = 1
 priv struct IdFile { path: str, count: u64, end: u64 }
 
 /// The client event ids of commits whose events have left the log, so that a client that repeats
-/// a commit after a restart is acknowledged, not applied again. `crates/syncbase-server/src/ids.rs`
-/// describes the files, `ids/<first seq>.ids`.
+/// a commit after a restart is acknowledged, not applied again.
+///
+/// The files, `ids/<first seq>.ids`, hold records like those of the log: `u32 length | u32 CRC32 |
+/// payload`, little-endian. A payload is `IDS_VERSION`, the seq of its last event, the number of its
+/// ids (varints), and the ids (`u32 length | UTF-8`), oldest first.
 struct SavedIds {
     priv dir: str
     /// Oldest first; the last takes the next record.

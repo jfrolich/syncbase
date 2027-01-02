@@ -20,33 +20,27 @@ class Wasm {
   constructor(path: string) {
     const mod = new WebAssembly.Module(readFileSync(path));
     const imports: WebAssembly.Imports = {};
-    for (const { module, name } of WebAssembly.Module.imports(mod)) {
-      if (!module.startsWith("__wbindgen")) throw Error(module);
-      (imports[module] ??= {})[name] = name.startsWith("__wbg_getRandomValues_")
-        ? (ptr: number, len: number) => { crypto.getRandomValues(new Uint8Array(this.e.memory.buffer, ptr, len)); }
-        : () => { throw Error(`unexpected wasm-bindgen call ${name}`); };
-    }
     this.e = new WebAssembly.Instance(mod, imports).exports;
     this.e.__wasm_call_ctors?.();
-    const alloc = () => this.e.buffer ? this.e.buffer(cap) : this.e.blood_alloc(cap, 16);
+    const alloc = () => this.e.blood_alloc(cap, 16);
     this.input = alloc();
     this.output = alloc();
   }
-  open(id: number) { return (this.e.yjs_open ?? this.e.open)(id) as bigint; }
-  close(h: bigint) { (this.e.yjs_close ?? this.e.close)(h); }
+  open(id: number) { return this.e.yjs_open(id) as bigint; }
+  close(h: bigint) { this.e.yjs_close(h); }
   call(h: bigint, op: Op, data: Uint8Array = empty, i = 0, n = 0, reject = false) {
     if (data.length > cap) throw Error("oversize request");
     new Uint8Array(this.e.memory.buffer, this.input, data.length).set(data);
-    const size = (this.e.yjs_call ?? this.e.call)(h, op, i, n, this.input, data.length, this.output, cap);
+    const size = this.e.yjs_call(h, op, i, n, this.input, data.length, this.output, cap);
     if (reject && size === -1) return empty;
     if (reject || size < 0) throw Error(`seed ${seed}, ${Op[op]} returned ${size}, input ${data.slice(0, 100)}`);
     return new Uint8Array(this.e.memory.buffer, this.output, size).slice();
   }
 }
 
-const blood = new Wasm(arg("blood", "/tmp/yjs-blood.wasm"));
-const rust = new Wasm(arg("rust", "/tmp/yjs-rust/wasm32-unknown-unknown/release/yjs_rust.wasm"));
-const engines = [["Blood", blood], ["Rust", rust]] as const;
+const current = new Wasm(arg("current"));
+const prior = new Wasm(arg("prior"));
+const engines = [["current", current], ["prior", prior]] as const;
 function frame(log: Uint8Array[]) {
   const data = new Uint8Array(log.reduce((n, b) => n + b.length + 4, 0));
   let p = 0;
@@ -62,10 +56,10 @@ function same(label: string, a: unknown, b: unknown) {
   if (String(a) !== String(b)) throw Error(`seed ${seed}, ${label}: ${a} != ${b}`);
 }
 const vector = (bytes: Uint8Array) => JSON.stringify([...Y.decodeStateVector(bytes)].sort());
-// yrs iterates its client hash table when writing a delete set. Re-encode
-// multi-client sets in lib0 order before comparing the update bytes.
+// The order of clients in a delete set is free. Re-encode multi-client
+// sets in lib0 order before comparing the update bytes.
 const ordered = (b: Uint8Array) => Y.mergeUpdates([b, Uint8Array.of(0, 0)]);
-const splits = { blood: 0, yrs: 0, both: 0 };
+const splits = { current: 0, prior: 0, both: 0 };
 // Only ContentDeleted can be split here. Expand it to unit items, preserving
 // its first origin/parent and every right origin. A suffix is implicitly
 // anchored on the preceding clock. Keep all other struct bytes unchanged.
@@ -96,29 +90,29 @@ function compareSplits(b: Uint8Array, r: Uint8Array) {
   const extra = [...left.boundaries].some(k => !right.boundaries.has(k));
   const missing = [...right.boundaries].some(k => !left.boundaries.has(k));
   same("unexplained checkpoint bytes", extra || missing, true);
-  splits[extra ? missing ? "both" : "blood" : "yrs"]++;
+  splits[extra ? missing ? "both" : "current" : "prior"]++;
 }
 class Replica {
   js = new Y.Doc();
   b: bigint;
   r: bigint;
   constructor(id: number) {
-    this.b = blood.open(id);
-    this.r = rust.open(id);
+    this.b = current.open(id);
+    this.r = prior.open(id);
     this.js.clientID = id;
   }
-  close() { blood.close(this.b); rust.close(this.r); this.js.destroy(); }
+  close() { current.close(this.b); prior.close(this.r); this.js.destroy(); }
   check() {
     const value = this.js.getText("body").toString();
-    same("Rust text", dec.decode(rust.call(this.r, Op.Text)), value);
-    same("Blood text", dec.decode(blood.call(this.b, Op.Text)), value);
+    same("prior text", dec.decode(prior.call(this.r, Op.Text)), value);
+    same("current text", dec.decode(current.call(this.b, Op.Text)), value);
     const sv = vector(Y.encodeStateVector(this.js));
-    same("Rust vector", vector(rust.call(this.r, Op.Vector)), sv);
-    same("Blood vector", vector(blood.call(this.b, Op.Vector)), sv);
+    same("prior vector", vector(prior.call(this.r, Op.Vector)), sv);
+    same("current vector", vector(current.call(this.b, Op.Vector)), sv);
   }
   apply(data: Uint8Array) {
-    blood.call(this.b, Op.Apply, data);
-    rust.call(this.r, Op.Apply, data);
+    current.call(this.b, Op.Apply, data);
+    prior.call(this.r, Op.Apply, data);
     Y.applyUpdate(this.js, data);
     deliveries++;
   }
@@ -126,12 +120,12 @@ class Replica {
     const text = this.js.getText("body");
     const sv = Y.encodeStateVector(this.js);
     const data = enc.encode(str);
-    const b = blood.call(this.b, op, data, index, count);
-    const r = rust.call(this.r, op, data, index, count);
+    const b = current.call(this.b, op, data, index, count);
+    const r = prior.call(this.r, op, data, index, count);
     if (op === Op.Delete) same("delete update", ordered(b), ordered(r));
     else {
       same("edit update", b, r);
-      same("local full", blood.call(this.b, Op.Full), rust.call(this.r, Op.Full));
+      same("local full", current.call(this.b, Op.Full), prior.call(this.r, Op.Full));
     }
     if (op === Op.Delete) text.delete(index, count);
     else {
@@ -163,13 +157,13 @@ function rich(random: (n: number) => number) {
   peer.apply(Y.encodeStateAsUpdate(author));
   const path = json([0, 0, 0]);
   const relay = new Y.Doc();
-  Y.applyUpdate(relay, blood.call(peer.b, Op.Full));
+  Y.applyUpdate(relay, current.call(peer.b, Op.Full));
   same("opaque map", JSON.stringify(relay.getMap("metadata").toJSON()), JSON.stringify(author.getMap("metadata").toJSON()));
   same("opaque bytes", relay.getArray("binary").get(0), author.getArray("binary").get(0));
   relay.destroy();
   function compare(op: Op, data: Uint8Array = empty, index = 0, n = 0) {
-    const b = blood.call(peer.b, op, data, index, n);
-    const r = rust.call(peer.r, op, data, index, n);
+    const b = current.call(peer.b, op, data, index, n);
+    const r = prior.call(peer.r, op, data, index, n);
     same(Op[op], dec.decode(b), dec.decode(r));
     return b;
   }
@@ -198,8 +192,8 @@ function rich(random: (n: number) => number) {
   const sv = Y.encodeStateVector(author);
   // The local insert is concurrent with a peer deletion in marked text.
   const insertArgs = json(["[0,0,0]", random(2) ? "🦀" : "è", "{}"]);
-  const local = blood.call(peer.b, Op.XmlInsert, insertArgs, 0);
-  same("concurrent XML insert", local, rust.call(peer.r, Op.XmlInsert, insertArgs, 0));
+  const local = current.call(peer.b, Op.XmlInsert, insertArgs, 0);
+  same("concurrent XML insert", local, prior.call(peer.r, Op.XmlInsert, insertArgs, 0));
   t.delete(3, 1);
   peer.apply(Y.encodeStateAsUpdate(author, sv));
   Y.applyUpdate(author, local);
@@ -216,7 +210,7 @@ function rich(random: (n: number) => number) {
   compare(Op.Xml);
   compare(Op.Plain);
   const restored = new Y.Doc();
-  Y.applyUpdate(restored, blood.call(peer.b, Op.Full));
+  Y.applyUpdate(restored, current.call(peer.b, Op.Full));
   const restoredText = ((restored.getXmlFragment("xml").get(0) as Yjs.XmlElement).get(0) as Yjs.XmlElement).get(0) as Yjs.XmlText;
   same("embed replay", JSON.stringify(restoredText.toDelta()), JSON.stringify(t.toDelta()));
   restored.destroy();
@@ -229,15 +223,15 @@ function rich(random: (n: number) => number) {
     {kind:"text", deltas:[{insert:"abc😀"},{insert:"def",attrs:{bold:{}}},{insert:"ghi"}]}
   ]};
   function change(op: Op, data: Uint8Array, index = 0, len = 0) {
-    const b = blood.call(editor.b, op, data, index, len);
-    const r = rust.call(editor.r, op, data, index, len);
+    const b = current.call(editor.b, op, data, index, len);
+    const r = prior.call(editor.r, op, data, index, len);
     same(Op[op], b, r);
     Y.applyUpdate(doc, b);
-    const tree = dec.decode(blood.call(editor.b, Op.Xml));
-    same("XML edit", tree, dec.decode(rust.call(editor.r, Op.Xml)));
+    const tree = dec.decode(current.call(editor.b, Op.Xml));
+    same("XML edit", tree, dec.decode(prior.call(editor.r, Op.Xml)));
     const texts = fragment.toArray().map(el => (el as Yjs.XmlElement).toArray().map(t => (t as Yjs.XmlText).toDelta().map((d:any) => d.insert).join("")).join("")).filter(Boolean);
-    same("XML apply", dec.decode(blood.call(editor.b, Op.Plain)), texts.join("\n"));
-    same("XML state", vector(blood.call(editor.b, Op.Vector)), vector(Y.encodeStateVector(doc)));
+    same("XML apply", dec.decode(current.call(editor.b, Op.Plain)), texts.join("\n"));
+    same("XML state", vector(current.call(editor.b, Op.Vector)), vector(Y.encodeStateVector(doc)));
     xml++;
   }
   change(Op.Replace, json(paragraph));
@@ -247,7 +241,7 @@ function rich(random: (n: number) => number) {
   change(Op.XmlDelete, json([0,0]), 2, 1);
   change(Op.Nodes, json(["[]", JSON.stringify(paragraph)]), 1);
   change(Op.Children, json([]), 1, 1);
-  same("GC checkpoint", blood.call(editor.b, Op.Full), rust.call(editor.r, Op.Full));
+  same("GC checkpoint", current.call(editor.b, Op.Full), prior.call(editor.r, Op.Full));
   change(Op.XmlInsert, json(["[0,0]", "e\u0301"]), 99);
   change(Op.Attr, json(["[0]", "level", "null"]));
   change(Op.Replace, json(paragraph));
@@ -269,7 +263,7 @@ function surrogateEdits() {
     const xml = op >= Op.XmlDelete, read = xml ? Op.Xml : Op.Text;
     const initial = xml ? json([{kind:"text",deltas:[{insert:"a😀bc"}]}]) : enc.encode("a😀bc");
     const args = op === Op.Format ? json(["[0]",'{"bold":{}}']) : op === Op.XmlInsert ? json(["[0]","x"]) : op === Op.XmlDelete ? json([0]) : enc.encode("x");
-    const [b, r] = [blood, rust].map(e => {
+    const [b, r] = [current, prior].map(e => {
       const h = e.open(11), replica = e.open(12);
       e.call(replica, Op.Apply, e.call(h, xml ? Op.Replace : Op.Set, initial));
       const u = e.call(h, op, args, index, len), value = dec.decode(e.call(h, read));
@@ -287,7 +281,7 @@ function surrogateEdits() {
 function longEdits(random: (n: number) => number) {
   const peer = new Replica(1);
   const compare = (op: Op, data: Uint8Array, index = 0, n = 0) => {
-    const b = blood.call(peer.b, op, data, index, n), r = rust.call(peer.r, op, data, index, n);
+    const b = current.call(peer.b, op, data, index, n), r = prior.call(peer.r, op, data, index, n);
     if (op === Op.Relative) same("long position", dec.decode(b), dec.decode(r));
   };
   compare(Op.Replace, json([{ kind: "text", deltas: [{ insert: "hello wide world of text" }] }]));
@@ -300,12 +294,12 @@ function longEdits(random: (n: number) => number) {
     else if (random(2)) compare(Op.Delete, empty, at, 2);
     else compare(Op.Relative, json([0]), at);
     if (k % 50 !== 49) continue;
-    const tree = dec.decode(blood.call(peer.b, Op.Xml)), text = dec.decode(blood.call(peer.b, Op.Text));
-    same("long XML", tree, dec.decode(rust.call(peer.r, Op.Xml)));
-    same("long text", text, dec.decode(rust.call(peer.r, Op.Text)));
+    const tree = dec.decode(current.call(peer.b, Op.Xml)), text = dec.decode(current.call(peer.b, Op.Text));
+    same("long XML", tree, dec.decode(prior.call(peer.r, Op.Xml)));
+    same("long text", text, dec.decode(prior.call(peer.r, Op.Text)));
     // A new document each time: JavaScript deletes marks without use, and the peer here would not know.
     const js = new Y.Doc();
-    Y.applyUpdate(js, blood.call(peer.b, Op.Full));
+    Y.applyUpdate(js, current.call(peer.b, Op.Full));
     same("long text in JS", text, js.getText("body").toString());
     const deltas = (js.getXmlFragment("xml").get(0) as Yjs.XmlText).toDelta().map((d: any) => ({ insert: d.insert, attrs: d.attributes }));
     same("long marks in JS", JSON.stringify(JSON.parse(tree)[0].deltas), JSON.stringify(deltas));
@@ -409,13 +403,6 @@ function anchors(u: Uint8Array) {
   return JSON.stringify(out);
 }
 
-/** No peer writes such a block. yrs takes it for a new value of the attribute, and deletes the text on its left. */
-function betweenTextAndAttribute(d: Yjs.Doc, x: Yjs.Item | Yjs.GC) {
-  if (!(x instanceof Y.Item) || !x.origin || !x.rightOrigin) return false;
-  const [l, r] = [x.origin, x.rightOrigin].map(id => Y.getItem(d.store, id));
-  return l instanceof Y.Item && l.parentSub === null && r instanceof Y.Item && r.parentSub !== null;
-}
-
 /** Both engines beside a JS document that gets the same updates. */
 class Judge {
   js = made(50, () => {});
@@ -432,10 +419,6 @@ class Judge {
     same("edit in both", ordered(b), ordered(r));
     this.apply(b);
   }
-  judged() {
-    const lost = [...this.js.store.clients.values()].some(l => l.some(x => betweenTextAndAttribute(this.js, x)));
-    return this.engines.filter(({ e }) => e === blood || !lost);
-  }
   check(damaged = false) {
     const { js } = this, clocks = vector(Y.encodeStateVector(js));
     // A damaged block can name neighbors that contradict each other. Where the text around it goes
@@ -445,7 +428,7 @@ class Judge {
       if (damaged && letters(got) === letters(f(js))) return;
       same(label, damaged ? letters(got) : got, damaged ? letters(f(own)) : f(own));
     };
-    for (const { name, e, h } of this.judged()) {
+    for (const { name, e, h } of this.engines) {
       const full = e.call(h, Op.Full), again = e.open(61);
       e.call(again, Op.Apply, full);
       for (const [label, x] of [[name, h], [`${name} reloaded`, again]] as const) {
@@ -529,7 +512,7 @@ function wild(r: (n: number) => number, { order = false, emoji = false, damage =
   // An older JS peer catches up: both must give it what JS would.
   const old = Y.encodeStateAsUpdate(peers[0]!), sv = Y.encodeStateVector(load(old));
   const place = damage ? letters : (v: string) => v;
-  for (const { name, e, h } of j.judged()) same(`diff of ${name}`, place(view(load(old, e.call(h, Op.Diff, sv)))), place(view(load(old, Y.encodeStateAsUpdate(j.js, sv)))));
+  for (const { name, e, h } of j.engines) same(`diff of ${name}`, place(view(load(old, e.call(h, Op.Diff, sv)))), place(view(load(old, Y.encodeStateAsUpdate(j.js, sv)))));
   j.close();
   // A JS peer that sets a mark that is set already, from inside an emoji, cuts the emoji in its
   // own copy and tells no one. With its checkpoint in the log there are two versions of the text,
@@ -583,58 +566,58 @@ const states: Record<string, () => void> = {
   "good updates after a bad one"() {
     const log: Uint8Array[] = [], a = new Y.Doc(); a.clientID = 3; a.on("update", (u: Uint8Array) => log.push(u));
     const t = a.getText("body"); t.insert(0, "hello"); t.insert(5, " world"); t.insert(11, ".");
-    const h = blood.open(1);
+    const h = current.open(1);
     for (const x of bad) {
       const j = new Judge(); for (const u of [x, x, ...log]) j.apply(u); j.check(true); j.close();
-      const all = [...log, x], m = blood.call(h, Op.Merge, frame(all));
+      const all = [...log, x], m = current.call(h, Op.Merge, frame(all));
       same("checkpoint with a bad block", letters(view(load(m))), letters(view(load(...all))));
       const c = new Judge(); c.apply(m); c.check(true); c.close();
     }
-    blood.close(h);
+    current.close(h);
   },
   "waiting blocks do not pile up"() {
-    const h = blood.open(1);
-    const size = () => { for (const x of bad) blood.call(h, Op.Apply, x); return blood.call(h, Op.Full).length; };
+    const h = current.open(1);
+    const size = () => { for (const x of bad) current.call(h, Op.Apply, x); return current.call(h, Op.Full).length; };
     const once = size();
-    const memory = blood.e.memory.buffer.byteLength;
+    const memory = current.e.memory.buffer.byteLength;
     for (let k = 0; k < 2000; k++) same("the same bad updates", size(), once);
-    same("memory for them", blood.e.memory.buffer.byteLength, memory);
+    same("memory for them", current.e.memory.buffer.byteLength, memory);
     // A ring of a thousand clients, of which each waits for the next.
     const ring = [232, 7];
     for (let k = 1000; k > 0; k--) { const id = (x: number) => ring.push(128 | (x & 127), x >> 7, 0); ring.push(1); id(k + 200); ring.push(132); id(k % 1000 + 201); ring.push(1, 97); }
-    blood.call(h, Op.Apply, Uint8Array.from([...ring, 0]));
-    blood.call(h, Op.Insert, enc.encode("still here"));
-    same("after a ring", dec.decode(blood.call(h, Op.Text)), "still here");
-    blood.close(h);
+    current.call(h, Op.Apply, Uint8Array.from([...ring, 0]));
+    current.call(h, Op.Insert, enc.encode("still here"));
+    same("after a ring", dec.decode(current.call(h, Op.Text)), "still here");
+    current.close(h);
   },
   "empty blocks"() {
     agree([hollow], "_");
-    const h = blood.open(1), r = rust.open(5);
-    same("merge of an empty block", load(blood.call(h, Op.Merge, frame([hollow, hollow]))).getText("body"), "_");
+    const h = current.open(1), r = prior.open(5);
+    same("merge of an empty block", load(current.call(h, Op.Merge, frame([hollow, hollow]))).getText("body"), "_");
     // One beside an emoji.
-    rust.call(r, Op.Set, enc.encode("a😀b")); rust.call(r, Op.Insert, enc.encode("x"), 2);
-    const full = rust.call(r, Op.Full);
+    prior.call(r, Op.Set, enc.encode("a😀b")); prior.call(r, Op.Insert, enc.encode("x"), 2);
+    const full = prior.call(r, Op.Full);
     agree([full], load(full).getText("body").toString());
-    blood.close(h); rust.close(r);
+    current.close(h); prior.close(r);
   },
   "bytes after an update, empty deletions and XmlHook"() {
     const u = Y.encodeStateAsUpdate(made(1, d => d.getText("body").insert(0, "hi")));
     agree([Uint8Array.of(...u, 0), Uint8Array.of(0,1,1,2,0,0,1,0)], "hi");
     agree([Y.encodeStateAsUpdate(made(1, d => { d.getMap("map").set("h", new Y.XmlHook("hook") as any); d.getText("body").insert(0, "hi"); }))], "hi");
-    const h = blood.open(1); blood.call(h, Op.Apply, u);
-    same("bytes after a state vector", blood.call(h, Op.Diff, Uint8Array.of(0, 5)), blood.call(h, Op.Diff, Uint8Array.of(0)));
-    blood.close(h);
+    const h = current.open(1); current.call(h, Op.Apply, u);
+    same("bytes after a state vector", current.call(h, Op.Diff, Uint8Array.of(0, 5)), current.call(h, Op.Diff, Uint8Array.of(0)));
+    current.close(h);
   },
   "text at a mark goes before it, as in yrs"() {
     const u = Y.encodeStateAsUpdate(made(1, d => { d.getText("body").insert(0, "abcd"); d.getText("body").format(2, 2, { bold: true }); }));
     for (const i of [0, 1, 2, 3, 4]) {
-      const [b, r] = [blood, rust].map(e => { const h = e.open(9); e.call(h, Op.Apply, u); const x = e.call(h, Op.Insert, enc.encode("X"), i); e.close(h); return x; });
+      const [b, r] = [current, prior].map(e => { const h = e.open(9); e.call(h, Op.Apply, u); const x = e.call(h, Op.Insert, enc.encode("X"), i); e.close(h); return x; });
       same(`insert at ${i}`, b, r);
     }
   },
   "marks and attributes are values"() {
     const both = (label: string, f: (e: Wasm, h: bigint) => Uint8Array) => {
-      const [b, r] = [blood, rust].map(e => { const h = e.open(9), out = dec.decode(f(e, h)); e.close(h); return out; });
+      const [b, r] = [current, prior].map(e => { const h = e.open(9), out = dec.decode(f(e, h)); e.close(h); return out; });
       same(label, b, r);
     };
     const link = json([{ kind: "text", deltas: [{ insert: "abcdef", attrs: { link: { href: "x", t: 1 } } }] }]);
@@ -705,8 +688,8 @@ for (seed = 1; seed <= seeds; seed++) {
     }
   }
   const batch = frame(log);
-  const merged = blood.call(a.b, Op.Merge, batch);
-  const reference = rust.call(a.r, Op.Merge, batch);
+  const merged = current.call(a.b, Op.Merge, batch);
+  const reference = prior.call(a.r, Op.Merge, batch);
   merges++;
   if (Y.decodeUpdate(reference).ds.clients.size <= 1) { same("merge bytes", merged, reference); exact++; }
   else same("merge ordered", ordered(merged), ordered(reference));
@@ -725,14 +708,14 @@ for (seed = 1; seed <= seeds; seed++) {
   fresh.check();
   same("checkpoint", fresh.js.getText("body"), a.js.getText("body"));
   const sv = Y.encodeStateVector(fresh.js);
-  fresh.apply(blood.call(a.b, Op.Diff, sv));
+  fresh.apply(current.call(a.b, Op.Diff, sv));
   const behind = new Replica(79);
   behind.apply(base[0]!);
-  behind.apply(blood.call(a.b, Op.Diff, rust.call(behind.r, Op.Vector)));
+  behind.apply(current.call(a.b, Op.Diff, prior.call(behind.r, Op.Vector)));
   behind.check();
   same("diff replay", behind.js.getText("body"), a.js.getText("body"));
   behind.close();
-  const rf = rust.call(a.r, Op.Full), bf = blood.call(a.b, Op.Full);
+  const rf = prior.call(a.r, Op.Full), bf = current.call(a.b, Op.Full);
   // After concurrent deletes the two engines can squash adjacent tombstones
   // differently. Replay each checkpoint alone, not over an already synced doc.
   if (String(rf) === String(bf)) exactFull++;
@@ -748,7 +731,7 @@ for (seed = 1; seed <= seeds; seed++) {
   }
   fresh.check();
   const bad = merged.slice(0, random(merged.length));
-  for (const [impl, h] of [[blood, fresh.b], [rust, fresh.r]] as const) impl.call(h, Op.Apply, bad, 0, 0, true);
+  for (const [impl, h] of [[current, fresh.b], [prior, fresh.r]] as const) impl.call(h, Op.Apply, bad, 0, 0, true);
   let rejected = false;
   try { Y.decodeUpdate(bad); } catch { rejected = true; }
   same("JS truncation", rejected, true);
@@ -763,7 +746,7 @@ for (seed = 1; seed <= seeds; seed++) {
   else if (mutation === 3) changed[12] = 255;
   else if (mutation === 4) changed[0] = 2;
   else changed[12] = 65 + (seed % 26);
-  if (mutation !== 5) for (const [e, h] of [[blood, fresh.b], [rust, fresh.r]] as const) rejectUnchanged(e, h, changed);
+  if (mutation !== 5) for (const [e, h] of [[current, fresh.b], [prior, fresh.r]] as const) rejectUnchanged(e, h, changed);
   else {
     const mutated = new Replica(99);
     mutated.apply(changed); mutated.check(); mutated.close(); damaged++;
@@ -777,18 +760,18 @@ console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merge
 
 if (process.argv.includes("--bench")) {
   const big = enc.encode("x".repeat((16 << 20) + 1));
-  const writer = rust.open(37), reader = blood.open(38);
-  const snapshot = rust.call(writer, Op.Set, big);
-  blood.call(reader, Op.Apply, snapshot);
-  if (!Buffer.from(blood.call(reader, Op.Full)).equals(Buffer.from(snapshot))) throw Error("16 MiB checkpoint");
-  rust.close(writer); blood.close(reader);
-  const source = rust.open(31);
-  const large = rust.call(source, Op.Set, enc.encode("abcdefgh😀".repeat(100000)));
+  const writer = prior.open(37), reader = current.open(38);
+  const snapshot = prior.call(writer, Op.Set, big);
+  current.call(reader, Op.Apply, snapshot);
+  if (!Buffer.from(current.call(reader, Op.Full)).equals(Buffer.from(snapshot))) throw Error("16 MiB checkpoint");
+  prior.close(writer); current.close(reader);
+  const source = prior.open(31);
+  const large = prior.call(source, Op.Set, enc.encode("abcdefgh😀".repeat(100000)));
   const x = enc.encode("x");
-  const batch = frame(Array.from({length: 1000}, (_, i) => rust.call(source, Op.Insert, x, 1000000 + i)));
-  rust.close(source);
+  const batch = frame(Array.from({length: 1000}, (_, i) => prior.call(source, Op.Insert, x, 1000000 + i)));
+  prior.close(source);
   for (const op of [Op.Insert, Op.Apply, Op.Merge]) {
-    const times = [rust, blood].map(impl => {
+    const times = [prior, current].map(impl => {
       const samples: number[] = [];
       for (let k = 0; k < 7; k++) {
         const h = impl.open(1);
@@ -800,7 +783,7 @@ if (process.argv.includes("--bench")) {
       }
       return samples.sort((a,b) => a-b)[3]!;
     });
-    console.log(`${Op[op]} yrs=${times[0]!.toFixed(3)}ms Blood=${times[1]!.toFixed(3)}ms ratio=${(times[1]! / times[0]!).toFixed(2)}`);
+    console.log(`${Op[op]} prior=${times[0]!.toFixed(3)}ms current=${times[1]!.toFixed(3)}ms ratio=${(times[1]! / times[0]!).toFixed(2)}`);
   }
   for (const n of [1000, 30000, 200000]) benchRandom(n);
 }
@@ -856,7 +839,7 @@ function benchRandom(n: number) {
   const path = json([0]), marks = json(["[0]",'{"bold":{}}']);
   const points = positions.slice(400,432).map(i => i % (base.length - 32));
   console.log(`inserts=${n} blocks=${blocks} bytes=${full.length}`);
-  const results = [rust, blood].map(impl => {
+  const results = [prior, current].map(impl => {
     const samples: number[][] = [];
     for (let k = 0; k < 4; k++) {
       const h = impl.open(1);
@@ -901,7 +884,7 @@ function benchRandom(n: number) {
   same("random formatting", frame(results[0]!.formats), frame(results[1]!.formats));
   for (const [i, name] of ["load ms", "encode ms", "remote us", "local us", "merge ms", "delete us", "position us", "format us"].entries()) {
     const [r, b] = results.map(x => x.times[i]!) as [number,number];
-    console.log(`${n} ${name} yrs=${r.toFixed(3)} Blood=${b.toFixed(3)} ratio=${(b/r).toFixed(2)}`);
+    console.log(`${n} ${name} prior=${r.toFixed(3)} current=${b.toFixed(3)} ratio=${(b/r).toFixed(2)}`);
   }
   src.destroy();
 }

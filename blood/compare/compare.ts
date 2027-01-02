@@ -1,10 +1,8 @@
 /**
- * Sends the same rows, segments, reads and corrupted files to the Rust and the
- * Blood engine and fails on the first different answer; then times both.
+ * Sends the same rows, segments, reads and corrupted files to an earlier and
+ * the current engine and fails on the first different answer; then times both.
  *
- *   bun blood/compare/compare.ts --rust <rust.wasm> --blood <blood.wasm> [--seeds 200] [--bench]
- *
- * `--blood` may name the Rust module too, to check the harness itself.
+ *   bun blood/compare/compare.ts --prior <old.wasm> --current <new.wasm> [--seeds 200] [--bench]
  */
 import { arg, Engine, EMPTY, frame, IDS, issueId, issueRow, keyed, MODELS, rng, type Rng, row, same, utf8, W } from "./shared";
 
@@ -61,43 +59,26 @@ function resealed(segment: Uint8Array, r: Rng): Uint8Array {
 }
 
 
-const rust = new Engine("rust", arg("rust"));
-const blood = new Engine("blood", arg("blood"));
-const both = [rust, blood];
-const intact = new Engine("rust, undamaged", arg("rust"));
-const seen = { gets: 0, live: 0, scans: 0, scanned: 0, corrupt: 0, rejected: 0, badReads: 0, lazyScans: 0, refused: 0 };
+const prior = new Engine("prior", arg("prior"));
+const current = new Engine("current", arg("current"));
+const both = [prior, current];
+const seen = { gets: 0, live: 0, scans: 0, scanned: 0, corrupt: 0, rejected: 0, badReads: 0 };
 
-/**
- * Checks one read of a damaged file, where `whole()` is the answer from the undamaged one.
- * - Rust reads every block of a model before it applies a limit; Blood stops at the limit, so it
- *   may answer without meeting the damaged block. Its rows must then be the undamaged ones.
- * - Blood may refuse a file that contradicts itself (`trial_contradicts`), which Rust reads.
- */
-function sameDamaged(what: string, a: Uint8Array | number, b: Uint8Array | number, limited: boolean, contradicts: boolean, whole: () => unknown) {
-  if (contradicts && b === -2) seen.refused++;
-  else if ((limited && a === -2 && b !== -2) || (contradicts && limited)) {
-    if (a instanceof Uint8Array && b instanceof Uint8Array && Buffer.compare(a, b) === 0) return;
-    same(`${what}, stopped early`, whole(), b);
-    seen.lazyScans++;
-  } else same(what, a, b);
-}
-
-function readAll(what: string, r: Rng, gets: number, contradicts?: boolean) {
-  const check = (what: string, read: (e: Engine) => Uint8Array | number, limited: boolean) => {
-    const a = read(rust), b = read(blood);
-    if (contradicts === undefined) same(what, a, b);
-    else sameDamaged(what, a, b, limited, contradicts, () => read(intact));
+function readAll(what: string, r: Rng, gets: number) {
+  const check = (what: string, read: (e: Engine) => Uint8Array | number) => {
+    const a = read(prior), b = read(current);
+    same(what, a, b);
     if (a === -2) seen.badReads++;
     return a;
   };
   for (let i = 0; i < gets; i++) {
     const m = r.pick(MODELS), id = r.next() < 0.1 ? "absent" : r.pick(IDS);
-    const a = check(`${what}: get ${JSON.stringify([m, id])}`, (e) => e.get(utf8(m), utf8(id)), false);
+    const a = check(`${what}: get ${JSON.stringify([m, id])}`, (e) => e.get(utf8(m), utf8(id)));
     seen.gets++;
     if (a instanceof Uint8Array) seen.live++;
   }
   for (const m of MODELS) for (const [after, limit] of [["", 1e6], [r.pick(IDS), 1 + r.int(5)], ["", 0]] as const) {
-    const a = check(`${what}: scan ${JSON.stringify([m, after, limit])}`, (e) => e.scan(utf8(m), utf8(after), limit), limit < 1e6);
+    const a = check(`${what}: scan ${JSON.stringify([m, after, limit])}`, (e) => e.scan(utf8(m), utf8(after), limit));
     seen.scans++;
     if (a instanceof Uint8Array) seen.scanned += new DataView(a.buffer).getUint32(0, true);
   }
@@ -113,7 +94,7 @@ for (let seed = 1; seed <= seeds; seed++) {
       const m = r.pick(MODELS), id = r.pick(IDS);
       rows.set(`${m}\n${id}`, keyed(m, id, row(r)));
     }
-    return rust.build(frame([...rows.values()]), r.pick([64, 700, 16384]));
+    return current.build(frame([...rows.values()]), r.pick([64, 700, 16384]));
   };
   for (let i = r.int(4); i > 0; i--) {
     const s = segment();
@@ -135,23 +116,17 @@ for (let seed = 1; seed <= seeds; seed++) {
   const cut = r.next() < 0.6 ? resealed(good, r) : r.next() < 0.3 ? bad.slice(0, r.int(bad.length)) : bad;
   for (const e of both) e.open();
   const [a, b] = both.map((e) => e.addSegment(cut));
-  const contradicts = rust.contradicts(cut);
   seen.corrupt++;
-  if (contradicts && b === -1) seen.refused++;
-  else same(`seed ${seed}: add damaged segment`, a, b);
+  same(`seed ${seed}: add damaged segment`, a, b);
   if (b === -1) seen.rejected++;
-  else {
-    intact.open();
-    intact.addSegment(good);
-    readAll(`seed ${seed} damaged`, r, 10, contradicts);
-  }
+  else readAll(`seed ${seed} damaged`, r, 10);
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(seen));
 
 if (process.argv.includes("--bench")) {
   const r = rng(99), N = 20_000, issue = utf8("Issue"), id = issueId, real = (i: number, seq: number) => issueRow(r, i, seq);
   const all = [...Array(N).keys()];
-  const segments = [rust.build(frame(all.map((i) => real(i, 1))), 16384), rust.build(frame(all.filter((i) => i % 10 === 0).map((i) => real(i, 2))), 16384)];
+  const segments = [current.build(frame(all.map((i) => real(i, 1))), 16384), current.build(frame(all.filter((i) => i % 10 === 0).map((i) => real(i, 2))), 16384)];
   const writes = all.filter((i) => i % 40 === 3).map((i) => real(i, 3));
   const load = (e: Engine) => { e.open(); for (const s of segments) e.addSegment(s); for (const w of writes) e.putRow(w); };
   const ids = all.map(() => utf8(id(r.int(N)))).slice(0, 2000);
@@ -165,10 +140,10 @@ if (process.argv.includes("--bench")) {
     "scan 50 rows, warm": { warm: true, n: 1, run: (e) => e.scanLen(issue, utf8(id(9000)), 50) },
   };
   for (const [name, w] of Object.entries(work)) {
-    const t: Record<string, number[]> = { rust: [], blood: [] };
+    const t: Record<string, number[]> = { prior: [], current: [] };
     for (let i = 0; i < 24; i++) {
       const sums: number[] = [];
-      for (const e of i % 2 ? [blood, rust] : [rust, blood]) {
+      for (const e of i % 2 ? [current, prior] : [prior, current]) {
         if (name[0] !== "o" && (!w.warm || i === 0)) load(e);
         if (w.warm && i === 0) w.run(e);
         const t0 = performance.now();
@@ -177,11 +152,11 @@ if (process.argv.includes("--bench")) {
       }
       same(`bench ${name}`, sums[0], sums[1]);
     }
-    const a = median(t.rust!), b = median(t.blood!);
-    console.log(`${name.padEnd(28)} rust ${((a * 1000) / w.n).toFixed(1).padStart(9)} us  blood ${((b * 1000) / w.n).toFixed(1).padStart(9)} us  blood/rust ${(b / a).toFixed(2)}`);
+    const a = median(t.prior!), b = median(t.current!);
+    console.log(`${name.padEnd(28)} prior ${((a * 1000) / w.n).toFixed(1).padStart(9)} us  current ${((b * 1000) / w.n).toFixed(1).padStart(9)} us  current/prior ${(b / a).toFixed(2)}`);
   }
   // Fresh modules, so the numbers hold one engine and its caches only.
-  for (const [name, file] of [["rust", arg("rust")], ["blood", arg("blood")]] as const) {
+  for (const [name, file] of [["prior", arg("prior")], ["current", arg("current")]] as const) {
     const e = new Engine(name, file), empty = e.memory;
     load(e);
     const loaded = e.memory;

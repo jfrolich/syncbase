@@ -19,7 +19,6 @@ import {
 } from "@syncbase/client";
 import { rid } from "../../client/test/rid.ts";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { ENGINE_WASM, rustEngine, onRust } from "../../../scripts/rust-engine.ts";
 import {
   type HistoryOp,
   type KvOpInput,
@@ -69,7 +68,6 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
       target: "browser",
       format: "esm",
       plugins: [
-        ...(onRust ? [rustEngine] : []),
         {
           name: "external-wasm",
           setup(build) {
@@ -85,7 +83,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
       throw new Error(`workerd-worker build failed: ${built.logs.map((l) => l.message).join("\n")}`);
     }
     const workerCode = await built.outputs[0]!.text();
-    const wasmBytes = readFileSync(ENGINE_WASM);
+    const wasmBytes = readFileSync(path.join(import.meta.dir, "../../wasm/pkg/syncbase_wasm_bg.wasm"));
 
     mf = new Miniflare(
       convertV4MiniflareOptions({

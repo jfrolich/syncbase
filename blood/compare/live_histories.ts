@@ -56,9 +56,6 @@ function spec(r: Rng, ids: string[], mode: string, cursor: unknown): Record<stri
   return q;
 }
 
-/** `q` without what only one engine reads: Rust takes an array for a struct. */
-const readAlike = (q: string) => q.replace('"sort":[["a"]]', '"sort":[]');
-
 type Live = NonNullable<ReturnType<Engine["instance"]>>;
 const put = (id: string, fields: object) => ({ op: "put", model: "m", id: rid(id), fields });
 function connected(e: Engine): Live { e.objects.clear(); const x = e.instance(SCHEMA)!; x.step(30, new W().u32(1).done()); return x; }
@@ -120,7 +117,7 @@ function repeatedNaN(e: Engine) {
 
 /** Answers of the server for many queries in one tab take time in proportion to their rows. */
 function manyRemote(engines: [Engine, Engine], count: Count) {
-  const [rust, blood] = engines.map((e) => {
+  const [prior, current] = engines.map((e) => {
     const x = connected(e), empty = new W().u64(1).u8(0).u64(1).u64(1).u32(0).u32(0).done();
     let ms = 0;
     for (let id = 1; id <= 24; id++) {
@@ -134,7 +131,7 @@ function manyRemote(engines: [Engine, Engine], count: Count) {
     x.drop();
     return ms;
   });
-  if (blood! > 200 + 8 * rust!) throw Error(`answers for many queries took ${Math.round(blood!)} ms, in Rust ${Math.round(rust!)} ms`);
+  if (current! > 200 + 8 * prior!) throw Error(`answers for many queries took ${Math.round(current!)} ms, before ${Math.round(prior!)} ms`);
   count("manyRemote");
 }
 
@@ -293,7 +290,7 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
         const q = { subId: sub(), mode, spec: spec(r, ids, mode, cursors.at(-1)), ...(mode === "get" ? { ids: ids.filter(() => r.int(3) === 0) } : {}), ...(r.int(4) === 0 ? { confirmed: true } : {}),
           ...(r.int(4) === 0 ? { overlay: r.pick(overlays) } : {}), ...(r.int(5) === 0 ? { syncFilter: { syncGroups: ["g"], subscriptions: [] } } : {}), ...(r.int(5) === 0 ? { shown: some() } : {}) };
         const bad = r.int(12) === 0;
-        const answer = run(bad ? "subscribe~" : "subscribe", 32, new W().u32(t).str(bad ? readAlike(misshapen(q, r)) : json(q)));
+        const answer = run(bad ? "subscribe~" : "subscribe", 32, new W().u32(t).str(bad ? misshapen(q, r) : json(q)));
         if (!bad && answer instanceof Uint8Array) subs.set(`${t}/${q.subId}`, q);
         break;
       }

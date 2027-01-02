@@ -35,27 +35,10 @@ EOF
       cat >> "$file" <<'EOF'
 
 # syncbase orb toolchain
-case ":$PATH:" in
-  *":$HOME/.cargo/bin:"*) ;;
-  *) export PATH="$HOME/.cargo/bin:$PATH" ;;
-esac
 export SYNCBASE_WASM_TOOLS_DIR="$HOME/.cache/syncbase-wasm-tools"
 EOF
     fi
   done
-}
-
-install_rust_toolchain() {
-  export PATH="$HOME/.cargo/bin:$PATH"
-  if ! command -v rustup >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 --compressed -fsSL https://sh.rustup.rs \
-      | sh -s -- -y --no-modify-path --default-toolchain none
-  fi
-  persist_profile
-  # Triggers rustup to install the exact channel, components (clippy), and
-  # targets (wasm32-unknown-unknown) pinned in rust-toolchain.toml.
-  rustc --version
-  cargo --version
 }
 
 install_wasm_tools() {
@@ -63,19 +46,16 @@ install_wasm_tools() {
   export SYNCBASE_WASM_TOOLS_DIR="$tools_dir"
   mkdir -p "$tools_dir"
 
-  local wb_version binaryen_version os arch wb_target bin_target
-  wb_version="$(sed -n 's/^WASM_BINDGEN_VERSION="\([^"]*\)"/\1/p' "$REPO_ROOT/scripts/build-wasm-rust.sh")"
+  local binaryen_version os arch bin_target
   binaryen_version="$(sed -n 's/^BINARYEN_VERSION="\([^"]*\)"/\1/p' "$REPO_ROOT/scripts/build-wasm.sh")"
   os="$(uname -s)"
   arch="$(uname -m)"
 
   case "${os}:${arch}" in
     Linux:x86_64)
-      wb_target="x86_64-unknown-linux-musl"
       bin_target="x86_64-linux"
       ;;
     Linux:aarch64)
-      wb_target="aarch64-unknown-linux-musl"
       bin_target="aarch64-linux"
       ;;
     *)
@@ -83,14 +63,6 @@ install_wasm_tools() {
       return 0
       ;;
   esac
-
-  local wb_bin="$tools_dir/wasm-bindgen-${wb_version}/wasm-bindgen"
-  if [[ -n "$wb_version" && ! -x "$wb_bin" ]]; then
-    mkdir -p "$tools_dir/wasm-bindgen-${wb_version}"
-    curl --compressed -fsSL \
-      "https://github.com/rustwasm/wasm-bindgen/releases/download/${wb_version}/wasm-bindgen-${wb_version}-${wb_target}.tar.gz" \
-      | tar -xz -C "$tools_dir/wasm-bindgen-${wb_version}" --strip-components=1
-  fi
 
   local wasm_opt_bin="$tools_dir/binaryen-version_${binaryen_version}/bin/wasm-opt"
   if [[ -n "$binaryen_version" && ! -x "$wasm_opt_bin" ]]; then
@@ -117,13 +89,7 @@ install_js_deps() {
   fi
 }
 
-fetch_rust_deps() {
-  export PATH="$HOME/.cargo/bin:$PATH"
-  cargo fetch --locked
-}
-
-step "Rust toolchain (rust-toolchain.toml)" install_rust_toolchain
-step "WASM build tools (wasm-bindgen + binaryen)" install_wasm_tools
+step "Shell profile" persist_profile
+step "WASM build tools (binaryen)" install_wasm_tools
 step "Blood toolchain (scripts/install-blood.sh)" install_blood_toolchain
 step "Bun workspace dependencies" install_js_deps
-step "Cargo dependencies" fetch_rust_deps

@@ -130,8 +130,8 @@ function createMockSocket() {
   return ws;
 }
 
-describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + Edge + Client + CLI)", () => {
-  test("SchemaIR declarative migrations compile, emit TS codegen, and match Rust WASM parity", async () => {
+describe("Production end-to-end schema migrations (SchemaIR + WASM + R2 + Edge + Client + CLI)", () => {
+  test("SchemaIR declarative migrations compile, emit TS codegen, and match the WASM engine", async () => {
     const ir = compileSchemaToIR(schemaV2Def);
     expect(ir.schemaVersion).toBe(2);
     expect(ir.minClientVersion).toBe(1);
@@ -142,7 +142,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     expect(tsOut).toContain("export const MIN_CLIENT_SCHEMA_VERSION = 1 as const;");
     expect(tsOut).toContain("export const SCHEMA_MIGRATIONS = compileDeclarativeMigrations(");
 
-    // The registry runs declarative steps in the Rust engine (RFC 0004 section 10.10): through
+    // The registry runs declarative steps in the engine (RFC 0004 section 10.10): through
     // it and through the WASM exports directly, the fixture migrates the same way.
     const wasm = await loadSyncbaseWasm();
     setMigrationWasm(wasm);
@@ -320,7 +320,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     });
     await seqV2.flushL0ToR2();
 
-    // 4. Compact via Rust WASM `compactSegmentBlobsWithMigrations` -> rewrites & re-indexes to v2!
+    // 4. Compact via WASM `compactSegmentBlobsWithMigrations` -> rewrites & re-indexes to v2!
     const compacted = await compactWorkspaceR2({
       workspaceId: "ws-mig",
       schema: desc2,

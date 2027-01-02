@@ -1,4 +1,4 @@
-// The API of `binding.js`. `scripts/check-wasm.ts` compares it with the code, and with Rust's generated one.
+// The API of `binding.js`. `scripts/check-wasm.ts` compares it with the code.
 
 /**
  * Stateful database engine exposed to both browser OPFS Workers and
@@ -31,7 +31,7 @@ export class WasmEngine {
      */
     beginHydrate(rows: Uint8Array | number[], head_seq?: bigint | null): void;
     /**
-     * Start a load (`SyncbaseEngine::begin_load`): an empty engine to fill beside this one, and
+     * Start a load (`SyncbaseEngine.begin_load`): an empty engine to fill beside this one, and
      * then to give to `finishLoad`, or to `discardLoad`. Begin it before fetching.
      */
     beginLoad(): WasmEngine;
@@ -48,7 +48,7 @@ export class WasmEngine {
     checkRead(token: bigint): boolean;
     /**
      * Fold the replay log into one checkpoint of the whole memtable
-     * (`SyncbaseEngine::checkpoint_memtable`).
+     * (`SyncbaseEngine.checkpoint_memtable`).
      */
     checkpointMemtable(): void;
     /**
@@ -64,7 +64,7 @@ export class WasmEngine {
     complete(groups_json: string): void;
     /**
      * The hello named the groups `givenJson` of those asked for: the rows of others go. Returns
-     * whether the host must load again (`SyncbaseEngine::lacks_groups`).
+     * whether the host must load again (`SyncbaseEngine.lacks_groups`).
      */
     confirmGroups(given_json: string): boolean;
     countIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): number;
@@ -86,12 +86,12 @@ export class WasmEngine {
     coverage(): string;
     /**
      * Whether an answer for the groups `givenJson` covers all that the replica holds. One that
-     * covers fewer must not go in (`SyncbaseEngine::covers_groups`).
+     * covers fewer must not go in (`SyncbaseEngine.covers_groups`).
      */
     coversGroups(given_json: string): boolean;
     createOverlay(name: string, from_optimistic: boolean): void;
     /**
-     * `Coverage::cursors` (JSON).
+     * `Coverage.cursors` (JSON).
      */
     cursors(): string;
     discardLoad(): void;
@@ -119,7 +119,7 @@ export class WasmEngine {
      */
     explainJson(spec_json: string, filter_json: string | null | undefined, analyze: boolean): string;
     /**
-     * All confirmed rows as a rows frame (`syncbase_core::encode_rows`).
+     * All confirmed rows as a rows frame (`encode_rows`).
      */
     exportConfirmedRows(include_tombstones?: boolean | null): Uint8Array;
     /**
@@ -145,7 +145,7 @@ export class WasmEngine {
     getRawConfirmed(model: string, id: string): Uint8Array | undefined;
     get(model: string, id: string): Uint8Array | undefined;
     /**
-     * `Coverage::groups` (JSON), or `undefined` before the first bootstrap is whole.
+     * `Coverage.groups` (JSON), or `undefined` before the first bootstrap is whole.
      */
     groups(): string | undefined;
     headSeq(): bigint;
@@ -154,7 +154,7 @@ export class WasmEngine {
      */
     holdsSlice(model: string, index: string, key: string): boolean;
     /**
-     * Merge snapshot rows (`rows`: a rows frame, `syncbase_core::encode_rows`)
+     * Merge snapshot rows (`rows`: a rows frame, `encode_rows`)
      * into confirmed state; returns affected rows JSON.
      */
     hydrateRows(rows: Uint8Array | number[], head_seq?: bigint | null): string;
@@ -181,7 +181,7 @@ export class WasmEngine {
      */
     jobKind(): string | undefined;
     /**
-     * Whether the host must load to hold the groups `groupsJson` (`SyncbaseEngine::lacks_groups`).
+     * Whether the host must load to hold the groups `groupsJson` (`SyncbaseEngine.lacks_groups`).
      */
     lacksGroups(groups_json: string): boolean;
     listOverlays(): string;
@@ -230,7 +230,7 @@ export class WasmEngine {
     liveLocalFirst(tab: number, sub_id: number): boolean;
     /**
      * `mutate`: apply an optimistic write once (see
-     * `LiveTable::mutate`). Returns the pending mutation JSON to forward
+     * `LiveTable.mutate`). Returns the pending mutation JSON to forward
      * to the server, or `undefined` (a re-send or a reject).
      */
     liveMutate(tab: number, local_seq: bigint, client_event_id: string, op_json: string, overlay?: string | null): string | undefined;
@@ -369,7 +369,7 @@ export class WasmEngine {
     schemaVersion(): number;
     /**
      * Budget of the decoded-block cache in decompressed bytes (0 turns it
-     * off; default `syncbase_core::DEFAULT_BLOCK_CACHE_BYTES`).
+     * off; default `BLOCK_CACHE_BYTES`, 32 MiB).
      */
     setBlockCacheBytes(bytes: number): void;
     /**
@@ -387,24 +387,24 @@ export class WasmEngine {
     setNote(note: string): void;
     /**
      * A client host's partial copy of the server's rows
-     * (`SyncbaseEngine::set_replica`): a patch of a row it does not hold
+     * (`SyncbaseEngine.set_replica`): a patch of a row it does not hold
      * makes an incomplete row no read shows until a put or a hydration.
      */
     setReplica(replica: boolean): void;
     /**
      * Keep in-memory rows without postings (`true`) or with them
      * (`false`, the default); queries fail without them
-     * (`SyncbaseEngine::set_rows_only`).
+     * (`SyncbaseEngine.set_rows_only`).
      */
     setRowsOnly(rows_only: boolean): void;
     setSchemaVersion(version: number): void;
     /**
-     * Keep no WAL and no replay log (`SyncbaseEngine::set_unlogged`): for
+     * Keep no WAL and no replay log (`SyncbaseEngine.set_unlogged`): for
      * a store saved and reopened from its flushed state only.
      */
     setUnlogged(unlogged: boolean): void;
     /**
-     * `Coverage::slices` (JSON): the lists held whole.
+     * `Coverage.slices` (JSON): the lists held whole.
      */
     slices(): string;
     /**
@@ -533,7 +533,7 @@ export class WasmIndexExecution {
     explainJson(): string;
     /**
      * `kind`: `"query"`, `"aggregate"` or `"count"`; `limits_json`
-     * defaults to `QueryLimits::default()`.
+     * defaults to those of `QueryLimits`.
      */
     constructor(kind: string, schema_json: string, spec_json: string, sync_filter_json?: string | null, limits_json?: string | null);
     /**
@@ -604,7 +604,7 @@ export class WasmReadCaches {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * `budget_bytes` bounds what is kept ([`ReadCaches::pooled`]): up to a
+     * `budget_bytes` bounds what is kept (`ReadCaches.pooled`): up to a
      * quarter each for decoded index blocks and posting lists, the rest for
      * decoded data blocks (least recently used out first).
      */
@@ -808,7 +808,7 @@ export function indexSchemaFingerprints(schema_json: string, schema_version: num
 export function mergeBuiltinCrdt(codec_name: string, updates: Uint8Array[]): Uint8Array;
 
 /**
- * Join two row states in the row codec (`RowState::merge_from`: commutative,
+ * Join two row states in the row codec (`RowState.merge_from`: commutative,
  * associative, idempotent). The server merges the versions of a row that
  * several segments, runs or partitions hold with it.
  */

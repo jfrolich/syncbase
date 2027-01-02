@@ -1,4 +1,4 @@
-"""Run in blood/: python compare/clients.py BLOOD_SERVER RUST_SERVER [--seconds N] [--seed N] [--only blood|rust].
+"""Run in blood/: python compare/clients.py CURRENT_SERVER PRIOR_SERVER [--seconds N] [--seed N] [--only current|prior].
 Random clients write, read and listen while the server is killed at random moments, and either
 version opens the directory again. Each writer knows what its rows must hold, each listener keeps
 a copy of the rows it may see, and every number the server gave to a commit is remembered.
@@ -20,14 +20,14 @@ import time
 import traceback
 
 parser = argparse.ArgumentParser()
-parser.add_argument('blood')
-parser.add_argument('rust')
+parser.add_argument('current')
+parser.add_argument('prior')
 parser.add_argument('--seconds', type=float, default=60)
 parser.add_argument('--seed', type=int, default=1)
-parser.add_argument('--only', choices=['blood', 'rust'])
+parser.add_argument('--only', choices=['current', 'prior'])
 parser.add_argument('--slow', type=float, default=1, help='longer waits, for a server with a checker')
 opts = parser.parse_args()
-sys.argv = sys.argv[:1]+[opts.blood, opts.rust]
+sys.argv = sys.argv[:1]+[opts.current, opts.prior]
 from faults import Peer, Server  # noqa: E402
 from rows import covered, path as route_path, rid, with_names, with_rids  # noqa: E402
 
@@ -489,7 +489,7 @@ def settle(server, listeners):
 def same_in_both(d, rng):
     """Both versions read the same out of a directory."""
     answers = []
-    for exe in (opts.blood, opts.rust):
+    for exe in (opts.current, opts.prior):
         copy = d.with_name('copy')
         shutil.copytree(d, copy)
         with Server(exe, copy) as s:
@@ -511,7 +511,7 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as tmp:
     d = Path(tmp)/'data'
     begun = False
     while time.time() < start+opts.seconds and not Now.stop.is_set():
-        name = opts.only or rng.choice(['blood', 'blood', 'rust'])
+        name = opts.only or rng.choice(['current', 'current', 'prior'])
         args = ['--flush-rows', str(rng.choice([20, 100, 1000])), '--compact-l0', '2', '--delta-retain', str(rng.choice([30, 1000, 50000])),
                 '--cache-mb', str(rng.choice([1, 8, 256])), '--job-step-us', str(rng.choice([50, 500]))]
         try:

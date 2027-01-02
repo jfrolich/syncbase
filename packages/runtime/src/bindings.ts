@@ -154,10 +154,10 @@ export interface DurableObjectStateLike {
 }
 
 /**
- * Segment metadata mirrored from `syncbase-core::Manifest`.
+ * Segment metadata mirrored from the engine's `Manifest`.
  */
 /**
- * Where an immutable object's footer lies (Rust `FooterLoc`): what its
+ * Where an immutable object's footer lies (the engine's `FooterLoc`): what its
  * trailer says, so a reader fetches the footer without reading the trailer.
  */
 export interface FooterLoc {
@@ -202,7 +202,7 @@ export interface WorkspaceManifest {
 /**
  * Pluggable segment binary codec.
  *
- * In production Cloudflare Workers, pass the `syncbase-wasm` exports
+ * In production Cloudflare Workers, pass the `@syncbase/wasm` exports
  * (`buildSegmentFromRows`, `querySegmentIndex`, `compactSegmentBlobs`).
  * Defaults to a deterministic JSON-envelope fallback for pure-TS tests.
  */

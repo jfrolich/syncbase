@@ -19,7 +19,7 @@ import { BOARD_ID, Board, CANVAS_COMMANDS, CANVAS_MODELS, CanvasNode, Connector,
 
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
-/** A server (the Rust engine, as the sequencer keeps it) seeded with the demo board, and clients connected to it. */
+/** A server (the engine, as the sequencer keeps it) seeded with the demo board, and clients connected to it. */
 async function world() {
   const { schema } = resolveSchema({ models: CANVAS_MODELS, lockfile });
   const server = new wasm.WasmEngine(JSON.stringify(schema));

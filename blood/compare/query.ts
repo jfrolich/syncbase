@@ -1,16 +1,16 @@
 /**
- * Sends the same random rows and queries to the read side of the Rust and the Blood engine, and
+ * Sends the same random rows and queries to the read side of an earlier and the current engine, and
  * fails on the first different answer; then times both.
  *
- *   bun blood/compare/query.ts --rust <rust.wasm> --blood <blood.wasm> [--seeds 200] [--from 1] [--only layers] [--bench]
+ *   bun blood/compare/query.ts --prior <old.wasm> --current <new.wasm> [--seeds 200] [--from 1] [--only layers] [--bench]
  */
 import { readFileSync } from "node:fs";
 import { aggregate, bytewise, compare, type Field, type Model, ordered, type Row, type Scalar, tagged, visible } from "./oracle";
 import { cases, merged } from "./cases";
 import { arg, Engine, files, In, jsonText, rng, type Rng, same, utf8, W } from "./shared";
 
-const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
-const engines = [rust, blood];
+const prior = new Engine("prior", arg("prior")), current = new Engine("current", arg("current"));
+const engines = [prior, current];
 const seen: Record<string, number> = {};
 const tally = (what: string, n = 1) => { seen[what] = (seen[what] ?? 0) + n; };
 let seed = 0;
@@ -398,7 +398,7 @@ function run(op: number, input: Uint8Array, calls: Call[]) {
       let at = 0;
       while (p[at] === q[at] && at < p.length) at++;
       const show = (z: Uint8Array) => Buffer.from(z.subarray(Math.max(0, at - 150), at + 250)).toString("latin1").replace(/[^ -~]+/g, "·");
-      throw new Error(`seed ${seed}: ${c.what()}\n  ${p.length} and ${q.length} bytes differ at ${at}\n  rust  ${show(p)}\n  blood ${show(q)}`);
+      throw new Error(`seed ${seed}: ${c.what()}\n  ${p.length} and ${q.length} bytes differ at ${at}\n  prior  ${show(p)}\n  current ${show(q)}`);
     }
     c.check(new In(p));
   }
@@ -713,9 +713,9 @@ function scores(r: Rng) {
   tally("scores", n);
 }
 
-/** The vectors that pin the scores of Rust and of the TypeScript packages. */
+/** The vectors that pin the scores of the engine and of the TypeScript packages. */
 function vectors() {
-  const f = JSON.parse(readFileSync(new URL("../../crates/syncbase-core/tests/fixtures/bm25-vectors.json", import.meta.url), "utf8")), w = new W().u32(f.ln.length);
+  const f = JSON.parse(readFileSync(new URL("./bm25-vectors.json", import.meta.url), "utf8")), w = new W().u32(f.ln.length);
   for (const c of f.ln) w.u64(BigInt(`0x${c.xBits}`));
   w.u32(f.quantized.length); for (const [n] of f.quantized) w.u32(n);
   const terms = f.cases.flatMap((c: Json) => c.terms);
@@ -727,7 +727,7 @@ function vectors() {
   tally("vectors", f.cases.length);
 }
 
-/** Rust's own cases: what its tests assert must hold for the answers, which must be the same. */
+/** Fixed cases, whose answers are known. */
 function rustCases() {
   for (const c of cases()) {
     const other: Model = { name: "N", fields: [], indexes: [] }, f = new Files(rng(1), [c.model, other], 0, "", 0, 0), held: Rows = new Map(), over: Rows = new Map();
@@ -765,12 +765,12 @@ function rustCases() {
         for (const [k, v] of Object.entries({ ...want.counts, ...want.io })) eq(k, v, n[k]);
         for (const [k, v] of Object.entries(want.atMost ?? {})) if (!(n[k] <= v)) bad(`${k} at most ${v}`, e);
       } });
-      tally("Rust's own queries");
+      tally("fixed queries");
     }
     for (const e of engines) e.objects.clear();
     f.load();
     run(1, w.done(), calls);
-    tally("Rust's own cases");
+    tally("fixed cases");
   }
   for (const c of merged()) {
     const models = [c.model, { name: "N", fields: [], indexes: [] }], stores = c.parts.map((p, i) => { const f = new Files(rng(1), models, 0, `${i}/`, 0, 0); if (p.flushed.length) f.flushRows(new Map(p.flushed)); return f; });
@@ -786,9 +786,9 @@ function rustCases() {
       while (x.left) { x.blob(); if (readSteps(x, false) === null) break; got.push(exactly(x.text())); x.text(); }
       same(`${c.name}: ${jsonText(spec)}`, JSON.stringify(pages), JSON.stringify(got.map((p) => p.hits.map((h: Json) => h.id))));
       if (total !== undefined) same(`${c.name}: total`, total, got[0].total);
-      tally("Rust's own queries");
+      tally("fixed queries");
     }
-    tally("Rust's own cases");
+    tally("fixed cases");
   }
 }
 
@@ -832,7 +832,7 @@ async function bench() {
   ];
   const calls = new W().u32(sets.reduce((n, s) => n + s[2].length, 0));
   for (const [, code, list] of sets) for (const [a, b] of list) calls.u8(code).str(a).str(b);
-  const least = (xs: number[]) => xs.reduce((a, b) => Math.min(a, b)), line = (name: string, us: number[][], n: number) => { const [a, b] = us.map((x) => (least(x) * 1000) / n) as [number, number]; console.log(`${name.padEnd(46)} rust ${a.toFixed(2).padStart(9)} us  blood ${b.toFixed(2).padStart(9)} us  blood/rust ${(b / a).toFixed(2)}`); };
+  const least = (xs: number[]) => xs.reduce((a, b) => Math.min(a, b)), line = (name: string, us: number[][], n: number) => { const [a, b] = us.map((x) => (least(x) * 1000) / n) as [number, number]; console.log(`${name.padEnd(46)} prior ${a.toFixed(2).padStart(9)} us  current ${b.toFixed(2).padStart(9)} us  blood/rust ${(b / a).toFixed(2)}`); };
   for (const [state, manifest, held] of [["loaded", empty, layer(rows)], ["flushed", flushed, layer(new Map())]] as const) {
     const input = new W().bytes(described).bytes(manifest).raw(held).raw(calls.done()).done();
     // Cold reads need a view of their own each time.

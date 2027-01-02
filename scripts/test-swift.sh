@@ -2,8 +2,7 @@
 # Build the native library (`blood/ffi`) for this machine, a Mac or Linux, and run the SwiftPM `SyncbaseTests`
 # suite (with real servers for its end-to-end tests: `bun install` first) and
 # the Budget Planner's command tests linked against it. Pass `--ephemeral` to use temporary library & SwiftPM
-# build directories and remove them on exit. With SYNCBASE_FFI=rust it builds the Rust library
-# (`crates/syncbase-ffi`) instead.
+# build directories and remove them on exit.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,8 +13,6 @@ for arg in "$@"; do
     *) echo "Usage: $0 [--ephemeral]" >&2; exit 2 ;;
   esac
 done
-
-export PATH="$HOME/.cargo/bin:$PATH"
 
 CLEANUP_DIRS=()
 cleanup() {
@@ -28,22 +25,16 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ "$EPHEMERAL" -eq 1 ]]; then
-  TARGET_DIR="$(mktemp -d /tmp/syncbase-swift-cargo.XXXXXX)"
+  TARGET_DIR="$(mktemp -d /tmp/syncbase-swift-lib.XXXXXX)"
   SWIFT_SCRATCH="$(mktemp -d /tmp/syncbase-swift-spm.XXXXXX)"
   CLEANUP_DIRS+=("$TARGET_DIR" "$SWIFT_SCRATCH")
-  export CARGO_TARGET_DIR="$TARGET_DIR"
 else
-  TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+  TARGET_DIR="$ROOT/target"
   SWIFT_SCRATCH=""
 fi
 
-if [[ "${SYNCBASE_FFI:-blood}" == rust ]]; then
-  cargo build --manifest-path "$ROOT/Cargo.toml" -p syncbase-ffi -j 2
-  LIB_DIR="$TARGET_DIR/debug"
-else
-  LIB_DIR="$TARGET_DIR/ffi/dev"
-  "$ROOT/scripts/build-ffi.sh" --dev "$([[ "$(uname -s)" == Darwin ]] && echo macos || echo linux)" "$LIB_DIR"
-fi
+LIB_DIR="$TARGET_DIR/ffi/dev"
+"$ROOT/scripts/build-ffi.sh" --dev "$([[ "$(uname -s)" == Darwin ]] && echo macos || echo linux)" "$LIB_DIR"
 
 if [[ ! -f "$LIB_DIR/libsyncbase_ffi.dylib" && ! -f "$LIB_DIR/libsyncbase_ffi.so" ]]; then
   echo "Expected libsyncbase_ffi shared library in $LIB_DIR" >&2

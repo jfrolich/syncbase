@@ -1,19 +1,27 @@
 #!/usr/bin/env bun
 /**
- * Compares the engine in Blood (`blood/`) with the one in Rust (`crates/`): builds both and
+ * Tests the engine (`blood/`) and compares it with an earlier version of itself: builds both and
  * gives them the same random work, whose answers must be the same. Run it after a change to
- * either. It is randomized, so `bun run test` leaves it out.
+ * the engine. It is randomized, so `bun run test` leaves it out.
  *
  *   bun run test:blood                      # everything
  *   bun run test:blood engine server        # only these parts
+ *   bun run test:blood --base v0.0.18       # against that commit
  *   bun run test:blood --seeds 2000         # longer; 200 seeds by default
+ *   bun run test:blood fuzz --fuzz 180      # seconds for each target of the fuzzer; 20 by default
  *   bun run test:blood engine --bench       # and the speed of both, where a comparison measures it
  *
- * Parts: `check` (blood check, lint and test), `engine` (storage, writes, queries, live queries,
- * as WebAssembly), `yjs` (documents), `server` (the HTTP server) and `ffi` (the native library).
+ * Without `--base` the earlier version is the commit that this branch left main at, or, if `blood/` is
+ * still the same there, the one before the last change to it. A change that is meant to give other
+ * answers fails here: see that nothing else differs.
+ *
+ * Parts: `check` (blood check, lint and test, and its tests of damaged files with more seeds),
+ * `fuzz` (input that Blood's fuzzer makes by what code it reaches, and random queries), `engine`
+ * (storage, writes, queries, live queries, as WebAssembly), `yjs` (documents), `server` (the HTTP
+ * server) and `ffi` (the native library).
  * Builds go to `target/blood-compare`.
  */
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -21,22 +29,20 @@ import { parseArgs } from "node:util";
 const ROOT = path.resolve(import.meta.dir, "..");
 const BLOOD_DIR = path.join(ROOT, "blood");
 const OUT = path.join(ROOT, "target/blood-compare");
-const CARGO = path.join(OUT, "cargo");
 const WASM = "wasm32-unknown-unknown";
-const PARTS = ["check", "engine", "yjs", "server", "ffi"];
+const PARTS = ["check", "fuzz", "engine", "yjs", "server", "ffi"];
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { seeds: { type: "string", default: "200" }, bench: { type: "boolean", default: false } },
+  options: { seeds: { type: "string", default: "200" }, fuzz: { type: "string", default: "20" }, bench: { type: "boolean", default: false }, base: { type: "string" } },
 });
 const unknown = positionals.filter((name) => !PARTS.includes(name));
-if (unknown.length > 0 || !/^[1-9]\d*$/.test(values.seeds)) {
-  console.error(`Usage: bun run test:blood [${PARTS.join("|")}]... [--seeds N] [--bench]`);
+if (unknown.length > 0 || ![values.seeds, values.fuzz].every((n) => /^[1-9]\d*$/.test(n))) {
+  console.error(`Usage: bun run test:blood [${PARTS.join("|")}]... [--seeds N] [--fuzz SECONDS] [--base COMMIT] [--bench]`);
   process.exit(2);
 }
 const bench = values.bench ? ["--bench"] : [];
 const blood = process.env.BLOOD_BIN ?? Bun.which("blood") ?? path.join(os.homedir(), ".blood/bin/blood");
-const cargoEnv = { CARGO_TARGET_DIR: CARGO };
 const failures: string[] = [];
 mkdirSync(OUT, { recursive: true });
 
@@ -57,67 +63,97 @@ async function compare(name: string, ...args: Parameters<typeof run>): Promise<v
   if (!passed) failures.push(name);
 }
 
+function git(...args: string[]): string | undefined {
+  const { exitCode, stdout } = Bun.spawnSync(["git", ...args], { cwd: ROOT, stderr: "ignore" });
+  return exitCode === 0 ? stdout.toString().trim() : undefined;
+}
+function baseCommit(): string {
+  const left = git("merge-base", "HEAD", "origin/main");
+  const same = left !== undefined && git("diff", "--quiet", left, "--", "blood") !== undefined;
+  const ref = values.base ?? (left !== undefined && !same ? left : `${git("rev-list", "-1", "HEAD", "--", "blood")}^`);
+  const commit = git("rev-parse", "--verify", "--quiet", `${ref}^{commit}`);
+  if (commit === undefined) throw new Error(`there is no commit ${ref} here: fetch more history, or name another with --base`);
+  return commit;
+}
+
+let prior: Promise<string> | undefined;
+/** The source of the earlier version, in a folder of its own. */
+function priorSource(): Promise<string> {
+  return (prior ??= (async () => {
+    const commit = baseCommit(), dir = path.join(OUT, "prior", commit.slice(0, 12));
+    console.log(`The earlier version: ${git("log", "-1", "--format=%h %s", commit)}\n`);
+    if (existsSync(dir)) return dir;
+    // Only the latest is kept, and a folder is there only when it is whole.
+    rmSync(path.dirname(dir), { recursive: true, force: true });
+    const part = `${dir}.part`;
+    mkdirSync(part, { recursive: true });
+    await build(["bash", "-c", `set -o pipefail; git archive ${commit} blood scripts packages/wasm packages/swift packages/kotlin | tar -x -C "$1"`, "bash", part]);
+    await build([blood, "pkg", "fetch"], path.join(part, "blood"));
+    renameSync(part, dir);
+    return dir;
+  })());
+}
+/** Builds a package of both versions, and answers the files: the earlier one first. */
+async function both(name: string, ...args: string[]): Promise<[string, string]> {
+  const source = await priorSource();
+  const files: [string, string] = [path.join(source, "out", name), path.join(OUT, name)];
+  mkdirSync(path.dirname(files[0]), { recursive: true });
+  if (!existsSync(files[0])) await build([blood, "build", ...args, "-o", files[0]], path.join(source, "blood"));
+  await build([blood, "build", ...args, "-o", files[1]], BLOOD_DIR);
+  return files;
+}
+
 const parts: Record<string, () => Promise<void>> = {
   async check() {
     for (const command of ["check", "lint", "test"]) await compare(`blood ${command}`, [blood, command], BLOOD_DIR);
+    await compare("damaged files", [blood, "test", "core/damage_tests.blood", "--release", "--seeds", values.seeds], BLOOD_DIR);
+  },
+
+  async fuzz() {
+    const file = "core/fuzz_tests.blood";
+    await compare("fuzz", [blood, "test", file, "--fuzz", `${values.fuzz}s`], BLOOD_DIR);
+    await compare("random input and queries", [blood, "test", file, "-k", "random", "--release", "--seeds", values.seeds], BLOOD_DIR);
   },
 
   async engine() {
-    const module = path.join(OUT, "trial.wasm");
-    await build(["cargo", "build", "--release", "--target", WASM], path.join(BLOOD_DIR, "compare/rust"), cargoEnv);
-    await build([blood, "build", "syncbase.trial", "--target", WASM, "--emit", "cdylib", "-o", module], BLOOD_DIR);
-    const both = ["--rust", path.join(CARGO, WASM, "release/syncbase_trial_rust.wasm"), "--blood", module];
+    const [old, now] = await both("trial.wasm", "syncbase.trial", "--target", WASM, "--emit", "cdylib");
     for (const name of ["compare", "values", "index", "store", "query", "engine"]) {
-      await compare(name, ["bun", `blood/compare/${name}.ts`, ...both, "--seeds", values.seeds, ...bench]);
+      await compare(name, ["bun", `blood/compare/${name}.ts`, "--prior", old, "--current", now, "--seeds", values.seeds, ...bench]);
     }
-    // The packages as JavaScript sees them: Rust's as committed, Blood's from this source.
-    const engine = path.join(OUT, "engine.wasm");
-    await build([blood, "build", "syncbase.wasm", "--target", WASM, "--emit", "cdylib", "--opt", "z", "-o", engine], BLOOD_DIR);
-    await compare("binding", ["bun", "blood/compare/binding.ts", "--module", engine, "--seeds", values.seeds]);
+    // The packages as JavaScript sees them.
+    const [before, module] = await both("engine.wasm", "syncbase.wasm", "--target", WASM, "--emit", "cdylib", "--opt", "z");
+    await compare("binding", ["bun", "blood/compare/binding.ts", "--prior", path.join(await priorSource(), "packages/wasm"), "--prior-module", before, "--module", module, "--seeds", values.seeds]);
   },
 
   async yjs() {
-    const module = path.join(OUT, "yjs.wasm");
-    await build(["cargo", "build", "--release", "--target", WASM], path.join(BLOOD_DIR, "compare/yjs-rust"), cargoEnv);
-    await build([blood, "build", "yjs", "--target", WASM, "--emit", "cdylib", "-o", module], BLOOD_DIR);
-    const both = ["--rust", path.join(CARGO, WASM, "release/yjs_rust.wasm"), "--blood", module];
-    await compare("yjs", ["bun", "blood/compare/yjs.ts", ...both, "--seeds", values.seeds, ...bench]);
+    const [old, now] = await both("yjs.wasm", "yjs", "--target", WASM, "--emit", "cdylib");
+    await compare("yjs", ["bun", "blood/compare/yjs.ts", "--prior", old, "--current", now, "--seeds", values.seeds, ...bench]);
   },
 
   async server() {
-    const [server, probe] = [path.join(OUT, "server"), path.join(OUT, "server-probe")];
-    // The Rust probe has to lie next to the Rust server.
-    await build(["cargo", "build", "--release", "-p", "syncbase-server"], ROOT, cargoEnv);
-    await build(["cargo", "build", "--release"], path.join(BLOOD_DIR, "compare/server-rust"), cargoEnv);
-    await build([blood, "build", "server", "--release", "--lto", "full", "-o", server], BLOOD_DIR);
-    await build([blood, "build", "compare/server-probe", "--release", "-o", probe], BLOOD_DIR);
-    const [rustServer, rustProbe] = [path.join(CARGO, "release/syncbase-server"), path.join(CARGO, "release/syncbase-server-probe")];
+    const [oldServer, server] = await both("server", "server", "--release", "--lto", "full");
+    // Each probe has to lie next to its server.
+    const [oldProbe, probe] = await both("server-probe", "compare/server-probe", "--release");
     const temp = { TMPDIR: OUT };
-    await compare("server workspace", ["python3", "compare/workspace.py", server, rustServer, ...bench], BLOOD_DIR, temp);
-    for (const seed of ["1", "2", "3"]) await compare(`server audiences ${seed}`, ["python3", "compare/audiences.py", server, rustServer, "--seed", seed], BLOOD_DIR, temp);
-    await compare("server reads", ["python3", "compare/reads.py", server, rustServer], BLOOD_DIR, temp);
-    await compare("server faults", ["python3", "compare/faults.py", server, rustServer], BLOOD_DIR, temp);
-    await compare("server parts", ["python3", "compare/server.py", probe, rustProbe, ...bench], BLOOD_DIR);
-    await compare("tests of crates/syncbase-server", ["cargo", "test", "--no-fail-fast", "--", "--test-threads", "4"], path.join(BLOOD_DIR, "server-tests"), {
-      ...cargoEnv,
-      SYNCBASE_SERVER: server,
-      SYNCBASE_SERVER_PROBE: probe,
-    });
+    // First, as it has fixed ports: the connections of the others may take those.
+    await compare("server parts", ["python3", "compare/server.py", probe, oldProbe, ...bench], BLOOD_DIR);
+    await compare("server workspace", ["python3", "compare/workspace.py", server, oldServer, ...bench], BLOOD_DIR, temp);
+    for (const seed of ["1", "2", "3"]) await compare(`server audiences ${seed}`, ["python3", "compare/audiences.py", server, oldServer, "--seed", seed], BLOOD_DIR, temp);
+    await compare("server reads", ["python3", "compare/reads.py", server, oldServer], BLOOD_DIR, temp);
+    await compare("server faults", ["python3", "compare/faults.py", server, oldServer], BLOOD_DIR, temp);
+    await compare("server tests", ["bun", "test", "./blood/server-tests"], ROOT, { SYNCBASE_SERVER: server, SYNCBASE_SERVER_PROBE: probe });
   },
 
   async ffi() {
-    const file = `libsyncbase_ffi.${process.platform === "darwin" ? "dylib" : "so"}`;
-    const lib = path.join(OUT, "ffi");
-    // As a library that reports panics, which the release profile of the workspace does not.
-    const unwind = { CARGO_TARGET_DIR: path.join(OUT, "cargo-unwind"), CARGO_PROFILE_RELEASE_PANIC: "unwind" };
-    await build(["cargo", "build", "--release", "-p", "syncbase-ffi"], ROOT, unwind);
-    await build([path.join(ROOT, "scripts/build-ffi.sh"), process.platform === "darwin" ? "macos" : "linux", lib], ROOT, { BLOOD: blood });
-    const env = { ...cargoEnv, SYNCBASE_FFI_LIB: path.join(lib, file), SYNCBASE_FFI_RUST: path.join(unwind.CARGO_TARGET_DIR, "release", file) };
-    const cwd = path.join(BLOOD_DIR, "compare/ffi");
-    await compare("ffi compare", ["cargo", "test", "--test", "compare"], cwd, { ...env, SYNCBASE_FFI_SEEDS: values.seeds });
-    await compare("ffi stress", ["cargo", "test", "--test", "stress"], cwd, env);
-    await compare("ffi memory", ["cargo", "test", "--test", "process", "--", "--include-ignored", "--test-threads", "1"], cwd, env);
-    await compare("tests of crates/syncbase-ffi", ["cargo", "test", "--lib"], cwd, env);
+    const system = process.platform === "darwin" ? "macos" : "linux";
+    const source = await priorSource(), [old, now] = [path.join(source, "out/ffi"), path.join(OUT, "ffi")];
+    if (!existsSync(old)) await build([path.join(source, "scripts/build-ffi.sh"), system, old], source, { BLOOD: blood });
+    await build([path.join(ROOT, "scripts/build-ffi.sh"), system, now], ROOT, { BLOOD: blood });
+    const file = `libsyncbase_ffi.${system === "macos" ? "dylib" : "so"}`;
+    const env = { SYNCBASE_FFI_LIB: path.join(now, file), SYNCBASE_FFI_PRIOR: path.join(old, file), SYNCBASE_FFI_SEEDS: values.seeds };
+    for (const name of ["library", "compare", "stress", "process"]) {
+      await compare(`ffi ${name}`, ["python3", `compare/ffi/test_${name}.py`], BLOOD_DIR, env);
+    }
   },
 };
 
@@ -126,4 +162,4 @@ if (failures.length > 0) {
   console.error(`FAILED: ${failures.join(", ")}`);
   process.exit(1);
 }
-console.log("Blood gives the answers of Rust.");
+console.log("The engine passes, and gives the answers of the earlier version.");

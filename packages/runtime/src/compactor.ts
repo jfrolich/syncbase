@@ -73,7 +73,7 @@ export interface DeclarativeReadOptions {
   workspaceId: string;
   schema: SchemaDescriptor;
   spec: QuerySpec;
-  /** Caller's authorized sync groups, always enforced by the Rust executor. */
+  /** Caller's authorized sync groups, always enforced by the engine's executor. */
   syncGroups: readonly string[] | undefined;
   /** The owner's unflushed rows (`WorkspaceSequencer.readTail`); none: the answer is as of the manifest. */
   tail?: TailSource;
@@ -233,7 +233,7 @@ export async function compactWorkspaceR2(params: {
     }
     let compactedRows = codec.readRows(outBytes);
     if (retention && compactedRows.some(dedupExpired)) {
-      // The Rust merge keeps every row: rebuild without the expired dedup rows.
+      // The engine's merge keeps every row: rebuild without the expired dedup rows.
       compactedRows = compactedRows.filter((item) => !dedupExpired(item));
       outBytes = codec.buildSegment(params.schema, compactedRows, outId, 1, targetSchemaVersion);
     }

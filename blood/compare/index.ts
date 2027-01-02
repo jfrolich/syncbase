@@ -1,30 +1,28 @@
 /**
- * Sends the same random inputs to the storage formats of the Rust and the Blood engine: segments,
+ * Sends the same random inputs to the storage formats of an earlier and the current engine: segments,
  * document sets, index files, merges and the block cache. Each engine also reads what the other
  * wrote. Fails on the first different answer; then times both.
  *
- *   bun blood/compare/index.ts --rust <rust.wasm> --blood <blood.wasm> [--seeds 200] [--from 1] [--only merges,segments] [--bench]
+ *   bun blood/compare/index.ts --prior <old.wasm> --current <new.wasm> [--seeds 200] [--from 1] [--only merges,segments] [--bench]
  *
- * Compression may differ, so files are compared by what readers find in them. `compare/rust/src/index.rs`
- * answers -5 for an input that Rust reads and Blood refuses on purpose: Blood must answer -1.
+ * Compression may differ, so files are compared by what readers find in them.
  */
 import { arg, Engine, files, frame, IDS, issueId, issueRow, MODELS, rng, type Rng, row, same, transforms, utf8, W } from "./shared";
 
-const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
-const engines = [rust, blood];
+const prior = new Engine("prior", arg("prior")), current = new Engine("current", arg("current"));
+const engines = [prior, current];
 const seen: Record<string, number> = {};
 const count = (what: string, n = 1) => { seen[what] = (seen[what] ?? 0) + n; };
 const byBytes = (a: Uint8Array, b: Uint8Array) => Buffer.compare(a, b);
 let seed = 0;
 
 type Answer = Uint8Array | number;
-const damaged = (x: Answer) => x === -1 || x === -5;
+const damaged = (x: Answer) => x === -1;
 
 /** The answer of both engines to one call. */
 function ask(what: string, op: number, input: Uint8Array): Answer {
-  const a = rust.index(op, input), b = blood.index(op, input);
-  if (a === -5) { count("refused by design"); same(`seed ${seed}: ${what}, refused by design`, -1, b); }
-  else same(`seed ${seed}: ${what}`, a, b);
+  const a = prior.index(op, input), b = current.index(op, input);
+  same(`seed ${seed}: ${what}`, a, b);
   return a;
 }
 
@@ -432,6 +430,6 @@ if (process.argv.includes("--bench")) {
       same(`bench ${name}`, got[0], got[1]);
     }
     const [a, b] = runs.map((x) => (x.close(), median(x.t))) as [number, number];
-    console.log(`${name.padEnd(44)} rust ${a.toFixed(2).padStart(8)} ms  blood ${b.toFixed(2).padStart(8)} ms  blood/rust ${(b / a).toFixed(2)}`);
+    console.log(`${name.padEnd(44)} prior ${a.toFixed(2).padStart(8)} ms  current ${b.toFixed(2).padStart(8)} ms  current/prior ${(b / a).toFixed(2)}`);
   }
 }

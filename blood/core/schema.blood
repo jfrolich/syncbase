@@ -29,7 +29,7 @@ pub fn full_text_index_name(name: str) -> str { std.text.concat(FULL_TEXT_INDEX_
 pub fn ordered_index_name(name: str) -> str { std.text.concat(ORDERED_INDEX_PREFIX, name) }
 pub fn compound_ordered_index_name(name: str) -> str { std.text.concat(COMPOUND_ORDERED_INDEX_PREFIX, name) }
 
-// query/canonical.rs: numeric keys share a binary64 floor and a 16-bit residual.
+// Numeric keys share a binary64 floor and a 16-bit residual.
 priv fn number_key(x: f64, residual: u16) -> str {
     let bits = if x == 0.0 { 0u64 } else { x.to_bits() }
     let sign: u64 = 0x8000000000000000

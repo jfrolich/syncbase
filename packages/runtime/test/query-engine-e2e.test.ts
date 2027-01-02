@@ -520,7 +520,7 @@ describe("the tail of queries comes from the owner, not the Fan-out mirror", () 
   });
 });
 
-describe("row-level authorization (SyncFilter) is enforced inside the Rust engine", () => {
+describe("row-level authorization (SyncFilter) is enforced inside the engine", () => {
   test("team:eng user never sees, counts, or explains team:design rows (R2 or hot WAL)", async () => {
     const { worker } = await readOnlyWorkspace();
     const isEngOrPublic = (teamId: unknown) => teamId === "eng" || teamId === "";
@@ -638,7 +638,7 @@ describe("row-level authorization (SyncFilter) is enforced inside the Rust engin
   });
 });
 
-describe("client remote transport <-> local Rust engine parity", () => {
+describe("client remote transport <-> local engine parity", () => {
   const realFetch = globalThis.fetch;
   afterEach(() => {
     globalThis.fetch = realFetch;
@@ -1377,7 +1377,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     }
   });
 
-  test("the Rust row merge is order-independent and mergeRowStates (its WASM export) agrees with compaction, including equal-seq ties", async () => {
+  test("the engine's row merge is order-independent and mergeRowStates (its WASM export) agrees with compaction, including equal-seq ties", async () => {
     const codec = createWasmSegmentCodec(wasm);
     const scalar = (value: ScalarValue, seqNo: number) => ({ kind: "scalar" as const, value, seq: seqNo });
     const row = (over: Partial<RowState>): RowState => ({
@@ -1409,7 +1409,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     ];
     const blobA = codec.buildSegment(SCHEMA, a, "seg-a", 0, 1);
     const blobB = codec.buildSegment(SCHEMA, b, "seg-b", 0, 1);
-    // The Rust segment merge (compaction) is order-independent and agrees with `mergeRowStates`.
+    // The engine's segment merge (compaction) is order-independent and agrees with `mergeRowStates`.
     const rustMerge = (blobs: Uint8Array[]) =>
       new Map(codec.readRows(codec.compactBlobs(SCHEMA, blobs, 0, "merged", 1)).map((r) => [r.key.id, r.row]));
     const ab = rustMerge([blobA, blobB]);
@@ -1440,11 +1440,11 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     }
     expect(isRowDeleted(mergeRowStates(a[1]!.row, b[1]!.row))).toBe(true);
     expect(mergeRowStates(a[3]!.row, b[3]!.row).syncGroups).toEqual(["team:eng"]);
-    // Rust: canonical bytes are length-prefixed, so "alpha" (len 5) beats "beta" (len 4).
+    // Canonical bytes are length-prefixed, so "alpha" (len 5) beats "beta" (len 4).
     expect(mergeRowStates(a[0]!.row, b[0]!.row).fields.title).toEqual({ kind: "scalar", seq: 10, value: "alpha" });
   });
 
-  test("mergeRowStates and compaction break equal-seq ties alike (FieldValue::canonical_bytes) across all scalar types", async () => {
+  test("mergeRowStates and compaction break equal-seq ties alike (FieldEntry.canonical_bytes) across all scalar types", async () => {
     const codec = createWasmSegmentCodec(wasm);
     const makeRow = (fields: RowState["fields"]): RowState => ({
       fields,

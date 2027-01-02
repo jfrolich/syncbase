@@ -82,7 +82,7 @@ module SequencerCompactor {
   pure def isDeleted(r: RowRec): bool =
     r.deletedAt > 0 and r.deletedAt >= r.recreatedSeq
 
-  // Associative, commutative, idempotent join matching RowState::merge_from (Decision 1A).
+  // Associative, commutative, idempotent join matching the engine's RowState.merge_from (Decision 1A).
   pure def mergeRow(a: RowRec, b: RowRec): RowRec = {
     val useBVal = b.updatedSeq > a.updatedSeq or (b.updatedSeq == a.updatedSeq and b.value >= a.value)
     val useBGroups = b.groupsSeq >= a.groupsSeq
@@ -685,7 +685,7 @@ module PartitionedRowMoves {
 // Module 3: Single-Owner Fencing over a Conditional-Write Object Store (RFC 0002)
 // ============================================================================
 //
-// Mirrors `crates/syncbase-core/src/epoch_wal.rs`. Every action is one
+// Mirrors `blood/core/epoch_{wal,root,owner}.blood`. Every action is one
 // object-store request (or one request plus local bookkeeping), so the
 // simulator interleaves nodes between any two requests. That interleaving is
 // the model of an arbitrary pause: a node that is not scheduled for a while is
@@ -1452,7 +1452,7 @@ module SingleOwnerFencing {
 // ============================================================================
 //
 // Models `WorkspaceSequencer` (DO SQLite + R2 manifest v3), tiered search-index
-// runs (`index/runs.rs`), resumable `CompactionSliceCheckpoint` alarms under DO
+// runs (`blood/core/index_runs.blood`), resumable `CompactionSliceCheckpoint` alarms under DO
 // eviction and duplicate at-least-once alarm delivery, `CompactionCheckpoint`
 // object pinning racing `runGc` under bounded clock skew, and stateless Edge
 // Worker range reads.

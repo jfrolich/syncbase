@@ -1,7 +1,7 @@
 /**
  * The engine's row codec in TypeScript: the binary form of rows at the WASM
- * boundary (`crates/syncbase-core/src/value.rs`, `RowKey::encode`,
- * `RowState::encode`, `encode_rows`). Little-endian; strings and byte
+ * boundary (`blood/core/codec.blood` and `row.blood`: `RowKey.encode`,
+ * `RowState.encode`, `encode_rows`). Little-endian; strings and byte
  * strings are a `u32` length then the bytes.
  *
  * Frames:
@@ -20,7 +20,7 @@ import type { CrdtFieldState, FieldEntry, RowKey, RowState, ScalarValue } from "
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-// Value tags (`Value::encode`).
+// Value tags (`Value.encode`).
 const NULL = 0;
 const BOOL = 1;
 const I64 = 2;
@@ -250,7 +250,7 @@ function writeRowKey(w: Writer, key: RowKey): void {
   w.str(key.id);
 }
 
-/** Order of UTF-8 bytes (= code points), Rust's `String` order; JS `<` compares UTF-16 units. */
+/** Order of UTF-8 bytes (= code points), the engine's order of strings; JS `<` compares UTF-16 units. */
 function compareUtf8(a: string, b: string): number {
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) {
@@ -277,7 +277,7 @@ function inByteOrder(xs: string[]): string[] {
 function writeRow(w: Writer, row: RowState): void {
   w.u64(row.updatedSeq);
   // Flags: bit 0 a tombstone sequence follows, bit 1 incomplete, bit 2 a partition name follows
-  // (Rust `RowState::encode`).
+  // (the engine's `RowState.encode`).
   const hasDeleted = row.deletedAt !== null && row.deletedAt !== undefined;
   const hasPartition = row.partition !== undefined;
   w.u8((hasDeleted ? 1 : 0) | (row.incomplete ? 2 : 0) | (hasPartition ? 4 : 0));
@@ -285,7 +285,7 @@ function writeRow(w: Writer, row: RowState): void {
   if (hasPartition) w.str(row.partition!);
   w.u64(row.recreatedSeq ?? 0);
   w.u64(row.syncGroupsSeq ?? 0);
-  // Sync groups and fields in UTF-8 byte order, as Rust's sorted maps write them: equal rows
+  // Sync groups and fields in UTF-8 byte order, as the engine writes them: equal rows
   // encode to equal bytes (a JS object cannot keep that order itself: it lists integer-like
   // keys such as "0" first). Any order decodes.
   const groups = inByteOrder(row.syncGroups);
@@ -397,7 +397,7 @@ export function decodeQueryFrame<T>(bytes: Uint8Array): { result: T; rows: Array
 
 /**
  * An update frame of the engine host (RFC 0004 sections 6.2 and 7,
- * Rust `syncbase_core::live::encode_update`): a `u32` length and the JSON
+ * the engine's `encode_update`): a `u32` length and the JSON
  * header, then a `u32` row count `n`, `n` `u32` offsets into the row data
  * that follows, and the rows (`RowKey`, `RowState`), grouped by view as
  * `header.rowViews` lists them. `rowAt(i)` decodes one row alone, so a

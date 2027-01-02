@@ -1,5 +1,5 @@
-/** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 [--live no]: without live queries */
-import { arg, Engine, frame as rowsFrame, keyed, reclaimedEarlier, rid, rng, type Rng, row, same, W } from "./shared";
+/** bun compare/engine.ts --prior old.wasm --current new.wasm --seeds 20000 [--live no]: without live queries */
+import { arg, Engine, frame as rowsFrame, keyed, rid, rng, type Rng, row, same, W } from "./shared";
 import { misshapen, routed } from "./programs";
 import { cachedReads, editOverReplaced, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, refusedSave, oddPages, refusedLoads, reusedImport, startedOver } from "./histories";
 import { liveHistories, manyRemote, manyWritten, repeatedKey, repeatedResult, unknownInBatch } from "./live_histories";
@@ -7,13 +7,13 @@ import { applyCrdtDelta, type LiveResult, type LiveUpdateHeader } from "../../pa
 import { decodeUpdateFrame, encodeRow } from "../../packages/client/src/row-codec";
 import type { RowState } from "../../packages/client/src/types";
 
-const rust = new Engine("Rust", arg("rust")), blood = new Engine("Blood", arg("blood"));
+const prior = new Engine("prior", arg("prior")), current = new Engine("current", arg("current"));
 const seeds = Number(arg("seeds", "200"));
 const live = arg("live", "yes") !== "no";
 const counts: Record<string, number> = {};
 function count(name: string, n = 1) { counts[name] = (counts[name] ?? 0) + n; }
 function check(seed: number, kind: string, op: number, bytes: Uint8Array) {
-  const a = rust.engine(op, bytes), b = blood.engine(op, bytes);
+  const a = prior.engine(op, bytes), b = current.engine(op, bytes);
   same(`seed ${seed} ${kind}`, a, b);
   if (typeof a === "number" && kind !== "truncated" && kind !== "misshapen") throw Error(`seed ${seed}: invalid ${kind} fixture`);
   count(kind);
@@ -65,7 +65,7 @@ function logicalManifest(b: Uint8Array | number) {
 }
 
 function history(seed: number, r: Rng) {
-  const engines = [rust,blood];
+  const engines = [prior,current];
   const images: Image[][] = [[],[]];
   const opened = engines.map((e) => { e.objects.clear(); return e.instance()!; });
   const ids = ["a", "b", "c", "😀"].map(rid), a = ids[0]!, draft = "draft";
@@ -82,8 +82,7 @@ function history(seed: number, r: Rng) {
       try { return instance.step(code, input.done()); }
       finally { delete e.beforeWrite; delete e.afterWrite; }
     });
-    if (reclaimedEarlier(code,answer[0],answer[1])) count("reclaimedEarlier");
-    else same(label,answer[0],answer[1]);
+    same(label,answer[0],answer[1]);
     same(`${label} write order`,JSON.stringify(writes[0]),JSON.stringify(writes[1]));
     if (fault>0 && fault<=writes[0]!.length) count(`fail:${writes[0]![fault-1]!.startsWith("@") ? writes[0]![fault-1] : "object"}`);
     count(name + (typeof answer[0]==="number" ? ":error" : ""));
@@ -142,7 +141,7 @@ function history(seed: number, r: Rng) {
       case 5: run("compact",15,new W().u64(r.int(3)));break;
       case 6: run("flush",11);break;
       case 7: run("reset",14);break;
-      case 8: run("import",23,new W().bytes(rust.build(hydrate(),512)).str(`import-${i}`));break;
+      case 8: run("import",23,new W().bytes(current.build(hydrate(),512)).str(`import-${i}`));break;
       case 9: run("hydrate",3,new W().bytes(hydrate()).u64(head));break;
       case 10: {
         const kind=1+r.int(4), request=new W().u8(kind);
@@ -184,7 +183,7 @@ function history(seed: number, r: Rng) {
 }
 
 function liveHistory(seed: number, r: Rng) {
-  const pair = [rust,blood].map(e=>{ e.objects.clear(); return e.instance()!; });
+  const pair = [prior,current].map(e=>{ e.objects.clear(); return e.instance()!; });
   const ids = ["a","b","😀","İ"].map(rid), [a, b] = ids as [string, string];
   const req = (subId: number, mode: string, spec: object = {}, extra: object = {}) =>
     ({subId,mode,spec:{model:"m",...spec},confirmed:false,overlay:undefined as string|undefined,...extra});
@@ -307,7 +306,7 @@ function liveHistory(seed: number, r: Rng) {
   for (const x of pair) x.drop();
 }
 
-const start = Number(arg("start", "1")), both: [Engine, Engine] = [rust, blood];
+const start = Number(arg("start", "1")), both: [Engine, Engine] = [prior, current];
 for (const fixed of [cachedReads,editOverReplaced,failedCommits,keptFooters,lateAnswers,lateSaves,loggedCommands,refusedLoads,refusedSave,reusedImport,startedOver,...(live ? [repeatedKey,repeatedResult,unknownInBatch,manyRemote,manyWritten] : [])]) fixed(both,count);
 for (let seed = start; seed < start + seeds; seed++) {
   const r = rng(seed);
@@ -428,17 +427,17 @@ if (process.argv.includes("--bench")) {
     }
     // Alternate the first runner to spread load from other work on the orb.
     type Trial = ReturnType<typeof measure>;
-    const trials: Record<string,Trial[]> = {Rust:[],Blood:[]};
+    const trials: Record<string,Trial[]> = {prior:[],current:[]};
     for (let i=0;i<3;i++) {
-      for (const name of i%2 ? ["Blood","Rust"] : ["Rust","Blood"]) {
+      for (const name of i%2 ? ["current","prior"] : ["prior","current"]) {
         trials[name]!.push(measure(name,arg(name.toLowerCase())));
         Bun.gc(true);
       }
     }
-    for (const metric of Object.keys(trials.Rust![0]!) as (keyof Trial)[]) {
+    for (const metric of Object.keys(trials.prior![0]!) as (keyof Trial)[]) {
       const median = (runs:Trial[])=>runs.map(t=>t[metric]).sort((a,b)=>a-b)[1]!;
-      const a = median(trials.Rust!), b = median(trials.Blood!);
-      console.log(`${rows} ${load} ${metric} Rust ${a.toFixed(2)} Blood ${b.toFixed(2)} ${(b/a).toFixed(2)}x (median of 3)`);
+      const a = median(trials.prior!), b = median(trials.current!);
+      console.log(`${rows} ${load} ${metric} prior ${a.toFixed(2)} current ${b.toFixed(2)} ${(b/a).toFixed(2)}x (median of 3)`);
     }
   }
 }

@@ -1338,7 +1338,7 @@ class CacheWorld extends World {
 /**
  * The cache world with the host's sync loop (`host-sync.ts`) against a scripted server
  * (`scripted-server.ts`): every server-side change goes through the host's transport. The
- * server's own state is a Rust engine; it commits other clients' writes and the writes the
+ * server's own state is an engine; it commits other clients' writes and the writes the
  * host sent when a step says so (or rejects them), delivers batches live, drops one (a
  * sequence gap), trims its log (a rebootstrap), drops and restores the connection, revokes a
  * sync group, commits a third client's

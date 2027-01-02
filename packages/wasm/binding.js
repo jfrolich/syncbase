@@ -1,8 +1,8 @@
 /* @ts-self-types="./binding.d.ts" */
 
-// The JS half of `blood/wasm`: the classes and functions wasm-bindgen generates for Rust's
-// engine (`packages/wasm-rust/pkg/syncbase_wasm.js`), over the Blood module. A caller cannot tell
-// them apart: names, arguments, answers, `free()` and thrown errors are the same.
+// The JS half of `blood/wasm`: the engine's classes and functions, over the Blood module. Names,
+// arguments, answers, `free()` and thrown errors are those of the binding that wasm-bindgen
+// generated for the engine in Rust, which this one replaced.
 //
 // Every call is `sb_call(root, op, id, args)`: the number of the export, the number of the
 // object, and the arguments packed little-endian. The module hands its answers to `js_put*`
@@ -197,7 +197,7 @@ function answer(x) {
 }
 
 /** Run `op` on object `id` with the packed arguments; answers all parts of its answer. `handle`, the
- *  object if a class holds it, is busy until the module answers. A trap leaves it unusable, as in Rust. */
+ *  object if a class holds it, is busy until the module answers. A trap leaves it unusable. */
 function call(op, id, blobs, handle) {
   if (buf !== home || largeBytes !== 0) return callAside(op, id, blobs, handle);
   out = NONE;

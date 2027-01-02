@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       fuzz_seconds:
-        description: Max seconds per cargo-fuzz target
+        description: Seconds for each target of the fuzzer
         type: string
         default: "180"
       run_staging:
@@ -62,68 +62,44 @@ jobs:
             "$APALACHE_BIN" check --init=q_init --next=q_step --temporal=q_temporalProps --length="$len" --out-dir="/tmp/apalache-${mod}" "/tmp/${mod}.tla"
           done
 
-  cargo-fuzz:
-    name: Coverage-guided fuzzing (ASan + libFuzzer)
+  fuzz:
+    name: Coverage-guided fuzzing (${{ matrix.target }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - fuzz_segment_v8
-          - fuzz_index_sbidx
-          - fuzz_wire_and_manifest
-          - fuzz_query_differential
+        target: ["fuzz segments", "fuzz segment parts", "fuzz index files", "fuzz index parts", "fuzz wire frames", "fuzz rows", "fuzz manifests"]
+    defaults:
+      run:
+        working-directory: blood
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
-      - name: Run ${{ matrix.target }}
+      - uses: ./.github/actions/setup-blood
+      # A search takes the same way each time, unless it starts from another number.
+      - name: Start from the number of this run
+        run: |
+          sed -i "s/^priv const FUZZ_START: u64 = 0$/priv const FUZZ_START: u64 = $GITHUB_RUN_NUMBER/" core/fuzz_tests.blood
+          grep "^priv const FUZZ_START: u64 = $GITHUB_RUN_NUMBER$" core/fuzz_tests.blood
+      - name: Fuzz
         env:
           FUZZ_SECS: ${{ inputs.fuzz_seconds || '180' }}
-        run: |
-          cargo +nightly fuzz run --fuzz-dir crates/syncbase-core/fuzz "${{ matrix.target }}" -- \
-            -max_total_time="$FUZZ_SECS" -rss_limit_mb=1024 -max_len=16384
+        run: blood test core/fuzz_tests.blood -k "${{ matrix.target }}" --fuzz "${FUZZ_SECS}s"
 
-  sanitizers-miri:
-    name: Rust Miri & AddressSanitizer
+  random-input:
+    name: Random input, queries and damage (also with ASan)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: blood
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri, rust-src
-      - uses: Swatinem/rust-cache@v2
-      - name: Miri UB check on syncbase-core codecs & framing
-        run: |
-          cargo +nightly miri test -p syncbase-core --lib -- \
-            segment::tests::row_fields_and_document_ids_round_trip \
-            segment::tests::corrupt_footer_ranges_and_counts_are_rejected \
-            segment::tests::footer_json_without_compressed_flag_defaults_to_uncompressed \
-            index::codec::tests::varint_round_trips_and_rejects_overlong \
-            index::codec::tests::pack_round_trips_every_width \
-            index::codec::tests::unpack_rejects_dirty_padding \
-            index::frame::tests::
-      - name: AddressSanitizer check on syncbase-core integration tests
-        env:
-          RUSTFLAGS: "-Z sanitizer=address"
-        run: |
-          cargo +nightly test -p syncbase-core --target x86_64-unknown-linux-gnu --test isolate_safety --test codec_fuzz --test index_codec_fuzz
-
-  mutation-testing:
-    name: Weekly cargo-mutants spot check
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && github.event.schedule == '0 5 * * *')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.97.1
-      - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-mutants
-        run: cargo install cargo-mutants --locked
-      - name: Run targeted mutation check on segment & index codecs
-        run: |
-          cargo mutants -p syncbase-core --file crates/syncbase-core/src/segment.rs --timeout 60 --in-place=false || true
+      - uses: ./.github/actions/setup-blood
+      # Seeds that no run before had.
+      - run: blood test core/fuzz_tests.blood -k "random queries" --release --seeds "${GITHUB_RUN_NUMBER}0000:2000"
+      - run: blood test core/fuzz_tests.blood -k "random input" --release --seeds "${GITHUB_RUN_NUMBER}0000:10000"
+      - run: blood test core/fuzz_tests.blood -k random --asan --seeds "${GITHUB_RUN_NUMBER}0000:200"
+      - run: blood test core/damage_tests.blood --release --seeds "${GITHUB_RUN_NUMBER}0000:5000"
+      - run: blood test core/damage_tests.blood --asan --seeds "${GITHUB_RUN_NUMBER}0000:200"
 
   cloudflare-staging-smoke:
     name: Live Cloudflare staging hibernation & e2e smoke

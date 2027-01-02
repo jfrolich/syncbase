@@ -509,7 +509,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #3 par
     expect(seqReadHotRowsCalls).toBe(0);
   });
 
-  test("#3: Partitioned workspace sequencers scale horizontally with per-partition seqs, vector-clock catchup, R2 reads, Rust WASM dedup, and immutable partition keys", async () => {
+  test("#3: Partitioned workspace sequencers scale horizontally with per-partition seqs, vector-clock catchup, R2 reads, WASM dedup, and immutable partition keys", async () => {
     const r2 = new MemoryR2Bucket();
     const partitions = new Map<string, WorkspaceSequencer>();
 
@@ -568,7 +568,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #3 par
     expect(partitions.get("team:design")!.manifest.headSeq).toBe(1);
     expect(partitions.get("stream:audit")!.manifest.headSeq).toBe(1);
 
-    // The Rust engine handles overlapping seq=1 across partitions without collision!
+    // The engine handles overlapping seq=1 across partitions without collision!
     const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
     const wasmEng = new RustEngine(wasm, schema);
     const mirror = new RustEngine(wasm, schema);

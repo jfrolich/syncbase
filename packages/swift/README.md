@@ -157,7 +157,7 @@ Not supported yet: the speculative relay's rollbacks (`durableSeq`), relayed CRD
 
 ```bash
 ./scripts/test-swift.sh          # builds the engine, runs the SwiftPM tests, some against real servers (needs Blood, Bun, `bun install`, and Xcode 16.4 or Swift 6 on Linux; CI: native-swift)
-bun run test:blood ffi           # the library against its Rust reference
+bun run test:blood ffi           # the library against its earlier version
 
 cd packages/swift
 FLAGS="-Xlinker -L../../target/ffi/dev -Xlinker -lsyncbase_ffi -Xlinker -rpath -Xlinker $PWD/../../target/ffi/dev"
@@ -168,13 +168,6 @@ swift run $FLAGS SyncbaseProbe linear                 # the shared Jira room
 
 `SyncbaseProbe` drives the hosted examples through the public API: bootstrap, reads, acked writes, votes, partial loads, and, with `--listen`, other clients' writes and cursors as they arrive.
 
-The bindings are generated from `crates/syncbase-ffi`, which declares the same functions. After changing those, regenerate them, then follow [`blood/ffi/README.md`](../../blood/ffi/README.md):
-
-```bash
-cargo build -p syncbase-ffi
-cargo run -p syncbase-ffi --bin uniffi-bindgen -- generate --no-format \
-  --library target/debug/libsyncbase_ffi.dylib --language swift --out-dir /tmp/gen
-cp /tmp/gen/syncbase_ffi.swift Sources/SyncbaseFFI/ && cp /tmp/gen/syncbase_ffiFFI.h Sources/CSyncbaseFFI/
-```
+The bindings are UniFFI 0.28's, and are now changed by hand: see [`blood/ffi/README.md`](../../blood/ffi/README.md#when-the-interface-changes).
 
 For an app, run `scripts/build-ffi.sh macos` for `target/ffi/macos/libsyncbase_ffi.a`, and `scripts/build-ffi.sh ios` for `target/ffi/ios/SyncbaseFFI.xcframework` (devices, the simulator and Mac Catalyst). There are no libraries for Intel Macs or the iOS simulator on them.

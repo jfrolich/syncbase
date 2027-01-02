@@ -1,5 +1,5 @@
 /// The storage formats behind one call, for `compare/index.ts`: input and output are
-/// little-endian records, mirrored by `compare/rust/src/index.rs`.
+/// little-endian records.
 namespace syncbase.trial
 
 extern service Host {
@@ -411,7 +411,7 @@ priv fn read_ranges(mut r: syncbase.core.Input) -> Vec<syncbase.core.DocRange> f
     [syncbase.core.DocRange { model: r.text()?, first: r.long()?, last: r.long()? } for _ in 0..n]
 }
 
-/// Ascending by model, as Rust's map holds them.
+/// Ascending by model.
 priv fn put_ranges(mut w: std.bytes.Bytes, ranges: Vec<syncbase.core.DocRange>) {
     let sorted = ranges.clone()
     sorted.sort_by { a, b => a.model.cmp(b.model) }

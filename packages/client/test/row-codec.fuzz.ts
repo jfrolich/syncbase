@@ -69,7 +69,7 @@ describe("row codec (fast-check)", () => {
     );
   });
 
-  test("rows written by TypeScript read back from Rust byte for byte", async () => {
+  test("rows written by TypeScript read back from the engine byte for byte", async () => {
     const wasm = await loadSyncbaseWasm();
     fc.assert(
       fc.property(fc.uniqueArray(fc.tuple(id, row), { maxLength: 5, selector: ([i]) => i }), (rows) => {
@@ -79,7 +79,7 @@ describe("row codec (fast-check)", () => {
         for (const { key, row: r } of input) {
           const raw = engine.getRawConfirmed!(key.model, key.id)!;
           expect(decodeRow(raw)).toEqual(r);
-          // TypeScript writes fields and sync groups in Rust's (byte) order: the same bytes.
+          // TypeScript writes fields and sync groups in the engine's (byte) order: the same bytes.
           expect(raw).toEqual(encodeRow(r));
         }
         engine.free?.();

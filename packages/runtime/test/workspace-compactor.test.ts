@@ -6,7 +6,7 @@
  *   before a step and at its swap.
  * - A compactor against the writer: consolidations and owner takeovers land
  *   in the middle of its row and index steps (randomized, checked against a
- *   reference workspace and Rust's index invariants); every step still lands.
+ *   reference workspace and the engine's index invariants); every step still lands.
  * - Crashes: before the swap, after it, and a swap whose answer was lost.
  * - The sequencer's own compactor, schema versions, and the orphan sweeper.
  */

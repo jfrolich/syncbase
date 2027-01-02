@@ -239,7 +239,7 @@ export interface WorkspaceSequencerOptions extends ReceiptRetention {
   /** Segment codec (default: the WASM codec of `wasm`). Must be a WASM codec: the server writes the search index. */
   segmentCodec?: SegmentCodec;
   /**
-   * The `syncbase-wasm` module. Optional in Bun and Node, where it is loaded
+   * The `@syncbase/wasm` module. Optional in Bun and Node, where it is loaded
    * on first use; required where it cannot be (Cloudflare Workers:
    * `initSyncbaseWasmSync`).
    */

@@ -1094,7 +1094,7 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
     };
 
     const { fx, cache, warm, readUntouched } = await compact("compactor");
-    // Nothing was added, dropped or marked used by streaming Rust compaction.
+    // Nothing was added, dropped or marked used by the engine's streaming compaction.
     expect([cache.inserts, cache.evictions, cache.size, cache.byteSize]).toEqual([warm.inserts, 0, 6, warm.bytes]);
     expect([cache.hits, cache.misses]).toEqual([warm.hits, warm.misses]);
     // The hot row of the segment that is still there is read without a request to the store.

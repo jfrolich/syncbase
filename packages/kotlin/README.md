@@ -10,14 +10,7 @@ ANDROID_NDK_HOME=/path/to/ndk scripts/build-ffi.sh android   # target/ffi/androi
 
 There are no libraries for 32-bit or x86-64 Android.
 
-The bindings are generated from `crates/syncbase-ffi`, which declares the same functions. After changing those, regenerate them, then follow [`blood/ffi/README.md`](../../blood/ffi/README.md):
-```bash
-cargo build -p syncbase-ffi --release
-cargo run -p syncbase-ffi --bin uniffi-bindgen -- generate \
-  --library target/release/libsyncbase_ffi.so \
-  --language kotlin \
-  --out-dir packages/kotlin/src/main/kotlin
-```
+The bindings are UniFFI 0.28's, and are now changed by hand: see [`blood/ffi/README.md`](../../blood/ffi/README.md#when-the-interface-changes).
 
 Pair with Kotlin `StateFlow` models emitted by `syncbase codegen schema.ts --targets kotlin`.
 
@@ -69,4 +62,4 @@ bun install
 ./scripts/test-kotlin.sh   # builds the engine and the native server, runs the JVM tests, some against real servers (CI: native-kotlin)
 ```
 
-With `SYNCBASE_FFI=rust` it tests the Rust builds of both, the reference for the Blood ones. `syncbase-server` gives a client the groups its token names; only with `--dev-auth` does it take `syncGroups` from the client.
+`syncbase-server` gives a client the groups its token names; only with `--dev-auth` does it take `syncGroups` from the client.

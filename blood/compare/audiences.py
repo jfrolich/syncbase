@@ -1,4 +1,4 @@
-"""Run in blood/: python compare/audiences.py BLOOD_SERVER RUST_SERVER [--rounds N] [--seed N].
+"""Run in blood/: python compare/audiences.py CURRENT_SERVER PRIOR_SERVER [--rounds N] [--seed N].
 Both servers get the same writes and the same readers: rows that move between groups and slices,
 batches over several rows, refused writes, sockets with a part of the groups and of the slices, and
 catch-ups in pages, over HTTP and sockets, in JSON and SBW1. Every byte of an answer, every live
@@ -17,12 +17,12 @@ import tempfile
 import urllib.parse
 
 parser = argparse.ArgumentParser()
-parser.add_argument('blood')
-parser.add_argument('rust')
+parser.add_argument('current')
+parser.add_argument('prior')
 parser.add_argument('--rounds', type=int, default=40)
 parser.add_argument('--seed', type=int, default=1)
 opts = parser.parse_args()
-sys.argv = [sys.argv[0], opts.blood, opts.rust]
+sys.argv = [sys.argv[0], opts.current, opts.prior]
 from faults import Peer, Server, decoded, encoded  # noqa: E402
 from rows import covered, rid, same_data, with_names, with_rids  # noqa: E402
 
@@ -50,7 +50,7 @@ VALUES = dict(
 
 def counter(n):
     state = json.dumps(dict(p={'x': n}, n={}))
-    return list(subprocess.check_output([Path(opts.rust).with_name('syncbase-server-probe'), 'bin', '/tmp', state, '1']))
+    return list(subprocess.check_output([Path(opts.current).with_name('server-probe'), 'bin', '/tmp', state, '1']))
 
 
 UPDATES = dict(count=[counter(n) for n in range(5)], doc=[
@@ -141,7 +141,7 @@ def operation():
 class Both:
     """The two servers, asked the same."""
     def __init__(self, root):
-        self.root, self.exes = root, [opts.blood, opts.rust]
+        self.root, self.exes = root, [opts.current, opts.prior]
         same_data(root/'0', root/'1')
         self.open()
 
@@ -183,8 +183,8 @@ class Both:
     def same(self, what, answers):
         a, b = [json.dumps(x, default=repr) for x in answers]  # with the order of the fields
         if a != b:
-            blood = self.exes.index(opts.blood)
-            raise AssertionError(f'{what}\n blood {(a, b)[blood][:3000]}\n rust  {(a, b)[1-blood][:3000]}')
+            current = self.exes.index(opts.current)
+            raise AssertionError(f'{what}\n current {(a, b)[current][:3000]}\n prior  {(a, b)[1-current][:3000]}')
         return answers[0]
 
     def ask(self, method, route, body=None, groups='a,b,c'):

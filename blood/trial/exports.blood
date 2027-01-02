@@ -1,5 +1,4 @@
 /// Point reads and scans of a few segments under a memtable, for `compare/compare.ts`.
-/// Mirrored by `compare/rust/src/lib.rs`.
 namespace syncbase.trial
 
 pub struct TrialStore {
@@ -111,4 +110,28 @@ pub fn sb_scan(h: u64, model: [u8], after: [u8], limit: u32, mut out: [u8]) -> i
     let n = s.scan(model, after, limit, mut out) ?? -2
     std.hot.box_put(h, move s)
     n
+}
+
+/// A segment of the rows in a frame, two of every three with a document id. The last row of a key counts.
+@export("sb_build_segment")
+pub fn sb_build_segment(frame: [u8], block: u32, mut out: [u8]) -> i64 {
+    let built: Option<Vec<u8>> = try build_segment(frame, block.to_u64())
+    let file = built ?? return -1
+    if file.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, file) }
+    file.len().to_i64()
+}
+
+priv fn build_segment(frame: [u8], block_size: u64) -> Vec<u8> fails { syncbase.core.Error, syncbase.core.StoreError } {
+    provide { syncbase.core.BlockHost.None } {
+        let rows = syncbase.core.decode_rows(frame)?
+        rows.sort_by { a, b => a.0.cmp(b.0) }
+        let w = syncbase.core.SegmentWriter.new("s", syncbase.core.SegmentOptions { block_size })
+        let n: u64 = 0
+        for i in 0..rows.len() {
+            if i + 1 < rows.len() && rows[i].0.cmp(rows[i + 1].0) == .Equal { continue }
+            w.push(rows[i].0, syncbase.core.Packed.encode(rows[i].1), if n % 3 != 0 { .Some(n * 131) } else { .None })?
+            n += 1
+        }
+        w.finish()?.bytes
+    }
 }

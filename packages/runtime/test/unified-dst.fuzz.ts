@@ -289,7 +289,7 @@ describe("Unified virtual-time DST (Sequencer + Fanout + Compaction + Index + GC
           }
         }
 
-        // 2. Full storage scrubber + Rust WASM `checkIndexInvariants` parity
+        // 2. Full storage scrubber + WASM `checkIndexInvariants` parity
         const verifyReport = await verifyWorkspace(baseStore, prefix, {
           schema,
           schemaVersion: 1,

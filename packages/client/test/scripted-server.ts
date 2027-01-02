@@ -1,6 +1,6 @@
 /**
  * A scripted sync server for host tests (RFC 0004 Phase 2b): the server's
- * state is a Rust engine of its own; a test decides when writes it received
+ * state is an engine of its own; a test decides when writes it received
  * are committed or rejected, when batches are delivered or dropped (a
  * sequence gap), when the connection drops, when the log is trimmed (a
  * rebootstrap), and whether the workspace is partitioned (per-partition

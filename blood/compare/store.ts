@@ -1,13 +1,13 @@
 /**
- * Sends the same random inputs to the stores, manifests and compactions of the Rust and the Blood
+ * Sends the same random inputs to the stores, manifests and compactions of an earlier and the current
  * engine, and fails on the first different answer; then times both.
  *
- *   bun blood/compare/store.ts --rust <rust.wasm> --blood <blood.wasm> [--seeds 200] [--from 1] [--only objects,log] [--bench]
+ *   bun blood/compare/store.ts --prior <old.wasm> --current <new.wasm> [--seeds 200] [--from 1] [--only objects,log] [--bench]
  */
 import { arg, Engine, files, In, issueRow, type Json, jsonText, rng, type Rng, same, utf8, W } from "./shared";
 
-const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
-const engines = [rust, blood];
+const prior = new Engine("prior", arg("prior")), current = new Engine("current", arg("current"));
+const engines = [prior, current];
 const seen: Record<string, number> = {};
 const tally = (what: string, n = 1) => { seen[what] = (seen[what] ?? 0) + n; };
 let seed = 0;
@@ -49,7 +49,7 @@ function objects(r: Rng) {
   if (host) {
     const [a, b] = engines.map((e) => [...e.objects].map(([k, v]) => `${k}=${sha(v)}`).sort().join()) as [string, string];
     same(`seed ${seed}: what the host holds`, a, b);
-    // Rust and Blood agree; so must the host, which may be the one to compute an etag.
+    // The engines agree; so must the host, which may be the one to compute an etag.
     for (const v of data.values()) if (Buffer.from(x).includes(utf8(sha(v)))) tally("content etags the host computes too");
   }
   tally(host ? "calls of a host store" : "calls of a memory store", n);
@@ -69,7 +69,7 @@ function log(r: Rng) {
 
 const blob = (x: Json) => new W().bytes(utf8(jsonText(x))).done();
 
-/** Random manifests, in the shapes Rust and the TypeScript hosts write. */
+/** Random manifests, in the shapes the engine and the TypeScript hosts write. */
 function shapes(r: Rng) {
   const NAMES = ["Issue", "Team", "é", "", "a\"b\\", "\u{1F600}", "tab\t\u0001\u007f\u2028", "10", "9", "__proto_"];
   const name = () => r.pick(NAMES), num = () => r.pick([0, 1, r.int(1e6), 2 ** 53 - 1, 2n ** 53n + 1n, 2n ** 63n, 2n ** 64n - 1n]);
@@ -578,14 +578,13 @@ function history(r: Rng) {
 /** Checks of a store that is not whole: both must name the same rule. */
 function damage(r: Rng, t: number, stores: Store[], input: (s: Store) => W, again: (s: Store) => W, one: (key: string) => W, share: () => void) {
   share();
-  const store = stores[0]!, files = rust.objects;
+  const store = stores[0]!, files = prior.objects;
   if (!files.size) return;
-  /** Jobs that read the damaged segment `key`: both fail, or neither does. Blood may fail where Rust reads on. */
-  const work = (s: Store, key: string, refused: boolean) => {
+  /** Jobs that read the damaged segment `key`: both fail, or neither does. */
+  const work = (s: Store, key: string) => {
     const all = input(s).done().slice(0, -1), merge = one(key).done();
     for (const [what, op, data] of [["compaction", 9, new W().raw(all).u64(0).u8(0).u8(0).str("again").u8(1).u8(r.int(2)).done()], ["row merge", 10, merge], ["rebuild", 13, new W().raw(all).u64(3000).u64(1).str("again").u8(0).done()]] as const) {
-      const a = rust.store(op, data), b = blood.store(op, data);
-      if (typeof b === "number" && refused && typeof a !== "number") { tally(`damaged ${what}s that only Blood refuses`); continue; }
+      const a = prior.store(op, data), b = current.store(op, data);
       if (typeof a === "number" || typeof b === "number") { same(`seed ${seed}: ${what} over damage fails`, typeof a, typeof b); tally(`damaged ${what}s that fail`); } else tally(`damaged ${what}s that succeed`);
     }
   };
@@ -602,22 +601,18 @@ function damage(r: Rng, t: number, stores: Store[], input: (s: Store) => W, agai
       case 6: { const x = JSON.parse(s.index); if (/\d{16}/.test(s.index)) break; if (r.next() < 0.5) x.runs.splice(r.int(x.runs.length), 1); else x.runs.reverse(); s.index = JSON.stringify(x); break; }
       case 7: {
         // An index that was lost with its counters: new documents get the numbers of old ones.
-        const x = new In(rust.store(8, again({ ...s, index: '{"runs":[]}', levels: null }).done()) as Uint8Array), meta = x.text();
+        const x = new In(prior.store(8, again({ ...s, index: '{"runs":[]}', levels: null }).done()) as Uint8Array), meta = x.text();
         x.text(); s.index = x.text(); s.levels = null; s.chains.push([meta]);
-        for (const k of ["again", "index/again.sbidx"]) { const v = files.get(k); if (v) blood.objects.set(k, v); }
+        for (const k of ["again", "index/again.sbidx"]) { const v = files.get(k); if (v) current.objects.set(k, v); }
         break;
       }
       default: { const c = r.int(s.chains.length); if (s.chains[c]?.length) s.chains[c]![0] = num(s.chains[c]![0]!, /"byteSize":(\d+)/g); }
     }
     const [a, b] = engines.map((e) => e.store(14, input(s).done())) as [Answer, Answer];
-    // `index.ts` establishes what Blood refuses on purpose: rows that contradict their footer.
-    const id = new W().u32(0).str(key).str("").str("");
-    const refused = bad && !t && key[0] !== "i" && b instanceof Uint8Array && b[0] === 2 && rust.index(1, id.bytes(bad).done()) === -5;
-    if (refused) tally("damaged stores refused by design");
-    else same(`seed ${seed}: check of a damaged store`, a, b);
-    if (!refused && a instanceof Uint8Array) tally(a.length > 1 ? "damaged stores that pass" : `stores that break rule ${a[0]}`);
+    same(`seed ${seed}: check of a damaged store`, a, b);
+    if (a instanceof Uint8Array) tally(a.length > 1 ? "damaged stores that pass" : `stores that break rule ${a[0]}`);
     if (typeof a === "number") tally("manifests that name no files");
-    if (bad && key[0] !== "i") work(s, key, refused || (!t && rust.index(1, new W().u32(0).str(key).str("").str("").bytes(bad).done()) === -5));
+    if (bad && key[0] !== "i") work(s, key);
     for (const e of engines) { e.objects.clear(); for (const [k, v] of undo) e.objects.set(k, v); }
   }
 }
@@ -644,14 +639,14 @@ if (process.argv.includes("--bench")) {
     const ids = [...Array(each).keys()].map((k) => i * each + k), again = i ? Array.from({ length: each / 4 }, () => r.int(i * each)) : [];
     const all = [...new Set([...again, ...ids])], w = input(segments, index).str(`s${i}`).str(`i${i}`).u32(16384).u32(all.length);
     for (const k of all) w.raw(issueRow(r, k, i + 1));
-    const x = new In(rust.store(8, w.done()) as Uint8Array);
+    const x = new In(prior.store(8, w.done()) as Uint8Array);
     segments.push(x.text()); x.text(); index = x.text();
   }
-  const kept = new Map(rust.objects), load = (e: Engine) => { e.objects.clear(); for (const [k, v] of kept) e.objects.set(k, v); };
-  load(blood);
+  const kept = new Map(prior.objects), load = (e: Engine) => { e.objects.clear(); for (const [k, v] of kept) e.objects.set(k, v); };
+  load(current);
   const compaction = (stream: number) => input(segments, index).u64(0).u8(0).u8(0).str("c").u8(1).u8(stream).done();
-  const whole = new In(rust.store(9, compaction(1)) as Uint8Array).text();
-  kept.set("c", rust.objects.get("c")!);
+  const whole = new In(prior.store(9, compaction(1)) as Uint8Array).text();
+  kept.set("c", prior.objects.get("c")!);
   const merge = new W().raw(schema.subarray(0, 4)).u8(0).raw(schema.subarray(4, -4)).u8(1).u32(16384).u32(1).str("m").u64(16 << 20).u64(262_144).u32(64).u32(segments.length);
   for (const s of segments) { const m = JSON.parse(s); merge.u32(1).str(m.id).u8(1).u8(1).str("Issue").str(m.maxKey.id); }
   merge.u8(0).u32(0).u8(0).u8(0).u8(0).u8(0);
@@ -673,6 +668,6 @@ if (process.argv.includes("--bench")) {
       if (typeof x === "number") throw new Error(`bench ${name}: ${x}`);
     }
     const [a, b] = times.map(median) as [number, number];
-    console.log(`${name.padEnd(40)} rust ${a.toFixed(0).padStart(5)} ms ${peaks[0]!.toFixed(1).padStart(6)} MB  blood ${b.toFixed(0).padStart(5)} ms ${peaks[1]!.toFixed(1).padStart(6)} MB  blood/rust ${(b / a).toFixed(2)}`);
+    console.log(`${name.padEnd(40)} prior ${a.toFixed(0).padStart(5)} ms ${peaks[0]!.toFixed(1).padStart(6)} MB  current ${b.toFixed(0).padStart(5)} ms ${peaks[1]!.toFixed(1).padStart(6)} MB  current/prior ${(b / a).toFixed(2)}`);
   }
 }

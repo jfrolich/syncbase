@@ -1,4 +1,4 @@
-/// Values as query keys and as times: Rust's `query/canonical.rs`. The order of values is
+/// Values as query keys and as times. The order of values is
 /// in `codec.blood`, the keys of ordered indexes in `schema.blood`.
 namespace syncbase.core
 

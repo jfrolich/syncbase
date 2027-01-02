@@ -1,5 +1,5 @@
 /// One query over the partitions of a workspace, each a store of its own with its files,
-/// document ids and rows in memory. Rust's `query/index_exec/partitioned.rs`.
+/// document ids and rows in memory.
 ///
 /// Each partition answers the query, in step with the others: a step asks for the ranges of
 /// all at once, partition `i` for `"<i>:<object>"`. Then the pages are merged.

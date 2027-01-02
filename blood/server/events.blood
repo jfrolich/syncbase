@@ -117,7 +117,9 @@ priv fn audience(mut w: std.bytes.Bytes, a: Audience) {
 }
 /// The start of a list of events, and the version of its form.
 priv const MAGIC_EVENTS: [u8; 4] = [83,66,69,4]
-/// The form is described at `encode_events` in `crates/syncbase-server/src/wal.rs`.
+/// `MAGIC_EVENTS | varint count | event*`. An event is `varint seq`, the optional client event id,
+/// the op, the optional sync groups and partition of the event, then its `EventGroups`. Strings are
+/// `u32 length | UTF-8`.
 pub fn encode_events(mut w: std.bytes.Bytes, events: Vec<syncbase.core.CommittedEvent>, staged: std.BTreeMap<u64,EventGroups>) fails { syncbase.core.Error } {
     w.push_bytes(MAGIC_EVENTS)
     syncbase.core.write_varint(mut w, events.len())

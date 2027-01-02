@@ -1,4 +1,4 @@
-"""Row ids are UUIDs. The comparisons name their rows, as the tests of crates/syncbase-server do:
+"""Row ids are UUIDs. The comparisons name their rows, as server-tests does:
 the id of a row is its name in hex, so ids sort as names do."""
 import re
 

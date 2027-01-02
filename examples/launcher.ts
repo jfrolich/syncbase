@@ -167,7 +167,7 @@ const LANDING_HTML = `<!doctype html>
       </svg>
     </div>
     <h1>Syncbase examples</h1>
-    <p>Local-first apps on a Rust/WASM sync engine. Open one in two tabs with <code>?user=</code> set differently to watch edits sync.</p>
+    <p>Local-first apps on a WebAssembly sync engine. Open one in two tabs with <code>?user=</code> set differently to watch edits sync.</p>
     <div class="list">
       ${APPS.map(
         (a) => `<a class="row" href="${a.prefix}/">

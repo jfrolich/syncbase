@@ -1,7 +1,7 @@
 /**
  * The engine's row rules the server applies outside an engine, by the engine (WASM): the
- * join of two row states (`RowState::merge_from`), and a full-text field's length for BM25
- * (`tokenize_full_text_counts`). The WASM module must be loaded (`loadDefaultWasmModule`, or
+ * join of two row states (`RowState.merge_from`), and a full-text field's length for BM25
+ * (`fullTextLength`). The WASM module must be loaded (`loadDefaultWasmModule`, or
  * the Worker's `initSyncbaseWasmSync`) before either runs: every server path that merges rows
  * reads segments through the WASM codec first.
  */
@@ -18,8 +18,8 @@ function loaded<T>(fn: () => T): T {
 }
 
 /**
- * Join-semilattice merge of two row states (commutative, associative, idempotent): Rust
- * `syncbase_core::RowState::merge_from`.
+ * Join-semilattice merge of two row states (commutative, associative, idempotent): the
+ * engine's `RowState.merge_from`.
  */
 export function mergeRowStates(a: RowState, b: RowState): RowState {
   return decodeRow(loaded(() => wasm.mergeRowStates(encodeRow(a), encodeRow(b))));

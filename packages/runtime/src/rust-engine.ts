@@ -1,5 +1,5 @@
 /**
- * The engine in this process (`syncbase-wasm`'s `WasmEngine`), wrapped with TypeScript row
+ * The engine in this process (`@syncbase/wasm`'s `WasmEngine`), wrapped with TypeScript row
  * shapes: the sequencer's and the fan-out's hot engine (rows only, `setRowsOnly(true)`: point
  * reads, key scans and server batches; their queries run on the index reader), and the engine
  * tests and benchmarks drive directly. Browser tabs never load it: their engine host calls the
@@ -32,7 +32,7 @@ import {
   toWireQuerySpec,
 } from "@syncbase/client";
 
-/** `wasm-bindgen` throws Rust errors as plain strings; surface them as `Error`s. */
+/** The WASM binding throws the engine's errors as plain strings; surface them as `Error`s. */
 function callWasm<T>(fn: () => T): T {
   try {
     return fn();
@@ -139,7 +139,7 @@ export class RustEngine {
   /** Synchronous so a sequencer can publish rows and their cursor in one turn. */
   applyCommitted(batch: ServerBatch): AffectedRow[] {
     // The mirror owns its vector outside WASM, so check the prefix before
-    // recording this page. Rust checks the final owner and row clock.
+    // recording this page. The engine checks the final owner and row clock.
     const evictedKeys = batch.evictedKeys?.filter(key => {
       const pid = key.partitionId ?? batch.partitionId;
       return !pid || key.seq > (this._partitionSeqs.get(pid) ?? 0);

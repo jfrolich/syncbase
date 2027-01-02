@@ -5,7 +5,7 @@
  * sequencer through commits, consolidations, row and index compactions,
  * schema changes (reindex), migrations, restarts, a takeover that fences the
  * old owner in the middle of a consolidation, and a crash between upload and
- * manifest swap. After every step Rust (`checkIndexInvariants`, through
+ * manifest swap. After every step the engine (`checkIndexInvariants`, through
  * WASM) checks the index against the flushed rows: ids unique and stable,
  * delete lists, levels, statistics, and every posting list equal to a
  * recomputation.

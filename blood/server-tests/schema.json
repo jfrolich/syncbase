@@ -1,0 +1,8 @@
+{"models":{
+ "Team":{"name":"Team","loadStrategy":"instant","fields":[{"name":"name","fieldType":"string"}]},
+ "Issue":{"name":"Issue","loadStrategy":"partial","fields":[
+  {"name":"title","fieldType":"string","fullText":true},
+  {"name":"teamId","fieldType":"string","indexed":true},
+  {"name":"status","fieldType":"string","indexed":true},
+  {"name":"priority","fieldType":"number","indexed":true}
+ ],"indexes":[{"name":"team_status","fields":["teamId","status"]}]}}}

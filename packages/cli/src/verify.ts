@@ -2,8 +2,8 @@
  * `syncbase verify`: verify object-store integrity across all workspaces.
  *
  * Scrubs manifests, row segments (footer + data block CRC32s and LZ4 streams),
- * docId uniqueness, delta packs, and — when `--schema` is given — full Rust
- * WASM `checkIndexInvariants` row-vs-index parity. Prints JSON and exits 0 if
+ * docId uniqueness, delta packs, and — when `--schema` is given — the engine's
+ * full `checkIndexInvariants` row-vs-index parity. Prints JSON and exits 0 if
  * clean or 1 on any integrity violation.
  */
 

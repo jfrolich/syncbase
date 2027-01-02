@@ -344,7 +344,7 @@ export function fractionalKeysBetween(
 /**
  * A sort key strictly between `prev` and `next` (`null`: the start or end of the list): the
  * fractional index of an item placed between those neighbours. Keys compare as plain
- * strings. Deterministic across TypeScript, Swift (`FractionalOrder.keyBetween`) and Rust
+ * strings. Deterministic across TypeScript, Swift (`FractionalOrder.keyBetween`) and the engine
  * (`fractional_key_between`) with `{ jitter: false }`.
  */
 export function fractionalKeyBetween(prev: string | null, next: string | null, options?: FractionalKeyOptions): string {

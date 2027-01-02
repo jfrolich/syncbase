@@ -11,7 +11,7 @@ import type { SchemaDescriptor } from "./types.ts";
 import { commandApply, opToRustJson, rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
 import type { BroadcastChannelLike, WebLocksLike } from "./shared-syncbase-host.ts";
 
-/** The last event of each source that an engine holds (`Coverage::cursors`). */
+/** The last event of each source that an engine holds (`Coverage.cursors`). */
 export interface Cursors {
   workspace: number;
   partitions: PartitionCursorMap;
@@ -293,7 +293,7 @@ export function yieldMacrotask(): Promise<void> {
 }
 
 /**
- * Off-main-thread browser Worker / SharedWorker host persisting `syncbase-wasm`
+ * Off-main-thread browser Worker / SharedWorker host persisting the engine's
  * immutable `SBSEG001` segments, manifest, and pending offline mutations durably
  * onto OPFS.
  *

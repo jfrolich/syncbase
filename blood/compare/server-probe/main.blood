@@ -73,7 +73,7 @@ priv fn groups_of(j: syncbase.core.Json) -> syncbase.server.EventGroups fails { 
     g
 }
 
-// One JSON request per line over one open log, as the Rust twin answers them.
+// One JSON request per line over one open log.
 priv fn step(mut log: syncbase.server.ServerWal, line: [u8]) -> str needs { std.sys.Fs } fails { syncbase.core.Error, syncbase.core.ObjectError } {
     let q = syncbase.core.Json.parse(line)?
     let op = q.string_field("op")?
@@ -118,6 +118,7 @@ priv fn run(op: str, root: str, text: str, n: u64) -> Vec<u8> needs { std.sys.Fs
     }
     if op == "check" { return syncbase.core.copy_bytes(check(syncbase.core.Json.parse(text)?)?) }
     if op == "schema" { return syncbase.core.copy_bytes(schema_json(syncbase.server.load_schema(text)?)) }
+    if op == "unwire" { return syncbase.server.emit(syncbase.server.parse_body(std.sys.Fs.read(root)?,true)?,false) }
     if op == "json" || op == "bin" || op == "wire" {
         let data = if op == "wire" { std.sys.Fs.read(root)? } else { syncbase.core.copy_bytes(text) }
         let out: Vec<u8> = []
@@ -178,7 +179,8 @@ pub fn main() -> u8 {
         if args.len() >= 1 && args[0] == "serve" {
             provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live } {
                 let rt = syncbase.server.Runtime.new(args[1],syncbase.server.Options { auth: .Dev })
-                let ok = provide { syncbase.server.Dup } { syncbase.server.serve(rt,"127.0.0.1",19451) }
+                let port: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 19451 }
+                let ok = provide { syncbase.server.Dup } { syncbase.server.serve(rt,"127.0.0.1",port.to_u16()) }
                 rt.close()
                 return if ok { 0 } else { 1 }
             }

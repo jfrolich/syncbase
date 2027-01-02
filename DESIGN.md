@@ -34,7 +34,7 @@ Cloudflare Edge
 
 ## Core Primitives
 
-### 1. Storage Engine (`blood/core`, `blood/wasm`; the Rust reference is in `crates/`)
+### 1. Storage Engine (`blood/core`, `blood/wasm`)
 - **Immutable block-based segments (`SBSEG001`)**:
   - Data blocks sorted by `(model_id, row_id)` storing per-field `(seq, Value)` LWW entries, tombstones, sync groups, and CRDT states (`checkpoint` + appended `pending_updates`). Since segment v8 a row key is stored as the length it shares with the previous key of its block and the rest of its id; the model is written once per run of rows.
   - Posting-list index blocks for secondary/FK indexes `(model, index, key) -> [row_id]` and sync-group routing `sync_group -> [row_id]`.
@@ -45,7 +45,7 @@ Cloudflare Edge
   - Local writes append to `pending_mutations` and materialize into an in-memory overlay on top of confirmed state.
   - On `apply_server_batch`: drop overlay → apply server events in `seq` order → remove pending items confirmed (or rejected) by `client_event_id` → replay remaining pending items into a fresh overlay (re-running semantic commands against updated authoritative state and commutatively merging CRDT updates) → return touched `(model, id, changed_fields)`.
 - **Storage traits**: `ObjectStore` (immutable segment blobs + range reads) and `WalStore` (hot WAL + manifest), keeping the core engine independent of Cloudflare so standalone Tokio + S3/NVMe or `workers-rs` backends can plug in later.
-- **Block transformer** (`BlockHost` and `Transformer` in `blood/core/transform.blood`, Rust's `BlockTransformer`): a program that embeds `syncbase.core` can transform every stored block and footer of `SBSEG001` segments and `SBIDX001` index files (after LZ4 on write, before it on read), for encryption at rest. Each call names the block's kind, object key and offset, which an authenticated cipher binds as associated data. The default stores blocks unchanged. The manifest, the WAL and replay objects are not covered, and the WASM and FFI builds expose no transformer.
+- **Block transformer** (`BlockHost` and `Transformer` in `blood/core/transform.blood`): a program that embeds `syncbase.core` can transform every stored block and footer of `SBSEG001` segments and `SBIDX001` index files (after LZ4 on write, before it on read), for encryption at rest. Each call names the block's kind, object key and offset, which an authenticated cipher binds as associated data. The default stores blocks unchanged. The manifest, the WAL and replay objects are not covered, and the WASM and FFI builds expose no transformer.
 
 ### 2. Data Model & Mutations
 - **Per-field LWW CRUD**: `todo.title = "Ship"; await todo.save()` emits a field-level `Patch` diff; concurrent edits to disjoint fields merge automatically.

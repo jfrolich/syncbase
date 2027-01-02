@@ -1,7 +1,7 @@
 /** Histories of whole engines that `engine.ts` runs beside its own: calls that hosts make less
  * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
 import { misshapen, routed } from "./programs";
-import { type Engine, files, frame, keyed, reclaimedEarlier, rid, rng, type Rng, row, same, utf8, W } from "./shared";
+import { type Engine, files, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 
 export { cachedReads, editOverReplaced, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, oddPages, refusedSave, refusedLoads, reusedImport, startedOver };
 
@@ -75,7 +75,7 @@ const migrations = (r: Rng) => ({ irVersion: 1, schemaVersion: 3, schemaHash: "v
 const KINDS = ["crash", "faults", "reads", "damage", "wide"] as const;
 
 function histories(engines: [Engine, Engine], count: Count, seed: number) {
-  const r = rng(seed ^ 0x3c6ef372), kind = KINDS[seed % KINDS.length]!, [rust] = engines;
+  const r = rng(seed ^ 0x3c6ef372), kind = KINDS[seed % KINDS.length]!, [prior, current] = engines;
   // Late in a history: opening is also tried with another key, and with one that cannot write.
   const transformer = r.int(4) ? 0 : r.pick([5, 5, 9]);
   const ids = kind === "wide" ? Array.from({ length: 400 }, (_, i) => rid(`k${String((i * 7919) % 1000).padStart(4, "0")}`)) : ["a", "b", "c", "d", "e", "😀"].map(rid);
@@ -124,27 +124,13 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       if (kind === "crash" && !quiet) e.afterWrite = () => images[i]!.push(new Map(e.objects));
       try { return instance.step(code, data); } finally { delete e.fault; delete e.afterWrite; }
     });
-    // Blood refuses some damaged segments that Rust reads: those that contradict themselves.
-    if (name.startsWith("import~") && got[0] instanceof Uint8Array && got[1] === -1) { count("wide:stricter"); return null; }
-    // Blood's jobs read blocks again that Rust finds in its cache. And where both fail, one can have come
-    // further, such as to the end of the job that ran before: Rust opens some segments earlier.
-    // A timed step tells in its answer that it failed.
-    const failedStep = name === "timed!read" && got.every((x) => x instanceof Uint8Array) && (got[0] as Uint8Array)[0] === 1 && (got[1] as Uint8Array)[0] === 0;
-    if (failedStep || name.endsWith("!read") && got[1] === -2 && (got[0] !== -2 || writes[0]!.length !== writes[1]!.length)) { count("wide:uncached"); return null; }
-    // And of a damaged segment that opened, Blood finds these rows without decoding all of each.
-    if (kind === "damage" && /^(uncovered|heldSlices|trim)/.test(name) && got[0] === -1 && got[1] instanceof Uint8Array && log.some((x) => /~(seg|imp)/.test(x))) { count("wide:laxer"); return null; }
-    if (reclaimedEarlier(code, got[0], got[1])) count("wide:reclaimedEarlier");
-    else same(unlike("answer"), got[0], got[1]);
-    // After a failed read the counters in the names of files can differ: the engines had come as far, but not by the same reads.
-    const names = writes.map((w) => (kind === "reads" ? JSON.stringify(w).replace(/-\d{6}-/g, "-") : JSON.stringify(w)));
-    same(unlike("writes"), names[0], names[1]);
+    same(unlike("answer"), got[0], got[1]);
+    same(unlike("writes"), JSON.stringify(writes[0]), JSON.stringify(writes[1]));
     count(`wide:${name.replace(/[~!].*/, "")}${name.includes("!") ? "!" : name.includes("~") ? "~" : ""}${typeof got[0] === "number" ? `:${got[0] === -2 ? "store" : "error"}` : ""}`);
     return got[0]!;
   }
   function state(what: string) {
     const s = instances.map((x) => x.step(0));
-    // Blood also refuses such a segment only when it reads the rows.
-    if (kind === "damage" && log.some((x) => /^(reopen|stored)~(seg|imp)/.test(x)) && s[0] instanceof Uint8Array && s[1] === -1) { count("wide:stricter"); return false; }
     same(unlike(`state ${what}`), s[0], s[1]);
     const held = instances.map((x) => coverageOf(x));
     same(unlike(`cursors ${what}`), held[0], held[1]);
@@ -179,12 +165,12 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     for (const x of instances) x.drop();
     instances = [];
     if (kind === "damage" && r.int(2)) {
-      const at = r.pick([...rust.objects.keys()]);
+      const at = r.pick([...prior.objects.keys()]);
       if (at) {
-        const file = /^(seg|imp|index)/.test(at), whole = rust.objects.get(at)!;
+        const file = /^(seg|imp|index)/.test(at), whole = prior.objects.get(at)!;
         let bad = file && !transformer ? reseal(whole, r) : whole.slice();
         if (!file || transformer) { if (r.int(2)) bad[r.int(bad.length)] = r.int(256); else bad = bad.slice(0, r.int(bad.length)); }
-        const image = new Map(rust.objects).set(at, bad);
+        const image = new Map(prior.objects).set(at, bad);
         for (const e of engines) load(e, image);
         name += `~${at.replace(/[-0-9].*/, "")}`;
       }
@@ -192,8 +178,6 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     log.push(name);
     const next = engines.map((e) => e.instance(opened(id)));
     count(`wide:${name}${next[0] ? "" : ":error"}`);
-    // The same stricter reading of damaged files.
-    if (name.includes("~") && next[0] && !next[1]) { count("wide:stricter"); next[0].drop(); return false; }
     same(unlike("open"), !!next[0], !!next[1]);
     if (!next[0]) return false;
     instances = next as typeof instances;
@@ -332,7 +316,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       case 21: case 22: return run("rowsOnly", 60, new W().u8(r.int(2)));
       case 23: return run("scope", 62, new W().str("title").str("scope").bytes(frame(Array.from({ length: r.int(3) }, () => titled(1 + r.int(head + 3), r.pick(ids), "scope")))));
       case 24: {
-        const damaged = kind === "damage" && r.int(2) === 1, segment = rust.build(rows(), 512);
+        const damaged = kind === "damage" && r.int(2) === 1, segment = current.build(rows(), 512);
         return run(damaged ? "import~" : "import", 23, new W().bytes(damaged ? reseal(segment, r) : segment).str(`imp-${n}`), true);
       }
       case 25: return run(...r.pick<[string, number, W?]>([["abandon", 18], ["finish", 19], ["reclaim", 21, new W().u32(r.pick(kind === "wide" ? [0, 10000000] : [0, 1, 100, 100000])) /* what one unit frees of a layer differs */], ["defer", 20, new W().u8(r.int(2))]]));
@@ -346,7 +330,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
         run("due", 68, new W(), true);
         run("uncovered", 75, uncovered(), true);
         return run("garbage", 72, new W(), true);
-      case 30: // Rust finishes a running compaction with its own mergers, Blood with those of the engine.
+      case 30:
         run("finish", 19, new W(), true);
         return run("compactHost", 73, r.int(2) ? new W().u64(r.int(head + 2)).u8(0) : new W().u64(0).u8(1).str(JSON.stringify(migrations(r))));
       case 31: case 32: case 37: case 38: return loadStep();
@@ -443,7 +427,7 @@ function editOverReplaced(engines: [Engine, Engine], count: Count) {
     for (const [code, data] of [
       [9, new W().u8(1)], [210, new W().bytes(version(1, 4, 1, "n"))],
       [2, json({ events: [{ seq: 2, clientEventId: null, partitionId: "p1", op: patch("skipped") }], headSeq: 2, rejected: [] })],
-      [23, new W().bytes(engines[0].build(version(3, 5, 1, "n"), 512)).str("import")], [210, new W().bytes(version(2, 0, 1, "body"))],
+      [23, new W().bytes(engines[1].build(version(3, 5, 1, "n"), 512)).str("import")], [210, new W().bytes(version(2, 0, 1, "body"))],
       [1, new W().str("l").str(JSON.stringify(patch("mine")))],
     ] as const) if (typeof x.step(code, data.done()) === "number") throw Error(`${e.name}: call ${code} failed`);
     x.drop();
@@ -664,11 +648,11 @@ function loggedCommands(engines: [Engine, Engine], count: Count) {
 }
 
 /** An import under an id that is taken, which is refused, or that waits for its release. */
-function reusedImport(engines: [Engine, Engine], count: Count) { for (const e of engines) reusedImportOf(engines[0], e, count); }
-function reusedImportOf(rust: Engine, e: Engine, count: Count) {
+function reusedImport(engines: [Engine, Engine], count: Count) { for (const e of engines) reusedImportOf(engines[1], e, count); }
+function reusedImportOf(current: Engine, e: Engine, count: Count) {
   e.objects.clear();
   let x = e.instance()!;
-  const segment = (seq: number, ...ids: string[]) => new W().bytes(rust.build(frame(ids.map((id) => titled(seq, id, `t${seq}`))), 512)).str("x").done();
+  const segment = (seq: number, ...ids: string[]) => new W().bytes(current.build(frame(ids.map((id) => titled(seq, id, `t${seq}`))), 512)).str("x").done();
   x.step(20, new W().u8(1).done());
   x.step(23, segment(1, "a", "b"));
   const rows = rowsOf(x); // its blocks are in the cache now

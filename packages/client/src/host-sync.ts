@@ -2113,7 +2113,7 @@ const WINDOW_FACTS_KEPT = 32;
 /** `Kept` as saved with the replica. */
 type Followed = SliceKey & { facts?: Record<string, WindowFacts> };
 
-/** What the sync loop saves beside the rows (`Coverage::note`). */
+/** What the sync loop saves beside the rows (`Coverage.note`). */
 interface Note {
   followed: Followed[];
   /** When the last tab left each scope (ms). Saved copies have this name, from when scopes were called rooms. */

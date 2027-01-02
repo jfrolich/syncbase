@@ -1,20 +1,22 @@
 /**
- * Gives the two WebAssembly packages the same random calls, as a JavaScript host makes them: answers,
- * thrown texts and the client's forms of a row must be the same. The other comparisons call the
- * engines below the bindings, so they see none of these. Build both packages first.
+ * Gives the WebAssembly package of an earlier version and the current one the same random calls, as a
+ * JavaScript host makes them: answers, thrown texts and the client's forms of a row must be the same.
+ * The other comparisons call the engines below the bindings, so they see none of these.
  *
- *   bun blood/compare/binding.ts [--seeds 200] [--start 0] [--module other.wasm]
+ *   bun blood/compare/binding.ts --prior <old packages/wasm> [--prior-module old.wasm] [--module new.wasm] [--seeds 200] [--start 0]
  */
 import { readFileSync } from "node:fs";
-import * as rust from "../../packages/wasm-rust/pkg/syncbase_wasm.js";
-import * as blood from "../../packages/wasm/binding.js";
+import path from "node:path";
+import * as current from "../../packages/wasm/binding.js";
 import { misshapen, routed } from "./programs";
 import { arg, frame, keyed, rid, rng, type Rng, row, same } from "./shared";
 
-const pkg = (name: string) => new URL(`../../packages/${name}/pkg/syncbase_wasm_bg.wasm`, import.meta.url).pathname;
-rust.initSync({ module: readFileSync(pkg("wasm-rust")) });
-blood.initSync({ module: readFileSync(arg("module", pkg("wasm"))) });
-const both = [rust, blood as unknown as typeof rust] as const;
+const before = path.resolve(arg("prior"));
+const prior: typeof current = await import(path.join(before, "binding.js"));
+const pkg = (dir: string) => path.join(dir, "pkg/syncbase_wasm_bg.wasm");
+prior.initSync({ module: readFileSync(arg("prior-module", pkg(before))) });
+current.initSync({ module: readFileSync(arg("module", pkg(path.join(import.meta.dir, "../../packages/wasm")))) });
+const both = [prior, current] as const;
 const counts: Record<string, number> = {};
 const count = (what: string) => { counts[what] = (counts[what] ?? 0) + 1; };
 
@@ -44,10 +46,10 @@ function history(seed: number) {
   const r = rng(seed ^ 0x6d2b79f5), ids = ["a", "b", "c", "d"].map(rid), partitions = ["p0", "p1", "é"], log: string[] = [];
   const pair = both.map((m) => new m.WasmEngine(SCHEMA));
   const cursor: Record<string, number> = {}, tab = 1;
-  let n = 0, head = 0, given = "", load: rust.WasmEngine[] | undefined, token = 0n;
-  /** A load, and its engine, work on after the other is freed, as they do in Rust. */
+  let n = 0, head = 0, given = "", load: current.WasmEngine[] | undefined, token = 0n;
+  /** A load, and its engine, work on after the other is freed. */
   const free = () => { const all = r.int(2) ? [...pair, ...(load ?? [])] : [...(load ?? []), ...pair]; for (const e of all) e.free(); };
-  function call(name: string, run: (e: rust.WasmEngine, i: number) => unknown, form = said, on = pair): Outcome {
+  function call(name: string, run: (e: current.WasmEngine, i: number) => unknown, form = said, on = pair): Outcome {
     log.push(name);
     const [a, b] = on.map((e, i) => outcome(() => run(e, i)));
     const texts = [a!, b!].map((x) => ("thrown" in x ? x.thrown : "an answer")).join("\n  ");
@@ -69,7 +71,7 @@ function history(seed: number) {
     return r.pick([{ ...base, op: "put", fields, sync_groups: ["g"] }, { ...base, op: "put", fields }, { ...base, op: "patch", fields }, { ...base, op: "delete" }, { ...base, op: "crdtUpdate", field: r.pick(["c", "title"]), update: [1] },
       { ...base, op: "command", name: r.pick(["twin", "twin", "angry", "odd", "gone"]), payload: { t: "Null" } }, ...(depth ? [] : [{ ...base, op: "batch", ops: [op(1), op(1)] }])]);
   }
-  // At the last sequence number of all Blood does not predict what a command writes: nothing can follow it.
+  // At the last sequence number of all the engine does not predict what a command writes: nothing can follow it.
   const shaped = (x: unknown) => (given = r.int(15) ? JSON.stringify(x) : misshapen(x, r).replace(/"(seq|headSeq)":18446744073709551615\b/g, '"$1":9'));
   const write = () => shaped(routed(r, op(), n + 2)), some = () => ids.filter(() => r.int(2));
   const rows = (keys = some()) => frame(keys.map((id) => keyed(r.pick(["m", "p"]), id, row(r, partitions))));
@@ -160,12 +162,12 @@ function history(seed: number) {
 
 /** The rows as a client gets them, in the JSON and in the bytes of an HTTP answer. */
 function clientRows(seed: number, confirmed: Uint8Array) {
-  const segment = new rust.WasmEngine(SCHEMA);
+  const segment = new current.WasmEngine(SCHEMA);
   segment.hydrateRows(confirmed, undefined);
   const meta = segment.flushL0();
   if (meta === undefined) return segment.free();
   // JavaScript would read such an integer as a float, and JSON has no NaN.
-  const stored = JSON.parse(rust.readAllSegmentRows(segment.exportSegment(JSON.parse(meta).id)).replace(/"v":(-?\d{16,}|null)/g, '"v":1')) as [object, { partition?: string }][];
+  const stored = JSON.parse(current.readAllSegmentRows(segment.exportSegment(JSON.parse(meta).id)).replace(/"v":(-?\d{16,}|null)/g, '"v":1')) as [object, { partition?: string }][];
   segment.free();
   if (stored.some(([, x]) => x.partition)) count("client rows with a partition");
   const tail = JSON.stringify(stored.map(([key, x]) => ({ key, row: x, flushedDocId: null, flushedLens: {} })));
