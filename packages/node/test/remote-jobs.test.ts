@@ -22,22 +22,28 @@ test("a client on another machine runs a scope's jobs over HTTP", async () => {
       { name: "stop", model, execute: () => ({ mutations: [{ op: "patch", model, id, fields: { title: "stopping" } }], abortLanes: ["agent"] }) },
       { name: "finish", model, internalOnly: true, execute: ({ payload }) => [{ op: "patch", model, id, fields: { title: String(payload) } }] },
     ],
-    outbox: { handlers: [{ topic: "turn", leaseMs: 200, remote: { allow: worker => worker.userId === "alice", commands: ["finish"] } }] } });
+    outbox: { handlers: [{ topic: "turn", leaseMs: 1000, remote: { allow: worker => worker.userId === "alice", commands: ["finish"] } }] } });
   const jobs: RemoteJob[] = [];
   try {
     const source = server.getScope(scope, acl), run = (name: string, payload: unknown) => source.commitBatch(entry(`${name}-${payload}`, [{ op: "command", model, id, name, payload }]));
     const title = async () => (await source.sequencer.getAuthoritativeRow(model, id))?.fields.title?.value;
     const worker = (userId: string) => new RemoteJobClient({ baseUrl: server.url, token: userId });
-    const claim = async () => { const job = (await worker("alice").claim(scope, "turn"))!; jobs.push(job); return job; };
+    const claim = async () => {
+      for (const until = Date.now() + 10_000; Date.now() < until; await Bun.sleep(5)) {
+        const job = await worker("alice").claim(scope, "turn");
+        if (job) { jobs.push(job); return job; }
+      }
+      throw new Error("no job to claim");
+    };
     await run("start", "one");
     expect(await worker("bob").claim(scope, "turn")).toBeNull();
     const first = await claim();
-    // Twice the lease: the heartbeat keeps it.
-    await Bun.sleep(400);
+    // Longer than the lease: the heartbeat keeps it.
+    await Bun.sleep(1100);
     expect(first.signal.aborted).toBe(false);
     await first.stream(model, id, "title", "a word");
     await run("stop", 1);
-    await Bun.sleep(80);
+    for (const until = Date.now() + 5000; !first.signal.aborted && Date.now() < until;) await Bun.sleep(5);
     expect(first.signal.reason).toBe("aborted");
     await first.commitAndAck({ name: "finish", id, payload: "stopped" });
     expect(await title()).toBe("stopped");
@@ -46,7 +52,6 @@ test("a client on another machine runs a scope's jobs over HTTP", async () => {
     await run("start", "two");
     const asleep = await claim();
     asleep.close();
-    await Bun.sleep(250);
     const again = await claim();
     expect(again.record).toMatchObject({ id: "two", leaseEpoch: 2, restarts: 1 });
     await expect(asleep.commitAndAck({ name: "finish", id, payload: "late" })).rejects.toMatchObject({ reason: "lease_lost" });
