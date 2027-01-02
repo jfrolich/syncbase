@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 pub use real::{emit, value, Auth, CommitOutcome, CommitRequest, Mutation, Options, User, BINARY_MIME};
 use serde_json::{json, Map, Value as Json};
 use syncbase_core::{
-    AggregateResult, CommittedEvent, Error, FieldType, QueryResult, QuerySpec, RejectedEvent, Result, SchemaDescriptor,
-    SyncFilter, WireValue,
+    AggregateResult, CommittedEvent, Error, FieldType, MutationOp, QueryResult, QuerySpec, RejectedEvent, Result,
+    SchemaDescriptor, SyncFilter, WireValue,
 };
 
 fn binary(name: &str) -> String {
@@ -229,6 +229,7 @@ impl Process {
             ("--job-step-us", opts.job_step.as_micros() as usize),
             ("--max-group-mutations", opts.max_group_mutations),
             ("--delta-retain", opts.delta_retain),
+            ("--rate-limit-per-sec", opts.rate_limit_per_sec as usize),
         ] {
             cmd.arg(name).arg(value.to_string());
         }
@@ -310,6 +311,16 @@ fn plain(v: Json) -> Json {
     }
 }
 
+/// Groups that are there but empty, which a client can send and an event leaves out.
+fn empty_groups(op: &MutationOp, sent: &mut Json) {
+    if op.sync_groups().is_some_and(<[String]>::is_empty) {
+        sent["syncGroups"] = json!([]);
+    }
+    if let MutationOp::Batch { ops, .. } = op {
+        ops.iter().enumerate().for_each(|(i, op)| empty_groups(op, &mut sent["ops"][i]));
+    }
+}
+
 fn strings(v: Option<&WireValue>) -> Vec<String> {
     match v {
         Some(WireValue::Array(items)) => items.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
@@ -378,8 +389,10 @@ impl Workspace {
                 let id = m.client_event_id;
                 let op = m.op.map_or(json!({}), |op| {
                     let mut e = emit::Json::default();
-                    value::record(&mut e, &workspace::Record::new(CommittedEvent::new(1, None, op), Default::default()));
-                    serde_json::from_slice::<Json>(&e.finish()).unwrap()["op"].take()
+                    value::record(&mut e, &workspace::Record::new(CommittedEvent::new(1, None, op.clone()), Default::default()));
+                    let mut sent = serde_json::from_slice::<Json>(&e.finish()).unwrap()["op"].take();
+                    empty_groups(&op, &mut sent);
+                    sent
                 });
                 json!({"clientEventId": id, "op": op})
             })

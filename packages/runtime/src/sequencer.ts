@@ -17,8 +17,9 @@ import {
 import { RustEngine } from "./rust-engine.ts";
 import { EdgeSegmentReader } from "./compactor.ts";
 import { OutboxRunner, type OutboxHost, type OutboxTransaction } from "./outbox-runner.ts";
-import { encodeTuple, expiredReceipts, fingerprint, LeaseLostError, OutboxStage, type OutboxOptions, type OutboxWalOp, type ReceiptRetention,
+import { encodeTuple, expiredReceipts, ReceiptMap, fingerprint, LeaseLostError, OutboxStage, type OutboxOptions, type OutboxWalOp, type ReceiptRetention,
   type JobPosition, type StoredJob, type WorkspaceCommand } from "./outbox.ts";
+import type { HotSnapshot } from "./fanout.ts";
 import { fullTextLength } from "./row-merge.ts";
 import {
   type R2BucketLike,
@@ -462,7 +463,7 @@ export class WorkspaceSequencer {
   private _dataId?: string;
   private _commitPosition = 0;
   /** In commit order. */
-  private readonly _receipts = new Map<string, CommandReceipt>();
+  private readonly _receipts = new ReceiptMap();
   /** Commands up to this seq left only a dedup entry (null: the source keeps no receipts yet). */
   private _receiptsFrom: number | null = null;
   private readonly _jobs = new Map<string, StoredJob>();
@@ -1616,9 +1617,17 @@ export class WorkspaceSequencer {
     if (this._speculativeRelay) return planTransaction(ctx, entries, position, this._receipts, false);
     const stage = new OutboxStage(this._jobs, position, this.options.outbox);
     await tx?.stage?.(stage);
-    const scratch = new RustEngine(this._engine.wasmModule, this.schema);
-    scratch.setRowsOnly(true);
-    scratch.setUnlogged(true);
+    // With only the models it reads: opening an engine takes time for each.
+    const models = new Set<string>();
+    const open = (keys: RowKey[]) => {
+      for (const { model } of keys) models.add(model);
+      const own = [...models].filter(m => Object.hasOwn(this.schema.models, m));
+      const engine = new RustEngine(this._engine.wasmModule, { ...this.schema, models: Object.fromEntries(own.map(m => [m, this.schema.models[m]!])) });
+      engine.setRowsOnly(true);
+      engine.setUnlogged(true);
+      return engine;
+    };
+    let scratch = open(entries.flatMap(e => e.mutations.flatMap(({ op }) => op ? [{ model: op.model, id: op.id }] : [])));
     const loaded = new Set<string>();
     const seen = new Set<string>();
     let head = this._manifest.headSeq;
@@ -1634,6 +1643,13 @@ export class WorkspaceSequencer {
           const fresh = keys.filter(k => !loaded.has(JSON.stringify([k.model, k.id])));
           if (!fresh.length) return;
           await this.ensureRowsLoaded(fresh);
+          // A command may read and write rows of any model.
+          if (fresh.some(k => !models.has(k.model))) {
+            const narrow = scratch;
+            scratch = open(fresh);
+            await scratch.hydrateRows(narrow.exportConfirmedRows(true), head);
+            narrow.free();
+          }
           const rows = [];
           for (const key of fresh) {
             loaded.add(JSON.stringify([key.model, key.id]));
@@ -1655,7 +1671,7 @@ export class WorkspaceSequencer {
       if (receipt) plan.receipts.push({ ...receipt, commitPosition: position, domainSeq: head, createdAt: Date.now() });
       plan.outboxOps = stage.finish(this._receipts, plan.receipts);
       if (plan.receipts.length) {
-        const receiptKeys = expiredReceipts([...this._receipts.values(), ...plan.receipts], this.options);
+        const receiptKeys = expiredReceipts(this._receipts, plan.receipts, this.options);
         if (receiptKeys.length) plan.outboxOps.push({ receiptKeys });
       }
       if (this.options.outboxHost?.beforeAppend && plan.outboxOps.length) {
@@ -2747,14 +2763,8 @@ export class WorkspaceSequencer {
     const seen = new Set<string>();
 
     // First include all dirty unflushed keys (including tombstones and moved-out shadows).
-    for (const compound of this._flushingKeys ? new Set([...this._dirtyKeys, ...this._flushingKeys]) : this._dirtyKeys) {
-      const [m, id] = compound.split("\x1f") as [string, string];
-      if (model && m !== model) continue;
-      const raw = this._engine.getRawConfirmed
-        ? this._engine.getRawConfirmed(m, id)
-        : this._engine.get(m, id);
-      if (!raw) continue;
-      seen.add(compound);
+    for (const { key: { model: m, id }, row: raw } of this.unflushedRows(model)) {
+      seen.add(`${m}\x1f${id}`);
       const isAllowed =
         !syncGroups || raw.syncGroups.length === 0 || raw.syncGroups.some((g) => allowed.has(g));
       if (isAllowed) {
@@ -2791,6 +2801,24 @@ export class WorkspaceSequencer {
       }
     }
     return out;
+  }
+
+  /** The rows that no segment has yet, whole and with tombstones. */
+  private *unflushedRows(model?: string): Generator<{ key: RowKey; row: RowState }> {
+    for (const compound of this._flushingKeys ? new Set([...this._dirtyKeys, ...this._flushingKeys]) : this._dirtyKeys) {
+      const [m, id] = compound.split("\x1f") as [string, string];
+      if (model && m !== model) continue;
+      const row = this._engine.getRawConfirmed ? this._engine.getRawConfirmed(m, id) : this._engine.get(m, id);
+      if (row) yield { key: { model: m, id }, row };
+    }
+  }
+
+  /**
+   * What a Fan-out's mirror starts from: the rows that no segment has yet, and the head they are at.
+   * Whoever reads the mirror merges the segments, which also complete a flushed row changed since.
+   */
+  readHotSnapshot(): Promise<HotSnapshot[]> {
+    return this.withDurableSnapshot(() => [{ partitionId: this.partitionId ?? "", headSeq: this._manifest.headSeq, rows: [...this.unflushedRows()] }]);
   }
 
   /**

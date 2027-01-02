@@ -664,7 +664,8 @@ describe("edge reader: an ID two partitions use", () => {
   for (const flushes of ["", "a", "b", "ab"]) {
     test(`every read gives whole rows, a merged one that of the first partition the caller may see (flushed: ${flushes || "none"})`, async () => {
       const p = await partitioned();
-      const fanout = new WorkspaceFanout({}, p.sharded, { schema: issueSchema() });
+      const fanout = new WorkspaceFanout({}, { commitBatch: entry => p.sharded.commitBatch(entry),
+        readHotSnapshot: async () => (await Promise.all([...p.parts.values()].map(s => s.readHotSnapshot()))).flat() }, { schema: issueSchema() });
       const commit = async (group: string, ops: MutationOp[]) => {
         const batch = await p.commit(group, ops);
         expect(batch.rejected).toEqual([]);
@@ -691,7 +692,7 @@ describe("edge reader: an ID two partitions use", () => {
         expect(shared.map(r => r.row.partition), context).toEqual(inBoot);
         for (const r of shared) expect(r.row.fields, context).toMatchObject(r.row.partition === "team:a" ? { votes: { value: 3 }, teamId: { value: "a" } } : { votes: { value: 9 }, teamId: { value: "b" } });
         seen(loaded({ rows: boot.rows.filter(r => !shared.slice(1).includes(r)) }));
-        const mirrored = fanout.readHotRows(USERS[user]!);
+        const mirrored = await fanout.readHotRows(USERS[user]!);
         expect(mirrored.warm).toBeTrue();
         const part = async (id: string) => loaded((await call<Loaded>(p.worker, "GET", `/sync/partial?model=Issue&index=id&value=${id}`, null, user)).body);
         seen((await Promise.all([rid("x"), rid("a-1"), rid("b-1"), rid("b-2")].map(part))).flat());
@@ -714,6 +715,8 @@ describe("edge reader: an ID two partitions use", () => {
         return mirrored.rows.filter(r => r.key.id === rid("x")).map(r => r.row.partition).sort();
       };
       const b = { [rid("b-1")]: 7, [rid("b-2")]: 0 };
+      // The mirror starts with what is not flushed.
+      await fanout.readHotRows([]);
       // With nothing flushed yet every case is the same: the one without flushes checks it.
       await flush();
       expect(await check("admin", { ...b, [rid("a-1")]: 8, [rid("x")]: 3 }, "team:a", "team:b")).toEqual(["team:a", "team:b"]);

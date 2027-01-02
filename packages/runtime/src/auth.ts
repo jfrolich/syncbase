@@ -1,4 +1,5 @@
 import { validSyncGroups, type MutationOp, type RowState } from "@syncbase/client";
+import { CLEARED_GROUPS, clearsSyncGroups } from "./commit-pipeline.ts";
 import type { BeforeWriteHook, WriteHookContext } from "./sequencer.ts";
 import type { AuthenticatedUser } from "./worker.ts";
 
@@ -247,6 +248,7 @@ export function createPolicyBeforeWriteHook(
       if (opGroups.length > 0 && !opGroups.every((g) => userSyncGroups.has(g))) {
         return { ok: false, reason: "forbidden: caller cannot assign unauthorized sync groups" };
       }
+      if (!ctx.allSyncGroups && currentRow && clearsSyncGroups(op, currentRow)) return { ok: false, reason: CLEARED_GROUPS };
     }
 
     if (!policy) return { ok: true };

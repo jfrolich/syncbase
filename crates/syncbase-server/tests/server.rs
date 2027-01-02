@@ -309,6 +309,105 @@ async fn a_row_id_that_is_not_a_lowercase_uuid_is_refused_on_every_kind_of_write
     ws.close();
 }
 
+#[tokio::test]
+async fn a_private_row_is_not_made_public_by_an_edit() {
+    const CLEARED: &str = "forbidden: cannot clear the sync groups of a row: that makes it public";
+    const FOREIGN: &str = "forbidden: user lacks sync group access to target row";
+    let dir = TempDir::new("cleared-groups");
+    let ws = open(&dir.0, Options::default());
+    // A `body` of "a" by the client 5.
+    let crdt = r#""op":"crdtUpdate","field":"body","update":[1,1,5,0,4,1,1,116,1,97,0]"#;
+    let op = |id: &str, op: &str| format!(r#"{{"model":"Issue","id":"{id}",{op}}}"#);
+    let all = r#"{"model":"Issue","sort":[{"field":"_id"}]}"#;
+
+    commit(
+        &ws,
+        &["a"],
+        vec![
+            put("1", "live", "a", "open", 1, "secret"),
+            put("2", "gone", "a", "open", 1, "secret"),
+            mutation("3", &op("gone", r#""op":"delete""#)),
+            mutation("4", &op("public", r#""op":"put","fields":{"title":"x"}"#)),
+        ],
+    )
+    .await;
+
+    // In memory, and then from a segment.
+    for round in ["m", "s"] {
+        let clears = [
+            op("live", r#""op":"patch","fields":{},"syncGroups":[]"#),
+            op("live", &format!(r#"{crdt},"syncGroups":[]"#)),
+            op("live", r#""op":"delete","syncGroups":[]"#),
+            op("live", &format!(r#""op":"batch","syncGroups":[],"ops":[{}]"#, op("live", r#""op":"patch","fields":{}"#))),
+            op("live", &format!(r#""op":"batch","syncGroups":[],"ops":[{}]"#, op("live", r#""op":"put","fields":{}"#))),
+            op("public", &format!(r#""op":"batch","ops":[{}]"#, op("live", r#""op":"patch","fields":{},"syncGroups":[]"#))),
+            op("gone", r#""op":"patch","fields":{},"syncGroups":[]"#),
+            op("gone", r#""op":"delete","syncGroups":[]"#),
+        ];
+        // Who is not in the groups of a deleted row does not get its old fields by putting it back.
+        let foreign = [
+            op("gone", r#""op":"put","fields":{},"syncGroups":["b"]"#),
+            op("gone", r#""op":"put","fields":{}"#),
+            op("gone", r#""op":"delete""#),
+        ];
+        for (groups, ops, reason) in [("b", &foreign[..], FOREIGN), ("a", &clears[..], CLEARED)] {
+            let n = ops.len();
+            let muts = ops.iter().enumerate().map(|(i, op)| mutation(&format!("{round}-{groups}{i}"), op)).collect();
+            let out = commit(&ws, &[groups], muts).await;
+            let reasons: Vec<&str> = out.rejected.iter().map(|r| r.reason.as_str()).collect();
+            assert_eq!(reasons, vec![reason; n], "{:?}", out.events);
+        }
+        assert_eq!(ids(&ws, all, &["b"]).0, ["public"]);
+        ws.flush().unwrap();
+    }
+
+    // None of these takes the groups of a private row away.
+    let allowed = [
+        op("live", r#""op":"put","fields":{"status":"done"},"syncGroups":[]"#),
+        op("live", r#""op":"patch","fields":{"status":"done"}"#),
+        op("public", r#""op":"patch","fields":{},"syncGroups":[]"#),
+        op("public", &format!(r#"{crdt},"syncGroups":[]"#)),
+        op("public", r#""op":"delete","syncGroups":[]"#),
+        op("new", r#""op":"put","fields":{},"syncGroups":[]"#),
+        op("newer", &format!(r#""op":"batch","syncGroups":[],"ops":[{}]"#, op("newer", r#""op":"put","fields":{}"#))),
+        // A member brings a row back in the groups that it had.
+        op("gone", r#""op":"put","fields":{},"syncGroups":[]"#),
+        op("live", r#""op":"delete""#),
+        op("live", r#""op":"put","fields":{},"syncGroups":[]"#),
+    ];
+    let n = allowed.len();
+    let muts = allowed.iter().enumerate().map(|(i, op)| mutation(&format!("ok{i}"), op)).collect();
+    let out = commit(&ws, &["a"], muts).await;
+    assert_eq!((out.events.len(), out.rejected.len()), (n, 0), "{:?}", out.rejected);
+    assert_eq!(ids(&ws, all, &["a"]).0, ["gone", "live", "new", "newer"]);
+    assert_eq!(ids(&ws, all, &["b"]).0, ["new", "newer"]);
+    let heard = ws.delta(0, &["b".into()], 0).unwrap();
+    assert!(heard.events.iter().all(|e| !format!("{e:?}").contains("secret")));
+    ws.close();
+}
+
+#[tokio::test]
+async fn a_user_over_the_rate_limit_is_refused_and_its_retries_are_acknowledged() {
+    let dir = TempDir::new("rate");
+    let opts = Options { rate_limit_per_sec: 2, ..Options::default() };
+    let ws = open(&dir.0, opts);
+    let of = |user: &str, cids: &[&str]| CommitRequest {
+        user_id: user.into(),
+        ..caller(&["a"], cids.iter().map(|cid| put(cid, cid, "a", "open", 1, "x")).collect())
+    };
+    // The mutations of a request are checked as of one moment.
+    let out = ws.commit(of("u", &["1", "2", "1", "3"])).await.unwrap();
+    assert_eq!((out.events.len(), out.acked_client_event_ids), (2, vec!["1".to_string()]));
+    let why: Vec<_> = out.rejected.iter().map(|r| (r.client_event_id.as_str(), r.reason.as_str())).collect();
+    assert_eq!(why, [("3", "rate limit exceeded")]);
+    // A retry takes no token, and another user has tokens of its own.
+    let out = ws.commit(of("u", &["1", "2", "1", "2"])).await.unwrap();
+    assert_eq!((out.acked_client_event_ids.len(), out.rejected.len()), (4, 0));
+    let out = ws.commit(of("v", &["4", "5"])).await.unwrap();
+    assert_eq!((out.events.len(), out.rejected.len()), (2, 0));
+    ws.close();
+}
+
 async fn futures_join<A: std::future::Future, B: std::future::Future>(
     a: A,
     b: B,

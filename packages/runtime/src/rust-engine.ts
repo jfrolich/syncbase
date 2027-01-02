@@ -52,13 +52,47 @@ function requireExport<K extends keyof RustWasmEngineInstance>(
   return (fn as (...args: unknown[]) => unknown).bind(wasm) as NonNullable<RustWasmEngineInstance[K]>;
 }
 
+/** A set of sequence numbers as ascending, disjoint ranges: a stream without gaps is one of them. */
+export class SeqRanges {
+  private readonly _ranges: Array<[first: number, last: number]> = [];
+
+  get size(): number {
+    return this._ranges.length;
+  }
+
+  /** The first range that ends at `seq` or later. New numbers are mostly the highest, so look from the end. */
+  private at(seq: number): number {
+    let i = this._ranges.length;
+    while (i > 0 && this._ranges[i - 1]![1] >= seq) i--;
+    return i;
+  }
+
+  has(seq: number): boolean {
+    const range = this._ranges[this.at(seq)];
+    return range !== undefined && range[0] <= seq;
+  }
+
+  add(seq: number): void {
+    const i = this.at(seq);
+    const before = this._ranges[i - 1];
+    const after = this._ranges[i];
+    if (after && after[0] <= seq) return;
+    const joinsAfter = after?.[0] === seq + 1;
+    if (before?.[1] === seq - 1) {
+      before[1] = joinsAfter ? after![1] : seq;
+      if (joinsAfter) this._ranges.splice(i, 1);
+    } else if (joinsAfter) after![0] = seq;
+    else this._ranges.splice(i, 0, [seq, seq]);
+  }
+}
+
 export class RustEngine {
   private readonly _wasm: RustWasmEngineInstance;
   private readonly _commands = new Map<string, CommandDefinition<any>>();
   private _pending: PendingMutation[] = [];
   private readonly _overlayPending = new Map<string, PendingMutation[]>();
   private readonly _partitionSeqs = new Map<string, number>();
-  private readonly _appliedPartitionSeqs = new Set<string>();
+  private readonly _appliedPartitionSeqs = new Map<string, SeqRanges>();
   private _unlogged = false;
   private _nextLocalSeq = 1;
 
@@ -165,7 +199,7 @@ export class RustEngine {
       partitionId?: string;
     }> = [];
 
-    const pageKeys = new Set<string>();
+    const pageSeqs = new Map<string, Set<number>>();
     const advances = new Map<string, number>();
     const advance = (pid: string, seq: number) => {
       if (seq > (advances.get(pid) ?? this._partitionSeqs.get(pid) ?? 0)) advances.set(pid, seq);
@@ -175,9 +209,10 @@ export class RustEngine {
 
       const partitionId = ev.partitionId ?? batch.partitionId;
       if (partitionId) {
-        const dedupKey = `${partitionId}\x1f${ev.seq}`;
-        if (this._appliedPartitionSeqs.has(dedupKey) || pageKeys.has(dedupKey)) continue;
-        pageKeys.add(dedupKey);
+        let page = pageSeqs.get(partitionId);
+        if (!page) pageSeqs.set(partitionId, page = new Set());
+        if (page.has(ev.seq) || this._appliedPartitionSeqs.get(partitionId)?.has(ev.seq)) continue;
+        page.add(ev.seq);
         advance(partitionId, ev.seq);
       }
 
@@ -220,7 +255,11 @@ export class RustEngine {
     ) as AffectedRow[];
     // A rejected page must remain retryable, including its optimistic writes.
     for (const [pid, seq] of advances) this._partitionSeqs.set(pid, seq);
-    for (const key of pageKeys) this._appliedPartitionSeqs.add(key);
+    for (const [pid, seqs] of pageSeqs) {
+      let applied = this._appliedPartitionSeqs.get(pid);
+      if (!applied) this._appliedPartitionSeqs.set(pid, applied = new SeqRanges());
+      for (const seq of seqs) applied.add(seq);
+    }
     this._pending = this._pending.filter((p) => !doneIds.has(p.clientEventId));
     for (const [name, list] of this._overlayPending) {
       this._overlayPending.set(name, list.filter((p) => !doneIds.has(p.clientEventId)));

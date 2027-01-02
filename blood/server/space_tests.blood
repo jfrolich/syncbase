@@ -16,7 +16,7 @@ test "the engine recovers grouped server events, persists the flush and remember
         {
             let s = Space.open(tmp.path(),"a/b",opts)?
             defer s.close()
-            let group = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts) }
+            let group = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts,0) }
             let .Some((group,_)) = group else { assert false; return }
             assert group.answers[0].acked == ["a"] && group.answers[0].count == 1
         }
@@ -53,7 +53,7 @@ test "a row is written from its bytes with every kind of value, the same in JSON
         let list: Vec<Mutation> = []
         for op in ops { list.push(Mutation { client_event_id: "${list.len()}", op: .Ok(op.clone()) }) }
         let reqs: Vec<Commit> = [Commit { user: user.clone(), mutations: list }]
-        assert (provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts) }).is_some()
+        assert (provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts,0) }).is_some()
         s.settled.store(2,.Release)
         let text = std.text.from_utf8_lossy(read_call(s,user,.Bootstrap(["m"]),false,opts).body)
         let at = "\"kind\":\"scalar\",\"value\":"
@@ -83,11 +83,75 @@ test "a commit with a Yjs client id over 32 bits is rejected with the reason, an
         }
         let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
         let reqs: Vec<Commit> = [Commit { user, mutations: list }]
-        let done = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts) }
+        let done = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts,0) }
         let .Some((done,_)) = done else { assert false; return }
         assert done.answers[0].count == 2 && done.answers[0].rejected.len() == 1
         assert done.answers[0].rejected[0].0 == "b" && done.answers[0].rejected[0].1.contains("32 bits")
         assert s.log.with({ mut w => w.last_seq() }) == 2
+    }
+}
+
+priv fn on(n: u64, action: syncbase.core.Action, groups: Option<Vec<str>>) -> syncbase.core.MutationOp { syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: rid(n) }, action: action.clone(), groups: groups.clone() } }
+/// Why a member of `group` may not write `ops`, for each that is refused.
+priv fn refusals(s: Space, opts: Options, group: str, ops: Vec<syncbase.core.MutationOp>) -> Vec<str> needs { std.sys.Fs } {
+    let list: Vec<Mutation> = []
+    for op in ops { list.push(Mutation { client_event_id: "$group${s.log.with({ mut w => w.last_seq() })}-${list.len()}", op: .Ok(op.clone()) }) }
+    let reqs: Vec<Commit> = [Commit { user: User { user_id: group.clone(), workspace_id: "w", sync_groups: [group.clone()] }, mutations: list }]
+    let done = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts,0) }
+    let .Some((done,_)) = done else { return ["failed"] }
+    [r.1.clone() for r in done.answers[0].rejected]
+}
+/// How many live rows a member of `group` sees.
+priv fn rows_of(s: Space, opts: Options, group: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let user = User { user_id: group.clone(), workspace_id: "w", sync_groups: [group.clone()] }
+    std.text.split(std.text.from_utf8_lossy(read_call(s,user,.Bootstrap(["m"]),false,opts).body),"\"deletedAt\":null").len()-1
+}
+test "an edit does not make a private row public, and a deleted one does not come back for others" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let opts = Options { auth: .Dev, wal_fsync: false }
+        opts.schema.add_model(syncbase.core.ModelSchema { name: "m", fields: [syncbase.core.FieldSchema { name: "doc", field_type: .Crdt, crdt_codec: .Some("yrs") }] })
+        let s = Space.open(tmp.path(),"w",opts)?
+        defer s.close()
+        let none: Option<Vec<str>> = .Some([])
+        let text: Vec<u8> = [1,1,5,0,4,1,1,116,1,97,0]
+        // 1 is private, 2 is private and deleted, 3 is public.
+        assert refusals(s,opts,"a",[on(1,.Put([("x",.I64(1))]),.Some(["a"])), on(2,.Put([("x",.I64(1))]),.Some(["a"])), on(2,.Delete,.None), on(3,.Put([]),.None)]).is_empty()
+        let cleared = refusals(s,opts,"a",[on(1,.Patch([]),none), on(1,.CrdtUpdate("doc",text.clone()),none), on(1,.Delete,none), on(1,.Batch([on(1,.Patch([]),.None)]),none),
+            on(3,.Batch([on(1,.Patch([]),none)]),.None), on(2,.Patch([]),none), on(2,.Delete,none)])
+        assert cleared.len() == 7 && !cleared.any({ why => why != "forbidden: cannot clear the sync groups of a row: that makes it public" })
+        let foreign = refusals(s,opts,"b",[on(2,.Put([]),.Some(["b"])), on(2,.Put([]),none), on(2,.Delete,.None)])
+        assert foreign.len() == 3 && !foreign.any({ why => why != "forbidden: user lacks sync group access to target row" })
+        // None of these takes the groups of a private row away.
+        assert refusals(s,opts,"a",[on(1,.Put([("x",.I64(2))]),none), on(1,.Patch([]),.None), on(1,.CrdtCheckpoint("doc",[0,0],0),none), on(1,.Delete,.None), on(1,.Put([]),none),
+            on(2,.Put([]),none), on(3,.Patch([]),none), on(3,.CrdtUpdate("doc",text.clone()),none), on(3,.Delete,none), on(4,.Put([]),none)]).is_empty()
+        s.settled.store(s.log.with({ mut w => w.last_seq() }),.Release)
+        assert rows_of(s,opts,"a") == 3 && rows_of(s,opts,"b") == 1
+    }
+}
+
+priv fn puts(user: str, ids: Vec<str>) -> Commit {
+    Commit { user: User { user_id: user.clone(), workspace_id: "w", sync_groups: [] }, mutations: [Mutation { client_event_id: id.clone(), op: .Ok(on(1,.Put([]),.None)) } for id in ids] }
+}
+test "a user over the rate limit is refused, and its retries are acknowledged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let opts = Options { auth: .Dev, wal_fsync: false, rate_limit_per_sec: 2 }
+        opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+        let s = Space.open(tmp.path(),"w",opts)?
+        defer s.close()
+        // Three groups, half a second apart: one token came back before the last.
+        let reqs: Vec<Commit> = [puts("u",["1","2","1","3"]), puts("v",["4"])]
+        let .Some((a,_)) = (provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts,SECOND) }) else { assert false; return }
+        assert a.answers[0].count == 2 && a.answers[0].acked == ["1"] && a.answers[0].rejected == [("3","rate limit exceeded")] && a.answers[1].count == 1
+        reqs = [puts("u",["1","2","1","3"])]
+        let .Some((b,_)) = (provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts,SECOND) }) else { assert false; return }
+        assert b.answers[0].acked == ["1","2","1"] && b.answers[0].rejected == [("3","rate limit exceeded")]
+        reqs = [puts("u",["3","5"])]
+        let .Some((c,_)) = (provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut reqs,opts,SECOND+SECOND/2) }) else { assert false; return }
+        assert c.answers[0].count == 1 && c.answers[0].rejected == [("5","rate limit exceeded")]
     }
 }
 
@@ -133,7 +197,7 @@ test "a commit is published before its answer and a retry is acknowledged" {
     }
 }
 
-priv fn write_one(s: Space, move list: Vec<Commit>, opts: Options) -> (Option<Applied>,Option<LogFile>,bool) needs { std.sys.Fs } { write_group(s,mut list,opts) }
+priv fn write_one(s: Space, move list: Vec<Commit>, opts: Options) -> (Option<Applied>,Option<LogFile>,bool) needs { std.sys.Fs } { write_group(s,mut list,opts,0) }
 priv fn put(s: Space, id: str, opts: Options) -> bool needs { std.sys.Fs } {
     let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: rid(1) }, action: .Put([]) }
     let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }

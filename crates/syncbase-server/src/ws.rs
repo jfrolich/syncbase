@@ -54,7 +54,7 @@ use crate::auth::User;
 use crate::emit::{self, Emit};
 use crate::http::{self, respond};
 use crate::value::{self, Batch};
-use crate::workspace::{filter_prefix, has, Published, Workspace};
+use crate::workspace::{filter_prefix, has, view_of, Published, Workspace};
 
 /// Events in one live frame. A client applies a frame in one go, which blocks its queries: a
 /// commit group of 5,000 writes took it about 100 ms as one frame, and 500 take about 10.
@@ -65,7 +65,7 @@ const VERSION: &str = "13";
 
 /// Mutations of one connection that may be without an answer: with that many it
 /// is not read, so that a client cannot queue work without end.
-const MOST_ASKED: usize = 64;
+pub(crate) const MOST_ASKED: usize = 64;
 
 /// The live connections of one workspace, for awareness.
 pub struct Hub {
@@ -671,6 +671,19 @@ async fn on_message(
     }
 }
 
+/// A frame of a commit group that a connection got. Most get the same.
+#[derive(Debug)]
+pub(crate) struct Sent {
+    binary: bool,
+    prev: u64,
+    head: u64,
+    view: Vec<(bool, bool)>,
+    frame: Message,
+}
+
+/// The frames that a commit group keeps, for the connections that come to it later.
+const MOST_SENT: usize = 8;
+
 impl Conn {
     /// The frames a commit group makes for this connection (`broadcastDelta`).
     fn publish(&mut self, p: &Published) -> Vec<Message> {
@@ -691,21 +704,164 @@ impl Conn {
         let mut frames = Vec::new();
         for records in p.records.chunks(MAX_FRAME_EVENTS) {
             let head = records.last().map_or(p.head_seq, |r| r.event.seq);
-            let delta = filter_prefix(records, head, &self.user.sync_groups, &self.subscriptions, 0);
-            if delta.events.is_empty() && delta.evicted.is_empty() {
+            let (groups, subscriptions, binary) = (&self.user.sync_groups, &self.subscriptions, self.binary);
+            let view = view_of(records, groups, subscriptions);
+            if view.iter().all(|seen| *seen == (false, false)) {
                 continue;
             }
             let prev = self.last_sent.max(self.joined);
+            let same = |x: &&Sent| (x.binary, x.prev, x.head) == (binary, prev, head) && x.view == view;
+            let known = p.sent.lock().iter().find(same).map(|x| x.frame.clone());
+            if let Some(frame) = known {
+                self.last_sent = prev.max(head);
+                frames.push(frame);
+                continue;
+            }
+            let delta = filter_prefix(records, head, groups, subscriptions, 0);
+            if delta.events.is_empty() && delta.evicted.is_empty() {
+                continue;
+            }
             self.last_sent = prev.max(head);
-            frames.push(batch_frame(
-                self.binary,
+            let frame = batch_frame(
+                binary,
                 &Batch {
                     prev_seq: Some(prev),
                     evicted: &delta.evicted,
                     ..Batch::new(&delta.events, head)
                 },
-            ));
+            );
+            frames.push(frame.clone());
+            let mut sent = p.sent.lock();
+            if sent.len() < MOST_SENT {
+                sent.push(Sent { binary, prev, head, view, frame });
+            }
         }
         frames
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::tests::temp;
+    use crate::workspace::{CommitRequest, Mutation, Options};
+    use syncbase_core::subscription_hash;
+
+    fn conn(groups: &[&str], subscriptions: &[u32], binary: bool, last_sent: u64) -> Conn {
+        Conn {
+            id: 1,
+            client_id: "c".into(),
+            user: User {
+                user_id: "u".into(),
+                workspace_id: "w".into(),
+                sync_groups: groups.iter().map(|g| g.to_string()).collect(),
+                expires_at: None,
+            },
+            binary,
+            subscriptions: subscriptions.iter().copied().collect(),
+            last_sent,
+            joined: 0,
+            asked: 0,
+            failed: Arc::default(),
+            lagged: false,
+        }
+    }
+
+    /// A frame is shared by those who see the same, and is for each what it
+    /// would be alone.
+    #[tokio::test]
+    async fn only_connections_that_see_the_same_share_a_frame() {
+        let root = temp("shared");
+        let schema = r#"{"models":{"M":{"name":"M","fields":[{"name":"t","fieldType":"string","indexed":true}]}}}"#;
+        let ws = Workspace::open(&root, serde_json::from_str(schema).unwrap(), Options::default()).unwrap();
+        let mut live = ws.subscribe();
+        // Rows of "a", of "b", of everyone, and two that move: between groups, and between slices.
+        let write = |op: &str, id: u32, t: &str, groups: &str| {
+            format!(r#"{{"op":"{op}","model":"M","id":"{id:0>8}-0000-0000-0000-000000000000","fields":{{"t":"{t}"}},"syncGroups":[{groups}]}}"#)
+        };
+        for (n, ops) in [
+            vec![write("put", 4, "moved", r#""a""#), write("put", 5, "slice", r#""a""#)],
+            vec![
+                write("put", 1, "only-a", r#""a""#),
+                write("put", 2, "only-b", r#""b""#),
+                write("put", 3, "public", ""),
+                write("patch", 4, "moved", r#""b""#),
+                write("patch", 5, "other", r#""a""#),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mutations = ops.iter().enumerate().map(|(i, op)| Mutation {
+                client_event_id: format!("{n}-{i}"),
+                op: value::mutation_op(&value::parse_json(op.as_bytes()).unwrap()),
+            });
+            let req = CommitRequest {
+                user_id: "u".into(),
+                sync_groups: vec!["a".into(), "b".into()],
+                mutations: mutations.collect(),
+                failed: None,
+                answered: true,
+            };
+            assert!(ws.commit(req).await.unwrap().rejected.is_empty());
+        }
+        live.recv().await.unwrap();
+        let group = live.recv().await.unwrap();
+        let alone = |mut c: Conn| {
+            let sent = Mutex::default();
+            c.publish(&Published { records: group.records.clone(), head_seq: group.head_seq, sent })
+        };
+        let slice = subscription_hash("M", "t", "slice");
+        let readers: [(&[&str], &[u32], bool, u64); 9] = [
+            (&["a"], &[], false, 2),
+            (&["b"], &[], false, 2),
+            (&["a"], &[slice], false, 2),
+            (&["a"], &[], true, 2),
+            (&["a"], &[], false, 1),
+            (&["a", "b"], &[], false, 2),
+            (&["z"], &[], false, 2),
+            // The same as the first, by another name.
+            (&["a", "x"], &[], false, 2),
+            (&["a"], &[subscription_hash("M", "*", "")], false, 2),
+        ];
+        let text = |m: &[Message]| m.iter().map(|m| String::from_utf8_lossy(&m.clone().into_data()).into_owned()).collect::<String>();
+        let mut frames = Vec::new();
+        for (groups, subscriptions, binary, last) in readers {
+            let got = conn(groups, subscriptions, binary, last).publish(&group);
+            assert_eq!(got, alone(conn(groups, subscriptions, binary, last)), "{groups:?} {subscriptions:?}");
+            let text = text(&got);
+            for (row, sees) in [("only-a", groups.contains(&"a") && subscriptions != [slice]), ("only-b", groups.contains(&"b")), ("public", subscriptions != [slice])] {
+                assert_eq!(text.contains(row), sees, "{groups:?} {subscriptions:?} {row}");
+            }
+            frames.push(got);
+        }
+        let at = |i: usize| match &frames[i][0] {
+            Message::Text(t) => t.as_ptr(),
+            m => panic!("{m:?}"),
+        };
+        assert_eq!((at(0), at(0)), (at(7), at(8)));
+        assert_eq!(group.sent.lock().len(), 7);
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn each_part_of_a_large_group_is_shared_apart() {
+        let root = temp("parts");
+        let schema = r#"{"models":{"M":{"name":"M","fields":[]}}}"#;
+        let ws = Workspace::open(&root, serde_json::from_str(schema).unwrap(), Options::default()).unwrap();
+        let mut live = ws.subscribe();
+        let mutations = (0..MAX_FRAME_EVENTS + 1).map(|i| Mutation {
+            client_event_id: i.to_string(),
+            op: value::mutation_op(&value::parse_json(format!(r#"{{"op":"put","model":"M","id":"{i:0>8}-0000-0000-0000-000000000000","fields":{{}}}}"#).as_bytes()).unwrap()),
+        });
+        let req = CommitRequest { user_id: "u".into(), sync_groups: Vec::new(), mutations: mutations.collect(), failed: None, answered: true };
+        ws.commit(req).await.unwrap();
+        let group = live.recv().await.unwrap();
+        let (a, b) = (conn(&["a"], &[], false, 0).publish(&group), conn(&["b"], &[], false, 0).publish(&group));
+        assert_eq!((a.len(), a == b, a[0] == a[1]), (2, true, false));
+        assert_eq!(group.sent.lock().len(), 2);
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

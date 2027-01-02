@@ -2,7 +2,7 @@
 //!                 [--data-dir .syncbase-data] [--host 127.0.0.1] [--port 0]
 //!                 [--wal-fsync true | --no-fsync] [--cache-mb 256] [--flush-rows 8192]
 //!                 [--compact-l0 4] [--job-step-us 500] [--max-group-mutations 20000]
-//!                 [--delta-retain 50000] [--threads N]`
+//!                 [--delta-retain 50000] [--rate-limit-per-sec 0] [--threads N]`
 //!
 //! Prints `listening <url>` once it serves. Reads driver commands on stdin,
 //! one per line (`flush`, `settle`, `describe`), and answers each with one
@@ -14,6 +14,9 @@
 //! is written to the OS, without `fdatasync`: like Postgres with
 //! `synchronous_commit=off`, a crash of the machine may lose the last commits
 //! it answered. The default makes every answered commit durable.
+//!
+//! `--rate-limit-per-sec <n>` refuses the mutations of a user beyond `n` per
+//! second in a workspace, with `rate limit exceeded` (0, the default: no limit).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -87,6 +90,7 @@ fn main() {
         max_group_mutations: num("max-group-mutations", defaults.max_group_mutations),
         wal_fsync,
         delta_retain: num("delta-retain", defaults.delta_retain),
+        rate_limit_per_sec: num("rate-limit-per-sec", defaults.rate_limit_per_sec),
         auth,
         schema_version: loaded.schema_version,
         min_client_version: loaded.min_client_version,

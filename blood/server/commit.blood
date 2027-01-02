@@ -40,9 +40,15 @@ priv fn Audience.add(mut a: Audience, h: u32) { if !a.hashes.contains(h) { a.has
 
 /// Why the caller, who has the groups `allowed`, may not write `op` over a row, if it may not.
 priv fn refusal(model: syncbase.core.ModelSchema, op: syncbase.core.MutationOp, prev: Option<syncbase.core.RowState>, allowed: Vec<str>) -> Option<str> {
-    if prev is .Some(row) && !row.is_deleted() && !row.groups.is_empty() && !shares(allowed,row.groups) { return .Some("forbidden: user lacks sync group access to target row") }
+    // A deleted row counts too: a put brings its fields back.
+    let private = prev is .Some(row) && !row.groups.is_empty()
+    if private && prev is .Some(row) && !shares(allowed,row.groups) { return .Some("forbidden: user lacks sync group access to target row") }
     if op.groups is .Some(target) {
         for g in target { if !allowed.contains(g) { return .Some("forbidden: user lacks sync group access to target sync groups") } }
+        // A put without groups keeps the row's, and a checkpoint's are not read.
+        if private && target.is_empty() && !(op.action is .Put(_)) && !(op.action is .CrdtCheckpoint(_,_,_)) {
+            return .Some("forbidden: cannot clear the sync groups of a row: that makes it public")
+        }
         if !model.allowed_sync_group_prefixes.is_empty() {
             for g in target {
                 if !model.allowed_sync_group_prefixes.any({ p => g.starts_with(p) }) {
@@ -176,7 +182,7 @@ priv fn is_reserved(op: syncbase.core.MutationOp) -> bool {
 
 /// Check every mutation of the requests: what is refused or known goes to `answers`, the others
 /// become events with the next numbers.
-priv fn plan(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, known: Known, mut requests: Vec<Commit>, mut answers: Vec<Told>, mut plans: Vec<Plan>) -> syncbase.core.ServerBatch
+priv fn plan(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, known: Known, mut rates: Rates, now: u64, mut requests: Vec<Commit>, mut answers: Vec<Told>, mut plans: Vec<Plan>) -> syncbase.core.ServerBatch
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
     let batch = syncbase.core.ServerBatch { head_seq: e.head_seq() }
     let staged = Staged {}
@@ -189,6 +195,7 @@ priv fn plan(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, k
             let op = match move read { .Ok(x) => move x, .Err(bad) => { reject(mut told,id,"invalid mutation: ${bad.reason}"); continue } }
             if is_reserved(op) { reject(mut told,id,"forbidden: reserved system model"); continue }
             if known.contains(id) || seen.contains(id) { told.acked.push(id); continue }
+            if !rates.take(requests[i].user.user_id,now) { reject(mut told,id,"rate limit exceeded"); continue }
             if unfit(e.schema,op) is .Some(reason) { reject(mut told,id,reason); continue }
             if batch.head_seq == std.u64.MAX { fail syncbase.core.Error.Corrupt }
             match staged.write(e,mut c,op,batch.head_seq+1,requests[i].user.sync_groups)? {
@@ -260,20 +267,21 @@ priv fn change(log: std.sync.Mutex<ServerWal>, mut e: syncbase.core.SyncbaseEngi
     out
 }
 
-priv fn Space.prepare(s: Space, known: Known, mut requests: Vec<Commit>, mut answers: Vec<Told>, mut plans: Vec<Plan>) -> Option<syncbase.core.ServerBatch>
+priv fn Space.prepare(s: Space, known: Known, mut rates: Rates, now: u64, mut requests: Vec<Commit>, mut answers: Vec<Told>, mut plans: Vec<Plan>) -> Option<syncbase.core.ServerBatch>
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } {
     s.warm.with { mut c => s.look_with(mut c,{ e,mut reads =>
-        let result: Option<syncbase.core.ServerBatch> = try plan(e,mut reads,known,mut requests,mut answers,mut plans)
+        let result: Option<syncbase.core.ServerBatch> = try plan(e,mut reads,known,mut rates,now,mut requests,mut answers,mut plans)
         result
     }) }
 }
 
 /// Apply commits as one group, in the log but not yet synced. `None` if none of it was applied.
-fn Space.apply(s: Space, mut requests: Vec<Commit>, opts: Options) -> Option<(Applied,bool)>
+/// `now` is for `Rates`.
+fn Space.apply(s: Space, mut requests: Vec<Commit>, opts: Options, now: u64) -> Option<(Applied,bool)>
     needs { std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost } {
     let answers: Vec<Told> = []
     let plans: Vec<Plan> = []
-    let planned = s.known.with { mut known => s.prepare(known,mut requests,mut answers,mut plans) }
+    let planned = s.known.with { mut known => s.rates.with { mut rates => s.prepare(known,mut rates,now,mut requests,mut answers,mut plans) } }
     let .Some(batch) = move planned else { return .None }
     if plans.is_empty() { return .Some((Applied { answers, head: batch.head_seq },false)) }
     let before = s.log.with { mut w => w.last_seq() }

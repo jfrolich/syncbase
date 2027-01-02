@@ -1,0 +1,32 @@
+namespace syncbase.server
+
+priv const SECOND: u64 = 1000000000
+/// The tokens that a user had left, and when, in nanoseconds.
+@derive(Copy)
+priv struct Bucket { left: f64, at: u64 }
+
+/// What each user may still write in a workspace: a bucket holds the tokens of one second, and a
+/// mutation takes one.
+struct Rates {
+    /// 0: no limit.
+    per_sec: u64
+    priv buckets: std.BTreeMap<str,Bucket> = std.BTreeMap.new<str,Bucket>()
+    priv swept: u64 = 0
+}
+/// Whether `user` has a token, which is then taken.
+fn Rates.take(mut r: Rates, user: str, now: u64) -> bool {
+    if r.per_sec == 0 { return true }
+    // After a second a bucket is full again, like that of a new user.
+    if now.saturating_sub(r.swept) >= SECOND {
+        let full: Vec<str> = []
+        r.buckets.for_each { name,b => if now.saturating_sub(b.at) >= SECOND { full.push(name.clone()) } }
+        for name in full { let _ = r.buckets.remove(name) }
+        r.swept = now
+    }
+    let most = r.per_sec.to_f64()
+    let b = r.buckets.get_cloned(user) ?? Bucket { left: most, at: now }
+    let left = std.num.min(most,b.left+now.saturating_sub(b.at).to_f64()/1e9*most)
+    let has = left >= 1.0
+    r.buckets.insert(user.clone(),Bucket { left: if has { left-1.0 } else { left }, at: now })
+    has
+}

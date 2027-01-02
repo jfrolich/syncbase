@@ -57,6 +57,8 @@ const LIVE_BACKLOG: usize = 1024;
 const WARM_MUTATIONS: usize = 64;
 /// Why a commit fails that comes while the server stops: no fault of the storage.
 pub(crate) const CLOSED: &str = "workspace is closed";
+const CLEARED_GROUPS: &str =
+    "forbidden: cannot clear the sync groups of a row: that makes it public";
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -75,6 +77,8 @@ pub struct Options {
     pub wal_fsync: bool,
     /// Committed events kept in memory for `/sync/delta`.
     pub delta_retain: usize,
+    /// Mutations a user may commit per second in a workspace, and at once after a pause (0: no limit).
+    pub rate_limit_per_sec: u32,
     /// Who a request is (`--dev-auth` or `--jwt-secret`).
     pub auth: Auth,
     /// The schema version the server serves (a lockfile's `schemaVersion`).
@@ -93,6 +97,7 @@ impl Default for Options {
             max_group_mutations: 20_000,
             wal_fsync: true,
             delta_retain: 50_000,
+            rate_limit_per_sec: 0,
             auth: Auth::Dev,
             schema_version: 1,
             min_client_version: 1,
@@ -176,6 +181,24 @@ fn trim_after_history_probe_cannot_certify_a_missing_prefix() {
     assert!(delta.events.is_empty());
 }
 
+/// Whether a reader of `groups` that follows `subscriptions` (none: all) sees a row of `a`.
+fn sees_row(groups: &[String], subscriptions: &HashSet<u32>, a: &Audience) -> bool {
+    sees(groups, &a.groups)
+        && (subscriptions.is_empty() || a.hashes.iter().any(|h| subscriptions.contains(h)))
+}
+
+/// Whether a reader saw each row that `records` write, before and after. That is all that
+/// [`filter_prefix`] asks of the reader: those with the same view get the same delta.
+pub(crate) fn view_of(
+    records: &[Arc<Record>],
+    groups: &[String],
+    subscriptions: &HashSet<u32>,
+) -> Vec<(bool, bool)> {
+    let sees_row = |a: &Audience| sees_row(groups, subscriptions, a);
+    let routes = records.iter().flat_map(|r| &r.groups.routes);
+    routes.map(|r| (r.before.as_ref().is_some_and(sees_row), sees_row(&r.after))).collect()
+}
+
 /// The same prefix fold supplies both live frames and HTTP pages.
 pub(crate) fn filter_prefix(
     records: &[Arc<Record>],
@@ -184,10 +207,7 @@ pub(crate) fn filter_prefix(
     subscriptions: &HashSet<u32>,
     limit: usize,
 ) -> Delta {
-    let sees_row = |a: &Audience| {
-        sees(groups, &a.groups)
-            && (subscriptions.is_empty() || a.hashes.iter().any(|h| subscriptions.contains(h)))
-    };
+    let sees_row = |a: &Audience| sees_row(groups, subscriptions, a);
     let mut delta = Delta {
         head_seq: head,
         ..Delta::default()
@@ -268,6 +288,8 @@ pub(crate) fn filter_prefix(
 pub struct Published {
     pub records: Vec<Arc<Record>>,
     pub head_seq: u64,
+    /// The frames that connections got of it.
+    pub(crate) sent: Mutex<Vec<crate::ws::Sent>>,
 }
 
 /// What a commit returns (`ServerBatch` plus acknowledgements).
@@ -679,6 +701,7 @@ impl Workspace {
         mut dedup: Dedup,
         applied: mpsc::Sender<Applied>,
     ) {
+        let mut rates = Rates::default();
         // A request taken to see whether any waits, the first of the next group.
         let mut next = None;
         while let Some(first) = next.take().or_else(|| rx.recv().ok()) {
@@ -706,7 +729,7 @@ impl Workspace {
             let connections: Vec<_> = requests.iter().filter(|r| !r.answered).filter_map(|r| r.failed.clone()).collect();
             self.writer_wants_engine.store(true, Ordering::Release);
             let before = self.wal.last_seq();
-            let result = self.commit_group(requests, &mut dedup);
+            let result = self.commit_group(requests, &mut dedup, &mut rates);
             if result.is_err() && (self.wal.last_seq() != before || self.wal.is_broken()) {
                 // The log has events of a commit that its client takes for failed,
                 // and whose numbers no other may get.
@@ -794,6 +817,7 @@ impl Workspace {
             let _ = self.live.send(Arc::new(Published {
                 records,
                 head_seq: committed.head,
+                sent: Mutex::default(),
             }));
         }
         for (reply, out) in g.replies.into_iter().zip(committed.outcomes) {
@@ -803,10 +827,10 @@ impl Workspace {
 
     /// Plan and apply one commit group. The WAL holds the group but is not
     /// yet durable.
-    fn commit_group(&self, requests: Vec<CommitRequest>, dedup: &mut Dedup) -> Result<Committed> {
+    fn commit_group(&self, requests: Vec<CommitRequest>, dedup: &mut Dedup, rates: &mut Rates) -> Result<Committed> {
         self.check()?;
         let mut outcomes: Vec<CommitOutcome> = vec![CommitOutcome::default(); requests.len()];
-        let (mut planned, mut events) = self.plan(requests, dedup, &mut outcomes)?;
+        let (mut planned, mut events) = self.plan(requests, dedup, rates, &mut outcomes)?;
         if planned.is_empty() {
             let head = self.head_seq();
             for out in &mut outcomes {
@@ -902,6 +926,7 @@ impl Workspace {
         &self,
         requests: Vec<CommitRequest>,
         dedup: &Dedup,
+        rates: &mut Rates,
         outcomes: &mut [CommitOutcome],
     ) -> Result<(Vec<Planned>, Vec<CommittedEvent>)> {
         let mut planned = Vec::new();
@@ -913,6 +938,8 @@ impl Workspace {
         let registry = syncbase_core::mutation::CommandRegistry::new();
         let mut staged: HashMap<RowKey, RowState> = HashMap::new();
         let mut group_ids: HashSet<String> = HashSet::new();
+        let limit = self.opts.rate_limit_per_sec;
+        let limited_at = (limit > 0).then(Instant::now);
         for (ri, req) in requests.into_iter().enumerate() {
             let allowed = &req.sync_groups;
             let out = &mut outcomes[ri];
@@ -937,6 +964,10 @@ impl Workspace {
                 }
                 if dedup.contains(&id) || group_ids.contains(&id) {
                     out.acked_client_event_ids.push(id);
+                    continue;
+                }
+                if limited_at.is_some_and(|now| !rates.take(&req.user_id, limit, now)) {
+                    reject(out, "rate limit exceeded".into());
                     continue;
                 }
                 if let Some(model) = op_models(&op).find(|m| self.schema.get_model(m).is_none()) {
@@ -1057,16 +1088,21 @@ impl Workspace {
         prev: Option<&RowState>,
         allowed: &[String],
     ) -> Option<String> {
-        if prev.is_some_and(|r| {
-            !r.is_deleted()
-                && !r.sync_groups.is_empty()
-                && !r.sync_groups.iter().any(|g| has(allowed, g))
-        }) {
+        // A deleted row counts too: a put brings its fields back.
+        let private = prev.filter(|r| !r.sync_groups.is_empty());
+        if private.is_some_and(|r| !r.sync_groups.iter().any(|g| has(allowed, g))) {
             return Some("forbidden: user lacks sync group access to target row".into());
         }
         let target: &[String] = op.sync_groups().unwrap_or_default();
         if !target.iter().all(|g| has(allowed, g)) {
             return Some("forbidden: user lacks sync group access to target sync groups".into());
+        }
+        // A put without groups keeps the row's, and a checkpoint's are not read.
+        if private.is_some()
+            && !matches!(op, MutationOp::Put { .. } | MutationOp::CrdtCheckpoint { .. })
+            && op.sync_groups().is_some_and(<[String]>::is_empty)
+        {
+            return Some(CLEARED_GROUPS.into());
         }
         let prefixes = &model.allowed_sync_group_prefixes;
         if !prefixes.is_empty()
@@ -1496,6 +1532,39 @@ impl Dedup {
     }
 }
 
+/// What each user may still write (`consumeRateToken`): a bucket holds the
+/// tokens of one second, and a mutation takes one.
+#[derive(Default)]
+struct Rates {
+    /// The tokens a user had left, and when.
+    buckets: HashMap<String, (f64, Instant)>,
+    swept: Option<Instant>,
+}
+
+impl Rates {
+    /// Whether `user` has a token, which is then taken.
+    fn take(&mut self, user: &str, per_sec: u32, now: Instant) -> bool {
+        let since = |at: Instant| now.saturating_duration_since(at).as_secs_f64();
+        // After a second a bucket is full again, like that of a new user.
+        if self.swept.is_none_or(|at| since(at) >= 1.0) {
+            self.buckets.retain(|_, (_, at)| since(*at) < 1.0);
+            self.swept = Some(now);
+        }
+        let most = f64::from(per_sec);
+        let (left, at) = match self.buckets.get_mut(user) {
+            Some(bucket) => bucket,
+            None => self.buckets.entry(user.into()).or_insert((most, now)),
+        };
+        *left = (*left + since(*at) * most).min(most);
+        *at = now;
+        let has = *left >= 1.0;
+        if has {
+            *left -= 1.0;
+        }
+        has
+    }
+}
+
 #[cfg(test)]
 // A test that stalls the disk holds a lock that only the thread of the log takes.
 #[allow(clippy::await_holding_lock)]
@@ -1546,6 +1615,44 @@ mod tests {
             failed: None,
             answered: true,
         }
+    }
+
+    #[test]
+    fn a_bucket_holds_the_tokens_of_a_second_and_is_dropped_once_full() {
+        let mut rates = Rates::default();
+        let start = Instant::now();
+        let mut take = |user: &str, ms: u64| (rates.take(user, 4, start + Duration::from_millis(ms)), rates.buckets.len());
+        for _ in 0..4 {
+            assert_eq!(take("a", 0), (true, 1));
+        }
+        assert_eq!(take("a", 0), (false, 1));
+        assert_eq!(take("b", 0), (true, 2));
+        // One token comes back in 250 ms.
+        assert_eq!(take("a", 249), (false, 2));
+        assert_eq!(take("a", 250), (true, 2));
+        assert_eq!(take("a", 250), (false, 2));
+        // "b" is full again and forgotten, "a" is not yet.
+        assert_eq!(take("c", 1000), (true, 2));
+        // No more than four, however long it waited.
+        for i in 0..5 {
+            assert_eq!(take("a", 9000), (i < 4, 1));
+        }
+    }
+
+    /// No client can send a checkpoint, so this is not in `tests/server.rs`.
+    #[test]
+    fn a_checkpoint_says_nothing_of_the_groups_of_a_private_row() {
+        let root = temp("checkpoint");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        let (model, id, sync_groups) = ("M".to_string(), rid("1"), Some(Vec::new()));
+        let row = RowState { sync_groups: ["a".into()].into(), ..RowState::default() };
+        let why = |op| ws.refusal(ws.schema.get_model("M").unwrap(), &op, Some(&row), &["a".into()]);
+        let delete = MutationOp::Delete { model: model.clone(), id: id.clone(), sync_groups: sync_groups.clone() };
+        assert_eq!(why(delete).as_deref(), Some(CLEARED_GROUPS));
+        let checkpoint = MutationOp::CrdtCheckpoint { model, id, field: "y".into(), checkpoint: vec![0, 0], covered_seq: 0, sync_groups };
+        assert_eq!(why(checkpoint), None);
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn rows(ws: &Workspace) -> Result<usize> {
@@ -1925,6 +2032,9 @@ mod tests {
         let held = ws.wal.faults().hold.lock();
         let url = format!("ws://{addr}/sync/ws?user=u&groups=a");
         let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        // Each mutation under way holds the workspace.
+        let idle = Arc::strong_count(&ws);
+        let under_way = || Arc::strong_count(&ws) - idle;
         for i in 0..200 {
             let text = format!(
                 r#"{{"type":"mutate","id":{i},"mutations":[{{"clientEventId":"c{i}","op":{{"op":"put","model":"M","id":"{}","fields":{{}}}}}}]}}"#,
@@ -1932,10 +2042,16 @@ mod tests {
             );
             socket.send(Message::Text(text.into())).await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // Each mutation under way holds the workspace.
-        let under_way = Arc::strong_count(&ws);
-        assert!((60..100).contains(&under_way), "{under_way}");
+        let read = async {
+            while under_way() < crate::ws::MOST_ASKED {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let all = tokio::time::timeout(Duration::from_secs(10), read).await;
+        assert!(all.is_ok(), "{}", under_way());
+        // It would read on now, if it did.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(under_way(), crate::ws::MOST_ASKED);
         drop(held);
         let mut answers = 0;
         while answers < 200 {

@@ -130,7 +130,9 @@ export class SequencerDO extends DurableObject {
     const seq = await this.get(c, pid);
     // Trusted patches need existing group access only in their target partition.
     for (const entry of entries) {
-      if ((JSON.parse(entry.userId) as Identity).trusted) entry.syncGroups = [...new Set([...entry.syncGroups, ...this.groups()])];
+      if (!(JSON.parse(entry.userId) as Identity).trusted) continue;
+      entry.syncGroups = [...new Set([...entry.syncGroups, ...this.groups()])];
+      entry.allSyncGroups = true;
     }
     const mine = new Map<string, { actor: WebhookActor; ifSeq?: number }>();
     for (const entry of entries) {
@@ -182,6 +184,7 @@ export class SequencerDO extends DurableObject {
   groups() { return this.db.list<string>("group:"); }
   async tail(c: EngineConfig, pid: string, model: string) { return (await this.get(c, pid)).readTail(model); }
   async hot(c: EngineConfig, pid: string, groups: string[], model?: string) { return (await this.get(c, pid)).readHotRows(groups, model); }
+  async snapshot(c: EngineConfig, pid: string) { return (await this.get(c, pid)).readHotSnapshot(); }
   async delta(c: EngineConfig, pid: string, cursor: number, groups: string[], options?: DeltaOptions) { return (await this.get(c, pid)).readDelta(cursor, groups, options); }
   async row(c: EngineConfig, pid: string, model: string, key: string) { return (await this.get(c, pid)).getAuthoritativeRow(model, key); }
   async migration(c: EngineConfig, pid: string) { return (await this.get(c, pid)).getMigrationStatus(); }

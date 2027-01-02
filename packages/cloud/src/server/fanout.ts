@@ -3,7 +3,7 @@ import { WorkspaceFanout, responseJson, type CommitBatchEntry, type Hibernatable
 import { decodeWire, encodeWire, isSyncbaseBinary, type DeltaOptions } from "@syncbase/client";
 import type { Connection, ServerBatch } from "../shared/types.ts";
 import { check, found, id, permit } from "./http.ts";
-import { Records, shardNames, type ConditionalMutation, type EngineConfig, type Identity } from "./platform.ts";
+import { Records, sequencer, shardNames, type ConditionalMutation, type EngineConfig, type Identity } from "./platform.ts";
 import { commit } from "./router.ts";
 import { wasm } from "./storage.ts";
 
@@ -16,8 +16,6 @@ export class FanoutDO extends DurableObject {
   private config = this.db.get<EngineConfig>("config");
   private fanout?: WorkspaceFanout;
   private clients = new WeakMap<Socket, Client>();
-  private heads = new Map<string, number>();
-  private complete = true;
 
   register(pid: string) { this.db.set(`partition:${pid}`, pid); }
   partitions() { return this.db.list<string>("partition:"); }
@@ -33,8 +31,6 @@ export class FanoutDO extends DurableObject {
     if (this.config?.schemaVersion !== c.schemaVersion) {
       this.fanout?.dispose();
       this.fanout = undefined;
-      this.heads.clear();
-      this.complete = true;
     }
     this.db.set("config", c);
     this.config = c;
@@ -60,6 +56,11 @@ export class FanoutDO extends DurableObject {
     }, {
       commitBatch: entry => commit(this.env, this.config!, [entry]),
       commitMultiUserBatch: entries => commit(this.env, this.config!, entries),
+      readHotSnapshot: async () => {
+        const c = this.config!;
+        const pids = c.partitions.strategy === "single" ? [""] : this.partitions();
+        return (await Promise.all(pids.map(pid => sequencer(this.env, c, pid).snapshot(c, pid)))).flat();
+      },
     }, { wasm: wasm(), schema: c.schema, schemaVersion: c.schemaVersion, adaptiveLingerMs: 2 });
   }
   async submit(c: EngineConfig, identity: Identity, entry: CommitBatchEntry, socket?: Socket): Promise<ServerBatch> {
@@ -79,9 +80,6 @@ export class FanoutDO extends DurableObject {
   }
   async broadcast(c: EngineConfig, batch: ServerBatch) {
     this.configure(c);
-    const pid = batch.partitionId ?? "";
-    if (batch.events[0]?.seq !== (this.heads.get(pid) ?? 0) + 1) this.complete = false;
-    this.heads.set(pid, batch.headSeq);
     for (const ws of this.live("tap")) {
       try { ws.send(responseJson({ type: "delta", workspaceId: c.workspaceId, batch })); }
       catch { ws.close(1011, "Stream interrupted"); }
@@ -89,12 +87,12 @@ export class FanoutDO extends DurableObject {
     await this.get().broadcastDelta(batch);
   }
   delta(after: number, groups: string[], opts: DeltaOptions) {
-    if (!this.fanout || !this.complete) return { hit: false };
+    if (!this.fanout) return { hit: false };
     return this.fanout.readDelta(after, groups, opts);
   }
   hot(groups: string[], model?: string) {
-    if (!this.fanout || !this.complete || this.partitions().some(p => !this.heads.has(p))) return { warm: false, rows: [] };
-    return this.fanout.readHotRows(groups, model);
+    if (!this.config) return { warm: false, rows: [] };
+    return this.get().readHotRows(groups, model);
   }
   listConnections(): Connection[] {
     return this.live("sync").map(ws => {

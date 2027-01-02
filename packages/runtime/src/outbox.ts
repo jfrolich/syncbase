@@ -157,15 +157,33 @@ export interface ReceiptRetention {
   maxRetainedReceipts?: number;
 }
 
-/** Keys past retention. `receipts` is in commit order; a job's receipts go with the job. */
-export function expiredReceipts(receipts: CommandReceipt[], options: ReceiptRetention): string[] {
+/** Receipts by key, in commit order. Those of no job are also apart: each commit looks for the ones to drop. */
+export class ReceiptMap extends Map<string, CommandReceipt> {
+  readonly jobless = new Map<string, CommandReceipt>();
+
+  override set(key: string, receipt: CommandReceipt): this {
+    if (receipt.jobId) this.jobless.delete(key);
+    else this.jobless.set(key, receipt);
+    return super.set(key, receipt);
+  }
+  override delete(key: string): boolean {
+    this.jobless.delete(key);
+    return super.delete(key);
+  }
+  override clear(): void {
+    this.jobless.clear();
+    super.clear();
+  }
+}
+
+/** Keys past retention once `added` are in. A job's receipts go with the job. */
+export function expiredReceipts({ jobless }: ReceiptMap, added: readonly CommandReceipt[], options: ReceiptRetention): string[] {
   const cutoff = Date.now() - (options.receiptRetentionMs ?? 604800000);
-  let excess = -(options.maxRetainedReceipts ?? 10000);
-  for (const r of receipts) if (!r.jobId) excess++;
+  const fresh = added.filter(r => !r.jobId);
+  const excess = jobless.size + fresh.length - (options.maxRetainedReceipts ?? 10000);
   const keys: string[] = [];
-  for (const r of receipts) {
-    if (r.jobId) continue;
-    if (keys.length >= excess && r.createdAt > cutoff) break;
+  for (const receipts of [jobless.values(), fresh]) for (const r of receipts) {
+    if (keys.length >= excess && r.createdAt > cutoff) return keys;
     keys.push(r.key);
   }
   return keys;
